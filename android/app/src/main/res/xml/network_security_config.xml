@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  测试包专用：信任 47.103.146.208 那张自签证书。
+  仅用于「基本功能能不能用」的联调，不得用于对外发布（证书轮换会绑死在发版上）。
+-->
+<network-security-config>
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="false">47.103.146.208</domain>
+        <trust-anchors>
+            <certificates src="@raw/test_prod_cert"/>
+            <certificates src="system"/>
+        </trust-anchors>
+    </domain-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system"/>
+        </trust-anchors>
+    </base-config>
+</network-security-config>
