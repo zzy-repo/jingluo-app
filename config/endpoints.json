@@ -1,11 +1,11 @@
 {
-  "feedbackUrl": "https://apia.ecsafe.cn/feedback",
+  "feedbackUrl": "https://api.nekoai.com.cn/feedback",
   "legacyHosts": [
     "123.207.199.196",
     "62.106.70.167"
   ],
   "allowedHosts": [
-    "apia.ecsafe.cn"
+    "api.nekoai.com.cn"
   ],
   "allowedPorts": [
     443
@@ -15,7 +15,7 @@
     "fallbackBase": "https://dl.rose7.cn"
   },
   "consume": {
-    "baseUrl": "https://apia.ecsafe.cn",
+    "baseUrl": "https://api.nekoai.com.cn",
     "apiV1Prefix": "/api/v1",
     "gatewayPrefix": "/v1",
     "timeoutMs": {
@@ -25,7 +25,7 @@
     }
   },
   "pay": {
-    "baseUrl": "https://apia.ecsafe.cn",
+    "baseUrl": "https://api.nekoai.com.cn",
     "timeoutMs": {
       "read": 10000,
       "write": 20000

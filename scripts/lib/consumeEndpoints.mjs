@@ -138,7 +138,7 @@ export const PAY_TIMEOUT_KEYS = ['read', 'write']
  * 恰好等于这个登记值。最后一个 pay 读取方迁走（见 PR 缺口清单）后，这个例外连同 `pay` 段一起删。
  */
 // check-endpoints-allow: 这是 consume≠pay 例外的登记值（门禁判据），不是第二份可调地址；换网关域名时与 config/endpoints.json、build.gradle 一起改
-export const UNIFIED_GATEWAY_BASE = 'https://apia.ecsafe.cn'
+export const UNIFIED_GATEWAY_BASE = 'https://api.nekoai.com.cn'
 export const EXPECTED_API_V1_PREFIX = '/api/v1'
 export const EXPECTED_GATEWAY_PREFIX = '/v1'
 
