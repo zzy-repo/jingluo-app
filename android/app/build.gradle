@@ -282,7 +282,7 @@ def payBase = readConsumeBase('pay', 'payBase', consumeLegacyHosts)
 // 唯一例外（#869 单一 BASE）：两者都等于统一网关 BASE 时允许相等；与 scripts/lib/consumeEndpoints.mjs 的
 // UNIFIED_GATEWAY_BASE / bothUnifiedBase 同口径（改那边要同步改这里，#773）。
 // 这个值是**门禁判据**，不是第二份可调地址：换网关域名时两处一起改，漏改一边会让相等被拒、构建变红。
-def CONSUME_UNIFIED_GATEWAY_BASE = 'https://apia.ecsafe.cn'
+def CONSUME_UNIFIED_GATEWAY_BASE = 'https://47.103.146.208'
 def consumeNormalized = consumeBase.replaceAll('/+$', '').toLowerCase()
 def payNormalized = payBase.replaceAll('/+$', '').toLowerCase()
 if (consumeNormalized == payNormalized && !(consumeNormalized == CONSUME_UNIFIED_GATEWAY_BASE && payNormalized == CONSUME_UNIFIED_GATEWAY_BASE)) {
