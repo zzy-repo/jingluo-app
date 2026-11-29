@@ -1,0 +1,15 @@
+{
+  "variant": "standard",
+  "main": "main.ad99d7e4.js",
+  "hash": "ad99d7e4",
+  "version": "2.0.1-test",
+  "builtAt": "2026-11-29T05:34:39.269Z",
+  "endpoints": {
+    "consume": {
+      "baseUrl": "https://47.103.146.208"
+    },
+    "pay": {
+      "baseUrl": "https://47.103.146.208"
+    }
+  }
+}
