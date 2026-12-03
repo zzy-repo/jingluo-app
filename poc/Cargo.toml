@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+# xberg-* 保留为对照（不再新增研发）；attachment-native 是引擎无关的原生桥，
+# 当前后端为 anydoc，换引擎只改它的内部实现。
+members = ["xberg-cli", "anydoc-cli", "xberg-jni", "attachment-native"]
+
+# PoC 产物要直接对比「原生库体积」，所以 release profile 按可发布口径收紧。
+# opt-level="z" 优先体积；LTO + codegen-units=1 换编译时间换体积；strip 去掉符号表。
+# 不加 panic="abort"：cdylib 跨 FFI 边界 panic=abort 会直接 abort 进程，
+# JNI 侧需要 unwind 到捕获点才能把错误变成 ERR: 字符串。
+# 开发验证用（cargo build --profile fast）：只要「编得过 + 逻辑跑得通」，
+# 不付 fat LTO + codegen-units=1 的编译时间代价。strip 等其余设置沿用 release。
+# 出制品（AAR / XCFramework）必须用 --release，否则体积数字没有可比性。
+[profile.fast]
+inherits = "release"
+opt-level = 1
+lto = false
+codegen-units = 16
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

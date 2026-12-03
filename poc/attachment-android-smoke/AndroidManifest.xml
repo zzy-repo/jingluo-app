@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  设备 smoke 用的独立测试 APK。刻意做到三件事：
+    1. 包名独立：io.jingluo.attachment.smoke（绝不靠近已装鲸落的包名）
+    2. 零权限：一个 <uses-permission> 都不声明，尤其没有 INTERNET ——
+       「不联网」是静态可证的事实，不靠运行时观察。
+    3. 只读自己的 assets：不申请存储权限，不碰设备上任何用户数据。
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.jingluo.attachment.smoke">
+
+    <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="34" />
+
+    <application android:label="AttachmentSmoke" android:allowBackup="false">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:label="AttachmentSmoke">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

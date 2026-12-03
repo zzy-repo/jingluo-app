@@ -1,0 +1,126 @@
+{
+  "pdf_cn_single.pdf": [
+    "鲸落项目验收报告",
+    "本地解析引擎",
+    "第一章节要点"
+  ],
+  "pdf_en_single.pdf": [
+    "Quarterly Extraction Benchmark",
+    "throughput baseline",
+    "Appendix A"
+  ],
+  "pdf_multi_page.pdf": [
+    "第一章 背景",
+    "第二章 方法",
+    "第三章 结论"
+  ],
+  "pdf_table.pdf": [
+    "区域",
+    "季度收入",
+    "华东区"
+  ],
+  "pdf_reading_order.pdf": [
+    "左栏首句",
+    "左栏次句",
+    "右栏首句",
+    "右栏次句"
+  ],
+  "docx_headings.docx": [
+    "适用范围",
+    "术语定义",
+    "本规范适用于移动端"
+  ],
+  "docx_paragraphs.docx": [
+    "第一段正文内容",
+    "第二段正文内容",
+    "第三段正文内容"
+  ],
+  "docx_table.docx": [
+    "设备型号",
+    "解析耗时",
+    "华为 Mate 60"
+  ],
+  "docx_mixed.docx": [
+    "中英混排段落开始",
+    "the mixed paragraph",
+    "结尾中文"
+  ],
+  "docx_sections.docx": [
+    "第一节内容",
+    "第二节内容"
+  ],
+  "xlsx_multi_sheet.xlsx": [
+    "汇总",
+    "明细",
+    "合计金额",
+    "第一行数据"
+  ],
+  "xlsx_cn_cells.xlsx": [
+    "客户名称",
+    "深圳某某科技",
+    "签约日期"
+  ],
+  "xlsx_numeric.xlsx": [
+    "指标",
+    "数值",
+    "12345"
+  ],
+  "xlsx_mixed_types.xlsx": [
+    "类型",
+    "字符串",
+    "布尔"
+  ],
+  "xlsx_wide.xlsx": [
+    "列一",
+    "列八",
+    "尾列值"
+  ],
+  "pptx_basics.pptx": [
+    "产品路线图",
+    "第一阶段",
+    "第二阶段"
+  ],
+  "pptx_bullet.pptx": [
+    "关键风险",
+    "供应链延迟",
+    "人力缺口"
+  ],
+  "pptx_cn.pptx": [
+    "年度总结",
+    "营收增长",
+    "团队扩张"
+  ],
+  "pptx_multi_slide.pptx": [
+    "封面标题",
+    "第二页标题",
+    "第五页标题"
+  ],
+  "pptx_notes.pptx": [
+    "演讲要点",
+    "备注内容"
+  ],
+  "md_cn.md": [
+    "# 设计说明",
+    "## 背景",
+    "架构分层"
+  ],
+  "md_en.md": [
+    "# Requirements",
+    "## Scope",
+    "non-functional"
+  ],
+  "md_table.md": [
+    "| 模块 | 职责 |",
+    "| 渲染 |",
+    "附件解析"
+  ],
+  "txt_crlf.txt": [
+    "第一行内容",
+    "第二行内容"
+  ],
+  "txt_long.txt": [
+    "长文本起始标记",
+    "长文本中段标记",
+    "长文本结束标记"
+  ]
+}

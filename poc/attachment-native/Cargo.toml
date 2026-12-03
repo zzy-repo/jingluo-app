@@ -1,0 +1,19 @@
+[package]
+name = "attachment-native"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "引擎无关的附件解析原生桥：Android 走 JNI，iOS 走纯 C ABI"
+
+[lib]
+# cdylib  -> Android AAR 的 jni/<abi>/libattachment_native.so
+# staticlib -> iOS XCFramework 的 libattachment_native.a
+# 库名不含任何引擎名：换解析引擎只改 src/lib.rs 内部实现，调用方一行不动。
+name = "attachment_native"
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+# 当前后端：anydoc 0.1（纯 Rust，无 C 依赖，交叉编译友好）。
+anydoc = "0.1"
+# JNI 只服务 Android；iOS 侧用 src/lib.rs 里的 jl_attachment_* C ABI。
+jni = "0.21"

@@ -1,0 +1,614 @@
+name: xberg-poc
+
+# 选型 PoC：Xberg 最小 Features vs AnyDoc，同条件 A/B + 双端原生制品。
+#
+# 为什么不并进 ci.yml：
+#   ci.yml 的 checks job 是 20 分钟的 node/pnpm 门禁，Rust 编译是 30–90 分钟的另一条
+#   生命周期（工具链、缓存键、target 三元组全不同）。混进同一个 workflow 会让
+#   「改一行客户端 TS」也触发 Rust 重编，这正是要避免的。
+#   这里用 paths 过滤只管 poc/** 与自身，客户端改动不会命中。
+#
+# 为什么 workflow_dispatch 也开着但实际靠 PR 触发：
+#   新 workflow 文件不在默认分支时，workflow_dispatch 的手动触发在 GitHub 侧不可用，
+#   pull_request 是唯一可靠入口。合并到默认分支后 dispatch 自然生效。
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'poc/**'
+      - '.github/workflows/xberg-poc.yml'
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: xberg-poc-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ---------------------------------------------------------------------
+  # 1. A/B 质量、性能与依赖审计（Linux）
+  # ---------------------------------------------------------------------
+  quality-ab:
+    name: A/B 质量与性能
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: poc -> target
+          # Cargo.lock 是缓存键的核心：依赖不变就不重编第三方 crate。
+          shared-key: xberg-poc-host
+
+      - name: 系统依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev python3-pip
+
+      - name: Python 样本依赖
+        run: pip install --break-system-packages python-docx openpyxl python-pptx reportlab
+
+      - name: 生成 25 份样本
+        working-directory: poc
+        run: python3 harness.py --gen
+
+      - name: 编译 xberg-cli（开发验证：fast profile）
+        id: build_xberg
+        continue-on-error: true
+        working-directory: poc
+        run: |
+          # 开发验证只要「编得过 + A/B 跑得通」，不付 fat LTO 的代价；
+          # 出制品（AAR / XCFramework）才用 --release。
+          cargo build --profile fast -p xberg-cli 2>&1 | tail -60
+          ln -sfn fast target/release
+
+      - name: 编译 anydoc-cli（开发验证：fast profile）
+        id: build_anydoc
+        continue-on-error: true
+        working-directory: poc
+        run: |
+          cargo build --profile fast -p anydoc-cli 2>&1 | tail -60
+          ln -sfn fast target/release
+
+      - name: 依赖树审计（确认无 OCR / 推理 / copyleft 依赖）
+        working-directory: poc
+        run: |
+          set +e
+          mkdir -p results
+          cargo tree -p xberg-cli --edges normal --prefix none > results/xberg-tree.txt 2>&1
+          echo "--- 依赖总数 ---"
+          wc -l < results/xberg-tree.txt
+          echo "--- 敏感依赖扫描（期望 0 命中）---"
+          if grep -Eic 'tesseract|leptonica|onnx|^ort v|ort-|candle|libheif|libde265|x265|libwpd|rusqlite|rmcp|tract-onnx' results/xberg-tree.txt; then
+            echo "::warning::发现敏感依赖，见 results/xberg-tree.txt"
+          else
+            echo "OK: 未发现 OCR/推理/GPL-LGPL 依赖"
+          fi
+
+      - name: 跑 A/B 断言
+        working-directory: poc
+        run: python3 harness.py --run
+
+      - name: 体积对照
+        working-directory: poc
+        run: |
+          mkdir -p results
+          echo "### 原生库体积" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| 目标 | 字节 | KiB | MiB |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          for f in target/release/xberg-cli target/release/anydoc-cli; do
+            if [ -f "$f" ]; then
+              b=$(stat -c%s "$f")
+              echo "| $f | $b | $((b/1024)) | $((b/1048576)) |" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "官方 Android AAR 的 arm64-v8a 未压缩 .so 为 115.2 MiB（上一轮实测），作为对照基线。" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传结果
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ab-results
+          path: |
+            poc/results/
+            poc/expected.json
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------------
+  # 2. Android 原生制品（AAR）
+  #
+  # 为什么在 Runner 上编：本机是 Windows + WSL2，没有 Android NDK，
+  # aarch64/x86_64-linux-android 交叉编译只能在托管 Runner 上做。
+  # 产物验收口径：AAR 内 jni/<abi>/libattachment_native.so 的真实字节数，
+  # 必须是解压 AAR 后 stat 出来的数，不能拿 CLI 体积推算。
+  # ---------------------------------------------------------------------
+  android:
+    name: Android AAR
+    runs-on: ubuntu-latest
+    # 两个 target 各跑一次 fat LTO（opt-level=z + lto + codegen-units=1），外加一次
+    # 只编 arm64 的「未 strip」对照，留足余量。
+    timeout-minutes: 150
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust（含 Android target）
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: poc -> target
+          shared-key: attachment-native-android
+
+      - name: 安装 cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: 打印 NDK / 工具链环境
+        run: |
+          echo "ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
+          echo "ANDROID_NDK_ROOT=$ANDROID_NDK_ROOT"
+          echo "ANDROID_NDK_LATEST_HOME=$ANDROID_NDK_LATEST_HOME"
+          ls "$ANDROID_NDK_LATEST_HOME" | head
+          cargo ndk --version
+          rustup target list --installed
+
+      - name: 选定 NDK 并写进 $GITHUB_ENV
+        # 注意：${{ env.ANDROID_NDK_LATEST_HOME }} 是 workflow 表达式，只能看到
+        # workflow/job/step 层 env，取不到 runner 机器自身导出的环境变量——实测解析为空串，
+        # cargo-ndk 4.1.2 直接报 `Error detecting NDK version for path`（exit 1）。
+        # 只能在 shell 里展开，再落到 GITHUB_ENV 给后续步骤用。
+        run: |
+          set -euo pipefail
+          ndk="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          test -d "$ndk" || { echo "::error::找不到 Android NDK"; exit 1; }
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ndk" >> "$GITHUB_ENV"
+          echo "选定 NDK：$ndk"
+
+      - name: 交叉编译（arm64-v8a + x86_64）
+        working-directory: poc
+        run: |
+          set -euo pipefail
+          rm -rf android/jniLibs
+          cargo ndk \
+            -t arm64-v8a -t x86_64 \
+            -o android/jniLibs \
+            build --release -p attachment-native
+          echo "--- 产物 ---"
+          for abi in arm64-v8a x86_64; do
+            so="android/jniLibs/$abi/libattachment_native.so"
+            test -f "$so" || { echo "::error::缺少 $abi 的 libattachment_native.so"; exit 1; }
+            file "$so"
+            stat -c '%s bytes  %n' "$so"
+          done
+
+      - name: strip 前后对照（arm64-v8a）
+        working-directory: poc
+        run: |
+          set -euo pipefail
+          # release profile 带 strip = true（rustc -C strip=symbols），所以上面那份已经是 strip 过的。
+          # 这里用独立 target-dir 再出一份 strip="none" 的同口径产物做对照，只编 arm64 一个 target。
+          cargo ndk -t arm64-v8a -o android/jniLibs-nostrip \
+            build --release -p attachment-native \
+            --target-dir target/nostrip \
+            --config 'profile.release.strip="none"' || echo "::warning::未 strip 对照构建失败（不改 profile 语法即可重试）"
+          NOSTRIP=target/nostrip/aarch64-linux-android/release/libattachment_native.so
+          if [ -f "$NOSTRIP" ]; then
+            cp "$NOSTRIP" target/nostrip-arm64.so
+            NDKBIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+            if [ -x "$NDKBIN/llvm-strip" ]; then
+              "$NDKBIN/llvm-strip" --strip-all -o target/nostrip-arm64-stripped.so target/nostrip-arm64.so
+            fi
+            stat -c '%s bytes  %n' target/nostrip-arm64.so
+            [ -f target/nostrip-arm64-stripped.so ] && stat -c '%s bytes  %n' target/nostrip-arm64-stripped.so
+            echo "符号数（未 strip / 已 strip）："
+            "$NDKBIN/llvm-nm" --defined-only target/nostrip-arm64.so 2>/dev/null | wc -l || true
+            "$NDKBIN/llvm-nm" --defined-only android/jniLibs/arm64-v8a/libattachment_native.so 2>/dev/null | wc -l || true
+          else
+            echo "::warning::没有拿到未 strip 产物：$NOSTRIP"
+          fi
+
+      - name: ABI / 动态依赖 / minSdk 取证（llvm-readelf）
+        working-directory: poc
+        run: |
+          set -euo pipefail
+          NDKBIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          {
+            echo "### Android 二进制取证（llvm-readelf）"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+          for abi in arm64-v8a x86_64; do
+            so="android/jniLibs/$abi/libattachment_native.so"
+            echo "===== $abi ====="
+            "$NDKBIN/llvm-readelf" -h "$so" | grep -E 'Class:|Machine:|Type:'
+            echo "--- NEEDED（ABI 之外的动态依赖；只应出现 bionic/log/dl/m 这类系统库）---"
+            "$NDKBIN/llvm-readelf" -d "$so" | grep -E 'NEEDED|SONAME' || echo "(无 NEEDED)"
+            echo "--- .note.android.ident（NDK 写入的最低 API level）---"
+            "$NDKBIN/llvm-readelf" --notes "$so" | grep -A3 -i 'android' || true
+            echo "--- LOAD 段对齐（Android 15 要求 16 KB page：期望 0x4000）---"
+            "$NDKBIN/llvm-readelf" -lW "$so" | grep 'LOAD' | head -4
+            {
+              echo "#### $abi"
+              echo '```'
+              "$NDKBIN/llvm-readelf" -d "$so" | grep -E 'NEEDED' || echo "(无 NEEDED)"
+              "$NDKBIN/llvm-readelf" --notes "$so" | grep -A3 -i 'android' || true
+              "$NDKBIN/llvm-readelf" -lW "$so" | grep 'LOAD' | head -4
+              echo '```'
+              echo ""
+            } >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: 组装最小 AAR（classes.jar + jniLibs + AndroidManifest.xml）
+        working-directory: poc
+        run: |
+          set -euo pipefail
+          java -version 2>&1 | head -2; javac -version
+          rm -rf android/aar android/attachment-native.aar android/classes
+          mkdir -p android/aar/jni android/classes
+          cp -r android/jniLibs/arm64-v8a android/jniLibs/x86_64 android/aar/jni/
+          # Java 侧类：io.jingluo.attachment.NativeParser#parse(String, byte[])
+          # 只依赖 java.lang，不需要 android.jar，所以用标准 javac 即可编。
+          javac --release 8 -d android/classes \
+            attachment-native/android/io/jingluo/attachment/NativeParser.java
+          ( cd android/classes && jar cf ../aar/classes.jar . )
+          cat > android/aar/AndroidManifest.xml <<'MANIFEST'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="io.jingluo.attachment" />
+          MANIFEST
+          ( cd android/aar && zip -9 -r -X ../attachment-native.aar AndroidManifest.xml classes.jar jni >/dev/null )
+          echo "--- AAR 条目 ---"
+          unzip -l android/attachment-native.aar
+          for need in AndroidManifest.xml classes.jar \
+                      jni/arm64-v8a/libattachment_native.so jni/x86_64/libattachment_native.so; do
+            unzip -l android/attachment-native.aar | grep -q "$need" \
+              || { echo "::error::AAR 缺少 $need"; exit 1; }
+          done
+
+          echo "--- Java 类可调用性（javap）---"
+          javap -p -classpath android/aar/classes.jar io.jingluo.attachment.NativeParser | tee /tmp/javap.txt
+          grep -q 'native java.lang.String parse(java.lang.String, byte\[\])' /tmp/javap.txt \
+            || { echo "::error::classes.jar 里没有 native parse(String, byte[])"; exit 1; }
+
+          echo "--- 类 <-> .so 交叉核对：JNI 符号必须在两个 ABI 的 .so 里都导出 ---"
+          NDKBIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          for abi in arm64-v8a x86_64; do
+            "$NDKBIN/llvm-nm" -D --defined-only "android/aar/jni/$abi/libattachment_native.so" \
+              | grep -q 'Java_io_jingluo_attachment_NativeParser_parse' \
+              || { echo "::error::$abi 的 .so 未导出 Java_io_jingluo_attachment_NativeParser_parse"; exit 1; }
+            echo "OK: $abi 导出 Java_io_jingluo_attachment_NativeParser_parse"
+          done
+          stat -c '%s bytes  %n' android/attachment-native.aar
+
+      - name: 验收（解压 AAR 后取真实字节数）
+        working-directory: poc
+        run: |
+          set -euo pipefail
+          rm -rf android/aar-verify && mkdir -p android/aar-verify
+          ( cd android/aar-verify && unzip -o -q ../attachment-native.aar 'jni/*' )
+          stat -c '%s bytes  %n' \
+            android/aar-verify/jni/arm64-v8a/libattachment_native.so \
+            android/aar-verify/jni/x86_64/libattachment_native.so
+
+      - name: 体积汇总
+        working-directory: poc
+        run: |
+          set -euo pipefail
+          # 对照基线（都是上一轮实测值，不是估算）：
+          #   官方 Android AAR 的 arm64-v8a 未压缩 .so = 115.2 MiB
+          #   自建 xberg-cli（最小 features）= 24831464 B
+          #   自建 anydoc-cli                = 7652672 B
+          BASE_OFFICIAL=$(( 1152 * 1024 * 1024 / 10 ))
+          BASE_XBERG_CLI=24831464
+          BASE_ANYDOC_CLI=7652672
+          arm=$(stat -c%s android/aar-verify/jni/arm64-v8a/libattachment_native.so)
+          x64=$(stat -c%s android/aar-verify/jni/x86_64/libattachment_native.so)
+          aar=$(stat -c%s android/attachment-native.aar)
+          {
+            echo "### Android 制品体积（真实字节数）"
+            echo ""
+            echo "| 产物 | 字节 | KiB | MiB | 相对官方 115.2 MiB |"
+            echo "|---|---|---|---|---|"
+            for pair in "jni/arm64-v8a/libattachment_native.so:$arm" "jni/x86_64/libattachment_native.so:$x64" "attachment-native.aar:$aar"; do
+              n=${pair%:*}; b=${pair##*:}
+              pct=$(awk -v b="$b" -v base="$BASE_OFFICIAL" 'BEGIN{printf "%.1f%%", (b/base) * 100}')
+              echo "| $n | $b | $((b/1024)) | $((b/1048576)) | $pct |"
+            done
+            echo ""
+            echo "arm64-v8a 相对官方 AAR 基线（${BASE_OFFICIAL} B）：$(awk -v a="$arm" -v b="$BASE_OFFICIAL" 'BEGIN{printf "%.1f%%", (1 - a/b) * 100}') 的降幅（$(awk -v a="$arm" -v b="$BASE_OFFICIAL" 'BEGIN{printf "%.2fx", b/a}') 更小）"
+            echo ""
+            echo "arm64-v8a 相对自建 xberg-cli（${BASE_XBERG_CLI} B）：$(awk -v a="$arm" -v b="$BASE_XBERG_CLI" 'BEGIN{printf "%.1f%%", (1 - a/b) * 100}') 的降幅（$(awk -v a="$arm" -v b="$BASE_XBERG_CLI" 'BEGIN{printf "%.2fx", b/a}') 更小）"
+            echo ""
+            echo "arm64-v8a 相对自建 anydoc-cli（${BASE_ANYDOC_CLI} B）：$(awk -v a="$arm" -v b="$BASE_ANYDOC_CLI" 'BEGIN{printf "%.2fx", a/b}') 倍（同引擎，仅多 JNI 胶水）"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传 AAR
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-aar
+          path: poc/android/
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------------
+  # 3. iOS 原生制品（XCFramework）
+  #
+  # 为什么在 Runner 上编：本机没有 Xcode / iOS SDK，lipo 与
+  # xcodebuild -create-xcframework 只能在 macOS Runner 上跑。
+  # XCFramework 只取 staticlib（.a），C 侧头文件见 poc/attachment-native/include/attachment.h。
+  # ---------------------------------------------------------------------
+  ios:
+    name: iOS XCFramework
+    runs-on: macos-latest
+    timeout-minutes: 150
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust（含 iOS target）
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: poc -> target
+          shared-key: attachment-native-ios
+
+      - name: 打印工具链环境
+        run: |
+          xcodebuild -version
+          xcode-select -p
+          rustup target list --installed
+
+      - name: 编译真机 slice（aarch64-apple-ios）
+        working-directory: poc
+        run: |
+          set -euo pipefail
+          cargo build --release --target aarch64-apple-ios -p attachment-native
+          lib=target/aarch64-apple-ios/release/libattachment_native.a
+          test -f "$lib" || { echo "::error::缺少 $lib"; exit 1; }
+          lipo -info "$lib"
+          stat -f '%z bytes  %N' "$lib"
+
+      - name: 编译模拟器双 slice 并 lipo 合并
+        working-directory: poc
+        run: |
+          set -euo pipefail
+          cargo build --release --target aarch64-apple-ios-sim -p attachment-native
+          cargo build --release --target x86_64-apple-ios -p attachment-native
+          mkdir -p target/ios-sim-universal
+          lipo -create \
+            target/aarch64-apple-ios-sim/release/libattachment_native.a \
+            target/x86_64-apple-ios/release/libattachment_native.a \
+            -output target/ios-sim-universal/libattachment_native.a
+          lipo -info target/ios-sim-universal/libattachment_native.a
+          lipo -archs target/ios-sim-universal/libattachment_native.a
+          stat -f '%z bytes  %N' target/ios-sim-universal/libattachment_native.a
+
+      - name: strip 前后对照（真机 slice）
+        working-directory: poc
+        run: |
+          set -euo pipefail
+          cargo build --release --target aarch64-apple-ios -p attachment-native \
+            --target-dir target/nostrip \
+            --config 'profile.release.strip="none"' \
+            || echo "::warning::未 strip 对照构建失败"
+          NOSTRIP=target/nostrip/aarch64-apple-ios/release/libattachment_native.a
+          if [ -f "$NOSTRIP" ]; then
+            cp "$NOSTRIP" target/nostrip-device.a
+            cp target/nostrip-device.a target/nostrip-device-stripped.a
+            xcrun strip -S target/nostrip-device-stripped.a || true
+            stat -f '%z bytes  %N' target/nostrip-device.a target/nostrip-device-stripped.a \
+              target/aarch64-apple-ios/release/libattachment_native.a
+          else
+            echo "::warning::没有拿到未 strip 产物：$NOSTRIP"
+          fi
+
+      - name: 生成 XCFramework（含可消费头文件）
+        working-directory: poc
+        run: |
+          set -euo pipefail
+          rm -rf ios && mkdir -p ios
+          # 每个 slice 都带 Headers/attachment.h：Swift/ObjC 侧直接 #import <libattachment_native/attachment.h>
+          xcodebuild -create-xcframework \
+            -library target/aarch64-apple-ios/release/libattachment_native.a \
+            -headers attachment-native/include \
+            -library target/ios-sim-universal/libattachment_native.a \
+            -headers attachment-native/include \
+            -output ios/libattachment_native.xcframework
+          echo "--- 结构 ---"
+          find ios/libattachment_native.xcframework -mindepth 1 -maxdepth 3 | sort
+          for p in ios-arm64/Headers/attachment.h \
+                   ios-arm64_x86_64-simulator/Headers/attachment.h; do
+            test -f "ios/libattachment_native.xcframework/$p" \
+              || { echo "::error::XCFramework 缺少可消费头文件 $p"; exit 1; }
+            echo "OK: $p"
+          done
+
+      - name: 验收（XCFramework 内真实字节数 + minos + 未定义符号）
+        working-directory: poc
+        run: |
+          set -euo pipefail
+          XC=ios/libattachment_native.xcframework
+          for p in ios-arm64/libattachment_native.a ios-arm64_x86_64-simulator/libattachment_native.a; do
+            lib="$XC/$p"
+            test -f "$lib" || { echo "::error::XCFramework 缺少 $p"; find "$XC" -mindepth 1 | sort; exit 1; }
+            echo "===== $p ====="
+            lipo -info "$lib"
+            stat -f '%z bytes  %N' "$lib"
+            echo "--- LC_BUILD_VERSION（最低 iOS 版本 = minos）---"
+            otool -l "$lib" 2>/dev/null | grep -A4 -E 'LC_BUILD_VERSION|LC_VERSION_MIN_IPHONEOS' | grep -E 'platform|minos|sdk|version' | head -6 || true
+            echo "--- 未定义符号（前 25 条；只应指向 libSystem/libc++ 一类系统库）---"
+            nm -u "$lib" 2>/dev/null | awk '{print $NF}' | sed 's/@.*//' | sort -u | head -25 || true
+            echo "--- 导出符号里的桥函数 ---"
+            nm -gU "$lib" 2>/dev/null | grep -E 'jl_attachment_(parse|free|engine_version)' | head -5 || true
+          done
+          du -sk "$XC"
+
+      - name: 体积汇总
+        working-directory: poc
+        run: |
+          set -euo pipefail
+          BASE_OFFICIAL=$(( 1152 * 1024 * 1024 / 10 ))
+          dev=$(stat -f%z ios/libattachment_native.xcframework/ios-arm64/libattachment_native.a)
+          sim=$(stat -f%z ios/libattachment_native.xcframework/ios-arm64_x86_64-simulator/libattachment_native.a)
+          xc=$(du -sk ios/libattachment_native.xcframework | cut -f1)
+          {
+            echo "### iOS 制品体积（真实字节数）"
+            echo ""
+            echo "| 产物 | 字节 | KiB | MiB | 相对官方 AAR arm64 115.2 MiB |"
+            echo "|---|---|---|---|---|"
+            for pair in "ios-arm64/libattachment_native.a:$dev" "ios-arm64_x86_64-simulator/libattachment_native.a:$sim"; do
+              n=${pair%:*}; b=${pair##*:}
+              pct=$(awk -v b="$b" -v base="$BASE_OFFICIAL" 'BEGIN{printf "%.1f%%", (b/base) * 100}')
+              echo "| $n | $b | $((b/1024)) | $((b/1048576)) | $pct |"
+            done
+            echo ""
+            echo "真机 slice 相对自建 xberg-cli（24831464 B）：$(awk -v a="$dev" -v b=24831464 'BEGIN{printf "%.2fx", a/b}') 倍（注意 .a 含未裁剪的中间对象，与 .so 不可直接比）"
+            echo ""
+            echo "XCFramework 整包（未压缩目录）：${xc} KiB"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传 XCFramework
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-xcframework
+          path: |
+            poc/ios/
+            poc/target/ios-sim-universal/
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------------
+  # 4. 设备 smoke APK（独立包名 / 零权限 / 只吃 android job 的 AAR）
+  #
+  # 目的：把「链接 -> 安装 -> 运行」分成三级留证据，不接正式客户端：
+  #   L1 链接：javac 用 AAR 里的 classes.jar 编过 + .so 打进 APK + loadLibrary 不抛
+  #   L2 安装：adb install 包名独立、不覆盖鲸落
+  #   L3 运行：真机 JNI 中文 DOCX 正例 + 三个失败码分档
+  # L4 隔离：APK 零权限（无 INTERNET），构建时用 aapt2 dump 静态自证。
+  # ---------------------------------------------------------------------
+  smoke-apk:
+    name: Smoke APK（无网络权限）
+    runs-on: ubuntu-latest
+    needs: android
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 取回 Android AAR
+        uses: actions/download-artifact@v4
+        with:
+          name: android-aar
+          path: ci-aar
+
+      - name: 校验 AAR（classes.jar + arm64 .so 必须在）
+        run: |
+          set -euo pipefail
+          find ci-aar -type f | sort
+          AAR=$(find ci-aar -name 'attachment-native.aar' | head -1)
+          test -n "$AAR" || { echo "::error::没找到 attachment-native.aar"; exit 1; }
+          unzip -o -q "$AAR" -d ci-aar/unpacked
+          test -f ci-aar/unpacked/classes.jar || { echo "::error::AAR 缺 classes.jar"; exit 1; }
+          test -f ci-aar/unpacked/jni/arm64-v8a/libattachment_native.so \
+            || { echo "::error::AAR 缺 arm64-v8a .so"; exit 1; }
+          echo "AAR_OK=$AAR"
+
+      - name: 生成合成中文 DOCX fixture（标准库，无第三方依赖）
+        run: |
+          set -euo pipefail
+          python3 poc/attachment-android-smoke/make_fixture.py /tmp/fixture_zh.docx
+          python3 -c "import zipfile;z=zipfile.ZipFile('/tmp/fixture_zh.docx');print(z.namelist())"
+
+      - name: 编译并打包 APK（aapt2 / d8 / apksigner，无 Gradle）
+        run: |
+          set -euo pipefail
+          APP=poc/attachment-android-smoke
+          OUT=smoke-out
+          rm -rf "$OUT"
+          mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/lib/arm64-v8a" "$OUT/assets"
+          SDK=${ANDROID_SDK_ROOT:-$ANDROID_HOME}
+          PLAT="$(ls -d "$SDK"/platforms/android-3* | sort -V | tail -1)/android.jar"
+          BT=$(ls -d "$SDK"/build-tools/* | sort -V | tail -1)
+          echo "PLAT=$PLAT"; echo "BT=$BT"
+          test -f "$PLAT" || { echo "::error::找不到 android.jar"; exit 1; }
+
+          javac -source 11 -target 11 \
+            -classpath "$PLAT:ci-aar/unpacked/classes.jar" \
+            -d "$OUT/classes" $(find "$APP/src" -name '*.java')
+          echo "--- javac 通过：AAR 的 classes.jar 提供了 io.jingluo.attachment.NativeParser ---"
+
+          "$BT/d8" --min-api 21 --lib "$PLAT" --output "$OUT/dex" \
+            $(find "$OUT/classes" -name '*.class')
+          cp ci-aar/unpacked/jni/arm64-v8a/libattachment_native.so "$OUT/lib/arm64-v8a/"
+          cp /tmp/fixture_zh.docx "$OUT/assets/"
+
+          "$BT/aapt2" link -o "$OUT/base.apk" -I "$PLAT" \
+            --manifest "$APP/AndroidManifest.xml" \
+            --min-sdk-version 21 --target-sdk-version 34
+          ( cd "$OUT/dex" && zip -q ../base.apk classes.dex )
+          ( cd "$OUT" && zip -q -r base.apk lib assets )
+
+          "$BT/zipalign" -f -p 4 "$OUT/base.apk" "$OUT/aligned.apk"
+          keytool -genkeypair -keystore "$OUT/debug.keystore" -storepass android -keypass android \
+            -alias androiddebugkey -dname "CN=Android Debug,O=Android,C=US" \
+            -keyalg RSA -keysize 2048 -validity 3650 >/dev/null 2>&1
+          "$BT/apksigner" sign --ks "$OUT/debug.keystore" --ks-pass pass:android \
+            --key-pass pass:android --out "$OUT/attachment-smoke.apk" "$OUT/aligned.apk"
+          "$BT/apksigner" verify --print-certs "$OUT/attachment-smoke.apk" | head -3
+
+          echo "--- APK 身份 ---"
+          "$BT/aapt2" dump badging "$OUT/attachment-smoke.apk" | grep -E "package:|sdkVersion|targetSdkVersion|launchable-activity"
+          echo "--- 权限（必须为空：APK 不申请网络权限）---"
+          "$BT/aapt2" dump permissions "$OUT/attachment-smoke.apk" || true
+          if "$BT/aapt2" dump permissions "$OUT/attachment-smoke.apk" | grep -qi 'internet'; then
+            echo "::error::smoke APK 申请了网络权限，违反「不联网」要求"; exit 1
+          fi
+          unzip -l "$OUT/attachment-smoke.apk" | grep -E 'classes.dex|lib/|assets/'
+          stat -c '%s bytes  %n' "$OUT/attachment-smoke.apk"
+
+      - name: 体积与结构写进 Step Summary
+        run: |
+          set -euo pipefail
+          OUT=smoke-out/attachment-smoke.apk
+          b=$(stat -c%s "$OUT")
+          {
+            echo "### Smoke APK"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "|---|---|"
+            echo "| APK 字节 | ${b} ($((b/1024)) KiB) |"
+            echo "| 包名 | io.jingluo.attachment.smoke（独立，不覆盖鲸落） |"
+            echo "| 权限 | 无（无 INTERNET） |"
+            echo "| ABI | arm64-v8a only |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传 Smoke APK
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-apk
+          path: smoke-out/attachment-smoke.apk
+          if-no-files-found: warn

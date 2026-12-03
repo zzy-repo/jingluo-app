@@ -1,0 +1,10 @@
+[package]
+name = "anydoc-cli"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# A/B 对照组：firecrawl/anydoc，纯 Rust 转 GFM Markdown。
+# 与 xberg 组用同一个 harness、同一批样本、同一套断言、同一 release profile。
+[dependencies]
+anydoc = "0.1"
