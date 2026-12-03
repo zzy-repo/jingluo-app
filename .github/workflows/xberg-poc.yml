@@ -1,0 +1,32 @@
+name: xberg-poc-probe
+
+# Phase 0: minimal runner-allocation probe.
+# Purpose: prove GitHub-hosted runners are actually assigned for this public repo
+# (the private felix4396/jingluo repo has been unable to allocate runners since 2026-12-02).
+on:
+  push:
+    branches:
+      - 'poc/**'
+  workflow_dispatch:
+
+jobs:
+  probe-linux:
+    name: probe-linux
+    runs-on: ubuntu-latest
+    steps:
+      - name: Probe Linux runner
+        run: |
+          uname -a
+          nproc
+          echo LINUX_OK
+
+  probe-macos:
+    name: probe-macos
+    runs-on: macos-latest
+    steps:
+      - name: Probe macOS runner
+        run: |
+          uname -a
+          sw_vers
+          sysctl -n hw.ncpu
+          echo MACOS_OK
