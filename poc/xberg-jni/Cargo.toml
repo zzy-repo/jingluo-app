@@ -1,0 +1,23 @@
+[package]
+name = "xberg-jni"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "xberg_jni"
+# cdylib  -> Android AAR 里 jni/<abi>/libxberg_jni.so
+# staticlib -> iOS XCFramework 里的 libxberg_jni.a
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+xberg = { version = "=1.5.5", default-features = false, features = [
+    "tokio-runtime",
+    "simd-utf8",
+    "pdf",
+    "office",
+    "excel",
+    "html",
+] }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+jni = "0.21"

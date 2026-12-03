@@ -1,0 +1,8 @@
+# PoC 样本是测试夹具，字节必须逐字保持原样。
+#
+# 仓库根的 `.gitattributes` 有 `* text=auto eol=lf`，会把
+# samples/txt_crlf.txt 归一化成 LF —— 而 CRLF 正是这份夹具唯一要验证的东西，
+# 被归一后 harness 的断言就失去意义（会假绿）。
+# 这里对整个 samples/ 关闭文本转换与 diff 处理：
+#   -text   不做行尾转换，提交/检出都保持原始字节
+samples/** -text
