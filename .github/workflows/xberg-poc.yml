@@ -158,16 +158,27 @@ jobs:
       - name: 打印 NDK / 工具链环境
         run: |
           echo "ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
+          echo "ANDROID_NDK_ROOT=$ANDROID_NDK_ROOT"
           echo "ANDROID_NDK_LATEST_HOME=$ANDROID_NDK_LATEST_HOME"
           ls "$ANDROID_NDK_LATEST_HOME" | head
           cargo ndk --version
           rustup target list --installed
 
+      - name: 选定 NDK 并写进 $GITHUB_ENV
+        # 注意：${{ env.ANDROID_NDK_LATEST_HOME }} 是 workflow 表达式，只能看到
+        # workflow/job/step 层 env，取不到 runner 机器自身导出的环境变量——实测解析为空串，
+        # cargo-ndk 4.1.2 直接报 `Error detecting NDK version for path`（exit 1）。
+        # 只能在 shell 里展开，再落到 GITHUB_ENV 给后续步骤用。
+        run: |
+          set -euo pipefail
+          ndk="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          test -d "$ndk" || { echo "::error::找不到 Android NDK"; exit 1; }
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ndk" >> "$GITHUB_ENV"
+          echo "选定 NDK：$ndk"
+
       - name: 交叉编译（arm64-v8a + x86_64）
         working-directory: poc
-        env:
-          # runner 镜像导出的最新 NDK；cargo-ndk v3 读 ANDROID_NDK_HOME 定位 toolchain。
-          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
         run: |
           set -euo pipefail
           rm -rf android/jniLibs
