@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = ["xberg-cli", "anydoc-cli", "xberg-jni"]
+
+# PoC 产物要直接对比「原生库体积」，所以 release profile 按可发布口径收紧。
+# opt-level="z" 优先体积；LTO + codegen-units=1 换编译时间换体积；strip 去掉符号表。
+# 不加 panic="abort"：cdylib 跨 FFI 边界 panic=abort 会直接 abort 进程，
+# JNI 侧需要 unwind 到捕获点才能把错误变成 ERR: 字符串。
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

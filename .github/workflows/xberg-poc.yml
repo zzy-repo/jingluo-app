@@ -1,0 +1,358 @@
+name: xberg-poc
+
+# 选型 PoC：Xberg 最小 Features vs AnyDoc，同条件 A/B + 双端原生制品。
+#
+# 为什么不并进 ci.yml：
+#   ci.yml 的 checks job 是 20 分钟的 node/pnpm 门禁，Rust 编译是 30–90 分钟的另一条
+#   生命周期（工具链、缓存键、target 三元组全不同）。混进同一个 workflow 会让
+#   「改一行客户端 TS」也触发 Rust 重编，这正是要避免的。
+#   这里用 paths 过滤只管 poc/** 与自身，客户端改动不会命中。
+#
+# 为什么 workflow_dispatch 也开着但实际靠 PR 触发：
+#   新 workflow 文件不在默认分支时，workflow_dispatch 的手动触发在 GitHub 侧不可用，
+#   pull_request 是唯一可靠入口。合并到默认分支后 dispatch 自然生效。
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'poc/**'
+      - '.github/workflows/xberg-poc.yml'
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: xberg-poc-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ---------------------------------------------------------------------
+  # 1. A/B 质量、性能与依赖审计（Linux）
+  # ---------------------------------------------------------------------
+  quality-ab:
+    name: A/B 质量与性能
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: poc -> target
+          # Cargo.lock 是缓存键的核心：依赖不变就不重编第三方 crate。
+          shared-key: xberg-poc-host
+
+      - name: 系统依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev python3-pip
+
+      - name: Python 样本依赖
+        run: pip install --break-system-packages python-docx openpyxl python-pptx reportlab
+
+      - name: 生成 25 份样本
+        working-directory: poc
+        run: python3 harness.py --gen
+
+      - name: 编译 xberg-cli
+        id: build_xberg
+        continue-on-error: true
+        working-directory: poc
+        run: cargo build --release -p xberg-cli 2>&1 | tail -60
+
+      - name: 编译 anydoc-cli
+        id: build_anydoc
+        continue-on-error: true
+        working-directory: poc
+        run: cargo build --release -p anydoc-cli 2>&1 | tail -60
+
+      - name: 依赖树审计（确认无 OCR / 推理 / copyleft 依赖）
+        working-directory: poc
+        run: |
+          set +e
+          mkdir -p results
+          cargo tree -p xberg-cli --edges normal --prefix none > results/xberg-tree.txt 2>&1
+          echo "--- 依赖总数 ---"
+          wc -l < results/xberg-tree.txt
+          echo "--- 敏感依赖扫描（期望 0 命中）---"
+          if grep -Eic 'tesseract|leptonica|onnx|^ort v|ort-|candle|libheif|libde265|x265|libwpd|rusqlite|rmcp|tract-onnx' results/xberg-tree.txt; then
+            echo "::warning::发现敏感依赖，见 results/xberg-tree.txt"
+          else
+            echo "OK: 未发现 OCR/推理/GPL-LGPL 依赖"
+          fi
+
+      - name: 跑 A/B 断言
+        working-directory: poc
+        run: python3 harness.py --run
+
+      - name: 体积对照
+        working-directory: poc
+        run: |
+          mkdir -p results
+          echo "### 原生库体积" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| 目标 | 字节 | KiB | MiB |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          for f in target/release/xberg-cli target/release/anydoc-cli; do
+            if [ -f "$f" ]; then
+              b=$(stat -c%s "$f")
+              echo "| $f | $b | $((b/1024)) | $((b/1048576)) |" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "官方 Android AAR 的 arm64-v8a 未压缩 .so 为 115.2 MiB（上一轮实测），作为对照基线。" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传结果
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ab-results
+          path: |
+            poc/results/
+            poc/expected.json
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------------
+  # 2. Android 原生制品（AAR）
+  #
+  # 为什么在 Runner 上编：本机是 Windows + WSL2，没有 Android NDK，
+  # aarch64/x86_64-linux-android 交叉编译只能在托管 Runner 上做。
+  # 产物验收口径：AAR 内 jni/<abi>/libxberg_jni.so 的真实字节数，
+  # 必须是解压 AAR 后 stat 出来的数，不能拿构建日志里的估计值。
+  # ---------------------------------------------------------------------
+  android:
+    name: Android AAR
+    runs-on: ubuntu-latest
+    # 两个 target 各跑一次 fat LTO（opt-level=z + lto + codegen-units=1），留足余量。
+    timeout-minutes: 150
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust（含 Android target）
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: poc -> target
+          shared-key: xberg-poc-android
+
+      - name: 安装 cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: 打印 NDK / 工具链环境
+        run: |
+          echo "ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
+          echo "ANDROID_NDK_LATEST_HOME=$ANDROID_NDK_LATEST_HOME"
+          ls "$ANDROID_NDK_LATEST_HOME" | head
+          cargo ndk --version
+          rustup target list --installed
+
+      - name: 交叉编译（arm64-v8a + x86_64）
+        working-directory: poc
+        env:
+          # runner 镜像导出的最新 NDK；cargo-ndk v3 读 ANDROID_NDK_HOME 定位 toolchain。
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
+        run: |
+          set -euo pipefail
+          rm -rf android/jniLibs
+          cargo ndk \
+            -t arm64-v8a -t x86_64 \
+            -o android/jniLibs \
+            build --release -p xberg-jni
+          echo "--- 产物 ---"
+          for abi in arm64-v8a x86_64; do
+            so="android/jniLibs/$abi/libxberg_jni.so"
+            test -f "$so" || { echo "::error::缺少 $abi 的 libxberg_jni.so"; exit 1; }
+            file "$so"
+            stat -c '%s bytes  %n' "$so"
+          done
+
+      - name: 组装最小 AAR（jniLibs + AndroidManifest.xml）
+        working-directory: poc
+        run: |
+          set -euo pipefail
+          rm -rf android/aar android/xberg-poc.aar
+          mkdir -p android/aar/jni
+          cp -r android/jniLibs/arm64-v8a android/jniLibs/x86_64 android/aar/jni/
+          cat > android/aar/AndroidManifest.xml <<'MANIFEST'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="io.jingluo.xbergpoc" />
+          MANIFEST
+          ( cd android/aar && zip -9 -r -X ../xberg-poc.aar AndroidManifest.xml jni >/dev/null )
+          echo "--- AAR 条目 ---"
+          unzip -l android/xberg-poc.aar
+          unzip -l android/xberg-poc.aar | grep -q 'jni/arm64-v8a/libxberg_jni.so' \
+            || { echo "::error::AAR 缺少 jni/arm64-v8a/libxberg_jni.so"; exit 1; }
+          unzip -l android/xberg-poc.aar | grep -q 'jni/x86_64/libxberg_jni.so' \
+            || { echo "::error::AAR 缺少 jni/x86_64/libxberg_jni.so"; exit 1; }
+          stat -c '%s bytes  %n' android/xberg-poc.aar
+
+      - name: 验收（解压 AAR 后取真实字节数）
+        working-directory: poc
+        run: |
+          set -euo pipefail
+          rm -rf android/aar-verify && mkdir -p android/aar-verify
+          ( cd android/aar-verify && unzip -o -q ../xberg-poc.aar 'jni/*' )
+          stat -c '%s bytes  %n' \
+            android/aar-verify/jni/arm64-v8a/libxberg_jni.so \
+            android/aar-verify/jni/x86_64/libxberg_jni.so
+
+      - name: 体积汇总
+        working-directory: poc
+        run: |
+          set -euo pipefail
+          # 官方 Android AAR 的 arm64-v8a 未压缩 .so = 115.2 MiB（上一轮实测基线）。
+          BASE=$(( 1152 * 1024 * 1024 / 10 ))
+          arm=$(stat -c%s android/aar-verify/jni/arm64-v8a/libxberg_jni.so)
+          x64=$(stat -c%s android/aar-verify/jni/x86_64/libxberg_jni.so)
+          aar=$(stat -c%s android/xberg-poc.aar)
+          drop=$(awk -v a="$arm" -v b="$BASE" 'BEGIN{printf "%.1f", (1 - a/b) * 100}')
+          {
+            echo "### Android 制品体积（真实字节数）"
+            echo ""
+            echo "| 产物 | 字节 | KiB | MiB | 相对官方 115.2 MiB |"
+            echo "|---|---|---|---|---|"
+            for pair in "jni/arm64-v8a/libxberg_jni.so:$arm" "jni/x86_64/libxberg_jni.so:$x64" "xberg-poc.aar:$aar"; do
+              n=${pair%:*}; b=${pair##*:}
+              pct=$(awk -v b="$b" -v base="$BASE" 'BEGIN{printf "%.1f%%", (b/base) * 100}')
+              echo "| $n | $b | $((b/1024)) | $((b/1048576)) | $pct |"
+            done
+            echo ""
+            echo "arm64-v8a 相对官方基线（${BASE} 字节）降幅：**${drop}%**"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传 AAR
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-aar
+          path: poc/android/
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------------
+  # 3. iOS 原生制品（XCFramework）
+  #
+  # 为什么在 Runner 上编：本机没有 Xcode / iOS SDK，lipo 与
+  # xcodebuild -create-xcframework 只能在 macOS Runner 上跑。
+  # xberg-jni 的 crate-type 是 ["cdylib", "staticlib"]，XCFramework 只取 .a。
+  # ---------------------------------------------------------------------
+  ios:
+    name: iOS XCFramework
+    runs-on: macos-latest
+    timeout-minutes: 150
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust（含 iOS target）
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: poc -> target
+          shared-key: xberg-poc-ios
+
+      - name: 打印工具链环境
+        run: |
+          xcodebuild -version
+          xcode-select -p
+          rustup target list --installed
+
+      - name: 编译真机 slice（aarch64-apple-ios）
+        working-directory: poc
+        run: |
+          set -euo pipefail
+          cargo build --release --target aarch64-apple-ios -p xberg-jni
+          lib=target/aarch64-apple-ios/release/libxberg_jni.a
+          test -f "$lib" || { echo "::error::缺少 $lib"; exit 1; }
+          lipo -info "$lib"
+          stat -f '%z bytes  %N' "$lib"
+
+      - name: 编译模拟器双 slice 并 lipo 合并
+        working-directory: poc
+        run: |
+          set -euo pipefail
+          cargo build --release --target aarch64-apple-ios-sim -p xberg-jni
+          cargo build --release --target x86_64-apple-ios -p xberg-jni
+          mkdir -p target/ios-sim-universal
+          lipo -create \
+            target/aarch64-apple-ios-sim/release/libxberg_jni.a \
+            target/x86_64-apple-ios/release/libxberg_jni.a \
+            -output target/ios-sim-universal/libxberg_jni.a
+          lipo -info target/ios-sim-universal/libxberg_jni.a
+          lipo -archs target/ios-sim-universal/libxberg_jni.a
+          stat -f '%z bytes  %N' target/ios-sim-universal/libxberg_jni.a
+
+      - name: 生成 XCFramework
+        working-directory: poc
+        run: |
+          set -euo pipefail
+          rm -rf ios && mkdir -p ios
+          xcodebuild -create-xcframework \
+            -library target/aarch64-apple-ios/release/libxberg_jni.a \
+            -library target/ios-sim-universal/libxberg_jni.a \
+            -output ios/libxberg_jni.xcframework
+          echo "--- 结构 ---"
+          find ios/libxberg_jni.xcframework -mindepth 1 -maxdepth 2 | sort
+
+      - name: 验收（XCFramework 内真实字节数）
+        working-directory: poc
+        run: |
+          set -euo pipefail
+          XC=ios/libxberg_jni.xcframework
+          for p in ios-arm64/libxberg_jni.a ios-arm64_x86_64-simulator/libxberg_jni.a; do
+            test -f "$XC/$p" || { echo "::error::XCFramework 缺少 $p"; find "$XC" -mindepth 1 | sort; exit 1; }
+            lipo -info "$XC/$p"
+            stat -f '%z bytes  %N' "$XC/$p"
+          done
+          du -sk "$XC"
+
+      - name: 体积汇总
+        working-directory: poc
+        run: |
+          set -euo pipefail
+          dev=$(stat -f%z ios/libxberg_jni.xcframework/ios-arm64/libxberg_jni.a)
+          sim=$(stat -f%z ios/libxberg_jni.xcframework/ios-arm64_x86_64-simulator/libxberg_jni.a)
+          xc=$(du -sk ios/libxberg_jni.xcframework | cut -f1)
+          {
+            echo "### iOS 制品体积（真实字节数）"
+            echo ""
+            echo "| 产物 | 字节 | KiB | MiB |"
+            echo "|---|---|---|---|"
+            for pair in "ios-arm64/libxberg_jni.a:$dev" "ios-arm64_x86_64-simulator/libxberg_jni.a:$sim"; do
+              n=${pair%:*}; b=${pair##*:}
+              echo "| $n | $b | $((b/1024)) | $((b/1048576)) |"
+            done
+            echo ""
+            echo "XCFramework 整包（未压缩目录）：${xc} KiB"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传 XCFramework
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-xcframework
+          path: |
+            poc/ios/
+            poc/target/ios-sim-universal/
+          if-no-files-found: warn

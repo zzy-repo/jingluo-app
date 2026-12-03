@@ -1,0 +1,25 @@
+[package]
+name = "xberg-cli"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# 最小 Features 方案：只开文档解析必需项。
+# 刻意排除：ocr / ocr-pipeline（Tesseract+Leptonica）、paddle-ocr-* / sceptre-*（ORT 或 tract 推理）、
+# layout-detection / auto-rotate（ONNX 模型）、candle-*（VLM 推理）、heic（libheif=LGPL-3 + x265=GPL-2）、
+# wordperfect（libwpd+boost）、liter-llm（云端）、tree-sitter / sqlite / archives / email（无关格式）。
+# 依赖传递链依据 xberg 1.5.5 的 crates/xberg/Cargo.toml：
+#   pdf   -> pdf-native -> xberg-native-pdf, lopdf, lopdf-compat, image, flate2, html, image-encode
+#   office-> cfb, flate2, roxmltree, zip, quick-xml, biblatex, biblib, org, dbase, typst-syntax, ...
+#   excel -> calamine, cfb, roxmltree, zip, quick-xml, tokio-runtime
+#   html  -> html-to-markdown-rs, v_htmlescape
+[dependencies]
+xberg = { version = "=1.5.5", default-features = false, features = [
+    "tokio-runtime",
+    "simd-utf8",
+    "pdf",
+    "office",
+    "excel",
+    "html",
+] }
+tokio = { version = "1", features = ["rt-multi-thread"] }
