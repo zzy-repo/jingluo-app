@@ -151,6 +151,8 @@ export type ImportArchiveProgress = {
 export type ImportArchiveOptions = {
   signal?: AbortSignal
   totalSessions?: number
+  /** 仅网页设置页选择本地 ZIP 时传入。 */
+  webFileUpload?: boolean
   onProgress?: (progress: ImportArchiveProgress) => void
 }
 
@@ -231,7 +233,7 @@ export const importArchive = async (
     const layout = await readArchiveLayout(file)
     totalEntries = layout.entries
     emitProgress()
-    const space = await checkImportSpace(layout.inflatedBytes)
+    const space = await checkImportSpace(layout.inflatedBytes, options.webFileUpload)
     if (!space.ok) {
       // 两档拒绝文案，互不替代（#1002 第二轮）：
       //  · 可信来源说不够 → 「空间不足」+ 需要 / 可用 / 还差 三个真数字；

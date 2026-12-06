@@ -1581,7 +1581,9 @@ jobs:
           pnpm run build:internal                 # → dist/          内测变体（diagnostics / motion / mode-switch 等）
           DIST_OUT=dist-standard pnpm run build    # → dist-standard/ 标准变体（大多数用例）
           DIST_OUT=dist-scroll   pnpm run build    # → dist-scroll/   滚动截图专用（feedback-scroll）
-          ls -d dist dist-standard dist-scroll
+          # 首启访客用例不能用已注入登录态的产物；保留其他用例的接缝构建不变。
+          TEST_AUTH_SEAM='' DIST_OUT=dist-standard-guest pnpm run build
+          ls -d dist dist-standard dist-scroll dist-standard-guest
 
       - name: L1 集成 · 分片 ${{ matrix.shard }}/${{ matrix.total }}
         id: l1
@@ -1591,6 +1593,7 @@ jobs:
           LC_ALL: zh_CN.UTF-8
           # 单文件超时 7 分钟：实测最慢的 feedback-scroll ≈ 194s（自带的 360×640 键盘态重试），
           # 留 2× 余量；比 180s 默认值宽，比 10 分钟保守 —— 真挂住别把 25 分钟 job 超时吃满。
+          DOMAIN01_GUEST_DIST: dist-standard-guest
           L1_TIMEOUT_MS: '420000'
           # ───────── Issue #456：跨 runner 判据要的两样输入 ─────────
           # 1) runner 身份：`runner.name` 是 GitHub 给这个 job 分的机器名（每个 job 一台新 VM），

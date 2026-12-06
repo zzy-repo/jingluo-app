@@ -1,3 +1,4 @@
+import { Capacitor } from '@capacitor/core'
 import clsx from 'clsx'
 import { useRef, useState, type ReactNode } from 'react'
 import {
@@ -1418,6 +1419,7 @@ const useHistoryImport = () => {
     try {
       const result = await importHistory(file, {
         mode,
+        webFileUpload: !Capacitor.isNativePlatform(),
         signal: controller.signal,
         // 上游 declared 的类型是 `{sessions,totalSessions?,images?}`（backup.ts 不该为了 UI 改口径），
         // 运行时同一份对象还带 `stage / entries / totalEntries / percent` —— 这里按真实形状取回。
