@@ -23,10 +23,14 @@ import { chromium } from 'playwright'
 import { requireDist, serveDist } from '../helpers/runtime.mjs'
 import { verifyAppUrl } from '../helpers/env.mjs'
 import { MESSAGES_SSE_OK } from '../helpers/helpers.mjs'
+import { scanForSeam } from '../../scripts/lib/testAuthSeam.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(HERE, '../..')
-const DIST = await requireDist(process.env.DIST_DIR || path.join(ROOT, 'dist'))
+const DIST = await requireDist(process.env.DOMAIN01_GUEST_DIST || process.env.DIST_DIR || path.join(ROOT, 'dist'))
+if (scanForSeam(DIST).length > 0) {
+  throw new Error('首启访客用例必须使用无登录接缝的标准产物，请设置 DOMAIN01_GUEST_DIST')
+}
 const name = 'tests/integration/domain01-first-run.test.mjs'
 const KEY = 'sk-testkey-domain01-first'
 /** 未登录 + 没有 Key 时那条通知的正文（`sendBlockedNoCredentials`，见 src/i18n/zh.ts） */
