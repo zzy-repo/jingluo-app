@@ -112,6 +112,8 @@ export type ImportHistoryOptions = {
   onProgress?: (progress: ImportProgress) => void
   /** 大小上限（字节）；默认 DEFAULT_MAX_IMPORT_BYTES，与「从链接导入」同一个数字。UI 不传。 */
   maxBytes?: number
+  /** 仅网页设置页选择本地 ZIP 时传入；直链与原生导入沿用默认空间预检。 */
+  webFileUpload?: boolean
   /**
    * 导入方式（#390）：merge（默认，保留本地会话、按 id/更新时间取舍冲突）/ skip（本地已有同 id 就跳过）/
    * overwrite（整包覆盖，现有行为）。解析与暂存路径三种模式完全相同，只在提交那一步分叉。
@@ -190,6 +192,7 @@ export const importHistory = (
         () =>
           importArchive(file, {
             signal: options.signal,
+            webFileUpload: options.webFileUpload,
             totalSessions,
             onProgress: options.onProgress,
           }),
