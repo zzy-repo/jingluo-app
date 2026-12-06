@@ -36,7 +36,7 @@
 
 ## 盘点表
 
-**总计 167 条命中**（`已有兜底` 87 / `无风险` 62 / `真实漏洞` 5 / `需动态验证` 13）；风险分布：高 4、中 14、低 149。
+**总计 168 条命中**（`已有兜底` 88 / `无风险` 62 / `真实漏洞` 5 / `需动态验证` 13）；风险分布：高 4、中 14、低 150。
 
 | 文件:行 | 假设内容 | 类别 | 风险(高/中/低) | 处置(已有兜底/需探测/需动态验证/拆单) |
 | --- | --- | --- | --- | --- |
@@ -130,6 +130,7 @@
 | `src/services/chat/history/importArchive.ts:64` | Body.text/arrayBuffer 引入于 Chrome 76，83 必有 | 3 | 低 | 已有兜底 |
 | `src/services/chat/history/importArchive.ts:222` | Body.text/arrayBuffer 引入于 Chrome 76，83 必有 | 3 | 低 | 已有兜底 |
 | `src/services/chat/history/importFailure.ts:147` | navigator.onLine 是「有没有网卡」不是「能不能连上」，只能当弱信号用 | 3 | 低 | 已有兜底 |
+| `src/services/chat/history/quotaPrecheck.ts:197` | @capacitor/core 随包发布，函数一定在；它回答的是「跑在壳里吗」不是「插件在吗」 | 3 | 低 | 已有兜底 |
 | `src/services/chat/history/urlImport.ts:218` | @capacitor/core 随包发布，函数一定在；它回答的是「跑在壳里吗」不是「插件在吗」 | 3 | 低 | 已有兜底 |
 | `src/services/chat/history/urlImport.ts:1342` | @capacitor/core 随包发布，函数一定在；它回答的是「跑在壳里吗」不是「插件在吗」 | 3 | 低 | 已有兜底 |
 | `src/services/chat/history/zipWriter.ts:142` | blob.stream() 引入于 Chrome 76，83 必有 | 3 | 低 | 已有兜底 |
@@ -282,7 +283,7 @@
 | `Body.text/arrayBuffer` | 24 | 12 | 12 | 0 | 0 |
 | `localStorage` | 24 | 22 | 2 | 0 | 0 |
 | `AbortController` | 20 | 20 | 0 | 0 | 0 |
-| `Capacitor.isNativePlatform` | 16 | 2 | 14 | 0 | 0 |
+| `Capacitor.isNativePlatform` | 17 | 3 | 14 | 0 | 0 |
 | `URL.revokeObjectURL` | 11 | 2 | 9 | 0 | 0 |
 | `URL.createObjectURL` | 9 | 3 | 6 | 0 | 0 |
 | `Capacitor.registerPlugin` | 8 | 1 | 0 | 0 | 7 |
@@ -306,7 +307,7 @@
 | `canvas.toDataURL` | 1 | 0 | 1 | 0 | 0 |
 | `fetch 响应体 clone` | 1 | 0 | 0 | 1 | 0 |
 
-**总计 167 条命中**（`已有兜底` 87 / `无风险` 62 / `真实漏洞` 5 / `需动态验证` 13）；风险分布：高 4、中 14、低 149。
+**总计 168 条命中**（`已有兜底` 88 / `无风险` 62 / `真实漏洞` 5 / `需动态验证` 13）；风险分布：高 4、中 14、低 150。
 
 ## 未覆盖的边界
 
