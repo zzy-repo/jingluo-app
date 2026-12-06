@@ -162,6 +162,34 @@ const runImport = (url, options = {}) =>
     (reason) => reason
   )
 
+test('Web URL 导入仍不可用：浏览器配额充足不会启用原生下载入口', async (t) => {
+  reset()
+  let estimateCalls = 0
+  t.after(withStorage({
+    estimate: async () => {
+      estimateCalls += 1
+      return { quota: 1024 * MB, usage: 0 }
+    },
+  }))
+  const error = await runImport(urlOf('web-native-only'))
+  assert.equal(error?.key, 'historyImportUrlNativeOnly')
+  assert.equal(estimateCalls, 0, '必须在预检或下载前拒绝')
+  assert.deepEqual(globalThis.__imported, [])
+})
+
+test('原生 URL 导入：原生余量读不到时，健康 estimate 不放行大包', async (t) => {
+  reset()
+  t.after(() => quota.setNativeFreeBytesReader(undefined))
+  quota.setNativeFreeBytesReader(async () => null)
+  t.after(withStorage(fieldEstimate()))
+  const url = urlOf('native-estimate-only')
+  const native = serveDeclared(url, 20 * MB)
+  const error = await runImport(url)
+  assert.equal(error?.key, 'historyImportSpaceUnverifiable')
+  assert.equal(native.calls.length, 1)
+  assert.deepEqual(globalThis.__imported, [])
+})
+
 // ---------------------------------------------------------------- U1 可信余量不够
 
 test('U1 原生余量 6MB / 声明 20MB → 首块就拒绝，不组装 File、不进解析', async (t) => {
