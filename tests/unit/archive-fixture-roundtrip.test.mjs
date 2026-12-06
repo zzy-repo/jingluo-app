@@ -5,8 +5,8 @@
 // 跑一遍 buildArchive 产物，把夹具顺序钉死：
 //   [1] 8 会话 / 每会话 1 张 512KB 图片 → sessions === 8、files === 8、MIME 全是 image/png
 //   [2] 40 会话同规模（设备用例的规模）→ 同上
-//   [3] 反向：同一份 20MB 夹具 + **空间不可测** → 必须在写第一条之前被拒，文案是
-//       「暂时无法确认本机剩余空间」（#1002 的 P0 语义）
+//   [3] 反向：同一份 20MB 夹具 + **空间不可测** → 默认路径在写第一条之前拒绝
+//   [4] 网页本地上传例外：允许同一份夹具；用字节计数覆盖 500 MiB 边界，无需分配大文件
 // 未修夹具时这两条都会红在 backupIncomplete（第 2 个条目就死在 importArchive.ts:178）。
 //
 // 为什么 [2] 要装「空间可测」的探针（#1002 之后）：裸 Node 里既没有 `navigator.storage.estimate()`
@@ -48,12 +48,12 @@ const withNativeFreeBytes = (reader) => {
 }
 
 /** 跑一遍「真实 check + 真实 import」，返回写进暂存的结果 */
-const roundtrip = async (options) => {
+const roundtrip = async (options, importOptions) => {
   await db.clearStaging()
   const { zip, sessions } = buildArchive(options)
   const file = new File([zip], 'deepseek_data.zip', { type: 'application/zip' })
   await checkArchiveFormat(file)
-  await importArchive(file)
+  await importArchive(file, importOptions)
   return {
     expectedSessions: sessions,
     sessions: db.stagingSessions.length,
@@ -91,6 +91,22 @@ test('夹具 40 会话同规模（设备用例规模）：真实导入跑通', a
   } finally {
     restore()
   }
+})
+
+test('网页本地上传：空间不可测时仍能导入约 20 MiB 的真实 ZIP', async (t) => {
+  t.after(withNativeFreeBytes(async () => null))
+  const result = await roundtrip({ sessionCount: 40, imageBytes: 512 * 1024 }, { webFileUpload: true })
+  assertImported(result, 40)
+})
+
+test('网页本地上传：空间未知时 500 MiB 放行，超过 1 字节拒绝，已知不足时仍拒绝', async (t) => {
+  t.after(withNativeFreeBytes(async () => null))
+  const cap = 500 * 1024 * 1024
+  assert.equal((await quota.checkImportSpace(cap, true)).ok, true)
+  assert.equal((await quota.checkImportSpace(cap + 1, true)).reason, 'unverifiable')
+  assert.equal((await quota.checkImportSpace(cap)).reason, 'unverifiable')
+  quota.setNativeFreeBytesReader(async () => 6 * 1024 * 1024)
+  assert.equal((await quota.checkImportSpace(cap, true)).reason, 'insufficient')
 })
 
 test('空间不可测 + 20MB 夹具：写第一条之前就被拒，文案是「无法确认剩余空间」而不是「空间不足」', async () => {

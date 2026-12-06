@@ -40,7 +40,7 @@
  * | 原生 `freeBytes()` 可信，`need <= free` | 放行（`sufficient`） | 不看 `estimate()` 说什么 |
  * | 原生 `freeBytes()` 可信，`need > free` | **拒绝**（`insufficient`） | 三个数字都是原生的真数字 |
  * | 原生读不到，但 `estimate()` 可信且**明确不够** | **拒绝**（`insufficient`） | 保守方向：这个上限本身也是硬顶，越过它照样写不进去 |
- * | 都读不到 / `estimate()` 只是「看着够」 | 负载 ≤ 16MiB（`SMALL_IMPORT_PAYLOAD_BYTES`）放行（`unmeasurable-small`）<br>更大 → **拒绝**（`unverifiable`） | 大负载不能拿试错换：文案说「暂时无法确认剩余空间」，**不说**「空间不足」 |
+ * | 都读不到 / `estimate()` 只是「看着够」 | 负载 ≤ 默认 16 MiB（网页本地文件上传为 500 MiB）放行（`unmeasurable-small`）；超过相应上限则拒绝（`unverifiable`） | 放行不代表已确认磁盘空间 |
  *
  * 「脏值 / 读不到」仍然绝不折算成「0 字节可用」（那是第一轮 #1002 的 bug：盘里 4.8GB，
  * 界面却报「还差 23.9MB」并拒绝一切导入）。收口与分级全在 `services/storage.ts` 的
@@ -57,7 +57,7 @@
  * 所以这里默认走**动态 import**（失败就静默，诊断不可用绝不影响导入），
  * 同时留一个 `setImportSpaceNoteSink()` 注入口给用例断言「该记的那条真的记了」。
  */
-import { IMPORT_QUOTA_SAFETY_FACTOR, formatImportBytes } from './importLimit.js'
+import { DEFAULT_MAX_IMPORT_BYTES, IMPORT_QUOTA_SAFETY_FACTOR, formatImportBytes } from './importLimit.js'
 import { RATIO_MIN_OUTPUT_BYTES } from './zipReader.js'
 import {
   judgeWriteSpace,
@@ -82,10 +82,12 @@ import {
  */
 export const SMALL_IMPORT_PAYLOAD_BYTES = RATIO_MIN_OUTPUT_BYTES
 
-/** `SMALL_IMPORT_PAYLOAD_BYTES` 换算成 `judgeWriteSpace` 要的 `need`（含安全系数与写放大）。 */
-const SMALL_IMPORT_NEED_BYTES = Math.ceil(
-  SMALL_IMPORT_PAYLOAD_BYTES * IMPORT_QUOTA_SAFETY_FACTOR * WRITE_AMPLIFICATION_FACTOR
-)
+const estimateWriteBytes = (payloadBytes: number): number =>
+  Math.ceil(payloadBytes * IMPORT_QUOTA_SAFETY_FACTOR * WRITE_AMPLIFICATION_FACTOR)
+
+/** 仅网页本地文件上传：空间无法确认时，最多尝试 500 MiB 的解压负载。 */
+const WEB_FILE_IMPORT_NEED_BYTES = estimateWriteBytes(DEFAULT_MAX_IMPORT_BYTES)
+const SMALL_IMPORT_NEED_BYTES = estimateWriteBytes(SMALL_IMPORT_PAYLOAD_BYTES)
 
 /** `estimate()` 的可信测量 / 判定输入：都在 `services/storage.ts` 收口。 */
 export type { StorageSpace, WriteSpaceProbe }
@@ -210,7 +212,7 @@ export const judgeImportSpace = (
   smallCapBytes: number = SMALL_IMPORT_NEED_BYTES
 ): ImportSpaceVerdict => {
   const safeInflated = Number.isFinite(inflatedBytes) && inflatedBytes > 0 ? inflatedBytes : 0
-  const need = Math.ceil(safeInflated * IMPORT_QUOTA_SAFETY_FACTOR * WRITE_AMPLIFICATION_FACTOR)
+  const need = estimateWriteBytes(safeInflated)
   return judgeWriteSpace(need, probe, smallCapBytes)
 }
 
@@ -268,9 +270,16 @@ const reportVerdict = (inflatedBytes: number, probe: WriteSpaceProbe, verdict: I
  * （`importArchive` 用 `historyImportInsufficientSpace` / `historyImportSpaceUnverifiable`
  * 两种文案，两条导入链路因此共用同一套判断）。
  */
-export const checkImportSpace = async (inflatedBytes: number): Promise<ImportSpaceVerdict> => {
+export const checkImportSpace = async (
+  inflatedBytes: number,
+  webFileUpload = false
+): Promise<ImportSpaceVerdict> => {
   const probe = await probeWriteSpace()
-  const verdict = judgeImportSpace(inflatedBytes, probe)
+  const verdict = judgeImportSpace(
+    inflatedBytes,
+    probe,
+    webFileUpload ? WEB_FILE_IMPORT_NEED_BYTES : SMALL_IMPORT_NEED_BYTES
+  )
   reportVerdict(inflatedBytes, probe, verdict)
   return verdict
 }
