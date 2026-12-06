@@ -171,11 +171,13 @@ test('[4a] 大负载 + 空间未知 → 拒绝，且理由与「空间不足」�
   }
 })
 
-test('[4b] 大负载 + estimate 报着「够」（甚至看着很宽裕）→ 仍然拒绝：quota 不是磁盘余量', () => {
+test('[4b] 原生或未明确为 Web + estimate 报着「够」→ 仍然拒绝：quota 不是磁盘余量', () => {
   // 设备现场：estimate 报 quota 3.7GB / usage 45.6MB（即 free ≈ 3.65GB），真实只剩 6MB
-  const verdict = judgeWriteSpace(NEED, { nativeFree: null, estimateFree: 3.65 * 1024 * MB })
-  assert.equal(verdict.ok, false)
-  assert.equal(verdict.reason, 'unverifiable', 'estimate「看着够」不构成证据（#1002 第二轮根因）')
+  for (const probe of [{}, { host: 'native' }]) {
+    const verdict = judgeWriteSpace(NEED, { ...probe, nativeFree: null, estimateFree: 3.65 * 1024 * MB })
+    assert.equal(verdict.ok, false)
+    assert.equal(verdict.reason, 'unverifiable', 'estimate「看着够」不构成原生磁盘证据（#1002）')
+  }
 })
 
 test('[4c] 小负载 + 空间未知 → 放行（失败代价可控），并标成 unmeasurable-small', () => {
@@ -207,6 +209,20 @@ test('[4e] 原生可信时以原生为准：estimate 脏值 / 说够 / 说不够
   const plentyEstimateButNativeShort = judgeWriteSpace(NEED, { nativeFree: MB, estimateFree: 100 * 1024 * MB })
   assert.equal(plentyEstimateButNativeShort.ok, false, 'estimate 说够不作数，原生说不够就是不够')
   assert.equal(plentyEstimateButNativeShort.source, 'native')
+})
+
+test('[4f] 导入未知容量线按解压字节算：16 MiB 放行，多 1 B 拒绝', () => {
+  for (const host of ['web', 'native']) {
+    const probe = { host, nativeFree: null, estimateFree: null }
+    const at = judgeImportSpace(16 * MB, probe)
+    assert.equal(at.ok, true)
+    assert.equal(at.need, 40 * MB)
+
+    const over = judgeImportSpace(16 * MB + 1, probe)
+    assert.equal(over.ok, false)
+    assert.equal(over.reason, 'unverifiable')
+    assert.equal(over.need, 40 * MB + 3)
+  }
 })
 
 /* ------------------------- [5] 备份 / 恢复：未知不再一律按「够」，且余量含写放大 */
@@ -241,4 +257,3 @@ test('[5c] restoreNeedBytes：归档 + 附件都要落，余量按写放大 2× 
     '没有附件时只算归档，但仍乘写放大'
   )
 })
-

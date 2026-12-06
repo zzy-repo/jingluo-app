@@ -19,8 +19,8 @@
  * （`leveldb_factory.cc: Failed to open LevelDB … Corruption: partial record`）→ Chromium 判定库损坏
  * 并重建，43MB 附件与 48 个会话全丢。所以「`estimate()` 通过」不能证明写盘安全：
  *
- * - **可信来源只有一个**：原生 `freeBytes`（`backup/nativeBackupFs.ts` 的 `availableBytes()`）；
- * - `estimate()` 的读数只做**辅助否决**（说「不够」可信，说「够」不作数），见 `judgeWriteSpace`；
+ * - **磁盘余量仅由原生 `freeBytes` 测量**（`backup/nativeBackupFs.ts` 的 `availableBytes()`）；
+ * - `estimate()` 在原生只作否决；明确是纯 Web 时可通过站点配额预检，不保证磁盘余量；
  * - 空间未知时**按负载分级**：小负载（≤ `SMALL_WRITE_BYTES`）允许尝试，大负载拒绝，
  *   且文案必须是「暂时无法确认剩余空间」而**不是**「空间不足」。
  *
@@ -136,13 +136,15 @@ export const WRITE_AMPLIFICATION_FACTOR = 2
  * 它「看起来够」什么也证明不了。所以：
  *
  * - 原生 `freeBytes` 可信 → 由它定生死；
- * - 原生读不到（`null`/`undefined`/脏值）→ 看 `estimateFree` 是否**明确不够**（够不够都不作数，
- *   只有「不够」算证据），再按负载大小分级。
+ * - 原生读不到 → 浏览器估算明确不够时拒绝；只在调用方确认是纯 Web 时允许按配额尝试。
+ *   其它场景（含原生插件缺失、备份/恢复、宿主未知）继续按负载大小分级。
  */
 export type WriteSpaceProbe = {
+  /** 仅明确的 Web 历史导入允许按站点配额放行；缺省沿用严格模式。 */
+  host?: 'web' | 'native'
   /** 原生 `freeBytes()` 的读数（脏值 / 读不到一律 `null`）。**唯一可信来源。** */
   nativeFree?: number | null
-  /** `estimate()` 的 `quota - usage`（`normalizeStorageEstimate` 判可信后才填）。只用于否决。 */
+  /** `estimate()` 的 `quota - usage`（`normalizeStorageEstimate` 校验后才填）。不是磁盘余量。 */
   estimateFree?: number | null
 }
 
@@ -152,12 +154,14 @@ export type WriteSpaceProbe = {
  * | reason | ok | 含义 | 上层该做什么 |
  * | --- | --- | --- | --- |
  * | `sufficient` | true | 可信来源说够了 | 照常写 |
+ * | `estimate-sufficient` | true | Web 站点估算配额充足，磁盘余量未验证 | 尝试写入并处理失败 |
  * | `unmeasurable-small` | true | 读不到空间，但负载小到试错代价可控 | 照常写，留痕 |
  * | `insufficient` | false | **可信**来源说不够（`source` 指出是谁说的） | 拒绝，文案要说「空间不足」+ 三个真数字 |
  * | `unverifiable` | false | 读不到空间、负载又大 | 拒绝，但文案**不许**说「空间不足」（那是另一回事） |
  */
 export type WriteSpaceVerdict =
   | { ok: true; reason: 'sufficient'; need: number; free: number }
+  | { ok: true; reason: 'estimate-sufficient'; need: number; free: number }
   | { ok: true; reason: 'unmeasurable-small'; need: number }
   | { ok: false; reason: 'insufficient'; need: number; free: number; short: number; source: 'native' | 'estimate' }
   | { ok: false; reason: 'unverifiable'; need: number }
@@ -196,6 +200,9 @@ export const judgeWriteSpace = (
       short: need - estimateFree,
       source: 'estimate',
     }
+  }
+  if (probe?.host === 'web' && estimateFree !== null) {
+    return { ok: true, reason: 'estimate-sufficient', need, free: estimateFree }
   }
   if (need <= cap) {
     return { ok: true, reason: 'unmeasurable-small', need }

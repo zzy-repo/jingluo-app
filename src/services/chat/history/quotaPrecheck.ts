@@ -19,7 +19,7 @@
  * ```
  * need  = ceil(解压总量 × IMPORT_QUOTA_SAFETY_FACTOR × WRITE_AMPLIFICATION_FACTOR)
  * free  = 原生 freeBytes()                       ← 唯一可信来源
- *       ↳ 读不到时：estimate() 的 quota-usage      ← 只用于否决（说「不够」可信，说「够」不作数）
+ *       ↳ 读不到时：estimate() 的 quota-usage      ← 原生只用于否决，纯 Web 也可通过配额预检
  * 拒绝   = need > free（可信来源） / 读不到空间且 need > SMALL_IMPORT_NEED_BYTES（分级拒绝，= 负载 16MiB）
  * ```
  *
@@ -40,7 +40,8 @@
  * | 原生 `freeBytes()` 可信，`need <= free` | 放行（`sufficient`） | 不看 `estimate()` 说什么 |
  * | 原生 `freeBytes()` 可信，`need > free` | **拒绝**（`insufficient`） | 三个数字都是原生的真数字 |
  * | 原生读不到，但 `estimate()` 可信且**明确不够** | **拒绝**（`insufficient`） | 保守方向：这个上限本身也是硬顶，越过它照样写不进去 |
- * | 都读不到 / `estimate()` 只是「看着够」 | 负载 ≤ 默认 16 MiB（网页本地文件上传为 500 MiB）放行（`unmeasurable-small`）；超过相应上限则拒绝（`unverifiable`） | 放行不代表已确认磁盘空间 |
+ * | 纯 Web，估算可信且够 | 配额预检通过（不是物理磁盘保证） |
+ * | 空间未知 | 默认负载 ≤ 16 MiB；显式 Web 本地文件导入 ≤ 500 MiB；超过对应上限拒绝 |
  *
  * 「脏值 / 读不到」仍然绝不折算成「0 字节可用」（那是第一轮 #1002 的 bug：盘里 4.8GB，
  * 界面却报「还差 23.9MB」并拒绝一切导入）。收口与分级全在 `services/storage.ts` 的
@@ -191,10 +192,21 @@ export const probeNativeFree = async (): Promise<number | null> => {
   }
 }
 
-/** 两个来源一起探：原生是主，`estimate()` 只填来当否决信号。 */
+/** 宿主能力独立于插件/读数。无法确认宿主时仍使用严格策略。 */
+const probeImportHost = async (): Promise<WriteSpaceProbe['host']> => {
+  try {
+    const { Capacitor } = await import('@capacitor/core')
+    const native = Capacitor.isNativePlatform()
+    return native === false ? 'web' : native === true ? 'native' : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** 原生读数优先；浏览器配额只能为明确的 Web 宿主放行。 */
 export const probeWriteSpace = async (): Promise<WriteSpaceProbe> => {
-  const [nativeFree, estimate] = await Promise.all([probeNativeFree(), probeEstimateSpace()])
-  return { nativeFree, estimateFree: estimate === undefined ? null : estimate.free }
+  const [nativeFree, estimate, host] = await Promise.all([probeNativeFree(), probeEstimateSpace(), probeImportHost()])
+  return { nativeFree, estimateFree: estimate === undefined ? null : estimate.free, ...(host === undefined ? {} : { host }) }
 }
 
 /** 一次判定的结果：与 `storage.judgeWriteSpace` 同一套分支（`ok=false` 时数字已算好，直接进文案）。 */
@@ -257,7 +269,9 @@ const reportVerdict = (inflatedBytes: number, probe: WriteSpaceProbe, verdict: I
       verdict.ok
         ? verdict.reason === 'sufficient'
           ? 'import: quota precheck passed'
-          : 'import: quota precheck skipped (space unknown, small payload)'
+          : verdict.reason === 'estimate-sufficient'
+            ? 'import: browser quota precheck passed (disk space not verified)'
+            : 'import: quota precheck skipped (space unknown, small payload)'
         : verdict.reason === 'insufficient'
           ? 'import: quota precheck rejected'
           : 'import: quota precheck rejected (space unknown, large payload)',
@@ -275,12 +289,22 @@ export const checkImportSpace = async (
   webFileUpload = false
 ): Promise<ImportSpaceVerdict> => {
   const probe = await probeWriteSpace()
+  let webFileUploadInWeb = false
+  if (webFileUpload) {
+    try {
+      const { Capacitor } = await import('@capacitor/core')
+      webFileUploadInWeb = Capacitor.isNativePlatform() === false
+    } catch {
+      // Cannot verify this is Web; stay on the conservative native/unknown limit.
+    }
+  }
+  const scopedProbe: WriteSpaceProbe = webFileUploadInWeb ? { ...probe, host: 'web' } : probe
   const verdict = judgeImportSpace(
     inflatedBytes,
-    probe,
-    webFileUpload ? WEB_FILE_IMPORT_NEED_BYTES : SMALL_IMPORT_NEED_BYTES
+    scopedProbe,
+    webFileUploadInWeb ? WEB_FILE_IMPORT_NEED_BYTES : SMALL_IMPORT_NEED_BYTES
   )
-  reportVerdict(inflatedBytes, probe, verdict)
+  reportVerdict(inflatedBytes, scopedProbe, verdict)
   return verdict
 }
 

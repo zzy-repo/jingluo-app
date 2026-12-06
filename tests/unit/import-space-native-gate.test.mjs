@@ -354,3 +354,41 @@ test('T4 空间未知 + 10MB 合法包（Issue #153 负向对照）→ 允许尝
   assert.equal(after.sessionsStaging.length, 2, '两条会话照常进暂存')
   assert.equal(after.sessions.length, 1, '小负载放行不代表动了活动库（提交另有事务）')
 })
+
+test('Web 本地 ZIP：浏览器配额足够时，大于 16 MiB 的解压负载能够完成暂存', async (t) => {
+  await prepare(t)
+  // Capacitor shim is Web; exercise the real guarded native probe rather than forcing a native reading.
+  const file = archiveOf(['web-large'], 'A'.repeat(20 * MB))
+  const { inflatedBytes } = await readArchiveLayout(file)
+  assert.ok(inflatedBytes > 16 * MB)
+  const usage = MB
+  const need = Math.ceil(inflatedBytes * 1.25 * 2)
+  t.after(withStorage({ estimate: async () => ({ quota: usage + need, usage }) }))
+
+  const before = await snapshot()
+  const { error } = await runImport(file)
+  const after = await snapshot()
+  assert.equal(error?.key ?? error?.name ?? null, null, 'Web 精确达到所需配额时不得走未知容量拒绝')
+  assert.deepEqual(after.sessionsStaging.map((s) => s.id), ['web-large'])
+  assert.deepEqual(after.sessions, before.sessions)
+  assert.deepEqual(after.files, before.files)
+  assert.deepEqual(after.attachments, before.attachments)
+})
+
+for (const [label, estimate, expected] of [
+  ['配额少一字节', (need) => ({ quota: MB + need - 1, usage: MB }), 'historyImportInsufficientSpace'],
+  ['usage 非法', (need) => ({ quota: MB + need, usage: Number.NaN }), 'historyImportSpaceUnverifiable'],
+]) {
+  test(`Web 本地 ZIP：${label}时，大包拒绝且活动库与暂存不变`, async (t) => {
+    await prepare(t)
+    const file = archiveOf(['web-refuse'], 'A'.repeat(20 * MB))
+    const { inflatedBytes } = await readArchiveLayout(file)
+    const need = Math.ceil(inflatedBytes * 1.25 * 2)
+    t.after(withStorage({ estimate: async () => estimate(need) }))
+
+    const before = await snapshot()
+    const { error } = await runImport(file)
+    assert.equal(error?.key, expected)
+    assert.deepEqual(await snapshot(), before)
+  })
+}
