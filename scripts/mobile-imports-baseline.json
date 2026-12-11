@@ -1,0 +1,49 @@
+{
+  "$comment": "apps/mobile → 根 src 跨层 import 棘轮基线。总体只允许下降。唯一例外写在此处并要求可审计：本轮（W17 红队修复）因 IE-2/IE-3 引入两条**功能必需**的根 import —— presentation/settings/dataManagementRuntime 需要 `src/services/chat/history/importLimit.js`（导入包体限额的单一真源，复制一份会让真源分裂）与 `src/i18n/zh.js`（导入超限文案，避免再开一条 fragment 直引）。已同时消除等量的 `src/i18n/fragments/w17-lane4.js` 直引。除此以外任何上调都应视为倒退。",
+  "baselineRef": "origin/main，实测口径见 docs/gate-baseline-snapshot-20261202.md；本轮（refactor/retire-legacy-shell）按实测收紧",
+  "totals": {
+    "files": 345,
+    "edges": 219,
+    "deep": 98,
+    "importers": 106,
+    "targets": 65
+  },
+  "scopes": {
+    "routes": {
+      "edges": 12,
+      "deep": 4,
+      "importers": 7
+    },
+    "presentation": {
+      "edges": 95,
+      "deep": 41,
+      "importers": 53
+    },
+    "shell-adapters": {
+      "edges": 58,
+      "deep": 33,
+      "importers": 25
+    },
+    "shell-core": {
+      "edges": 35,
+      "deep": 8,
+      "importers": 12
+    },
+    "bootstrap": {
+      "edges": 4,
+      "deep": 0,
+      "importers": 1
+    },
+    "dev": {
+      "edges": 4,
+      "deep": 1,
+      "importers": 3
+    },
+    "other": {
+      "edges": 12,
+      "deep": 11,
+      "importers": 5
+    }
+  },
+  "baselineNote": "2026-12-03 上调：targets 63→65、deep 97→98、presentation.edges 94→95、presentation.deep 40→41（IE-2/IE-3 必要新增，见 $comment）。"
+}

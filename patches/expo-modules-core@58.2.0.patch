@@ -1,0 +1,19 @@
+diff --git a/android/build.gradle b/android/build.gradle
+index 0718a1e..b356eb6 100644
+--- a/android/build.gradle
++++ b/android/build.gradle
+@@ -190,7 +190,13 @@ android {
+           "-DREACT_NATIVE_TARGET_VERSION=${expoModuleExtension.reactNativeVersion.minor}",
+           "-DUSE_HERMES=${USE_HERMES}",
+           "-DUNIT_TEST=${isExpoModulesCoreTests}",
+-          "-DEXPO_MODULES_V2_CPP_DIR=${expoModulesV2CppDir.absolutePath}"
++          "-DEXPO_MODULES_V2_CPP_DIR=${expoModulesV2CppDir.absolutePath}",
++          // RNLAB (#9): Windows 长路径 —— 让 CMake 对超长对象名做哈希缩短，
++          // 规避 ninja "mkdir(...): No such file or directory"。
++          "-DCMAKE_OBJECT_PATH_MAX=110",
++          // RNLAB (#9): 关掉 ninja 对 build.ninja 的自动再生成，规避
++          // "manifest 'build.ninja' still dirty after 100 tries" 死循环。
++          "-DCMAKE_SUPPRESS_REGENERATION=ON"
+         ]
+ 
+         if (reactNativeWorkletsRootDir != null) {

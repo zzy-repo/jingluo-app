@@ -1,0 +1,21 @@
+{
+  // 包（packages/*）用的 tsconfig 预设：在 base.json 之上只固定「产物形态」相关的开关。
+  //
+  // 为什么是 noEmit 而不是 declaration/composite：
+  //   本仓库的包是**源码包**（exports 直接指向 `.ts`，见 packages/app-config / packages/ui-native /
+  //   packages/design-tokens），由消费方的 tsc / bundler 现场编译 —— 没有 `dist/`、没有预编译产物。
+  //   这种形态下 declaration/composite 无处落盘（composite 强制 declaration + 需要 tsbuildinfo 与
+  //   outDir），只会逼出「必须先把 packages 都 emit 一遍才能 tsc」这条假依赖。
+  //   哪天某个包改成编译产物分发（exports 指 dist/*.d.ts），在那个包的 tsconfig 里覆盖成
+  //   { "declaration": true, "composite": true, "noEmit": false, "outDir": "dist" }，不要改这里。
+  "extends": "./base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "emitDeclarationOnly": false,
+    "declaration": false,
+    "declarationMap": false,
+    "sourceMap": false,
+    "composite": false,
+    "incremental": false
+  }
+}

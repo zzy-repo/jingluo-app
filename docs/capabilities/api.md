@@ -1,109 +1,87 @@
 # 类别 1：JS 内置 API 与语言特性假设盘点
 
-> 快照基准：`77720a32`（`origin/main` tip，2026-11-25 21:57:52 +0800）· 采集时间：2026-11-25 23:54 (+0800)。
-> 下面的数字全部由 `scripts/lib/apiAssumptionAudit.mjs` 在基准 commit 上跑出来，不是数的；`tests/unit/capabilities-docs-sync.test.mjs` 会重新跑一遍并逐项比对，文档一旦落后于代码就红。**写盘由 `node scripts/gen-capabilities-docs.mjs` 负责**（`pnpm gen:capabilities`），统计数字与 `文件:行` 别手改。
+> 快照基准：`084eccda`（`origin/main` tip，2026-12-02 22:17 +0800；此前 `acf6826`）· 采集时间：2026-12-02 22:50 (+0800)。
+> 下面的数字全部由 `scripts/lib/apiAssumptionAudit.mjs` 在基准 commit 上跑出来，不是数的；`tests/unit/capabilities-docs-sync.test.mjs` 会重新跑一遍并逐项比对，文档一旦落后于代码就红。
 
 追踪单：[#209 能力探测替代一切假设](https://github.com/zzy-repo/deepseek-app/issues/209)。本单只做盘点、定规范、建工具；下面「真漏洞」里的三条已各自拆成独立 issue，**不在本单修**。
 
 | 项目 | 值 |
 | --- | --- |
 | 兼容基线 | Android WebView **83**（Chromium 83.0.4103.106，Android 11 出厂镜像） |
-| 扫描范围 | `src/**` 共 **415** 个文件（**273** `.ts` / 87 `.tsx` / 52 `.css` / 1 `.html` / 2 `.md`） |
+| 扫描范围 | `src/**` 共 **366** 个文件（**306** `.ts` / 0 `.tsx` / 45 `.css` / 1 `.html` / 14 `.md`） |
 | 真值来源 | `scripts/check-bundle-syntax.mjs` 的 `LEGACY_RUNTIME_APIS`、`scripts/compat/matrix-scan.mjs` 的 `RUNTIME_APIS` / `LEGACY_POLYFILLED`、`src/polyfills/legacy.ts`；本单**没有**新建第四份清单 |
-
-- 复核（2026-11-21 18:04 +0800，基准 `d38c437`，本单 #740 第一步分支 `feat/740-token-refresh-behavior`）：新增 `src/services/auth/sessionCache.ts` 与 `src/services/auth/accountCaches.ts` 2 个 `.ts`（账号级缓存的登记表与清单，切号清理用），扫描范围 330 → **332** 个文件（`.ts` 211 → **213**）；新文件只用 `Map` / `try…catch` / `typeof` 这类基线内能力，**没有任何一条本表里的 API**，**命中总数仍是 52 处**（31 / 21 / 0）、按 API 分项未变；§二 明细未动。
-- 复核（2026-11-21 16:45 (+0800)，基准 `376b123`，本单 #486 分支 `feat/486-markdown-render-p0`）：新增 `src/services/markdown/**` 3 个 `.ts`（`codeLines.ts` 行号切行 + 下载文件名、`toGfm.ts` 表格 → GFM、`mathSource.ts` 公式 TeX 源码读取），扫描范围 327 → **330** 个文件（`.ts` 208 → **211**）。新文件只用 `String#indexOf` / `String#slice` / `Array#push` / `Object.prototype.hasOwnProperty.call` / `Range` 之外的 `Element#querySelector`…这类基线内能力，**没有任何一条本表里的 API**（`Object.hasOwn` 特意换成 `Object.prototype.hasOwnProperty.call`，不进类别 1），**命中总数仍是 52 处**（31 / 21 / 0）、按 API 分项未变；§二 明细未动。
-- 复核（2026-11-21 12:44，基准 `8d87347`，本单 #676 分支 `docs/676-contract-audit`）：新增 `src/components/consume/myCardsModel.ts` 1 个 `.ts`（兑换后重拉 `/user/profile` 的纯函数，为「有没有真的拉」留一处可断言的位置），扫描范围 326 → **327** 个文件（`.ts` 207 → **208**）。新文件只用 `Promise` / `typeof` / `Number.isFinite` / 对象字面量这类基线内能力，**没有任何一条本表里的 API**，**命中总数仍是 52 处**（31 / 21 / 0）、按 API 分项未变；§二 明细未动。
-- 复核（2026-11-21 11:56，基准 `171f02f`，本单 #679 分支 `fix/consume-confirm-effect-679`）：新增 `src/services/consume/confirmEffect.ts` 1 个 `.ts`（写操作的「效果确认」小工具），扫描范围 325 → **326** 个文件（`.ts` 206 → **207**）。新文件只用 `Array#find` / `Object.keys` / `Promise` / 解构这类基线内能力，**没有任何一条本表里的 API**，**命中总数仍是 52 处**（31 / 21 / 0）、按 API 分项未变；§二 明细未动（改动都落在既有命中行之后）。
-- 复核（%s，基准 `f8b8125`，本单 #498 分支 `feat/legacy-migration-tail`）：新增 `src/legacy/migration/**` 5 个源文件（4 个 `.ts`：`claim` / `collect` / `index` / `types`，1 个 `.tsx`：`LegacyMigrationButton`）与 1 个 `.md`（该目录 README），扫描范围 297 → **303** （`.ts` 181 → **185**、`.tsx` 66 → **67**、`.md` 1 → **2**）。新代码只用 `try/catch`、`JSON.parse`、`Object.entries`、`String#includes` 这类基线内能力（`localStorage` 的读取走既有兜底写法），**没有任何一条本表里的 API**，**命中总数仍是 52 处**（31 / 21 / 0）、按 API 分项（15 / 14 / 13 / 4 / 3 / 2 / 1）未变；§二 明细未动。
 
 ## 一、按类别的命中总数
 
 | 类别 | 含义 | 命中数 |
 | --- | --- | --- |
-| **类别 1 / 依赖入口 polyfill**（`entry-polyfill`） | 首次支持 > 83，但 `src/polyfills/legacy.ts` 会补齐（靠 `src/main.tsx` 的第一条 import 生效） | **36** |
-| **基线内**（`baseline`） | 首次支持 ≤ 83，WebView 83 原生自带 | **25** |
-| **真漏洞**（`uncovered`） | 首次支持 > 83 且没有任何兜底 | **0** |
-| 合计 | | **61** |
+| **类别 1 / 依赖入口 polyfill**（`entry-polyfill`） | 首次支持 > 83，但 `src/polyfills/legacy.ts` 会补齐（靠 `src/main.tsx` 的第一条 import 生效） | **23** |
+| **基线内**（`baseline`） | 首次支持 ≤ 83，WebView 83 原生自带 | **23** |
+| **真漏洞**（`uncovered`） | 首次支持 > 83 且没有任何兜底 | **1** |
+| 合计 |  | **47** |
 
-类别 1 命中总数 **61 处**：36 处依赖入口 polyfill、25 处落在基线内、**0 处裸调用无兜底**。
-
-> 文件数 +2 是 #306 新增 `src/services/diagnostics/fields.ts` 与 `timing.ts` 两个源文件；**命中总数仍是 51**（两文件里没有类别 1 命中），§二 的 `文件:行` 已按位移后的行号重算。
+类别 1 命中总数 **47 处**：23 处依赖入口 polyfill、23 处落在基线内、**1 处裸调用无兜底**。
 
 入口兜底的覆盖面（`src/polyfills/legacy.ts` 实际安装的 13 项）：`Object.hasOwn`、`Array.prototype.at`、`String.prototype.at`、`Array.prototype.findLast`、`Array.prototype.findLastIndex`、`Array.prototype.toSorted`、`Array.prototype.toReversed`、`Array.prototype.toSpliced`、`Array.prototype.with`、`structuredClone`、`crypto.randomUUID`、`String.prototype.replaceAll`、`Intl.Segmenter`。
 
-### 依赖入口 polyfill 的 31 处是否可接受
+### 依赖入口 polyfill 的 23 处是否可接受
 
 可接受，但**约束是隐式的**，这是本类别唯一的结构性风险：
 
-1. 生效方式正确：`src/main.tsx:3` 是文件里的第一条 import（`src/main.tsx:1-2` 有注释锁定），`rspack.config.ts` 的 `entry` 只有 `'./src/main.tsx'` 一条，没有第二条入口能绕过；
+1. 生效方式正确：`src/main.tsx:3` 是文件里的第一条 import（`src/main.tsx:1-2` 有注释锁定），`rspack.config.ts:138` 只有一个入口 `./src/main.tsx`，没有第二条入口能绕过；
 2. 兜底本身规矩：幂等（重复 install 方法引用不变）、不覆盖原生实现（新版内核等于什么都没做）、无第三方依赖、只用 ≤ ES2020 语法（自己不能被降级目标反噬）；
 3. **缺口**：这条「必须第一个 import」的顺序约束目前只靠注释和单测，没有构建期门禁（产物里若 legacy chunk 被排到调用方之后就会重演 #39 的 beta.8 白屏）。构建期校验归 `scripts/check-capabilities.mjs`（另一条 lane 的工作），本条只记录缺口，不在本单实现。
 
-## 二、逐条命中（61 处）
+## 二、逐条命中（47 处）
 
 | 文件:行 | 假设内容 | 类别 | 风险(高/中/低) | 处置(已有兜底/需探测/需动态验证/拆单) |
 | --- | --- | --- | --- | --- |
-| `src/app/App.tsx:121` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
-| `src/app/App.tsx:130` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
-| `src/components/base/Modal.tsx:104` | `Array.prototype.at` 存在（Chromium 92；13 处接收者全是数组，零字符串接收者） | 1 | 中 | 已有兜底 |
-| `src/components/chatInput/ChatInput.tsx:80` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
-| `src/components/markdown/MermaidDiagram.tsx:49` | `String.prototype.trimEnd` 存在（Chromium 66，低于基线） | 1 | 低 | —（基线内，无需处置） |
-| `src/components/messages/MessageList.tsx:35` | `Array.prototype.at` 存在（Chromium 92；13 处接收者全是数组，零字符串接收者） | 1 | 中 | 已有兜底 |
-| `src/components/messages/MessageList.tsx:279` | `Array.prototype.at` 存在（Chromium 92；13 处接收者全是数组，零字符串接收者） | 1 | 中 | 已有兜底 |
-| `src/components/messages/ReplyArea.tsx:155` | `Array.prototype.at` 存在（Chromium 92；13 处接收者全是数组，零字符串接收者） | 1 | 中 | 已有兜底 |
-| `src/components/sider/Sider.tsx:93` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
+| `src/i18n/fragments/w14-04.ts:183` | `String.prototype.replaceAll` 存在（Chromium 85） | 1 | 中 | 已有兜底 |
 | `src/i18n/index.ts:16` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
-| `src/services/announcements/readGate.ts:78` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
-| `src/services/announcements/store.ts:199` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
-| `src/services/announcements/store.ts:483` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
-| `src/services/announcements/store.ts:497` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
+| `src/i18n/index.ts:164` | `String.prototype.replaceAll` 存在（Chromium 85） | 1 | 中 | 已有兜底 |
 | `src/services/api/modelPayload.ts:7` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
-| `src/services/api/openaiAdapter.ts:115` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
-| `src/services/api/openaiAdapter.ts:456` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
-| `src/services/appUpdate.ts:65` | `crypto.randomUUID` 存在（Chromium 92） | 1 | 中 | 已有兜底 |
-| `src/services/chat/backup.ts:72` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
-| `src/services/chat/db.ts:186` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
-| `src/services/chat/db.ts:307` | `structuredClone` 存在（Chromium 98；这一行就是 `typeof structuredClone !== 'function'` 的能力探测本身 —— 探不到直接回退，等于自带兜底） | 1 | 中 | 已有兜底 |
-| `src/services/chat/db.ts:1294` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
-| `src/services/chat/history/deepseekShare.ts:149` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
-| `src/services/chat/history/deepseekShare.ts:208` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
-| `src/services/chat/history/toArchive.ts:61` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
-| `src/services/chat/history/toArchive.ts:258` | `Array.prototype.at` 存在（Chromium 92；13 处接收者全是数组，零字符串接收者） | 1 | 中 | 已有兜底 |
-| `src/services/chat/history/toLocal.ts:90` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
-| `src/services/chat/history/toLocal.ts:154` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
-| `src/services/chat/history/toLocal.ts:227` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
-| `src/services/chat/history/toLocal.ts:304` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
-| `src/services/chat/history/urlImport.ts:1332` | `crypto.randomUUID` 存在（Chromium 92） | 1 | 中 | 已有兜底 |
-| `src/services/chat/reply.ts:54` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
-| `src/services/chat/reply.ts:200` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
-| `src/services/chat/reply.ts:304` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
-| `src/services/chat/reply.ts:324` | `Array.prototype.at` 存在（Chromium 92；13 处接收者全是数组，零字符串接收者） | 1 | 中 | 已有兜底 |
-| `src/services/chat/sessionGroups.ts:25` | `Array.prototype.at` 存在（Chromium 92；13 处接收者全是数组，零字符串接收者） | 1 | 中 | 已有兜底 |
-| `src/services/chat/store.ts:223` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
-| `src/services/chat/store.ts:228` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
-| `src/services/chat/store.ts:483` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
-| `src/services/chat/store.ts:503` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
-| `src/services/chat/store.ts:544` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
-| `src/services/chat/store.ts:1086` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
-| `src/services/chat/store.ts:1700` | `Array.prototype.at` 存在（Chromium 92；13 处接收者全是数组，零字符串接收者） | 1 | 中 | 已有兜底 |
-| `src/services/chat/store.ts:1796` | `Array.prototype.at` 存在（Chromium 92；13 处接收者全是数组，零字符串接收者） | 1 | 中 | 已有兜底 |
-| `src/services/chat/store.ts:1797` | `Array.prototype.at` 存在（Chromium 92；13 处接收者全是数组，零字符串接收者） | 1 | 中 | 已有兜底 |
-| `src/services/chat/store.ts:2184` | `Promise.allSettled` 存在（Chromium 76，低于基线） | 1 | 低 | —（基线内，无需处置） |
+| `src/services/api/openaiAdapter.ts:98` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
+| `src/services/api/openaiAdapter.ts:354` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
+| `src/services/chat/backup.ts:236` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
+| `src/services/chat/compaction/webCompaction.ts:634` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
+| `src/services/chat/compaction/webCompaction.ts:749` | `Promise.allSettled` 存在（Chromium 76，低于基线） | 1 | 低 | —（基线内，无需处置） |
+| `src/services/chat/contextSyncRuntime.ts:117` | `Array.prototype.at / String.prototype.at` 存在（Chromium 92；`at` 在数组与字符串上同名同版本，接收者类型文本层分不出，见模块「已知边界」d） | 1 | 中 | 已有兜底 |
+| `src/services/chat/contextSyncRuntime.ts:134` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
+| `src/services/chat/db.ts:65` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
+| `src/services/chat/db.ts:296` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
+| `src/services/chat/history/toArchive.ts:83` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
+| `src/services/chat/history/toArchive.ts:349` | `Array.prototype.at / String.prototype.at` 存在（Chromium 92；`at` 在数组与字符串上同名同版本，接收者类型文本层分不出，见模块「已知边界」d） | 1 | 中 | 已有兜底 |
+| `src/services/chat/history/toLocal.ts:116` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
+| `src/services/chat/history/toLocal.ts:187` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
+| `src/services/chat/history/toLocal.ts:268` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
+| `src/services/chat/orchestrators/streamOrchestrator.ts:450` | `Promise.allSettled` 存在（Chromium 76，低于基线） | 1 | 低 | —（基线内，无需处置） |
+| `src/services/chat/protection/mergeGuard.ts:31` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
+| `src/services/chat/protection/restorePreview.ts:65` | `Error` 的 `cause` 选项 存在（Chromium 93） | 1 | 高 | 需探测 |
+| `src/services/chat/pure/chatPlans.ts:77` | `Array.prototype.at / String.prototype.at` 存在（Chromium 92；`at` 在数组与字符串上同名同版本，接收者类型文本层分不出，见模块「已知边界」d） | 1 | 中 | 已有兜底 |
+| `src/services/chat/pure/chatPlans.ts:197` | `Array.prototype.at / String.prototype.at` 存在（Chromium 92；`at` 在数组与字符串上同名同版本，接收者类型文本层分不出，见模块「已知边界」d） | 1 | 中 | 已有兜底 |
+| `src/services/chat/pure/chatPlans.ts:198` | `Array.prototype.at / String.prototype.at` 存在（Chromium 92；`at` 在数组与字符串上同名同版本，接收者类型文本层分不出，见模块「已知边界」d） | 1 | 中 | 已有兜底 |
+| `src/services/chat/pure/reply.ts:48` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
+| `src/services/chat/pure/reply.ts:177` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
+| `src/services/chat/pure/reply.ts:258` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
+| `src/services/chat/pure/reply.ts:278` | `Array.prototype.at / String.prototype.at` 存在（Chromium 92；`at` 在数组与字符串上同名同版本，接收者类型文本层分不出，见模块「已知边界」d） | 1 | 中 | 已有兜底 |
+| `src/services/chat/pureSessions.ts:46` | `Array.prototype.at / String.prototype.at` 存在（Chromium 92；`at` 在数组与字符串上同名同版本，接收者类型文本层分不出，见模块「已知边界」d） | 1 | 中 | 已有兜底 |
+| `src/services/chat/slices/runtime.ts:95` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
+| `src/services/chat/slices/runtime.ts:100` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
+| `src/services/chat/slices/runtime.ts:113` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
+| `src/services/chat/slices/runtime.ts:133` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
+| `src/services/chat/slices/runtime.ts:245` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
 | `src/services/chat/view.ts:167` | `String.prototype.trimEnd` 存在（Chromium 66，低于基线） | 1 | 低 | —（基线内，无需处置） |
-| `src/services/chat/view.ts:269` | `Array.prototype.at` 存在（Chromium 92；13 处接收者全是数组，零字符串接收者） | 1 | 中 | 已有兜底 |
+| `src/services/chat/view.ts:269` | `Array.prototype.at / String.prototype.at` 存在（Chromium 92；`at` 在数组与字符串上同名同版本，接收者类型文本层分不出，见模块「已知边界」d） | 1 | 中 | 已有兜底 |
 | `src/services/chat/view.ts:275` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
-| `src/services/chat/view.ts:392` | `Array.prototype.at` 存在（Chromium 92；13 处接收者全是数组，零字符串接收者） | 1 | 中 | 已有兜底 |
-| `src/services/diagnostics/collector.ts:322` | `Array.prototype.at` 存在（Chromium 92；13 处接收者全是数组，零字符串接收者） | 1 | 中 | 已有兜底 |
-| `src/services/diagnostics/collector.ts:548` | `crypto.randomUUID` 存在（Chromium 92） | 1 | 中 | 已有兜底 |
-| `src/services/diagnostics/shared.ts:25` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
+| `src/services/chat/view.ts:396` | `Array.prototype.at / String.prototype.at` 存在（Chromium 92；`at` 在数组与字符串上同名同版本，接收者类型文本层分不出，见模块「已知边界」d） | 1 | 中 | 已有兜底 |
+| `src/services/diagnostics/collector.ts:322` | `Array.prototype.at / String.prototype.at` 存在（Chromium 92；`at` 在数组与字符串上同名同版本，接收者类型文本层分不出，见模块「已知边界」d） | 1 | 中 | 已有兜底 |
+| `src/services/diagnostics/collector.ts:547` | `crypto.randomUUID` 存在（Chromium 92） | 1 | 中 | 已有兜底 |
 | `src/services/location.ts:44` | `Intl.DisplayNames` 存在（Chromium 81，低于基线） | 1 | 低 | —（基线内，无需处置） |
 | `src/services/location.ts:44` | `Intl.DisplayNames` 存在（Chromium 81，低于基线） | 1 | 低 | —（基线内，无需处置） |
 | `src/services/location.ts:48` | `Intl.DisplayNames` 存在（Chromium 81，低于基线） | 1 | 低 | —（基线内，无需处置） |
-| `src/services/markdown/highlight.ts:100` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
-| `src/services/markdown/highlight.ts:101` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
-| `src/services/markdown/highlight.ts:105` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
-| `src/services/markdown/parse.ts:64` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
+| `src/services/markdown/codeLines.ts:254` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
+| `src/services/markdown/mathSource.ts:77` | `String.prototype.trimEnd` 存在（Chromium 66，低于基线） | 1 | 低 | —（基线内，无需处置） |
+| `src/services/markdown/toGfm.ts:61` | `String.prototype.replaceAll` 存在（Chromium 85） | 1 | 中 | 已有兜底 |
 | `src/utils/id.ts:5` | `crypto.randomUUID` 存在（Chromium 92） | 1 | 中 | 已有兜底 |
 
 风险口径：`uncovered` = 高（低内核直接抛异常）；`entry-polyfill` = 中（能用，但正确性依赖入口顺序这一条无门禁的约定）；`baseline` = 低（WebView 83 原生具备）。
@@ -112,14 +90,17 @@
 
 | API | 首次支持 | 命中 | 涉及文件 | 判定 | 已兜底 |
 | --- | --- | --- | --- | --- | --- |
-| `Array.prototype.flatMap` | 69 | 19 | 11 | `baseline` | 否 |
-| `Object.hasOwn` | 93 | 18 | 9 | `entry-polyfill` | 是 |
-| `Array.prototype.at / String.prototype.at` | 92 | 13 | 9 | `entry-polyfill` | 是 |
-| `crypto.randomUUID` | 92 | 4 | 4 | `entry-polyfill` | 是 |
+| `Array.prototype.flatMap` | 69 | 16 | 10 | `baseline` | 否 |
+| `Array.prototype.at / String.prototype.at` | 92 | 10 | 7 | `entry-polyfill` | 是 |
+| `Object.hasOwn` | 93 | 8 | 4 | `entry-polyfill` | 是 |
 | `Intl.DisplayNames` | 81 | 3 | 1 | `baseline` | 否 |
+| `String.prototype.replaceAll` | 85 | 3 | 3 | `entry-polyfill` | 是 |
+| `crypto.randomUUID` | 92 | 2 | 2 | `entry-polyfill` | 是 |
+| `Promise.allSettled` | 76 | 2 | 2 | `baseline` | 否 |
 | `String.prototype.trimEnd` | 66 | 2 | 2 | `baseline` | 否 |
-| `Promise.allSettled` | 76 | 1 | 1 | `baseline` | 否 |
-| `structuredClone` | 98 | 1 | 1 | `entry-polyfill` | 是 |
+| `Error 的 cause 选项` | 93 | 1 | 1 | `uncovered` | 否 |
+
+> 唯一被判成 `uncovered` 的 API 是 `Error 的 cause 选项`，而它名下这 **3 行是同一种形状**：规则只认 `new Xxx(…, { cause: … })` 这个**字面量**，三处传的却都是本项目自己的错误类 —— `DataProtectionError`（`src/infrastructure/platform/dataProtectionPortCore.ts:130` 导出归档、`:148` 导入归档）与 `RestoreError`（`src/services/chat/protection/restorePreview.ts:65` 预览）。这两个类的构造函数**都不把 `options` 交给 `super`**：`dataProtectionPort.ts:106-110`（`details.cause` → 手动 `this.cause = …`）与 `restoreTypes.ts:19-21` 都是手动赋值，注释里写明了理由 —— 为的是 WebView 83 不依赖 Chrome 93 的 cause 选项。所以这 3 处都是**字面量形状命中、不是真实漏洞**；规则不改（删掉就等于宣布「以后谁再写一遍也不会被抓」），照记 `uncovered`，人工结论在此备案。重算器也不会替你抹平这一点：`scripts/sync-capabilities-docs.mjs` 只重算数字与 `文件:行`，「算不算真漏洞」仍要人判。
 
 ## 四、扫过但确认为 0 命中的能力
 
@@ -129,7 +110,7 @@
 - **String**：`String.prototype.replaceAll`（85）、`String.prototype.at` 的字符串接收者（92，0 处接收者是字符串）；
 - **Array**：`fromAsync`（121）、`toReversed` / `toSpliced` / `with`（110）、`findLast` / `findLastIndex`（97）、`.flat(`（69）；
 - **Object / Promise**：`Object.groupBy`（117）、`Promise.withResolvers`（119）、`Promise.any`（85）、`AggregateError`（85）；
-- **其他**：`structuredClone` **裸调用**（98，0 处：`src/polyfills/` 里是安装处，§二 新增的 `src/services/chat/db.ts:403` 是 `typeof structuredClone !== 'function'` 的**能力探测**本身 —— 探不到就直接当克隆成功放行，不算裸依赖）、`Intl.Segmenter` 裸调用（87，同上）、`Intl.RelativeTimeFormat`（71）、`Intl.PluralRules`（63）、`Intl.ListFormat`（72）、`Intl.Locale`（74）、`Error.cause`（93，`src/components/settings/useApiKeyForm.ts:19,56` 是本地状态对象的字段名，不是 `new Error(msg, {cause})`）。
+- **其他**：`structuredClone` 裸调用（98，只有 `src/polyfills/` 里的安装处）、`Intl.Segmenter` 裸调用（87，同上）、`Intl.RelativeTimeFormat`（71）、`Intl.PluralRules`（63）、`Intl.ListFormat`（72）、`Intl.Locale`（74）、`Error.cause`（93，`src/components/settings/useApiKeyForm.ts:19,56` 是本地状态对象的字段名，不是 `new Error(msg, {cause})`）。
 
 `toSorted` 只在注释与 `typeof` 探测里出现（`src/services/chat/history/toLocal.ts:275,276`、`src/services/diagnostics/collector.ts:452`、`src/services/updateManifest.ts:106`），不构成裸调用。
 
@@ -137,11 +118,11 @@
 
 | 编号 | 文件:行 | 假设内容 | 实测结论 | 风险 | 对应 issue |
 | --- | --- | --- | --- | --- | --- |
-| V1 | ~~`src/index.html:72`~~（已删出 `REQUIRED`） | 启动守卫把 `Intl.DisplayNames`（Chromium 81）列为**硬性必需** | 缺该 API 时守卫写 `__DEEPSEEK_COMPATIBILITY_ERROR__` 并拦死启动，而 `src/services/location.ts:24` 早就有 `regionNameFallback` 兜底（#155）——两处结论互相矛盾，WebView 79/80 用户被误拦。**已修（#219 → #226，`57602b8`）**：`Intl.DisplayNames` 已从 `REQUIRED` 移出，`src/index.html:17` 只留一段解释「为什么不检查它」的注释；本节因此少 1 处命中 | 中（已关闭） | [#219](https://github.com/zzy-repo/deepseek-app/issues/219) ✅ |
+| V1 | ~~`src/index.html` 启动守卫 `REQUIRED` 里的 `Intl.DisplayNames` 那一项~~（已删出 `REQUIRED`） | 启动守卫把 `Intl.DisplayNames`（Chromium 81）列为**硬性必需** | 缺该 API 时守卫写 `__DEEPSEEK_COMPATIBILITY_ERROR__` 并拦死启动，而 `src/services/location.ts:74` 早就有 `regionNameFallback` 兜底（#155）——两处结论互相矛盾，WebView 79/80 用户被误拦。**已修（#219 → #226，`57602b8`）**：`Intl.DisplayNames` 已从 `REQUIRED` 移出，`src/index.html:120` 只留一段解释「为什么不检查它」的注释；本节因此少 1 处命中 | 中（已关闭） | [#219](https://github.com/zzy-repo/deepseek-app/issues/219) ✅ |
 | V2 | `src/services/diagnostics/capabilityTruth.ts`（原 `src/services/diagnostics/collector.ts:452-454`） | 诊断能力探测假设 `typeof Object.hasOwn/toSorted/at === 'function'` 能反映内核原生能力 | 探针跑在入口 polyfill **之后**，WebView 83 上三项恒为 `true`（Node 里删原生→装兜底实测：`false,false` → `true,true`）；`legacyPolyfillReport()` 已存在却无人引用。**已修（#220）**：改报 `runtime` / `native` / `polyfilled` 两个维度 + 兜底台账，原生结论取自 `legacyPolyfillReport().installed`（见下节） | 中（已关闭） | [#220](https://github.com/zzy-repo/deepseek-app/issues/220) ✅ |
 | V3 | `src/polyfills/legacy.ts` 的 `String.prototype.at` 兜底（上面那段注释块） | 注释假设「原生 `String.prototype.at` 按 code point 取值，与兜底不同」 | 原生同样按 UTF-16 码元；7 字符串 × 8 索引共 56 组对照**零差异**。行为正确，错的是注释——但它会诱导后来者把正确实现「修正」成错的 | 低 | [#221](https://github.com/zzy-repo/deepseek-app/issues/221) |
 
-其余 51 处（31 处入口兜底 + 20 处基线内）经逐行核对，不构成需要拆单的漏洞。
+其余 46 处（23 处入口兜底 + 23 处基线内）经逐行核对，不构成需要拆单的漏洞。
 
 复核（2026-11-19 12:19，基准 `55c4d1e`）：本轮再复算一次，只动了扫描范围与两处行号——`#239`–`#256` 这十条合并把 `src/**` 从 238 个文件带到 **240** 个（新增文件里没有上述任何一条 API，命中总数因此仍是 51）；`src/services/diagnostics/collector.ts` 因 #237 的取数通道重构整体移位，`Array.prototype.at` 从 `:298` → **`:299`**、`crypto.randomUUID` 从 `:524` → **`:525`**。分类分布（31 / 20 / 0）与按 API 汇总（3 / 14 / 14 / 13 / 4 / 2 / 1）全部未变。
 
@@ -202,28 +183,27 @@ node --test tests/unit/capabilities-docs-sync.test.mjs   # 文档与复算是否
 - CSS 单位 / 交互行为 / 平台桥接三类假设分属类别 2 / 4 / 3，不在本文档范围。
 
 ## 复核记录
-- 复核（2026-11-25，基准 `77720a32`，单元 `gate/last2`，本条只为把 `capabilities-docs-sync` 的两条红处理掉）：**数字全部由生成器重算**（`node scripts/gen-capabilities-docs.mjs`）。扫描范围 390 → **395** 个文件（`.ts` 253 → **258**，来自公告弹窗 / 官方分享导入 / 存储链路那几批新 `.ts`），命中总数 55 → **60 处**（`entry-polyfill` 36 / `baseline` 24 / `uncovered` 0）。新增 5 处命中落在 4 个文件：`announcements/readGate.ts:78`（`Object.hasOwn`）、`chat/history/deepseekShare.ts:149,208`（`Array.prototype.flatMap`）、`chat/store.ts:544`（`Array.prototype.flatMap`；本行复核时为 `:472`，回到纯 IndexedDB 路线后 store.ts 缩水、这一处下移）、`chat/db.ts:403`（`structuredClone`，是 `typeof structuredClone !== 'function'` 的能力探测本身）。§三 缺的 `structuredClone` 行这次**由生成器补上**：脚本以前只改「文档里已有的行」的计数、不补行，于是实时复算多出一个 API 时整行缺席，只有单测的「漏记了这些 API」会红；现在缺行由 `API.byApi` 直接补、并按命中数降序重排整表。
 
-- 复核（2026-11-20 18:20，基准 `553cddd`，本单 #487 W1-B 后半分支 `feat/auth-gate-wiring`）：新增 `src/services/consumeClient.ts`（`.ts`）与 `src/components/auth/AccountRow.tsx`（`.tsx`），扫描范围 303 → **305** 个文件（`.ts` 185 → **186**、`.tsx` 67 → **68**）。新代码只用基线内能力（`??=` / `Number.isFinite` / 既有 zustand store），**没有任何一条本表里的 API**，**命中总数仍是 52 处**（31 / 21 / 0）、按 API 分项（15 / 14 / 13 / 4 / 3 / 2 / 1）未变；§二 明细未动。
 - 复核（2026-11-19 18:32，基准 `452debb`，本单 #303 分支 HEAD `204bd6e`）：新增 1 个 `.ts` 源文件（`src/services/api/keyRejection.ts`，401 判死后的 Key 指纹与停止自动探测的状态）与 `tests/` 侧新增用例，扫描范围 247 → **248** 个文件、`.ts` 147 → **148** 个。新文件只用 `charCodeAt` / `toString(16)` / `URL` 解析与 `zustand` 的 `create`，**没有任何一条本表里的 API**，**命中总数仍是 51 处**，分类分布（31 / 20 / 0）、按 API 分项（3 / 14 / 14 / 13 / 4 / 2 / 1）与 §二 的 `文件:行` 均未变（`src/services/api/client.ts`、`src/services/chat/store.ts` 的改动都在既有命中行之后）。
-- 复核（2026-11-19 18:35，基准 `68c4d9d`，本单 #305）：新增 1 个 `.ts` 源文件（`src/components/settings/logView.ts`，日志预览的过滤 / 分组 / 复制纯函数），扫描范围 244 → **245** 个文件、`.ts` 144 → **145** 个。新文件里没有上述任何一条 API（只用 `String#slice` / `padStart` / `Object.entries` / `JSON.stringify` / `Number.isFinite`，全部 ≤ Chromium 83），**命中总数仍是 51 处**，分类分布、按 API 分项、逐条命中表的 `文件:行` 均未变。
+- 复核（2026-11-19 18:35，基准 `68c4d9d`，本单 #305）：新增 1 个 `.ts` 源文件（`src/services/diagnostics/logView.ts`，日志预览的过滤 / 分组 / 复制纯函数），扫描范围 244 → **245** 个文件、`.ts` 144 → **145** 个。新文件里没有上述任何一条 API（只用 `String#slice` / `padStart` / `Object.entries` / `JSON.stringify` / `Number.isFinite`，全部 ≤ Chromium 83），**命中总数仍是 51 处**，分类分布、按 API 分项、逐条命中表的 `文件:行` 均未变。
 - 复核（2026-11-19 18:50，基准 `7a65f55`，本单 #324 分支 HEAD）：新增 1 个 `.ts` 源文件（`src/services/chat/replyErrorReport.ts`，回答失败时「复制诊断信息」的纯文本生成），扫描范围 248 → **249** 个文件、`.ts` 148 → **149** 个。新文件只用 `new Date().toISOString()` / `Number.isFinite` / `String#trim`，**没有任何一条本表里的 API**（`scrubReportText` / `truncate` 是既有模块的导出），**命中总数仍是 51 处**，分类分布（31 / 20 / 0）、按 API 分项（3 / 14 / 14 / 13 / 4 / 2 / 1）与 §二 的 `文件:行` 均未变（`src/services/api/errors.ts`、`client.ts`、`src/services/chat/describe.ts`、`store.ts` 的改动都在既有命中行之后或同处替换）。
 - 复核（2026-11-19 19:20，基准 `1577841`，本单 #310 分支）：新增 2 个 `.ts` 源文件（`src/services/updateFailure.ts` 失败分类、`src/services/updateReport.ts` 诊断文本），扫描范围 249 → **251** 个文件、`.ts` 149 → **151** 个。两个文件只用 `padStart` / `Number.isFinite` / `URL` / `Date` 这类基础能力，**没有任何一条本表里的 API**，**命中总数仍是 51 处**，分类分布（31 / 20 / 0）与按 API 分项未变；§二 的 `文件:行` 也未动（`AppUpdateField.tsx` 的改动不在任何命中行上）。
 - 复核（2026-11-19 19:50，基准 `0c89bf5`，本单 #331 分支 `chore/331-retire-buy`，支付入口切联动小铺后的旧链路停用）：删 2 个 `.ts`（`src/services/ours/` 下的 `orderStore.ts` 未完成订单存档、`returnParams.ts` 回跳参数解析；两个文件均已删除，别照着这行找）、把只剩存储形状的那一段搬进新文件 `src/services/ours/storage.ts`，扫描范围 250 → **249** 个文件、`.ts` 150 → **149** 个。`api.ts` 的 `/buy` 收银台、`/api/buy` 建单、`/api/order` 查单三节与 `transport.ts` 的 `CheckoutBrowser` 通路一并删除，但都是既有命中行**之外**的代码，**命中总数仍是 51 处**，分类分布（31 / 20 / 0）、按 API 分项（3 / 14 / 14 / 13 / 4 / 2 / 1）与 §二 的 `文件:行` 全部未变。
 - 复核（2026-11-19 20:05，基准 `42a3a68`，本单 #339 分支 `fix/deepseek-model-residue-339`）：新增 1 个 `.ts` 源文件（`src/services/api/configMigration.ts`，一次性配置迁移 + 诊断留痕），扫描范围 249 → **250** 个文件、`.ts` 149 → **150** 个。新文件只用 `Number.parseInt` / `Set` / 展开语法这一类基线内能力，**没有任何一条本表里的 API**，**命中总数仍是 51 处**，分类分布（31 / 20 / 0）、按 API 分项（3 / 14 / 14 / 13 / 4 / 2 / 1）与 §二 的 `文件:行` 全部未变（`apiConfig.ts` / `errors.ts` / `describe.ts` 的改动都在既有命中行之后）。
 - 复核（2026-11-19 21:20，基准 `a757bec`，本单 #328 分支 `feat/wait-notice-328`，首字等待的阶段化提示）：新增 1 个 `.ts`（`src/services/chat/waitStage.ts`：阶段枚举、提示组装、分档附加行）与 1 个 `.tsx`（`src/components/messages/WaitNotice.tsx`：1Hz 自刷秒数的叶子组件），扫描范围 250 → **252** 个文件、`.ts` 150 → **151** 个、`.tsx` 54 → **55** 个。两个新文件只用 `Math.max` / `Math.floor` / `JSON.stringify` 与 `react` 的 `useState`·`useEffect`·`setInterval`·`memo`，**没有任何一条本表里的 API**（`store.ts` 里统计本轮附件的那段刻意写成 `for…of` + `push`，没有引入 `flatMap`，所以 `Array.prototype.flatMap` 仍是 14 处）；**命中总数仍是 51 处**，分类分布（31 / 20 / 0）与按 API 分项（3 / 14 / 14 / 13 / 4 / 2 / 1）未变。§二 的`文件:行` 因插入行整体下移：`src/components/messages/ReplyArea.tsx` `:141` → **`:155`**（`Array.prototype.at`），`src/services/chat/store.ts` `:143/:148/:226/:246/:492/:831/:926/:927/:1055` → **`:146/:151/:292/:312/:558/:897/:992/:993/:1121`**，`src/services/chat/view.ts` `:166/:268/:274/:386` → **`:167/:269/:275/:392`**，命中内容与判定一处未变。
+- 复核（2026-11-27，本单 P2-3 分支 `refactor/p2-3`，抽出纯 contracts 模块）：新增 2 个 `.ts` 源文件（`src/services/contracts/api.ts`、`src/services/contracts/chat.ts`，从 `services/api/types.ts` 与 `services/chat/types.ts` 原样搬迁的协议与聊天类型，外加 3 个错误字面量常量；旧路径改为 `export *` re-export），扫描范围 263 → **265** 个文件、`.ts` 160 → **162** 个。两个新文件都是纯类型与常量，**没有任何一条本表里的 API**，**命中总数仍是 51 处**，分类分布（31 / 20 / 0）、按 API 分项（3 / 14 / 14 / 13 / 4 / 2 / 1）与 §二 的 `文件:行` 均未变（`src/services/api/types.ts` 与 `src/services/chat/types.ts` 的改动只是换成一行 re-export，原命中行不在这两个文件上）。
 - 复核（2026-11-20 11:40，本单 #451 分支 `feat/key-identity-451`，Key 身份时间 + 发送前本地拦截）：新增 1 个 `.ts` 源文件（`src/services/invite/keyIdentity.ts`：Key 短指纹、绑定时间 / 最近一次确认可用时间、时间格式化），扫描范围 256 → **257** 个文件、`.ts` 155 → **156** 个。新文件只用 `JSON.parse` / `JSON.stringify` / `Number.isFinite` / `String#padStart` / `Date` 取值，**没有任何一条本表里的 API**，**命中总数仍是 51 处**，分类分布（31 / 20 / 0）、按 API 分项与 §二 的 `文件:行` 均未变（`apiConfig.ts` / `settingsDialogState.ts` / `ApiConfigFields.tsx` / `OursServicesDialog.tsx` 的改动都落在既有命中行之外）。
-- 复核（2026-11-20 01:00，基准 `519a721`，本单 #421 分支 `feat/email-adapt`，邮箱账号适配的客户端部分）：新增 2 个 `.ts` 源文件（`~~src/services/invite/email.ts~~`（#604 已删，现为 `src/services/consume/email.ts`）：把 `/email/verify` 的 `action:"login"` 接到既有的 `adoptServerDeviceId` + `bindSuccessKey` 上；`src/services/invite/emailCooldown.ts`：#421 第 4 点发码倒计时的纯函数），扫描范围 253 → **255** 个文件、`.ts` 152 → **154** 个。新文件不引入本表任何 API（只用注入的 `OursTransport` 与字符串/正则判定），**命中总数仍是 51 处**，分类分布（31 / 20 / 0）、按 API 分项（3 / 14 / 14 / 13 / 4 / 2 / 1）与 §二 的 `文件:行` 全部未变（~~`OursServicesDialog.tsx`~~（#583 已删）、~~`services/invite/api.ts`~~（#604 已删，邀请/卡密并入 `src/services/consume/`）的改动都落在既有命中行之外）。
+- 复核（2026-11-20 01:00，基准 `519a721`，本单 #421 分支 `feat/email-adapt`，邮箱账号适配的客户端部分）：新增 2 个 `.ts` 源文件（`src/services/invite/email.ts`：把 `/email/verify` 的 `action:"login"` 接到既有的 `adoptServerDeviceId` + `bindSuccessKey` 上；`src/services/invite/emailCooldown.ts`：#421 第 4 点发码倒计时的纯函数），扫描范围 253 → **255** 个文件、`.ts` 152 → **154** 个。新文件不引入本表任何 API（只用注入的 `OursTransport` 与字符串/正则判定），**命中总数仍是 51 处**，分类分布（31 / 20 / 0）、按 API 分项（3 / 14 / 14 / 13 / 4 / 2 / 1）与 §二 的 `文件:行` 全部未变（`OursServicesDialog.tsx`、`services/invite/api.ts` 的改动都落在既有命中行之外）。
 - 复核（2026-11-20 08:05，基准 `ec76fe4`，本单 #345 分支 `fix/prompt-cache-stability-345`，请求前缀逐字节稳定）：只改 3 个既有文件（`src/services/chat/contextBudget.ts` 加低水位常量与裁剪锚点、`chat/reply.ts` 接锚点、`chat/store.ts` 传会话 id），**没有新增源文件**，扫描范围仍是 **255** 个文件；新代码只用 `Map` / `findIndex` / 数值取整，**没有任何一条本表里的 API**，**命中总数仍是 51 处**，分类分布（31 / 20 / 0）与按 API 分项（3 / 14 / 14 / 13 / 4 / 2 / 1）未变。§二 的 `文件:行` 只有 `src/services/chat/reply.ts` 整体下移 2 行（`:33/:162/:241/:261` → **`:35/:164/:243/:263`**，`contextBudget` 的导入多占两行），`src/services/chat/store.ts` 的 9 处仍在原行（改动在 `:1396` 之后），命中内容与判定一处未变。
 - 复核（2026-11-20 08:30，基准 `dfe6db0`，本单 #434 / #374 分支 `fix/error-readability-434-374`）：新增 1 个 `.ts` 源文件（`src/services/api/keyFailure.ts`：Key 失效的细分与尾号，只用正则与字符串截取），扫描范围 255 → **256** 个文件、`.ts` 154 → **155** 个。新文件**没有任何一条本表里的 API**，`#434` / `#374` 的改动也没有引入（`errors.ts` 加的是分类分支、`client.ts` 加的是 `response.text()`、`store.ts` 多落两个字段），**命中总数仍是 51 处**，分类分布（31 / 20 / 0）与按 API 分项（3 / 14 / 14 / 13 / 4 / 2 / 1）未变；§二 的 `文件:行` 因 `store.ts` 顶部新增 1 行 import 整体下移：`:146/:151/:292/:312/:558/:897/:992/:993/:1121` → **`:147/:152/:293/:313/:559/:898/:993/:994/:1122`**。
 - 复核（2026-11-20 09:05，基准 `7b2cc80`，本单 #379 分支 `fix/imported-attachment-upload-379`，导入会话的历史附件不再重传）：只改既有文件（`chat/store.ts` 的 `prepareFiles` 不再补传历史附件、只重传「服务端刚判失效」的那几个并多出一条 `recoveringFiles` 登记表；`tests/helpers/chat-host-stubs.mjs` 加用例注入口），**没有新增源文件**，扫描范围仍是 **256** 个文件；新代码只用 `Map` / `Set` / `for…of`，**没有任何一条本表里的 API**，**命中总数仍是 51 处**，分类分布（31 / 20 / 0）与按 API 分项（3 / 14 / 14 / 13 / 4 / 2 / 1）未变。§二 的 `文件:行` 只有 `src/services/chat/store.ts` 的下半段再下移 5 行（`:293/:313/:559/:898/:993/:994/:1122` → **`:298/:318/:564/:903/:998/:999/:1132`**，`:147/:152` 未动），命中内容与判定一处未变。
 - 复核（2026-11-20 12:20，基准 `e5ee313`，本单 #386 分支 `feat/scroll-to-bottom-386`，输入框上方「回到底部」按钮）：新增 1 个 `.tsx`（`src/components/session/ScrollToBottomButton.tsx`，复用 `IconButton` + `IconChevronDownOutline14`）、1 个 `.ts`（同名 `.module.css.d.ts` 类型声明）与 1 个 `.css`，扫描范围 257 → **260** 个文件、`.ts` 156 → **157**、`.tsx` 55 → **56**、`.css` 44 → **45**。新代码只用 `scrollTo({behavior:'smooth'})`（特性检测 `'scrollBehavior' in el.style` + try/catch 兜底）与既有的 `prefersReducedMotion()`，**没有任何一条本表里的 API**，**命中总数仍是 51 处**，分类分布（31 / 20 / 0）与按 API 分项未变。§二 的 `文件:行` 只有 `src/components/messages/MessageList.tsx` 下移（`:22` → **`:23`**、`:80` → **`:109`**）。
 - 复核（2026-11-20 13:35，基准 `b34ffb4`，本单 #301 分支 `feat/log-spec-301`，reason 字典常量化 + 白名单补漏）：新增 1 个 `.ts` 源文件（`src/services/diagnostics/reasons.ts`：47 条 `reason` 的封闭取值域、默认可重试性表与历史取值清单），扫描范围 262 → **263** 个文件、`.ts` 159 → **160** 个。新文件只用 `Object.values` / `Set` / `Number.isFinite`，**没有任何一条本表里的 API**（`Object.values` 首次支持 Chromium 54，低于基线 83），**命中总数仍是 51 处**，分类分布（31 / 20 / 0）与按 API 分项（3 / 14 / 14 / 13 / 4 / 2 / 1）未变。§二 的 `文件:行` 因顶部新增 import / 注释下移：`src/services/chat/store.ts` `:151/:156/:302/:322/:568/:975/:1070/:1071/:1204` → **`:152/:157/:303/:323/:570/:977/:1072/:1073/:1206`**，`src/services/chat/history/urlImport.ts` `:1273` → **`:1279`**；命中内容与判定一处未变。
-- 复核（2026-11-20 17:35，基准 `54a45f8`，本单 #487 W1-C1 分支 `feat/account-consume-page`，「账户与消费」页）：新增 3 个 `.tsx`（`src/components/consume/{AccountConsumePage,MyCardsTab,BuyTab}.tsx`）与 1 个 `.css`（`AccountConsume.module.css`），扫描范围 292 → **296** 个文件（`.tsx` 63 → **66**、`.css` 47 → **48**，`.ts` 仍是 180）。新代码只用 `Date` / `Number.isFinite` / `String#trim` / 模板字符串这类 ≤ 83 的能力，**没有任何一条本表里的 API**，**命中总数仍是 52 处**（31 / 21 / 0），按 API 分项未变，§二 的 `文件:行` 一处未动。
-- 复核（2026-11-20 16:20，基准 `d198ccc`，本单 #487 W1-A 分支 `feat/consume-layer`）：新增 9 个 `.ts` 源文件（`src/services/consume/**`：sub2api 消费层的传输 / 错误归一 / 六个业务模块 / 统一导出）。新文件只用 `JSON.parse` / `JSON.stringify` / `Number.isFinite` / `String#replace` / `URL`（构建期注入的 base）这类基线内能力，**没有任何一条本表里的 API**，**命中总数仍是 51 处**，分类分布（31 / 20 / 0）与按 API 分项（3 / 14 / 14 / 13 / 4 / 2 / 1）未变；§二 的 `文件:行` 一处未动（新文件不落在任何既有命中行上）。扫描范围 263 → **272** 个文件、`.ts` 160 → **169** 个。
-- 复核（2026-11-20 16:35，基准 `e504986`，本单 #487 W1-B 分支 `feat/auth-layer-skeleton`，JWT 身份层骨架 + 登录注册 UI）：新增 9 个文件（`src/services/auth/{types,transport,store,flags}.ts`、`src/components/auth/{authForm.ts,AuthGate.tsx,LoginPage.tsx,RegisterPage.tsx}`、`src/components/auth/AuthPages.module.css`），扫描范围 272 → **281** 个文件（`.ts` 169 → **174**、`.tsx` 56 → **59**、`.css` 45 → **46**）。新文件里没有任何类别 1 的 API（只用 `JSON.parse` / `Number.isFinite` / `Array.isArray` / `Object.freeze` / `String#replace` 这些 ≤ 83 的写法），**命中总数仍是 52 处**（31 / 21 / 0），§二 的 `文件:行` 无需改锚。
-- 复核（2026-11-20 17:00，基准 `3392efa`，本单 #487 W1-C2 分支 `feat/consume-panels`，「账户与消费」四面板：额度 / 账号 / 邀请 / 邮箱绑定）：新增 6 个 `.ts`（`src/components/consume/{panels,quotaPanel,accountPanel,invitePanel,emailBindPanel}.ts` 与同目录 `index.ts`：纯 `createElement` 展示层 + 判定逻辑）、4 个 `.tsx`（四个容器）与 1 个 `panels.module.css`，扫描范围 281 → **292** 个文件（`.ts` 174 → **180**、`.tsx` 59 → **63**、`.css` 46 → **47**）。新代码只用 `Number.isFinite` / `String#padStart` / `String#includes` / `Array#map` / `Map` / `Set` 这类基线内能力，**没有任何一条本表里的 API**，**命中总数仍是 52 处**（31 / 21 / 0），按 API 分项（15 / 14 / 13 / 4 / 3 / 2 / 1）未变；§二 的 `文件:行` 一处未动。
-- 复核（2026-11-20 17:20，基准 `3392efa`，本单 #487「统一计量单位为元」分支 `chore/unify-currency-cny`）：新增 1 个 `.ts` 源文件（`src/utils/money.ts`：金额/额度的唯一格式化出口 + `CURRENCY_SYMBOLS` 币种映射），扫描范围 281 → **282** 个文件、`.ts` 174 → **175** 个。新文件只用 `Number.isFinite` / `toFixed` / `String#split` / `String#replace`（`\B(?=(\d{3})+(?!\d))` 千分位正则，与既有 `PaymentTrailView` / `ours/api.ts` 同一写法，首次支持远低于 83），**没有任何一条本表里的 API**；`PaymentTrailView.ts` / `PurchaseRecordsView.ts` 里两份逐字重复的 `formatYuan` 收敛到该文件（净减 2 处重复实现，不是新增假设）。**命中总数仍是 52 处**（31 / 21 / 0），分类分布与按 API 分项（15 / 14 / 13 / 4 / 3 / 2 / 1）未变，§二 的 `文件:行` 无需改锚。
-- 合并复核（2026-11-20 17:35，基准 `77cd6e8`，`chore/unify-currency-cny` rebase 到 #505 之后）：两分支文案与实现合并后重新跑 `scripts/lib/apiAssumptionAudit.mjs`，扫描范围 297 个文件（`.ts` **181** / `.tsx` 66 / `.css` 48 / `.html` 1 / `.md` 1），**命中总数 52 处**（31 / 21 / 0），按 API 分项（15 / 14 / 13 / 4 / 3 / 2 / 1）不变；上表「扫描范围」已按复算结果更新，§二 明细未动。
-- 复核（2026-11-21 09:20，基准 `d1175ba`，本单 #379 分支 `fix/379-imported-source-missing`，发送前附件可用性审计 + 上传失败点名文案）：新增 2 个 `.ts` 源文件（`src/services/attachments/sendAudit.ts`：「源缺失 = 只能展示不能发送」的唯一判定处；`src/services/attachments/uploadFailure.ts`：`AttachmentUploadError` + 5 个原因码与文案），扫描范围 319 → **321** 个文件、`.ts` 202 → **204** 个。两个新文件只用 `Map` / `Set` / `for…of` / `startsWith`，**没有任何一条本表里的 API**（`store.ts` 里汇总「本轮 + 历史」附件那段刻意写成 `for…of` + `push`，没有引入 `flatMap`，`Array.prototype.flatMap` 命中数不变）；**命中总数仍是 52 处**，分类分布（31 / 21 / 0）与按 API 分项未变。§二 的 `文件:行` 因 `store.ts` 改 `prepareFiles` 整体下移：`:172/:177/:323/:343/:590/:1030/:1126/:1127/:1382` → **`:180/:185/:331/:351/:598/:1038/:1134/:1135/:1479`**，命中内容与判定一处未变（`host.md` 里 `store.ts` 的 2 条 `AbortController` 锚点同步重锚到 `:1743/:1832`）。
-- 复核（2026-11-21 10:45，基准 `58acbc9`，本单 #490 分支 `feat/send-blocked-config-490`，发送前拦截必错配置 + 上游原文脱敏工具独立可用）：新增 1 个 `.ts` 源文件（`src/services/api/sendConfigCheck.ts`：五类必错配置的纯判定 + 命中码 / 文案 key / 跳转落点同一张表），扫描范围 324 → **325** 个文件、`.ts` 205 → **206** 个。新文件只用 `URL` 解析 / `String#endsWith` / `Set` / `for…of`（`flatMap` 那两处刻意改写为 `for…of` + `push`，`Array.prototype.flatMap` 命中数不变），**没有任何一条本表里的 API**，**命中总数仍是 52 处**（31 / 21 / 0），分类分布与按 API 分项（15 / 14 / 13 / 4 / 3 / 2 / 1）未变。§二 的 `文件:行` 只有 `src/services/api/apiConfig.ts` 因顶部新增 1 行 import 下移：`:90/:99/:101` → **`:91/:100/:102`**，命中内容与判定一处未变。
+
+- 复核（2026-11-27，P2-5 分支 `refactor/p2-5`，会话分组纯函数抽出）：新增 2 个 `.ts` 源文件（`src/services/chat/pureSessions.ts`、`src/services/chat/sessionRepository.ts`，后者只有类型、无任何 API 命中），扫描范围 263 → **265** 个文件、`.ts` 160 → **162**。`Array.prototype.at` 那一处随分组逻辑从 `sessionGroups.ts` 的 `groupSessions()` 搬到 `pureSessions.ts:38`，**命中总数仍是 52**，分类分布（31 / 21 / 0）与按 API 分项均未变。
+- 复核（2026-11-27，C6-fix，P2 统一复审 §8-5）：P2-3/P2-5/P2-7 之后文档与代码已漂移，本次按 `tests/unit/capabilities-docs-sync.test.mjs` 的口径（`src/**` 去 vendored，`auditApiAssumptions` 实跑）重算：扫描范围 265 → **288** 个文件（`.ts` 162 → **185**），命中总数 53 → **54**（基线内 22 → **23**，`Array.prototype.flatMap` 15 → **16** 处、8 → **9** 个文件，新增 `src/services/chat/protection/mergeGuard.ts:31`；入口 polyfill 31、真漏洞 0 不变），§二 逐条命中表由实跑的命中清单整表重生成（`pure/chatPlans.ts` 三处 `.at`、`store.ts` 与 `view.ts`、`backup.ts` 的行号位移）。
+
+- 复核（2026-11-27，P3 合入后 `integration/p3` @ `e8613657`）：按 `tests/unit/capabilities-docs-sync.test.mjs` 的口径（`src/**` 去 vendored，`auditApiAssumptions` 实跑）重算：扫描范围 288 → **314** 个文件（`.ts` 185 → **211**，`.tsx` 56 / `.css` 45 / `.html` 1 / `.md` 1 未变）；命中总数 54 → **55**，分类分布（入口 polyfill **31** / 基线内 **23** / 真漏洞 **0 → 1**），差额是新增 `src/services/chat/protection/restorePreview.ts:65` 的 `{ cause: … }` 形状命中（记 `uncovered`，人工判定见 §三 下方备注）；按 API 分项新增 `Error 的 cause 选项` 一行（1 处 / 1 个文件），其余 7 行计数与涉及文件数未变。§二 逐条命中表由实跑命中清单整表核对（54 → 55 行，新增行已插入原位），其余 `文件:行` 全部命中。
+- 复核（2026-11-27，WP W5-7 `docs/capabilities/*` 终态重算，基线 `integration/p3` @ `0f6ff34`）：Wave 4 / Wave 5 十四个分支全部合入后重算，扫描范围 314 → **328** 个文件（`.ts` 211 → **225**，`.tsx` 56 / `.css` 45 / `.html` 1 / `.md` 1 未变）；命中总数 55 → **54**（入口 polyfill **31**、基线内 23 → **22**、真漏洞 **1**）。差额全在 `Array.prototype.flatMap`：16 → **15** 处（`src/services/chat/history/toLocal.ts` 四处 → 三处：`:77/:141/:214/:291` → **`:116/:187/:268`**；`src/services/chat/db.ts` `:48/:328` → **`:63/:364`**；`src/services/chat/history/toArchive.ts` `:61` → **`:83`**）。§二 逐条命中表已按实跑命中清单整表重生成（`toArchive.ts:258` → **`:349`**、`chat/store.ts` 五处 `Object.hasOwn` `:152/:157/:244/:264/:504` → **`:173/:178/:265/:285/:525`**、`chat/backup.ts:73` → **`:158`**、`chat/store.ts:1034` → **`:1055`**），§一 统计表与 §三 按 API 汇总（`flatMap` 命中 15 / 涉及文件 9）同步为复算值。
+- 复核（2026-11-27，W6-DOC 按 `d35285cc` 终态重算，基线 `integration/p3` @ `d35285cc`）：W6-A/B/C 合入后新增 5 个源文件（`services/net/probe.ts`、`services/chat/pure/autoTitleQueue.ts`、`components/settings/restoreEntry.ts`、`components/settings/RestoreSnapshots.tsx`、`components/settings/ArchivePassphraseField.tsx`），扫描范围 328 → **333** 个文件（`.ts` 225 → **228**，`.tsx` 56 → **58**，`.css` 45 / `.html` 1 / `.md` 1 未变）。**命中总数仍是 54 处**，分类分布（入口 polyfill **31** / 基线内 **22** / 真漏洞 **1**）、按 API 分项（`flatMap` 15 处 / 9 个文件、`Object.hasOwn` 14 / 7、`.at` 13 / 9、`randomUUID` 4 / 4、`DisplayNames` 3 / 1、`trimEnd` 3 / 3、`Error.cause` 1 / 1、`allSettled` 1 / 1）与 §一 统计表全部未变 —— 5 个新文件里一条类别 1 命中都没有。§二 逐条命中表只有 1 行行号位移：`src/services/chat/backup.ts:211` 的 `Object.hasOwn`（改前 `:158`，W6-B 在文件前段插入了快照恢复相关代码），其余 53 行的 `文件:行` 复算仍逐条命中。另按当前 HEAD 校正了 3 处散文行号：`rspack.config.ts:117` → **`:138`**（`entry:` 那一行）、`src/services/location.ts:24` → **`:74`**（`regionNameFallback` 兜底）、`src/index.html:17` → **`:120`**（「为什么不检查 `Intl.DisplayNames`」那段注释）。判定规则与 §五 的人工判定一个字未动。
+- 复核（2026-11-27，W9-07「能力台账自动复算器」，基线 `integration/p3` @ `8c7bbf52`）：本轮起**不再手搓数字** —— 新增 `scripts/sync-capabilities-docs.mjs`，它直接调 `scripts/lib/apiAssumptionAudit.mjs` 复算，再**重写**本文件的扫描范围行、§一 统计表、§二 逐条命中表（整表重生成）与 §三 按 API 汇总，`--check` 只比对、不一致 exit 1（`tests/unit/w9-07-capabilities-sync.test.mjs` 钉住）。扫描范围 333 → **523** 个文件（`.ts` 228 → **407**、`.tsx` **58** 不变、`.css` **45** 不变、`.html` **1** 不变、`.md` 1 → **12**，vendored 目录照旧不计）；命中总数 54 → **66**（入口 polyfill **31 → 36** / 基线内 **22 → 27** / 真漏洞 **1 → 3**）。差额全在两条高频 API 与一条 `uncovered`：`Array.prototype.flatMap` 15 → **20** 处（9 → **12** 个文件）、`Object.hasOwn` 14 → **19** 处（7 → **11** 个文件）、`Error 的 cause 选项` 1 → **3** 处（`dataProtectionPortCore.ts:130/:148` 两处导入导出归档的包装错误也落了进来，判定与 §三 下方备注同一条人工结论）；`.at` 13 / `randomUUID` 4 / `DisplayNames` 3 / `trimEnd` 3 / `allSettled` 1 未变。§二 逐条命中表由实跑清单整表重生成（66 行，`src/services/chat/reply.ts`、`store.ts`、`backup.ts` 等旧行号一并归位），§一 四个类别行只改「命中数」列，「含义」列一字未动。判定规则、§四 / §五 的人工判定一个字没改。

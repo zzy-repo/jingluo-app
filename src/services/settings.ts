@@ -1,6 +1,21 @@
 import { create } from 'zustand'
-import type { TtsVoice } from './api/speech.js'
+/**
+ * 思考过程（reasoning / think 内容）的显示方式，与「深度思考」开关是两件事：
+ * 那个开关决定要不要思考，这里决定思考内容怎么呈现。
+ * - collapsed：只留一行「已思考（用时 N 秒）」，点开才渲染正文（默认）
+ * - expanded：默认展开（旧的观感）
+ * - hidden：思考内容完全不渲染，也不占位
+ *
+ * 档位类型的定义在 `src/services/chat/pure/thinkingDisplay.ts`（布局判定的纯函数真源，
+ * 两套壳共用）：类型跟着逻辑走，`pure/` 才不必反向 import 本 store —— ARCH-PURE-CLOSURE
+ * 要求 pure 文件的传递闭包里不许出现 localStorage/navigator，而本文件恰好有。
+ * 这里 import 进来自己用 + 原样再导出，调用方的 `from '…/services/settings.js'` 路径不变。
+ */
+import type { ThinkingDisplay } from './chat/pure/thinkingDisplay.js'
+import type { TtsVoice } from './ttsVoice.js'
 import { normalizeLocation, type UserLocation } from './location.js'
+
+export type { ThinkingDisplay }
 
 export type Locale = 'zh-CN' | 'en-US'
 
@@ -15,21 +30,11 @@ export type ChatMode = 'fast' | 'expert'
 export type ThemePreference = 'light' | 'dark' | 'system'
 
 /**
- * 思考过程（reasoning / think 内容）的显示方式，与「深度思考」开关是两件事：
- * 那个开关决定要不要思考，这里决定思考内容怎么呈现。
- * - collapsed：只留一行「已思考（用时 N 秒）」，点开才渲染正文（默认）
- * - expanded：默认展开（旧的观感）
- * - hidden：思考内容完全不渲染，也不占位
- */
-export type ThinkingDisplay = 'collapsed' | 'expanded' | 'hidden'
-
-/**
  * 消息区阅读设置（issue #102）：字号 / 字重 / 行高各三到四档。
  * 档位值只是「选了什么」，具体像素落在 src/styles/reading.css 的 token 上；
  * 默认档（standard / regular / standard）等于仓库改造前的固定字号字重行高。
  */
-export const readingFontSizes = ['xsmall', 'small', 'standard', 'large', 'xlarge', 'xxlarge'] as const
-export type ReadingFontSize = (typeof readingFontSizes)[number]
+export type ReadingFontSize = 'xsmall' | 'small' | 'standard' | 'large' | 'xlarge' | 'xxlarge'
 export type ReadingFontWeight = 'regular' | 'medium' | 'bold'
 export type ReadingLineHeight = 'compact' | 'standard' | 'relaxed'
 
@@ -44,7 +49,7 @@ export type EnterKeyMode = 'enter-send' | 'modifier-send' | 'button-only'
 
 /**
  * 本机设置，存 localStorage：语言、主题、位置、朗读音色、快速/专家模式（= 深度思考档位）、
- * 思考过程显示方式、智能搜索开关、侧边栏收起状态、代码块行号与自动换行（#486 P0-1）。
+ * 思考过程显示方式、智能搜索开关、侧边栏收起状态。
  * API Key 不再单独存放，改由 providers.ts 的模型服务配置管理（旧 chat-demo:api-key 仅用于迁移）。
  */
 type Settings = {
@@ -62,37 +67,6 @@ type Settings = {
   enterKeyMode: EnterKeyMode
   search: boolean
   siderCollapsed: boolean
-  /**
-   * 窗口记忆的 embedding 开关（#398）。**默认关闭**。
-   *
-   * 关闭时记忆检索只走本地 BM25，一个 embedding 请求都不发 —— 判定与实际发请求的门都在
-   * `services/memory/embeddingGate.ts`（`isEmbeddingEnabled()` / `embed()`），组件与调用方
-   * 不许自己再判一遍。未存过值、存了脏值一律按关闭处理：宁可少发请求，也不能因为「读不到设置」
-   * 就默认替用户联网。
-   */
-  embeddingEnabled: boolean
-  /**
-   * 「稍后提醒」的到期时刻（毫秒时间戳，Issue #517）；0 = 没有暂缓。
-   *
-   * 只由 soft 更新弹窗写入（forced 不许写 —— 强制更新没有「稍后」）。
-   * 这里存**时间戳**而不是「已读版本号」：下次检查一眼就能算出「还能不能弹」，
-   * 也不必为每个版本各留一条记录。
-   */
-  updateSnoozeUntil: number
-  /**
-   * 代码块显示行号（issue #486 P0-1）。默认 **关** = 改造前的现状，既有截图基线不动。
-   */
-  codeLineNumbers: boolean
-  /**
-   * 代码块长行自动换行（issue #486 P0-1）。默认 **开** = 改造前 `markdown.css` 里
-   * `.md-code-block > pre { white-space: pre-wrap }` 的实际行为；关掉才切成 `pre` + 横向滚动。
-   */
-  codeWrap: boolean
-  /**
-   * 自动备份开关（#993 任务 3）。**默认开**（产品口径）：备份是「数据丢了还能回来」的唯一保障，
-   * 让用户先手动打开等于默认不保护。关掉后不再自动跑，但「立即备份」照常可用。
-   */
-  autoBackup: boolean
 }
 
 const KEYS = {
@@ -109,16 +83,6 @@ const KEYS = {
   enterKeyMode: 'chat-demo:enter-key-mode',
   search: 'chat-demo:search',
   siderCollapsed: 'chat-demo:sider-collapsed',
-  /** 窗口记忆的 embedding 开关（#398，默认关闭）；与其它设置项同一前缀，不另开 store */
-  embeddingEnabled: 'chat-demo:memory-embedding',
-  /** 更新弹窗「稍后提醒」的到期时刻（#517）。与其它设置项同一前缀，不另开 store */
-  updateSnoozeUntil: 'chat-demo:update-snooze-until',
-  /** 代码块行号（#486 P0-1）。与其它设置项同一前缀，不另开 store */
-  codeLineNumbers: 'chat-demo:code-line-numbers',
-  /** 代码块自动换行（#486 P0-1）。与其它设置项同一前缀，不另开 store */
-  codeWrap: 'chat-demo:code-wrap',
-  /** 自动备份开关（#993）。与其它设置项同一前缀，不另开 store */
-  autoBackup: 'chat-demo:auto-backup',
 } as const
 
 const read = (key: string) => {
@@ -143,7 +107,9 @@ const write = (key: string, value: string | null) => {
 
 /** 位置选择模式跟随浏览器语言，与应用内选择的界面语言无关。 */
 export const isChineseBrowser = (): boolean =>
-  (typeof navigator === 'undefined' ? 'zh' : navigator.language).toLowerCase().startsWith('zh')
+  (typeof navigator !== 'undefined' && typeof navigator.language === 'string' ? navigator.language : 'zh')
+    .toLowerCase()
+    .startsWith('zh')
 
 const initialLocale = (): Locale => {
   const saved = read(KEYS.locale)
@@ -184,10 +150,8 @@ const initialThinkingDisplay = (): ThinkingDisplay => {
 /** 阅读设置默认档 = 改造前的现状（16px / 常规 / 标准行距）；脏值回落默认档 */
 const initialReadingFontSize = (): ReadingFontSize => {
   const saved = read(KEYS.readingFontSize)
-  if (saved === 'xxxlarge') {
-    return 'xxlarge'
-  }
-  return readingFontSizes.find((size) => size === saved) ?? 'standard'
+  const all: readonly string[] = ['xsmall', 'small', 'standard', 'large', 'xlarge', 'xxlarge']
+  return saved !== null && all.includes(saved) ? (saved as ReadingFontSize) : 'standard'
 }
 
 const initialReadingFontWeight = (): ReadingFontWeight => {
@@ -200,23 +164,21 @@ const initialReadingLineHeight = (): ReadingLineHeight => {
   return saved === 'compact' || saved === 'relaxed' || saved === 'standard' ? saved : 'standard'
 }
 
-/** 回车键行为默认「回车发送」= 改造前的写死行为；脏值回落默认档，不让非法值影响手感 */
+/** 移动端原生默认「仅换行、点按钮发送」（避免软键盘误发），Web 桌面保持「回车发送」；脏值回落默认档 */
+const isReactNativeRuntime = (): boolean =>
+  typeof navigator !== 'undefined' && navigator.product === 'ReactNative'
+
 const initialEnterKeyMode = (): EnterKeyMode => {
   const saved = read(KEYS.enterKeyMode)
   return saved === 'enter-send' || saved === 'modifier-send' || saved === 'button-only'
     ? saved
-    : 'enter-send'
+    : isReactNativeRuntime()
+      ? 'button-only'
+      : 'enter-send'
 }
 
 /** 未保存过时使用服务端默认音色 stella（海星） */
 const initialTtsVoice = (): TtsVoice => (read(KEYS.ttsVoice) === 'tide' ? 'tide' : 'stella')
-
-/**
- * embedding 开关（#398）：**只有存过 'true' 才算开**。
- * 读不到（从没存过）/ 空串 / 脏值（'1' / 'yes' / 'TRUE' 带空格…）一律 false ——
- * 「默认关闭」是本单最硬的断言：宁可少发请求，也不能因为读不出设置就替用户默认联网。
- */
-const initialEmbeddingEnabled = (): boolean => read(KEYS.embeddingEnabled) === 'true'
 
 /**
  * 档位默认值 = 专家模式（开思考）。
@@ -241,35 +203,6 @@ const initialChatMode = (): ChatMode => {
   return read(KEYS.thinking) === 'false' ? 'fast' : 'expert'
 }
 
-/**
- * 「稍后提醒」到期时刻（#517）。读出来的必须是**正整数毫秒时间戳**：
- * 空串 / 'null' / 负数 / 非数字（用户手改过、旧版本写过别的形状）一律按「没暂缓」。
- * 宁可多弹一次，也不要因为一个坏时间戳把更新提示永远静音。
- */
-const initialUpdateSnoozeUntil = (): number => {
-  const saved = Number(read(KEYS.updateSnoozeUntil))
-  return Number.isSafeInteger(saved) && saved > 0 ? saved : 0
-}
-
-/**
- * 代码块行号（#486 P0-1）：**只有存过 'true' 才算开**。
- * 读不到 / 空串 / 脏值一律关 —— 默认关就是改造前的现状，不能因为「读不出设置」就给所有代码块加行号。
- */
-const initialCodeLineNumbers = (): boolean => read(KEYS.codeLineNumbers) === 'true'
-
-/**
- * 代码块自动换行（#486 P0-1）：**只有存过 'false' 才算关**，其余（含从没存过）都按开处理。
- * 依据是改造前的实际行为：`.md-code-block > pre` 一直是 `white-space: pre-wrap`，
- * 所以「开」才是既有基线；默认值反过来会改变所有存量代码块的排版。
- */
-const initialCodeWrap = (): boolean => read(KEYS.codeWrap) !== 'false'
-
-/**
- * 自动备份开关（#993 任务 3）：**只有存过 'false' 才算关**，其余（含从没存过）都按开处理。
- * 备份是「数据丢了还能回来」的兜底，默认关等于默认不保护用户数据。
- */
-const initialAutoBackup = (): boolean => read(KEYS.autoBackup) !== 'false'
-
 export const useSettings = create<Settings>(() => {
   const chatMode = initialChatMode()
   return {
@@ -286,11 +219,6 @@ export const useSettings = create<Settings>(() => {
     enterKeyMode: initialEnterKeyMode(),
     search: read(KEYS.search) === 'true',
     siderCollapsed: read(KEYS.siderCollapsed) === 'true',
-    embeddingEnabled: initialEmbeddingEnabled(),
-    updateSnoozeUntil: initialUpdateSnoozeUntil(),
-    codeLineNumbers: initialCodeLineNumbers(),
-    codeWrap: initialCodeWrap(),
-    autoBackup: initialAutoBackup(),
   }
 })
 
@@ -357,52 +285,4 @@ export const setSearch = (search: boolean) => {
 export const setSiderCollapsed = (siderCollapsed: boolean) => {
   write(KEYS.siderCollapsed, String(siderCollapsed))
   useSettings.setState({ siderCollapsed })
-}
-
-/**
- * embedding 开关的唯一写入口（#398）。
- *
- * 只写这一个键（`chat-demo:memory-embedding`），与其它设置项同一份 store / 同一套读写；
- * 真正的「发不发请求」不在这里判 —— 门在 `services/memory/embeddingGate.ts`，
- * 这里只负责把用户的选择记下来（关掉重开、切渠道都还在）。
- */
-export const setEmbeddingEnabled = (embeddingEnabled: boolean) => {
-  write(KEYS.embeddingEnabled, String(embeddingEnabled))
-  useSettings.setState({ embeddingEnabled })
-}
-
-/**
- * 写「稍后提醒」的到期时刻（#517）。唯一写入口，只由 soft 更新弹窗调用。
- *
- * 非法值（NaN / 负数 / 非整数）直接归零并**清掉键**，不做「写一个坏值进去、以后自己读不懂」：
- * 归零 = 没暂缓 = 下次检查照常弹。
- */
-export const setUpdateSnoozeUntil = (until: number) => {
-  const value = Number.isSafeInteger(until) && until > 0 ? until : 0
-  write(KEYS.updateSnoozeUntil, value === 0 ? null : String(value))
-  useSettings.setState({ updateSnoozeUntil: value })
-}
-
-/** 清掉「稍后提醒」（手动检查拿到新版后重弹 / 排查时用） */
-export const clearUpdateSnooze = () => setUpdateSnoozeUntil(0)
-
-/** 代码块行号开关的唯一写入口（#486 P0-1）：落 localStorage，刷新与切会话都不丢 */
-export const setCodeLineNumbers = (codeLineNumbers: boolean) => {
-  write(KEYS.codeLineNumbers, String(codeLineNumbers))
-  useSettings.setState({ codeLineNumbers })
-}
-
-/** 代码块自动换行开关的唯一写入口（#486 P0-1）：落 localStorage，刷新与切会话都不丢 */
-export const setCodeWrap = (codeWrap: boolean) => {
-  write(KEYS.codeWrap, String(codeWrap))
-  useSettings.setState({ codeWrap })
-}
-
-/**
- * 自动备份开关的唯一写入口（#993 任务 3）：只记用户的选择，什么时候真的跑备份由
- * `services/backup/backupApi.ts` 的 `maybeAutoBackup()` 判（间隔看 `LIMITS.backup.autoIntervalMs`）。
- */
-export const setAutoBackup = (autoBackup: boolean) => {
-  write(KEYS.autoBackup, String(autoBackup))
-  useSettings.setState({ autoBackup })
 }

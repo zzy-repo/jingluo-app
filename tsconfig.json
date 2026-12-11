@@ -16,7 +16,17 @@
     "noImplicitAny": true,
     "noImplicitOverride": true,
     "noImplicitReturns": true,
-    "useUnknownInCatchVariables": true
+    "useUnknownInCatchVariables": true,
+    // 仓库没有 pnpm workspace 链接（不许 install），`@jingluo/*` 裸包名只能靠 paths 给 tsc 解析。
+    // 运行期由 tests/helpers/dom-env.mjs:resolveWorkspacePackage() 提供同口径映射（两条必须同步）。
+    // paths 相对本文件解析；不写 baseUrl —— TypeScript 7 已移除该选项（实测 TS5102）。
+    "paths": {
+      "@jingluo/contracts/*": ["./packages/contracts/src/*.ts"],
+      "@jingluo/infrastructure/crypto/canonical": ["./packages/infrastructure/src/crypto/canonical.ts"],
+      // 附件解析 SDK（独立包，不依赖 Responses SDK）：客户端装配点用的就是这两个裸包名
+      "@jingluo/attachment-sdk": ["./packages/attachment-sdk/src/index.ts"],
+      "@jingluo/attachment-sdk/ports": ["./packages/attachment-sdk/src/ports/index.ts"]
+    }
   },
-  "include": ["src", "rspack.config.ts"]
+  "include": ["src"]
 }

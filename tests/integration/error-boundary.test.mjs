@@ -18,13 +18,8 @@ import { mkdtemp, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright'
-// #596：内测构建默认渠道是 ours，Key 只能由服务端下发 —— 种「已领取」形态
-import { seedClaimedApiKey } from '../helpers/ours-claim.mjs'
 import { serveDist } from '../helpers/runtime.mjs'
-// #902：设置入口统一走辅助层的真实路径（整串可访问名锚定侧栏「设置」）
-import { openSettingsPage, SETTINGS_ROW } from '../helpers/helpers.mjs'
 import { buildArchive } from '../fixtures/domain05/archive-fixture.mjs'
-import { installBuiltinKeyClaimStub } from '../fixtures/consume-gateway-stubs/builtin-key-claim.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(HERE, '../..')
@@ -129,9 +124,17 @@ const seedViaImport = async (page, { keepConfirmOpen = false } = {}) => {
   const dir = await mkdtemp(path.join(tmpdir(), 'deepseek-error-boundary-'))
   const zipPath = path.join(dir, 'deepseek_data.zip')
   await writeFile(zipPath, zip)
-  // #902：走辅助层唯一那条真实路径。旧口径 `/设置|Settings/` + `.last()` 命中聊天头部
-  // 「聊天设置」，点开的是聊天设置弹层 → 下面的 `settings-row-data` 30s 超时。
-  await openSettingsPage(page, SETTINGS_ROW.data)
+  if ((await page.getByRole('dialog').count()) === 0) {
+    await page
+      .getByRole('button', { name: /设置|Settings/ })
+      .last()
+      .click()
+    await page.waitForTimeout(300)
+  }
+  await page
+    .getByRole('tab', { name: /数据管理|Data/ })
+    .first()
+    .click()
   const keyInput = page.locator('input[type="password"]').first()
   if (await keyInput.count()) {
     await keyInput.fill(FAKE_KEY)
@@ -199,9 +202,6 @@ const run = async () => {
   const consoleErrors = []
   page.on('pageerror', (error) => pageErrors.push(`${error.name}: ${error.message}`))
   page.on('console', (message) => message.type() === 'error' && consoleErrors.push(message.text()))
-  // #803 + 测试接缝：未配置首屏会真的去领内置 Key（并留下一条 401 console error）。
-  // 就地按「这台设备还没有服务端下发的 Key」应答 —— 见 tests/fixtures/consume-gateway-stubs/builtin-key-claim.mjs
-  await installBuiltinKeyClaimStub(page)
   // 上游探测请求打桩：探针失败与本用例无关
   await page.route('**/models', (route) =>
     route.fulfill({
@@ -219,9 +219,6 @@ const run = async () => {
       for (const info of await indexedDB.databases())
         if (info.name) indexedDB.deleteDatabase(info.name)
     })
-    // #596：ours 的 Key 行不再能手填 —— 种「已领取」形态，否则每次 reload 都会弹设置，
-    // 遮罩挡住会话点击（本用例测的是错误边界，不是 Key 配置）
-    await seedClaimedApiKey(page, FAKE_KEY)
     await page.reload({ waitUntil: 'domcontentloaded' })
     await page.waitForTimeout(1200)
 

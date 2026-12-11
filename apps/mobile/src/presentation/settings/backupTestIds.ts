@@ -1,0 +1,20 @@
+/** #187：基准/既有测试契约集中登记；只搬位置，标识符逐字不变。 */
+export const BACKUP_IDS = Object.freeze({
+  id1: 'backup-auto',
+  id2: 'backup-auto-toggle-slot',
+  id3: 'backup-last',
+  id4: 'backup-status',
+  id5: 'backup-notice',
+  id6: 'backup-space',
+  id7: 'backup-space-notice',
+  id8: 'backup-now',
+  id9: 'backup-now-button',
+  id10: 'backup-restore',
+  id11: 'backup-restore-button',
+  id12: 'backup-restore-pick',
+  id13: 'backup-restore-item',
+  id14: 'backup-restore-select',
+  id15: 'backup-restore-confirm',
+  id16: 'backup-restore-cancel',
+  id17: 'backup-restore-confirm-action',
+})

@@ -1,0 +1,30 @@
+{
+  // 全仓共享的 compilerOptions —— 逐条抄自仓库根 `tsconfig.json` 的 compilerOptions，
+  // **没有加严、没有新增开关**（Issue #19 第 1 项要求「按现有实际配置对齐」）。
+  //
+  // 与根 tsconfig.json 的唯一区别：本文件**不带** `include` / `exclude` / `files`。
+  // 根配置的 include 只有 ["src", "rspack.config.ts"]（Web 树口径），继承它的包必须自己写 include，
+  // 否则「继承了却一行都没检查」。详见 README。
+  //
+  // 需要收紧的包（例如要求平台无关 → 摘掉 DOM lib）在**自己的** tsconfig 里覆盖 lib/types，
+  // 不要把这类收紧写在这里：base 的口径是「和根保持一致」，收紧是各包的选择。
+  "compilerOptions": {
+    "strict": true,
+    "target": "ESNext",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "jsx": "react-jsx",
+    "noEmit": true,
+    "isolatedModules": true,
+    "lib": ["DOM", "DOM.Iterable", "ESNext"],
+    "types": ["node"],
+    "allowSyntheticDefaultImports": true,
+    "skipLibCheck": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noImplicitAny": true,
+    "noImplicitOverride": true,
+    "noImplicitReturns": true,
+    "useUnknownInCatchVariables": true
+  }
+}

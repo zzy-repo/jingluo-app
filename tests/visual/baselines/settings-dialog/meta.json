@@ -1,0 +1,159 @@
+{
+  "case": "settings-dialog",
+  "title": "设置弹窗（设置主页 /settings）",
+  "priority": "P0",
+  "generatedAt": "2026-11-30T03:27:16.231Z",
+  "gitCommit": "f4ee0c1",
+  "gitCommitFull": "f4ee0c1932b3045c1825e04d382ed0af07e33a6b",
+  "gitDirty": true,
+  "command": "node scripts/visual-regression.mjs --update-baseline --i-have-reviewed",
+  "appUrl": "http://127.0.0.1:8095",
+  "dpr": 1,
+  "viewportHeight": 760,
+  "pixelChannelTolerance": 8,
+  "pixelDiffLimit": 0.001,
+  "expect": {
+    "route": "/settings",
+    "dialogTop": 88,
+    "dialogHeight": 672,
+    "contentInlineInset": 32,
+    "scrimColor": "rgba(0, 0, 0, 0.36)",
+    "groupGap": 24,
+    "dismissTestIds": [
+      "w8.common.modalConfirm",
+      "w8.common.modalCancel"
+    ]
+  },
+  "measured": {
+    "360": {
+      "pathname": "/settings",
+      "viewport": {
+        "width": 360,
+        "height": 760,
+        "dpr": 1
+      },
+      "dialog": {
+        "x": 0,
+        "y": 88,
+        "width": 360,
+        "height": 672
+      },
+      "dialogBg": "rgb(249, 250, 251)",
+      "content": {
+        "x": 0,
+        "y": 146,
+        "width": 360,
+        "height": 614
+      },
+      "contentPadding": {
+        "left": "16px",
+        "right": "16px"
+      },
+      "contentInnerWidth": 328,
+      "scrim": {
+        "bg": "rgba(0, 0, 0, 0.36)",
+        "alpha": 0.36,
+        "testid": "DIV"
+      },
+      "scrimTopPaint": "rgba(0, 0, 0, 0.36)",
+      "groups": [
+        {
+          "label": "账户",
+          "y": 160,
+          "height": 83
+        },
+        {
+          "label": "应用",
+          "y": 267,
+          "height": 195
+        },
+        {
+          "label": "数据",
+          "y": 486,
+          "height": 83
+        },
+        {
+          "label": "公告",
+          "y": 593,
+          "height": 83
+        },
+        {
+          "label": "关于",
+          "y": 700,
+          "height": 137
+        }
+      ],
+      "groupGaps": [
+        24,
+        24,
+        24,
+        24
+      ]
+    },
+    "390": {
+      "pathname": "/settings",
+      "viewport": {
+        "width": 390,
+        "height": 760,
+        "dpr": 1
+      },
+      "dialog": {
+        "x": 0,
+        "y": 88,
+        "width": 390,
+        "height": 672
+      },
+      "dialogBg": "rgb(249, 250, 251)",
+      "content": {
+        "x": 0,
+        "y": 146,
+        "width": 390,
+        "height": 614
+      },
+      "contentPadding": {
+        "left": "16px",
+        "right": "16px"
+      },
+      "contentInnerWidth": 358,
+      "scrim": {
+        "bg": "rgba(0, 0, 0, 0.36)",
+        "alpha": 0.36,
+        "testid": "DIV"
+      },
+      "scrimTopPaint": "rgba(0, 0, 0, 0.36)",
+      "groups": [
+        {
+          "label": "账户",
+          "y": 160,
+          "height": 83
+        },
+        {
+          "label": "应用",
+          "y": 267,
+          "height": 195
+        },
+        {
+          "label": "数据",
+          "y": 486,
+          "height": 83
+        },
+        {
+          "label": "公告",
+          "y": 593,
+          "height": 83
+        },
+        {
+          "label": "关于",
+          "y": 700,
+          "height": 117
+        }
+      ],
+      "groupGaps": [
+        24,
+        24,
+        24,
+        24
+      ]
+    }
+  }
+}

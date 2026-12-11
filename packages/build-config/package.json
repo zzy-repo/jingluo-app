@@ -1,0 +1,21 @@
+{
+  "name": "@jingluo/build-config",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Monorepo 公共构建配置基座（Issue #19 第 1 项）：tsconfig 预设 + 共享 oxlint 规则。不发布、零运行时依赖，只被各包的 tsconfig/lint 配置 extends。",
+  "exports": {
+    "./tsconfig/base.json": "./tsconfig/base.json",
+    "./tsconfig/package.json": "./tsconfig/package.json",
+    "./oxlint.json": "./oxlint.json"
+  },
+  "files": [
+    "tsconfig",
+    "oxlint.json",
+    "README.md"
+  ],
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.check.json --noEmit",
+    "test": "node --test"
+  }
+}

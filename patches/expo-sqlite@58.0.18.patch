@@ -1,0 +1,19 @@
+diff --git a/android/build.gradle b/android/build.gradle
+index 1b58829..2866fa1 100644
+--- a/android/build.gradle
++++ b/android/build.gradle
+@@ -67,7 +67,13 @@ android {
+           "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
+           "-DSQLITE3_SRC_DIR=${toPlatformIndependentPath(SQLITE3_SRC_DIR)}",
+           "-DSQLITE_BUILDFLAGS=${getSQLiteBuildFlags()}",
+-          "-DUSE_SQLCIPHER=${project.ext.USE_SQLCIPHER}"
++          "-DUSE_SQLCIPHER=${project.ext.USE_SQLCIPHER}",
++          // RNLAB (#9): Windows 长路径 —— 让 CMake 对超长对象名做哈希缩短，
++          // 规避 ninja "mkdir(...): No such file or directory"。
++          "-DCMAKE_OBJECT_PATH_MAX=110",
++          // RNLAB (#9): 关掉 ninja 对 build.ninja 的自动再生成，规避
++          // "manifest 'build.ninja' still dirty after 100 tries" 死循环。
++          "-DCMAKE_SUPPRESS_REGENERATION=ON"
+       }
+     }
+   }

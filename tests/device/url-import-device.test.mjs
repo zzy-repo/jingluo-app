@@ -4,26 +4,158 @@
 // 前置（脚本会自己处理能自动的部分）：
 //   - 模拟器已启动（heavy-run ... -avd test34 -memory 1280）
 //   - 5227 端口的静态服务由脚本自己拉起，提供 20MB / 40 会话的导出 ZIP
+//   - adb / APK / 设备三者由脚本自己探测（ADB → ANDROID_HOME → 常见安装位 → PATH；
+//     APK → 本工作树构建产物 → 主仓库同名路径）
 // 运行：node tests/device/url-import-device.test.mjs
+// 退出码：0 = 全部断言通过；1 = 有断言失败；**77 = 环境不满足（SKIP(env)，不算失败）**。
+//        adb 找不到 / APK 不存在 / 没有可用设备 / 外部命令 ENOENT 一律走 77 并在 stdout 打
+//        「SKIP(env) <原因>」，run-layer 据此归类为 SKIP(env) 而不是 FAIL。
 // 说明：模拟器访问宿主机回环用 10.0.2.2；Playwright 的 connectOverCDP 不支持 WebView 的浏览器级
 //       协议（Browser.setDownloadBehavior 报错），所以这里直接走 WebView 页面级 CDP。
 import { execFileSync, spawn } from 'node:child_process'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { buildArchive } from '../fixtures/domain05/archive-fixture.mjs'
 
-const ADB = process.env.ADB || '/root/android-sdk/platform-tools/adb'
+/** 环境守卫退出码：与 tests/run-layer.mjs 的 SKIP_CODE 保持一致（SKIP(env)，不算失败） */
+const SKIP_CODE = 77
+/**
+ * 环境不满足一律 SKIP(env)，绝不抛错：run-layer 用 /SKIP\(env\) (.+)/ 从 stdout 抓跳过原因，
+ * 所以这行格式不能动。退出码 77 → 报告里是 SKIP(env)，抛错/普通退出 → 报告里是 FAIL。
+ */
+const skip = (reason) => {
+  console.log(`SKIP(env) ${reason}`)
+  process.exit(SKIP_CODE)
+}
+
+const ROOT = fileURLToPath(new URL('../../', import.meta.url))
+const IS_WIN = process.platform === 'win32'
+const ADB_NAMES = IS_WIN ? ['adb.exe', 'adb'] : ['adb', 'adb.exe']
+const APK_REL = path.join('android', 'app', 'build', 'outputs', 'apk', 'debug', 'app-debug.apk')
+/** 别人的共用实例：默认一个字节都不碰（与 tests/device/emu-smoke.mjs 的约定一致） */
+const SHARED_SERIAL = 'emulator-5554'
+
+/**
+ * adb 探测顺序：ADB → ANDROID_HOME / ANDROID_SDK_ROOT → 常见安装位 → PATH。
+ * 显式给了 ADB 但文件不存在时直接 SKIP(env)，不静默换成另一个 adb —— 否则「指错了」会被
+ * 一个碰巧存在的 adb 掩盖，跑起来的就不是操作者想验的那份环境。
+ */
+const resolveAdb = () => {
+  if (process.env.ADB) {
+    if (!existsSync(process.env.ADB)) skip(`ADB 指向的可执行文件不存在：${process.env.ADB}`)
+    return process.env.ADB
+  }
+  const sdkRoots = [process.env.ANDROID_HOME, process.env.ANDROID_SDK_ROOT].filter(Boolean)
+  const commonRoots = [
+    'D:/android-sdk',
+    'C:/android-sdk',
+    '/opt/android-sdk',
+    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Android', 'Sdk') : '',
+    path.join(homedir(), 'Android', 'Sdk'),
+    '/root/android-sdk',
+  ].filter(Boolean)
+  const candidates = []
+  for (const root of [...sdkRoots, ...commonRoots]) {
+    for (const name of ADB_NAMES) candidates.push(path.join(root, 'platform-tools', name))
+  }
+  const found = candidates.find((candidate) => existsSync(candidate))
+  if (found) return found
+  for (const dir of String(process.env.PATH ?? '').split(path.delimiter)) {
+    if (!dir) continue
+    for (const name of ADB_NAMES) {
+      const candidate = path.join(dir, name)
+      if (existsSync(candidate)) return candidate
+    }
+  }
+  skip('找不到 adb：ADB / ANDROID_HOME / ANDROID_SDK_ROOT / 常见安装位 / PATH 都没有')
+}
+
+/** APK 探测：APK → 本工作树的 debug 产物 → 主仓库同名路径（worktree 的 git-common-dir 指回主仓） */
+const resolveApk = () => {
+  if (process.env.APK) {
+    if (!existsSync(process.env.APK)) skip(`APK 指向的文件不存在：${process.env.APK}`)
+    return process.env.APK
+  }
+  const candidates = [path.join(ROOT, APK_REL)]
+  try {
+    const commonDir = execFileSync(
+      'git',
+      ['rev-parse', '--path-format=absolute', '--git-common-dir'],
+      { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
+    ).trim()
+    if (commonDir) candidates.push(path.join(path.dirname(commonDir), APK_REL))
+  } catch {
+    /* 不在 git 工作树里就没有主仓库候选，按「找不到」处理 */
+  }
+  const found = candidates.find((candidate) => existsSync(candidate))
+  if (!found) skip(`找不到已构建的 APK（找过：${candidates.join(' 、 ')}）；先构建 debug 包或设 APK`)
+  return found
+}
+
+/** 设备选择：只认 device 状态的；多台必须显式指定；共用实例默认不碰 */
+const resolveSerial = () => {
+  let raw = ''
+  try {
+    raw = execFileSync(ADB_BIN, ['devices'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+  } catch (error) {
+    skip(`adb 无法执行（${ADB_BIN}）：${error.code ?? error.message}`)
+  }
+  const serials = raw
+    .split('\n')
+    .slice(1)
+    .map((line) => line.trim().split(/\s+/))
+    .filter((parts) => parts.length >= 2 && parts[1] === 'device')
+    .map((parts) => parts[0])
+  const wanted = process.env.ANDROID_SERIAL || process.env.ADB_SERIAL || ''
+  const serial = wanted || (serials.length === 1 ? serials[0] : '')
+  if (!serial) {
+    skip(
+      serials.length === 0
+        ? `adb devices 里没有处于 device 状态的设备（ADB=${ADB_BIN}）`
+        : `同时连着多台设备（${serials.join(', ')}），请用 ANDROID_SERIAL 指定要用的那台`,
+    )
+  }
+  if (!serials.includes(serial)) {
+    skip(`指定的设备 ${serial} 不在 adb devices 里（${serials.join(', ') || '无'}）`)
+  }
+  if (serial === SHARED_SERIAL && process.env.ALLOW_SHARED_EMU !== '1') {
+    skip(`${SHARED_SERIAL} 是共用/他人实例，默认不碰；确需使用请设 ALLOW_SHARED_EMU=1`)
+  }
+  return serial
+}
+
+const ADB_BIN = resolveAdb()
+const APK = resolveApk()
+const SERIAL = resolveSerial()
 const PACKAGE = 'com.example.deepseekchat'
-const APK =
-  process.env.APK || '/root/deepseek-app/android/app/build/outputs/apk/debug/app-debug.apk'
 const PORT = Number(process.env.ARCHIVE_PORT || 5227)
-const ARCHIVE_DIR = process.env.ARCHIVE_DIR || '/tmp/device-archive'
+// 归档目录不再写死 /tmp（Windows 上没有 /tmp），默认落到系统临时目录
+const ARCHIVE_DIR = process.env.ARCHIVE_DIR || path.join(tmpdir(), 'device-archive')
 // 外部真实 URL（如公网 OBS 签名链接）只从环境变量传入：DEVICE_ZIP_URL='https://…' 。
 // 传了就用它、不起本地服务，会话数按界面提示的导入结果与 IndexedDB 对账。
 const EXTERNAL_URL = process.env.DEVICE_ZIP_URL || ''
 const ZIP_URL = EXTERNAL_URL || `http://10.0.2.2:${PORT}/deepseek_data.zip`
-const SHOT_DIR = new URL('../../docs/ui/', import.meta.url).pathname
+// URL.pathname 在 Windows 上会给出 /C:/... 这种非法路径，必须走 fileURLToPath
+const SHOT_DIR = fileURLToPath(new URL('../../docs/ui/', import.meta.url))
 
-const sh = (...args) => execFileSync(ADB, args, { encoding: 'utf8' }).trim()
+/** 本地静态服务要 python3/python；Windows 上通常只有 python，两个都试 */
+const resolvePython = () => {
+  const candidates = IS_WIN ? ['python', 'python3'] : ['python3', 'python']
+  for (const command of candidates) {
+    try {
+      execFileSync(command, ['--version'], { stdio: 'ignore' })
+      return command
+    } catch {
+      /* 换下一个 */
+    }
+  }
+  skip('找不到 python3/python：5227 静态服务需要它（或用 DEVICE_ZIP_URL 走外部链接）')
+}
+
+// 所有设备操作都显式带 -s：多设备时不会误打到别人的模拟器上
+const sh = (...args) => execFileSync(ADB_BIN, ['-s', SERIAL, ...args], { encoding: 'utf8' }).trim()
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 const failures = []
@@ -162,12 +294,19 @@ const run = async () => {
     console.log(
       `被测 URL：本地 ${ZIP_URL}（${(archive.zip.byteLength / 1024 / 1024).toFixed(2)}MB / ${archive.entries} 条目 / ${archive.sessions} 个会话）`
     )
-    server = spawn('python3', ['-m', 'http.server', String(PORT), '--bind', '0.0.0.0'], {
+    const python = resolvePython()
+    server = spawn(python, ['-m', 'http.server', String(PORT), '--bind', '0.0.0.0'], {
       cwd: ARCHIVE_DIR,
       stdio: 'ignore',
     })
+    // spawn 的 ENOENT 是异步事件，不会当场抛：不接住它，后面只会等出一个莫名其妙的超时
+    server.on('error', (error) => {
+      if (error?.code === 'ENOENT') skip(`无法启动静态服务（${python}）：ENOENT`)
+      console.error(`静态服务启动失败：${error?.message ?? error}`)
+    })
     await sleep(1200)
   }
+  mkdirSync(SHOT_DIR, { recursive: true })
 
   // ── 安装 APK 并启动 ─────────────────────────────────────────────────
   console.log(`\n[install] ${APK}`)
@@ -372,4 +511,12 @@ const run = async () => {
   )
 }
 
-await run()
+try {
+  await run()
+} catch (error) {
+  // 外部程序不存在（adb 被删、python 没了）是环境问题，不是产品缺陷：统一 SKIP(env)
+  if (error?.code === 'ENOENT') {
+    skip(`执行外部命令失败（ENOENT）：${error?.path ?? error?.syscall ?? error.message}`)
+  }
+  throw error
+}

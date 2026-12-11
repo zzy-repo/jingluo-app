@@ -1,0 +1,149 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      // 装配层 / Web 平台端口直接读构建期注入的版本与端点：同样必须是显式映射（p5a-mobile-imports [4]）
+      "@jingluo/account": ["../../packages/account/src/index.ts"],
+      "@jingluo/account/ports": ["../../packages/account/src/ports.ts"],
+      "@jingluo/account/errors": ["../../packages/account/src/errors.ts"],
+      "@jingluo/account/transport": ["../../packages/account/src/transport/authTransport.ts"],
+      "@jingluo/billing": ["../../packages/billing/src/index.ts"],
+      "@jingluo/billing/ports": ["../../packages/billing/src/ports.ts"],
+      "@jingluo/billing/security": ["../../packages/billing/src/security/idempotencyKey.ts"],
+      "@jingluo/billing/wallet": ["../../packages/billing/src/wallet/service.ts"],
+      "@jingluo/billing/purchases": ["../../packages/billing/src/purchases/service.ts"],
+      "@jingluo/app-config": ["../../packages/app-config/src/index.ts"],
+      "@jingluo/ui-native": ["../../packages/ui-native/src/index.ts"],
+      "@jingluo/ui-native/*": ["../../packages/ui-native/src/*"],
+      // Phase 6：ui-native 补开的三个 exports。精确键优先于上面的通配（TS 先取 exact match），
+      // 且 ./settings 的入口是 SettingsDialogShell.tsx —— 通配拼出的是目录 `src/settings`，那里没有 index.ts。
+      "@jingluo/ui-native/settings": ["../../packages/ui-native/src/settings/SettingsDialogShell.tsx"],
+      "@jingluo/ui-native/update": ["../../packages/ui-native/src/update/index.ts"],
+      "@jingluo/ui-native/theme/themePreference": ["../../packages/ui-native/src/theme/themePreference.ts"],
+      // Phase 6：design-tokens 建包。它的源码直接放在**包根**（没有 src/ 层），
+      // 所以通配映射写成 `../../packages/design-tokens/*.ts`，而不是其它包那样的 `src/*`。
+      "@jingluo/design-tokens": ["../../packages/design-tokens/index.ts"],
+      "@jingluo/design-tokens/*": ["../../packages/design-tokens/*.ts"],
+      // W11 合并步：ui-native 删掉假桩后，React/RN 的类型必须只有一份。根 node_modules 是
+      // react 18（Capacitor 壳），apps/mobile 是 react 19（Expo SDK 58）；不钉死就会让 ui-native
+      // 的组件在 apps/mobile 的类型检查里变成另一套 ReactNode，报成片的 TS2786。
+      //
+      // W11-09 类型收口：这 6 条不是「以防万一」。本配置的 include 里有 ../../packages/ui-native/src，
+      // 而 TS 的模块解析只往**上**找 node_modules，从 packages/ui-native 出发永远走不到兄弟目录
+      // apps/mobile —— 实测根树根本没有 react-native / react-native-reanimated / @shopify/flash-list
+      // （`ls node_modules/{react-native,react-native-reanimated,@shopify/flash-list}` 全为缺失，
+      // 它们只装在 apps/mobile/node_modules）。所以 ui-native 的源码在这份 program 里靠这 6 条
+      // 才能找到类型；paths 是 program 级全局的，ui-native 的 import 自动继承，不需要它自己也写一份。
+      // react / react/jsx-runtime 这两条同理：不钉死会掉回根树那份 @types/react 18，与 RN 0.88
+      // 要求的 react 19 ReactNode 对不上。
+      // react-native 指向 types_generated/index.d.ts —— RN 0.88 的官方类型入口就是它。
+      "react": ["./node_modules/@types/react/index.d.ts"],
+      "react/jsx-runtime": ["./node_modules/@types/react/jsx-runtime.d.ts"],
+      "react/jsx-dev-runtime": ["./node_modules/@types/react/jsx-dev-runtime.d.ts"],
+      "react-native": ["./node_modules/react-native/types_generated/index.d.ts"],
+      "react-native-reanimated": ["./node_modules/react-native-reanimated/lib/typescript/index.d.ts"],
+      // 图标集（packages/ui-native/src/icons）用 react-native-svg 画 SVG。它和其他 RN 依赖一样
+      // 只装在 apps/mobile/node_modules，从 packages/ui-native/src 往上找 node_modules 走不到，
+      // 所以必须在这里钉一条 —— 与上面 react-native / reanimated 同理。
+      "react-native-svg": ["./node_modules/react-native-svg/lib/typescript/index.d.ts"],
+      "@shopify/flash-list": ["./node_modules/@shopify/flash-list/dist/index.d.ts"],
+      // W11 补盲（`app` 纳入 include 后暴露）：路由树 → 装配层 → 原生端口会一路 import
+      // `apps/mobile/src/infrastructure/platform/native/*`，而 TS 从那份源码往上找 node_modules 只能走到
+      // 仓库根，根树没有 expo-*（它们只装在 apps/mobile/node_modules），于是三个端口全报
+      // TS2307。三条映射把模块钉到本 app 的那份，与上面 react-native 同理。
+      // Phase 2 起 packages/infrastructure/** 与根 src/** 的实现只依赖 `@jingluo/contracts/*` 裸包名
+      // （仓库没有 workspace 链接，包边界门禁 MONO-CROSS-PKG-REL 也禁止跨包相对路径），
+      // 所以这份 program 必须和根 tsconfig 一样给它一条 paths 映射，否则一律 TS2307。
+      "@jingluo/contracts/*": ["../../packages/contracts/src/*.ts"],
+      // 附件解析 SDK（本轮新建的独立包）。与 @jingluo/responses-sdk 的 paths 分属两份配置，
+      // 不要在这里合并 —— 两个 SDK 之间禁止互相依赖，paths 也不该互相牵连。
+      "@jingluo/attachment-sdk": ["../../packages/attachment-sdk/src/index.ts"],
+      "@jingluo/attachment-sdk/ports": ["../../packages/attachment-sdk/src/ports/index.ts"],
+      // Phase 5（移动端相对 import 归零）：apps/mobile 里「目标已迁入 packages/」的相对 import
+      // 全部改成包名。仓库没有 workspace 链接，每个用到的子路径都要在这里显式给一条映射。
+      // NodeNext 下映射目标必须带 `.ts`：目录入口（assets/history/data-protection/parsers/sqlite）
+      // 不能靠解析器自己补 `/index.ts`，所以写成 `*/index.ts` / 具体文件名，而不是 `*`。
+      // 子路径清单与 packages/*/package.json 的 exports 表逐条对应（只列本 app 真用到的）。
+      "@jingluo/core/*": ["../../packages/core/src/*/index.ts"],
+      "@jingluo/infrastructure/parsers": ["../../packages/infrastructure/src/parsers/index.ts"],
+      "@jingluo/infrastructure/storage/sqlite": ["../../packages/infrastructure/src/storage/sqlite/index.ts"],
+      "@jingluo/infrastructure/storage/idb": ["../../packages/infrastructure/src/storage/idb/index.ts"],
+      // S05 / S07-L2 / S07-L3：迁出编排与 L2 操作日志 / 备份调度执行器（子路径精确到文件）。
+      "@jingluo/infrastructure/storage/sqlite/migrateFileObjects": [
+        "../../packages/infrastructure/src/storage/sqlite/migrateFileObjects.ts"
+      ],
+      "@jingluo/infrastructure/storage/outbox/operationLogJournal": [
+        "../../packages/infrastructure/src/storage/outbox/operationLogJournal.ts"
+      ],
+      "@jingluo/infrastructure/storage/outbox/backupSchedulerExecutor": [
+        "../../packages/infrastructure/src/storage/outbox/backupSchedulerExecutor.ts"
+      ],
+      // S06：原生墓碑仓储（删除墓碑的 SQLite 落地 + 旧 IDB 墓碑迁移）。
+      "@jingluo/infrastructure/storage/tombstone": [
+        "../../packages/infrastructure/src/storage/tombstone/index.ts"
+      ],
+      "@jingluo/infrastructure/filesystem/native": ["../../packages/infrastructure/src/filesystem/native.ts"],
+      // Phase 6（平台库直连收口）：安全存储的实现在 packages/infrastructure/src/security/native.ts，
+      // 子路径名与文件名一致，但同样要一条映射 —— 没有 workspace 链接就没有 node_modules 解析链。
+      "@jingluo/infrastructure/security/native": ["../../packages/infrastructure/src/security/native.ts"],
+      "@jingluo/infrastructure/crypto/canonical": ["../../packages/infrastructure/src/crypto/canonical.ts"],
+      // P0-01：摘要算法的真源（标准 SHA-256 纯 TS 实现）。仓库没有 workspace 链接，
+      // 子路径必须逐条给映射，否则 productionAssembly 的裸包名 import 一律 TS2307。
+      "@jingluo/infrastructure/crypto/sha256": ["../../packages/infrastructure/src/crypto/sha256.ts"],
+      // W17-Lane1：旧 IndexedDB（chat-demo v15）→ 主库的桥接迁移入口。`_layout` 在旧库证据为
+      // `name-present-unproven` 时调它，`productionAssembly` 负责注入 IDBFactory / 驱动 / 文本存储。
+      // 目录入口（`src/migration/index.ts`）同样要逐条写死：没有 workspace 链接就没有 node_modules 解析链。
+      "@jingluo/infrastructure/migration": ["../../packages/infrastructure/src/migration/index.ts"],
+      // P0-04 / P0-02：备份认证加密端口与内容寻址原件仓。子路径名与文件名一致，但没有 workspace
+      // 链接就没有 node_modules 解析链，必须逐条映射（与上面 crypto/sha256 同一条口径）。
+      "@jingluo/infrastructure/backup/crypto": ["../../packages/infrastructure/src/backup/crypto.ts"],
+      // P0-04 复审：备份密钥记录的读/写口径（createBackupKeyStore）。子路径名与文件名一致，
+      // 但没有 workspace 链接就没有 node_modules 解析链，必须与上面 crypto 那条一样逐条映射。
+      "@jingluo/infrastructure/backup/key-store": ["../../packages/infrastructure/src/backup/key-store.ts"],
+      // S02：原生加密切片（`createNativeBackupCrypto` / `createNativeAesGcmEngine` /
+      // `createMigratingSecureStoreKeyPorts`）。入口是目录（`src/crypto/native/index.ts`），
+      // 所以映射写成 `*/index.ts`，不能靠解析器自己补 —— 没有 workspace 链接就没有 node_modules 解析链。
+      "@jingluo/infrastructure/crypto/native": ["../../packages/infrastructure/src/crypto/native/index.ts"],
+      "@jingluo/infrastructure/filesystem/content-store": [
+        "../../packages/infrastructure/src/filesystem/content-store.ts"
+      ],
+      // private-dir 的导出文件是 private-dir-adapter.ts（子路径名与文件名不一致），只能逐条写死。
+      "@jingluo/infrastructure/backup/private-dir": ["../../packages/infrastructure/src/backup/private-dir-adapter.ts"],
+      // C3：压缩端口（后端服务 / BYOK 直连）。M1 起是一个**目录入口**（原来一条子路径对一份上帝文件，
+      // 现在后端与直连共用一个出口，内部按职责拆成 8 个文件）。目录入口同样要逐条写死：
+      // NodeNext 的解析器不会替我们补 `/index.ts`，没有 workspace 链接也走不到 node_modules。
+      // 对应 packages/infrastructure/package.json 的 exports 那一条。
+      "@jingluo/infrastructure/providers/compaction": [
+        "../../packages/infrastructure/src/providers/compaction/index.ts"
+      ],
+      // M6：上下文压缩的 B 类派生存储（SQLite 实现）。子路径名与文件名不一致
+      // （package.json 的 `./storage/sqlite/compaction` → `compactionStore.ts`），只能逐条写死：
+      // 没有 workspace 链接就没有 node_modules 解析链，通配也拼不出这个文件名。
+      "@jingluo/infrastructure/storage/sqlite/compaction": [
+        "../../packages/infrastructure/src/storage/sqlite/compactionStore.ts"
+      ],
+      // 存储搬迁（根 src/infrastructure/storage → 包）：会话仓储 / 建库 DDL / expo-sqlite 驱动 / Web 快照驱动 / KV 三件。
+      // 子路径名 = 文件名，但没有 workspace 链接就没有 node_modules 解析链，必须逐条映射。
+      "@jingluo/infrastructure/storage/sqlite/repository": ["../../packages/infrastructure/src/storage/sqlite/repository.ts"],
+      "@jingluo/infrastructure/storage/sqlite/dbSchema": ["../../packages/infrastructure/src/storage/sqlite/dbSchema.ts"],
+      "@jingluo/infrastructure/storage/sqlite/expoSqliteDriver": ["../../packages/infrastructure/src/storage/sqlite/expoSqliteDriver.ts"],
+      "@jingluo/infrastructure/storage/sqlite/persistentDriver": ["../../packages/infrastructure/src/storage/sqlite/persistentDriver.ts"],
+      "@jingluo/infrastructure/storage/keyValue/keyValueStore": ["../../packages/infrastructure/src/storage/keyValue/keyValueStore.ts"],
+      "@jingluo/infrastructure/storage/keyValue/keyValueStoreSqlite": ["../../packages/infrastructure/src/storage/keyValue/keyValueStoreSqlite.ts"],
+      "@jingluo/infrastructure/storage/keyValue/keyValueStoreWeb": ["../../packages/infrastructure/src/storage/keyValue/keyValueStoreWeb.ts"],
+      "@jingluo/design-tokens/palette": ["../../packages/design-tokens/palette.ts"],
+      "react-native-safe-area-context": ["./node_modules/react-native-safe-area-context/lib/typescript/src/index.d.ts"],
+      "expo-file-system": ["./node_modules/expo-file-system/build/index.d.ts"],
+      "expo-secure-store": ["./node_modules/expo-secure-store/build/SecureStore.d.ts"],
+      "expo-sqlite": ["./node_modules/expo-sqlite/build/index.d.ts"]
+    }
+  },
+  "include": [
+    "src",
+    "app",
+    "../../packages/ui-native/src",
+    "../../src/env.d.ts",
+    ".expo/types/**/*.ts",
+    "expo-env.d.ts"
+  ]
+}

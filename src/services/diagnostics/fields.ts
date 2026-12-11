@@ -17,6 +17,7 @@
  * `reasons`（原因字典，同为纯模块）。
  */
 
+import { getAppConfig } from '@jingluo/app-config'
 import { isLogReason, type LogReason } from './reasons.js'
 import { redact, truncate } from './redact.js'
 
@@ -52,9 +53,6 @@ export type Stage =
   | 'chat.request'
   | 'chat.stream'
   | 'chat.settle'
-  | 'attachment.read'
-  | 'attachment.prepare'
-  | 'attachment.store'
   // 导入：体积检查 → 格式检查 → 暂存写入 → 下载（链接导入） → 提交
   | 'import.size'
   | 'import.check'
@@ -82,12 +80,6 @@ export type Stage =
   | 'quota.orders'
   | 'quota.trail'
   | 'quota.order'
-  // 钱包（#784）：付款回来 → 自动兑现卡密进账号余额（一条日志一个结论）
-  | 'wallet.auto-redeem'
-  // Web 付款回跳（web 适配）：开收款页 → 切回本页 / 轮询 → 触发那一下。
-  // 与 `wallet.auto-redeem` 分开：前者答「有没有触发」，后者答「触发后兑没兑成」，
-  // 排查「没自动兑现」时必须能分开看。
-  | 'wallet.pay-return'
   // 反馈上传
   | 'feedback.upload'
   // 启动与渲染
@@ -100,9 +92,6 @@ export const STAGES: readonly Stage[] = [
   'chat.request',
   'chat.stream',
   'chat.settle',
-  'attachment.read',
-  'attachment.prepare',
-  'attachment.store',
   'import.size',
   'import.check',
   'import.stage',
@@ -125,8 +114,6 @@ export const STAGES: readonly Stage[] = [
   'quota.orders',
   'quota.trail',
   'quota.order',
-  'wallet.auto-redeem',
-  'wallet.pay-return',
   'feedback.upload',
   'app.launch',
   'ui.render',
@@ -161,127 +148,114 @@ export const isStage = (value: unknown): value is Stage =>
 // ---------------------------------------------------------------- 端点键
 
 /**
- * 端点键，**不写完整 URL**（地址写进日志就等于泄漏中转地址，也没法跨版本聚合）。
- *   - `chatBaseUrl`：统一网关（`consume.baseUrl` 的 origin，#869）。这是**日志里的取值**，沿用旧名是为了
- *     跨版本仍能聚合；`config/endpoints.json` 里已经没有同名键（#869 删除，网关只剩 consume 一个 BASE）。
- *   - `feedbackUrl`：对应 `config/endpoints.json` 的同名键（旧池反馈上传）。
- *   - `other`：用户自填地址（自建 / 中转），只靠 `url.host` 区分。
- * 旧版本日志里的 `inviteBaseUrl` 取值没有调用方，读到时按 `other` 处理。
+ * 端点键：对应 `config/endpoints.json` 的顶层键，**不写完整 URL**（地址写进日志就等于泄漏中转地址，
+ * 也没法跨版本聚合）。`other` = 用户自填地址（自建 / 中转），只靠 `url.host` 区分。
  */
-export type EndpointKey = 'chatBaseUrl' | 'feedbackUrl' | 'other'
+export type EndpointKey = 'chatBaseUrl' | 'inviteBaseUrl' | 'feedbackUrl' | 'other'
 
-export const ENDPOINT_KEYS: readonly EndpointKey[] = ['chatBaseUrl', 'feedbackUrl', 'other']
+export const ENDPOINT_KEYS: readonly EndpointKey[] = [
+  'chatBaseUrl',
+  'inviteBaseUrl',
+  'feedbackUrl',
+  'other',
+]
 
 export const isEndpointKey = (value: unknown): value is EndpointKey =>
   typeof value === 'string' && (ENDPOINT_KEYS as readonly string[]).includes(value)
 
-/** 构建期注入的反馈上传地址（非打包环境没有就退化成 null，绝不能因此抛） */
-const readFeedbackUrl = (): string | null => {
+/** 构建期注入的端点表（非打包环境没有就退化成空表，绝不能因此抛） */
+type EndpointTable = Partial<Record<Exclude<EndpointKey, 'other'>, string>>
+
+const readEndpointTable = (): EndpointTable => {
   try {
-    if (typeof __ENDPOINTS__ === 'undefined' || !__ENDPOINTS__) {
-      return null
+    // 取值来源与「注入没接上」的兜底口径统一在 @jingluo/app-config：
+    // 没注入时三个字段都是空串，下面的 truthy 判定自然把它过滤成空表（与改造前等价）。
+    const endpoints = getAppConfig().endpoints
+    const out: EndpointTable = {}
+    for (const key of ['chatBaseUrl', 'inviteBaseUrl', 'feedbackUrl'] as const) {
+      const value = endpoints[key]
+      if (typeof value === 'string' && value) {
+        out[key] = value
+      }
     }
-    const value = (__ENDPOINTS__ as unknown as Record<string, unknown>).feedbackUrl
-    return typeof value === 'string' && value ? value : null
+    return out
   } catch {
-    return null
+    return {}
   }
 }
 
-/** 只取 `scheme://host[:port]`：路径与 query 不参与比较（同一端点不同路径是同一台机器） */
-const originOf = (value: string): string | null => {
+/** 解析绝对 HTTP(S) URL 的 origin 与归一化 pathname（去尾部 `/`）；相对路径或非法 URL 返回 null */
+const parseEndpointUrl = (value: string): { origin: string; pathname: string } | null => {
+  if (!value) {
+    return null
+  }
   try {
     const url = new URL(value, 'http://redacted.local')
-    return `${url.protocol}//${url.host}`
-  } catch {
-    return null
-  }
-}
-
-/**
- * 取 `origin` + `pathname`（query / hash 不参与）：**同一台机器上可能挂着多个端点**，
- * 这时只有路径能区分它们（`feedbackUrl` 的 `/feedback` 与网关的 `/v1/...` 就共用一台机器）。
- */
-const addressOf = (value: string): { origin: string; path: string } | null => {
-  try {
-    const url = new URL(value, 'http://redacted.local')
-    return { origin: `${url.protocol}//${url.host}`, path: url.pathname }
-  } catch {
-    return null
-  }
-}
-
-/** 去掉尾斜杠：`/feedback/` 与 `/feedback` 是同一个路径 */
-const trimTrailingSlashes = (path: string): string => path.replace(/\/+$/, '')
-
-/**
- * 路径前缀匹配：`/feedback` 认 `/feedback` 与 `/feedback/upload`，**不认** `/feedbackx`。
- * 前缀为空（配置成根路径）时视为「整台机器都是它」。
- */
-const pathMatchesPrefix = (path: string, prefix: string): boolean =>
-  prefix === '' || path === prefix || path.startsWith(`${prefix}/`)
-
-/**
- * 统一网关（`consume.baseUrl`）的 origin（#812 / #869）：`ours` 的登录与推理都打在它上面，所以日志里
- * 这一台机器上的请求就是**对话端点**。读不到（非打包环境 / 注入不全）返回 null。
- */
-const consumeOrigin = (): string | null => {
-  try {
-    if (typeof __ENDPOINTS__ === 'undefined' || !__ENDPOINTS__) {
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
       return null
     }
-    const base = (__ENDPOINTS__ as unknown as { consume?: { baseUrl?: unknown } }).consume?.baseUrl
-    return typeof base === 'string' && base ? originOf(base) : null
+    const origin = `${url.protocol}//${url.host}`
+    if (origin === 'http://redacted.local' && !/^https?:\/\/redacted\.local(?::|\/|$)/i.test(value)) {
+      return null
+    }
+    const pathname = url.pathname.replace(/\/+$/, '')
+    return { origin, pathname }
   } catch {
     return null
   }
 }
 
-/**
- * 反馈上传端点（`config/endpoints.json` 的 `feedbackUrl`）：origin + 路径前缀。
- * 读不到（非打包环境 / 没有这个键）返回 null。
- */
-const feedbackEndpoint = (): { origin: string; pathPrefix: string } | null => {
-  const raw = readFeedbackUrl()
-  if (!raw) {
-    return null
+/** 请求路径是否命中端点配置的非根 pathname 前缀（按路径段边界匹配） */
+const matchesPathPrefix = (requestPath: string, basePath: string): boolean => {
+  if (!basePath) {
+    return false
   }
-  const address = addressOf(raw)
-  return address ? { origin: address.origin, pathPrefix: trimTrailingSlashes(address.path) } : null
+  return requestPath === basePath || requestPath.startsWith(`${basePath}/`)
 }
 
 /**
- * 把一次请求的地址映射成端点键。相对路径（同源请求）按当前页面 origin 兜底 —— 与 `redactHost` 同口径。
+ * 把一次请求的地址映射成端点键。
+ *
+ * W15-07：支持同域名多路径网关（如 `https://api.nekoai.com.cn/v1/chat` vs `/v1/invite` vs `/v1/feedback`）：
+ *   1. 优先在同 `origin` 下按**完整前缀（origin + 非空 pathname 前缀）最长匹配**；
+ *   2. 若没有任何非空 pathname 前缀命中，再回退到同 `origin` 下无路径（根路径 `/`）的端点，或首个同 `origin` 端点；
+ * 既 100% 兼容现有不同端口的端点表，又避免同网关域名下所有请求全部塌缩成 `chatBaseUrl`。
  * 认不出来一律 `other`：宁可粗一档，也不把一个自建中转错标成官方端点。
- *
- * #812 / #869：`consume.baseUrl` 的 origin 是**对话端点**（`chatBaseUrl` 取值），因为 `ours` 的推理地址就是它
- * （同环境是构造出来的，见 `services/api/environment.ts`）。不认这一条，线上所有 chat 请求
- * 都会掉进 `other`，排查时反而看不出「打的是哪台机器」。
- *
- * #875 之后 **`feedbackUrl` 与网关同 origin**（都在 `api.ecsafe.cn` 这台机器上），所以「先看谁」不能决定
- * 归属：只看 origin 会把**所有**聊天请求标成 `feedbackUrl`（端点切片直接失效）。现在的判定顺序是
- * 「origin 相同 → 再看路径」：落在反馈路径下的才算反馈上传，其余同 origin 请求都归网关。
  */
 export const endpointKeyFromUrl = (url: string): EndpointKey => {
-  const target = addressOf(url)
+  const target = parseEndpointUrl(url)
   if (!target) {
     return 'other'
   }
-  const gatewayOrigin = consumeOrigin()
-  const sameAsGateway = gatewayOrigin !== null && gatewayOrigin === target.origin
-  const feedback = feedbackEndpoint()
-  if (feedback && feedback.origin === target.origin) {
-    // 路径能区分（配置给了非根路径）就以路径为准；不能区分（根路径）时按网关算：
-    // 这台机器是网关，偶发的反馈上传不该抢走高频的聊天请求。
-    if (feedback.pathPrefix !== '' && pathMatchesPrefix(target.path, feedback.pathPrefix)) {
-      return 'feedbackUrl'
+  const table = readEndpointTable()
+  const keys = ['chatBaseUrl', 'inviteBaseUrl', 'feedbackUrl'] as const
+
+  let bestPathKey: EndpointKey | null = null
+  let bestPathLength = -1
+  let rootOriginKey: EndpointKey | null = null
+  let firstOriginKey: EndpointKey | null = null
+
+  for (const key of keys) {
+    const rawBase = table[key]
+    if (!rawBase) {
+      continue
     }
-    if (sameAsGateway) {
-      return 'chatBaseUrl'
+    const base = parseEndpointUrl(rawBase)
+    if (!base || base.origin !== target.origin) {
+      continue
     }
-    return feedback.pathPrefix === '' ? 'feedbackUrl' : 'other'
+    firstOriginKey ??= key
+    if (!base.pathname) {
+      rootOriginKey ??= key
+      continue
+    }
+    if (matchesPathPrefix(target.pathname, base.pathname) && base.pathname.length > bestPathLength) {
+      bestPathKey = key
+      bestPathLength = base.pathname.length
+    }
   }
-  return sameAsGateway ? 'chatBaseUrl' : 'other'
+
+  return bestPathKey ?? rootOriginKey ?? firstOriginKey ?? 'other'
 }
 
 // ---------------------------------------------------------------- 状态
@@ -590,7 +564,15 @@ const EXTRA_KEY_PATTERNS: readonly RegExp[] = [
   /^fetch\.channel$/,
   /^download\.(?:bytes|total)$/,
   /^progress\.(?:bytes|state)$/,
-  /^request\.(?:from|span)$/,
+  /^request\.(?:from|span|id|id\.echoed)$/,
+  // V1 网关契约诊断（`src/services/net/gatewayRequest.ts` / `contextSyncTransport.ts` / `streamOrchestrator.ts`）：
+  // 请求 id 是端到端对账的唯一凭据，原来这些键不在白名单里，被 sanitizeMeta **静默丢弃**，
+  // 于是「gateway request sent」每条 meta 都是空的（log-313 [10] 抓到的就是这个）。只放行确切的键名，不开通配。
+  /^client\.version$/,
+  /^failure\.kind$/,
+  /^retry\.after\.ms$/,
+  /^context\.sync\.(?:mode|reason|resynced|savedBytes)$/,
+  /^gateway\.(?:requestId|retryAfterMs|retryable|status|type)$/,
   /^idle\.ms$/,
   /^stall\.(?:ms|leftMs)$/,
   /^max\.total\.ms$/,
@@ -627,18 +609,6 @@ const EXTRA_KEYS: readonly string[] = [
   'view',
   'configured',
   'storageBytes',
-  // 本机写失败（P0「清后台后聊天记录消失」）：这四个键回答「哪一类失败、哪几个 store、
-  // 这条会话有多大、附件占多少字节」。**只有元数据** —— 会话正文 / 附件正文一个字符都不进日志。
-  // 键名故意用点号族（`storage.*`）而不是往结构化 `MetaInput` 里加：它们是排查事故的一次性诊断维度，
-  // 不属于「可长期切片的业务指标」，加进 `MetaInput` 会把 `META_KEYS` 的长度契约（24）一起改掉。
-  'storage.kind',
-  'storage.stores',
-  'storage.messages',
-  'storage.attachmentBytes',
-  'storage.stripped',
-  // `navigator.storage.persisted()` 的结果：整库有没有被批准「持久化」。
-  // false 表示随时可能被系统整体淘汰（此时界面可能一条错都没有，只是列表空了）。
-  'storage.persisted',
   'action',
   // 续传标记：urlImport 早就在写 `resume: 'yes' | 'no'`，但一直不在白名单里 —— 生产日志里
   // 这个键被整条丢掉，「这次是不是从断点接着下」查不出来（#313 的「续传」要求）
@@ -688,26 +658,10 @@ const EXTRA_KEYS: readonly string[] = [
   'i18nKey',
   'locale',
   'param',
-  // #460（方案 A）：账号 / 资损字段**故意留在白名单里**，靠下面的 `SECRET_SEGMENTS` 整条兜住。
-  //
-  // 为什么「放行再丢掉」而不是干脆不放进来：`sanitizeMeta` 的两道判断是
-  // `!isAllowedKey(key) || hasSecretName(key)` —— 白名单先拒的键，`hasSecretName` **根本不会被求值**，
-  // 于是 `SECRET_SEGMENTS` 里 `deviceid` / `cardno` / `phone` 这几条在改造前是**死规则**
-  // （单删它们任何一条，177 个 unit 一条都不红 = 等价变异）。把它们放进来，第二道才**可达**、
-  // 才测得出来；将来白名单再收到同类键（`deviceSn`、`cardNoHashed` …）时，兜底也不是空话。
-  //
-  // 安全性没有变化，只是**变强**了：放行 + 兜底拦 = 仍然整条丢弃（`sanitizeMeta` 输出里没有这些键），
-  // 原来只有一道防线的地方现在有两道，且两道都被
-  // `tests/unit/domain08-sensitive-fields.test.mjs` 的 N1-e 表逐行钉住。
-  // 段名比较做了分隔符归一（见 `normalizeSegment`），`device_id` / `card_no` / `order_token`
-  // 这些 snake_case 变体与驼峰写法落同一个段名 —— 否则它们只靠白名单拦，白名单一动就是明文。
-  'deviceId',
-  'device_id',
-  'cardNo',
-  'card_no',
-  'phone',
-  'orderToken',
-  'order_token',
+  // 渲染兜底（ErrorBoundary → recordError）：`componentStack` 是 React 给的**组件树**，
+  // 与 `error.stack`（JS 调用栈）是两份不同的证据 —— 前者回答「哪个组件炸的」，
+  // 后者回答「哪行代码炸的」。只放行这一个键名；值由调用方截断成前几帧摘要。
+  'componentStack',
   // #301（本批）：**生产里已经在写、却被白名单静默丢弃**的键，补进来。
   //   · `billing.quota` / `billing.quota.code`：#299 特意加的「额度不足」标记，注释写着
   //     「这样余额不足次数能被单独筛出来」，但键名一直不在白名单里 —— 于是「查不到余额不足」
@@ -717,6 +671,13 @@ const EXTRA_KEYS: readonly string[] = [
   // 判定口径：只补**代码里确实在写**的键（静态扫描 record*/buildMeta 的 meta 字面量 → 对比白名单）。
   'billing.quota',
   'billing.quota.code',
+  'billing.verdict',
+  'clientRequestId',
+  'serverRequestId',
+  'billingRoundId',
+  'errorCode',
+  'receivedAnswerChars',
+  'stopReason',
   'imported',
   'skipped',
 ]
@@ -727,11 +688,6 @@ const EXTRA_KEYS: readonly string[] = [
  * #387 补齐账号 / 资损字段：`deviceId` / `cardNo` / `card` / `phone` 这些键名本身就已经说明值的
  * 身份，键名维度整条丢弃比「打码后保留」更干净（打码形状仍有可能被拼回去）。这一层只是**兜底** ——
  * 自由文本里的同类值由 `redact.ts` 的值维度规则处理，两边都要有。
- *
- * #460：这一层是**第二道**，只有白名单放行的键才会走到它（`sanitizeMeta` 里 `isAllowedKey` 先判）。
- * 所以「段名」与「白名单里的代表键」必须成对存在：上面 `EXTRA_KEYS` 里那 7 个账号 / 资损键就是
- * 本表 `deviceid` / `cardno` / `phone` / `ordertoken` 的**可达性锚点**（放行 → 交给你拦）。
- * 单删任何一条段名都不再是等价变异：`domain08-sensitive-fields.test.mjs` 的 N1-e 会红。
  */
 const SECRET_SEGMENTS = new Set([
   'key',
@@ -754,9 +710,6 @@ const SECRET_SEGMENTS = new Set([
   'card',
   'cardno',
   'phone',
-  // #460：驼峰 / snake_case 复合键（`orderToken` / `order_token`）的最后一段不是一个「词」，
-  // 归一后落到 `ordertoken`，所以这里必须有一条对应的段名，否则这族键只靠白名单拦。
-  'ordertoken',
 ])
 
 const KEY_SHAPE = /^[A-Za-z][A-Za-z0-9._-]{0,39}$/
@@ -776,22 +729,9 @@ const isAllowedKey = (key: string): boolean => {
   return EXTRA_KEY_PATTERNS.some((pattern) => pattern.test(key))
 }
 
-/**
- * 段名归一：大小写与分隔符（`_` / `-`）**不参与比较**。
- *
- * `deviceId` / `device_id` / `device-id` / `DeviceID` 必须落到同一个段名 `deviceid`。
- * #460 的实测病根就在这里：改造前只做 `toLowerCase()`，于是 `device_id`（最后一段是
- * `device_id` 而不是 `deviceid`）**永远命中不了** `SECRET_SEGMENTS` —— 它只被白名单拦着，
- * 白名单一放行（哪怕是别人顺手加的）就是明文进日志，而当时**没有任何断言**会红。
- */
-const normalizeSegment = (segment: string): string => segment.toLowerCase().replace(/[_-]/g, '')
-
-/** 归一后的段名集合：`SECRET_SEGMENTS` 仍是**唯一**定义处，这里只是它的比较形态（不另开一张表） */
-const SECRET_SEGMENTS_NORMALIZED = new Set([...SECRET_SEGMENTS].map(normalizeSegment))
-
 const hasSecretName = (key: string): boolean => {
-  const last = key.split('.').pop() ?? key
-  return SECRET_SEGMENTS_NORMALIZED.has(normalizeSegment(last))
+  const last = key.split('.').pop()?.toLowerCase() ?? key.toLowerCase()
+  return SECRET_SEGMENTS.has(last)
 }
 
 /** 字符串值：先脱敏（sk- / Bearer / token= …）→ 再把完整 URL 压成 path → 最后截断 */

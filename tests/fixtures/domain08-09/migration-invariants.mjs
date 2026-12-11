@@ -70,7 +70,7 @@ export const MIGRATION_CASES = [
   },
   {
     id: 'M4',
-    label: '1→2：「我们的渠道」下同一份残留也要清（渠道与键无关）',
+    label: '1→2：「内置渠道」下同一份残留也要清（渠道与键无关）',
     from: '1',
     seed: { 'chat-demo:provider-kind': 'ours', 'chat-demo:model': RESIDUE },
     allowedDeletions: ['chat-demo:model'],

@@ -18,13 +18,9 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
-import {
-  inspectApkDebugState,
-  metaDataFromManifest,
-  readZipEntry,
-} from '../deploy/dl-release/apk-manifest.mjs';
+import { inspectApkDebugState, parseBinaryXml, readZipEntry } from '../deploy/dl-release/apk-manifest.mjs';
 import { loadAppIdentity } from './lib/appIdentity.mjs';
-import { resolveExpectedCertSha256 } from './lib/certFingerprint.mjs';
+import { downloadFallbackBase } from './lib/endpoints.mjs';
 
 /**
  * 应用包名（服务端白名单，写错直接 400 INVALID_APK）
@@ -41,22 +37,49 @@ export const RE_SHA256 = /^[0-9a-f]{64}$/;
 export const RE_MD5 = /^[0-9a-f]{32}$/;
 /** 变体标记的 meta-data 名（APK 内，受签名覆盖） */
 export const VARIANT_META_NAME = `${PACKAGE_NAME}.ARTIFACT_VARIANT`;
-/**
- * 回环 consume 标记的 meta-data 名（Issue #601）：构建期只有显式
- * `-PallowLoopbackConsume=true` 且地址真是回环时才写 "true"。
- * 服务端读到它 → 400 LOOPBACK_BUILD_REJECTED；这里读它是为了让上传在**发请求之前**就停住。
- */
-export const LOOPBACK_META_NAME = `${PACKAGE_NAME}.LOOPBACK_CONSUME`;
 
-export const DEFAULT_ENDPOINT = 'https://dl.rose7.cn/api/v1/release';
-export const DEFAULT_MANIFEST = 'https://dl.rose7.cn/releases.json';
-export const DEFAULT_BASE_URL = 'https://dl.rose7.cn/';
+/**
+ * 发布机的三个默认地址（Issue #6）：主机只有一个来源 —— `config/endpoints.json` 的
+ * `download.fallbackBase`。上传 / 校验用的 dl 主机与客户端「分发回退机」是同一台
+ * （清单 `releases.json`、`/apk/`、`/api/v1/release` 都在它上面），所以以前在这里写的
+ * 三份 `https://dl.rose7.cn...` 字面量是纯副本：换分发机要改两处，漏一处就发错机器。
+ * 换主机 = 改 config/endpoints.json 一处；这里只保留**路径**（协议形状不重复）。
+ */
+export const DEFAULT_BASE_URL = `${downloadFallbackBase}/`;
+export const DEFAULT_MANIFEST = `${DEFAULT_BASE_URL}releases.json`;
+export const DEFAULT_ENDPOINT = `${DEFAULT_BASE_URL}api/v1/release`;
 
 /** 环境/前置条件不满足（不是发布失败，是还没开始就做不了） */
 export class ReleaseEnvError extends Error {
   constructor(message) {
     super(message);
     this.name = 'ReleaseEnvError';
+  }
+}
+
+/**
+ * 逐个试候选路径，返回第一个存在的（不抛错）
+ * @param {...string} candidates
+ * @returns {string|null}
+ */
+export function firstExisting(...candidates) {
+  for (const c of candidates) {
+    if (!c) continue;
+    try {
+      if (fs.existsSync(c)) return c;
+    } catch {
+      /* 忽略权限等异常，继续下一个候选 */
+    }
+  }
+  return null;
+}
+
+/** 读 JSON；失败抛 ReleaseEnvError（带路径，不含内容） */
+export function readJsonFile(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (e) {
+    throw new ReleaseEnvError(`读不了 JSON：${file}（${e.message}）`);
   }
 }
 
@@ -153,8 +176,7 @@ export function hashFile(file) {
  * 判不出来的字段返回 null —— 调用方必须按「没测到」处理，不许当成通过。
  * @param {string} file
  * @returns {{packageName:string|null, versionName:string|null, versionCode:number|null,
- *            debuggable:true|false|null, debuggableReason:string, variant:string|null,
- *            loopbackConsume:boolean, note:string|null}}
+ *            debuggable:true|false|null, debuggableReason:string, variant:string|null, note:string|null}}
  */
 export function inspectApk(file) {
   const out = {
@@ -164,7 +186,6 @@ export function inspectApk(file) {
     debuggable: null,
     debuggableReason: 'unknown',
     variant: null,
-    loopbackConsume: false,
     note: null,
   };
   const dbg = inspectApkDebugState(file);
@@ -178,19 +199,27 @@ export function inspectApk(file) {
     out.note = 'versionName 解析不出来（可能是资源引用），用 aapt2 dump badging 复核';
   }
 
-  // meta-data 标记（受签名覆盖，读法与 dl-release 服务端同源：apk-manifest.mjs 的 AXML 解析）：
-  //   <meta-data android:name="…ARTIFACT_VARIANT"  android:value="internal|standard">
-  //   <meta-data android:name="…LOOPBACK_CONSUME"  android:value="true|false">   ← #601
+  // 变体标记：<meta-data android:name="…ARTIFACT_VARIANT" android:value="internal|standard">
   try {
     const axml = readZipEntry(fs.readFileSync(file), 'AndroidManifest.xml');
-    const meta = metaDataFromManifest(axml);
-    const variant = meta.get(VARIANT_META_NAME);
-    if (variant === 'internal' || variant === 'standard') out.variant = variant;
-    // 只认显式 true：老包没有这一条 → false（与闸 2 的放行口径一致，不误伤历史包）
-    const loopback = (meta.get(LOOPBACK_META_NAME) ?? '').trim().toLowerCase();
-    out.loopbackConsume = loopback === 'true' || loopback === '1';
+    const doc = parseBinaryXml(axml);
+    const str = (a) => {
+      if (!a) return null;
+      if (typeof a.rawValue === 'string') return a.rawValue;
+      if (a.dataType === 0x03 && Array.isArray(doc.strings)) return doc.strings[a.data] ?? null;
+      return null;
+    };
+    for (const el of doc.elements) {
+      if (el.name !== 'meta-data') continue;
+      const nameAttr = el.attrs.find((a) => a.name === 'name');
+      if (str(nameAttr) !== VARIANT_META_NAME) continue;
+      const valueAttr = el.attrs.find((a) => a.name === 'value');
+      const v = str(valueAttr);
+      if (v === 'internal' || v === 'standard') out.variant = v;
+      break;
+    }
   } catch (e) {
-    out.note = `${out.note ? `${out.note}；` : ''}meta-data 标记读不到：${e.message}`;
+    out.note = `${out.note ? `${out.note}；` : ''}变体标记读不到：${e.message}`;
   }
   return out;
 }
@@ -286,39 +315,16 @@ export function resolveReleaseToken(opts = {}) {
  */
 export { BUILD_TYPES, BUILD_TYPE_SUFFIX_RE, buildTypeFor, isBuildType } from '../shared/build-types.mjs';
 
-/**
- * 已发布证书指纹的期望值（#702）。
- *
- * 读取逻辑**不在本文件**：唯一实现是 `scripts/lib/certFingerprint.mjs`（#697 修好的那一份）。
- * 这里以前自带一份「去 `android/app/build.gradle` 找 EXPECTED_CERT_SHA256 字面量」的实现 ——
- * #271 之后该值已迁到 `config/appIdentity.json`，于是它**恒返回 null**，
- * `release-check` 拿到 null 只打一句提示，从来没有真正比对过指纹（#702）。
- *
- * 现在：主源 `config/appIdentity.json` 的 `expectedCertSha256`，`build.gradle` 字面量只作老
- * checkout 的兼容回落；要拿到来源与「余下两份副本是否一致」的完整结论，用
- * `resolveExpectedCertSha256(root)`（同模块转出），别在这里再判一遍。
- *
- * @returns {string|null} 64 位小写十六进制；`null` = 判不出来（调用方**必须报错**，不许当通过）
- */
+/** 读 android/app/build.gradle 的 EXPECTED_CERT_SHA256（避免指纹在文档里再抄一份） */
 export function expectedCertSha256(root) {
-  return resolveExpectedCertSha256(root).value;
+  const file = path.join(root, 'android', 'app', 'build.gradle');
+  try {
+    const m = /EXPECTED_CERT_SHA256\s*=\s*['"]([0-9a-fA-F]{64})['"]/.exec(fs.readFileSync(file, 'utf8'));
+    return m ? m[1].toLowerCase() : null;
+  } catch {
+    return null;
+  }
 }
-
-/**
- * 期望指纹的完整解析结果 `{ value, source, invalid }` 与两条一致性判定（#702）。
- * 转出而不是各脚本自己实现：同一个判据两份实现 = 一个真一个假（#697 / #702）。
- *   · `assertSingleFingerprintSource`：配置与 build.gradle 字面量（若有）必须相等；
- *   · `assertMatchesPublishedCert`：期望值必须等于仓库记录的已发布证书（PUBLISHED_IDENTITY）。
- */
-export {
-  CERT_FALLBACK_REL,
-  CERT_PRIMARY_REL,
-  assertMatchesPublishedCert,
-  assertSingleFingerprintSource,
-  gradleCertLiteral,
-  publishedCertSha256,
-  resolveExpectedCertSha256,
-} from './lib/certFingerprint.mjs';
 
 /** 解析命令行：--flag value / --flag=value / --bool / 位置参数 */
 export function parseArgs(argv, { flags = [], multi = [] } = {}) {

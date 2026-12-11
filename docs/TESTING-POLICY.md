@@ -5,9 +5,6 @@
 - `tests/which.mjs` —— 改动文件 → 该跑的用例（含回落规则，`--self-test` 自证）
 - `tests/integration-baseline.json` —— 集成层基线失败清单（L2 只判「不新增失败」）
 - `tests/run-layer.mjs --baseline` —— 按基线清单比对并输出差异
-- [`docs/testing/exemptions.md`](testing/exemptions.md) —— **豁免登记契约**：六份「允许它先这样」的表
-  （集成基线 / flaky 隔离区 / 对抗基线 / 重复基线 / 重复白名单 / 快速子集排除）必须带
-  reason + 证据 + 承接单 + 到期日，且条件不成立时自己红（`pnpm run check:exemptions`，CI 每次跑）
 - `docs/testing.md` —— 集成层怎么跑、产物/端口/夹具要求
 - `tests/unit/gate-negative-controls.test.mjs` + `tests/gates/` —— 门禁自身的负向对照（见第 9 节）
 - [`docs/diagnostics-spec.md`](diagnostics-spec.md) —— 诊断日志的**最小字段集**（`stage` / `status` / `reason` /
@@ -27,117 +24,19 @@
 
 ---
 
-## 2. L0 快速门（每次提交）
-
-### 2.1 一条命令：`pnpm dev-check`
+## 2. L0 快速门（每次提交，目标 < 60s）
 
 ```bash
-pnpm hooks:install                  # 一次性：接上 .githooks（见 2.4）
-pnpm dev-check                      # 改完那一刻：33 道门禁（27 内容 + 6 慢档）+ tsc + lint，实测 12~18s
-pnpm dev-check -- --content         # 只跑纯内容门禁（pre-commit 跑的就是这条），实测 ~3s
-pnpm dev-check -- --strict          # HEAD 上本来就红的也算红（修 main / 发版前自查）
+npx tsc -p tsconfig.json                      # 类型
+npx oxlint src rspack.config.ts               # lint
+node tests/which.mjs --git --layer unit       # 受影响文件的单测（按改动映射）
 ```
 
-它**不新增任何检查**：跑的全是仓库里已有的 `check:*` 脚本，命令从 `package.json` 的 script
-**解析**出来（不在编排脚本里抄第二份 —— 抄一份就一定会漂，`tests/gates/README.md` 第 1 条坑就是这个）。
-编排入口是 `scripts/dev-check.mjs`，文件头写了分档、归因、退出码的完整口径。
-
-| 档 | 命令 | 判什么 | 实测（4 核本机） |
-| --- | --- | --- | --- |
-| 提交档 | `pnpm dev-check -- --content` | 27 道纯内容门禁：行尾 / 仓库卫生 / 大小写撞车 / DB 版本 / 重复实现 / 写死 IP·端口 / 端点与超时来源 / 消费侧白名单 / 日志字段 / i18n / 应用身份 / 产物前缀 / 脱敏规则 / 守卫语法 / 兼容基线 / 四个 CSS 兜底 / 上限收敛 / 图标留白 / fixture 清单 / webroot / 私有根 / 文档引用 / 方向验收 | 实测 ~3s（两跑 3.2s / 2.9s） |
-| 默认档 | `pnpm dev-check` | 上面 27 道 + 6 道慢一点的内容门禁（截图引用 / 能力文档同步 / 能力盘点 / 测试布局 / 测试重复 / 静态审计自检 `check:audit-selftest`）+ **类型门 + lint** = 最多 35 条判据 | 12~18s（4 核本机复测：只碰 `scripts/` 时 6.1s → 7.6s，多出的 ~1.5s 就是那道 3.7s 的自检挪过来的价） |
-| 厚档 | `pnpm test:fast` | 类型 + L0 快速子集（`tests/fast-subset.json` 减去最慢的 20 个文件）+ 黄金套件；**≤60s 是契约，超了 exit 1**（见第 10 节） | ~40-60s |
-
-并发 6 跑，所以默认档的墙钟是「最慢那一条」而不是「32 条相加」（实测 wall 12.3s / 串行 36.6s，4 核机器；
-机器上同时跑着别的 lane 时会到 18s 左右）。
-
-**深档共 6 道，其中 5 道带 `scope`**：只有你的改动落在它的输入范围里才跑 ——
-`check:ui-shots` 只看 `docs/ui/`，`check:test-layout` / `check:test-duplication` 只看 `tests/`，
-`check:capabilities` / `check:capabilities-docs` 看 `src/` + `android/`。所以「只改了一个 src 文件」时
-默认档不会被截图扫描的 8 秒拖住。唯一不带 `scope` 的是 `check:audit-selftest`（裁决 F）：它自检的是
-整个仓库的静态审计族，给了 `scope` 只会让它在大多数提交上被跳过 —— 而它恰恰是用来证明「平时绿不是
-因为它没扫到」的那条证据，跳过等于自废。跳过的会**逐条打印原因**（`跳过的 4 道（你的改动没碰到它们的输入，不是「通过」）`），
-不是静默省掉。工作区干净时（没有改动集可归因）同样按 scope 跳过 —— 那一刻你要的不是等 40 秒看仓库现状，
-要看现状用 `--deep` 全跑 / `--strict` 按「HEAD 上也不许红」的口径跑。
-
-### 2.2 为什么把这一批挪到本地（成本账，不是洁癖）
-
-`.github/workflows/ci.yml` 的 `checks` job 有 91 个步骤、20 分钟上限，其中 32 道是门禁。
-本地实测这 32 道里 **27 道是纯文本扫描，合计 ~15 秒**（串行 22 秒，并发 4 秒）。
-也就是说：一个 CRLF 文件、一对仅大小写不同的模块名、一行写死的 IP、一个写死的 IndexedDB 版本号，
-**本机 0.2~2 秒就能判死**，但以前要等 push 之后 CI 跑到 install + 前面十几步之后才红。
-
-而一旦红在那个位置，人的反应不是修，是**绕过**（跳过全量、在红的基础上继续叠 PR）。
-越晚的门禁越贵，也越容易被绕过 —— 绕过不是道德问题，是成本问题。
-
-### 2.3 红可归因（这条比「跑得全」重要）
-
-一个**在 HEAD 上本来就红**的门禁，如果本地聚合入口照实报红，结果只有一种：所有人每天看到同一条红，
-两天后这条命令就没人跑了。所以 `dev-check` 在门禁 exit≠0 时做三件事：
-
-1. 从该门禁的输出里**收割文件路径**（不去解析它的语义）；
-2. 收割到的路径**有落在你的改动集**（`git status` 的已跟踪改动 + 新增文件）→ **RED（你造成的）**，阻塞；
-3. 一个都不沾 → **△ HEAD（HEAD 上就有，不是你这次改坏的）**：照样打印，但不阻塞、exit 0；
-4. 一个路径都收割不到（输出里没点到文件）→ **按 RED 处理**：判不出归因就不许放行。
-
-归因是**现场算的**，没有基线登记表 —— 所以**不存在「豁免会过期」**这件事：别人把那条红修好，
-这里自动变绿；你新引入一条，这里立刻变红（`--strict` 可以关掉降级，按「HEAD 上也不许红」的口径跑）。
-
-**哪些门禁不做文件归因**：`check:i18n` 是 `attribution: 'strict'`。你在 `src/` 里加一个
-`t('new.key')`，它点名的是 `src/i18n/locales/*.json`（你没碰过的文件）—— 这种门禁做文件归因
-会把**你的**红说成「HEAD 上就有」，比不判更坏。跨文件的因果一律按 strict 处理。
-
-### 2.4 钩子：把「记得跑」变成「跑过了」
-
-```bash
-pnpm hooks:install        # git config --local core.hooksPath .githooks（零依赖，不用 husky）
-pnpm hooks:uninstall      # 永久关掉；`git commit --no-verify` 只跳过一次
-```
-
-| 钩子 | 跑什么 | 实测 |
-| --- | --- | --- |
-| `.githooks/pre-commit` | `dev-check --content --brief`（提交档） | ~3s |
-| `.githooks/pre-push` | `dev-check --brief`（默认档：内容 + 类型 + lint） | ~8s |
-
-三条必须知道的口径：
-
-1. **`core.hooksPath` 是 clone 级配置**，对这个 clone 的**所有 worktree** 同时生效。
-   多 lane 并行开 worktree 时，装一次＝每个 lane 的提交都会过一遍提交档（~4s）。
-2. **exit 2 = 判不了，钩子放行但大字告警**：缺 `node_modules`、入口配错、某道门禁自己说
-   「前置缺失」时，不该变成「代码不许提交」，但也**绝不算通过**（CI 上同样的口径：
-   `check:bundle-target` 头注释「没有产物 = 没有检查，所以一律判失败，不存在『跳过』」）。
-3. **没装钩子时 `dev-check` 会自己喊**：结尾一行 `⚠ 本地钩子没装（core.hooksPath=未设置）`。
-   「入口在不在用」不能靠自觉，得让工具自己报。
-
-### 2.5 本地判不了的那 10 道（明说不判，不装绿）
-
-| 门禁 | 为什么本地不判 |
-| --- | --- |
-| `check:bundle-target` `check:legacy` `check:syntax-floor` `check:matrix` `check:test-seam` | 判据的输入是**构建产物**（`dist/`）。本地没产物时它们 exit 2（= 判不了）。要本地判就先 `pnpm build`。 |
-| `check:keystore` `check:apk` `check:public-artifact-redaction` | 要签名材料 / 已构建 APK / 产物目录。CI 只跑 `--config-only` 降级档，全量在发布机。 |
-| `check:retention` | 要在分发机上跑。 |
-| `check:release-traceability` | 要 tags + `origin/main` 完整历史 + `gh`。合并前 / 发版前跑（`docs/RELEASE-CHECKLIST.md`）。 |
-
-这 10 道在 `dev-check --list` 里会连同理由一起列出来 —— **不跑也要说得出为什么**，
-静默跳过等于把一道门禁从视野里删掉。
-
-### 2.6 下一层：`pnpm test:fast`（类型 + 单测子集 + 黄金）
-
-`dev-check` 管「门禁类」判据（静态扫描 + 类型 + lint）；**行为**判据在下一层：
-
-```bash
-pnpm test:fast            # 类型 + L0 快速子集 + 黄金套件；≤60s 是契约，超预算自己 exit 1
-```
-
-- **只跑受影响文件的单测**这件事仍由 `tests/which.mjs` 负责（`node tests/which.mjs --git --layer unit`）：
-  改动文件 → 规则命中（`RULES`）或单测 import 反查 → 用例清单；映射不出来时**回落 unit 全量**并打印原因
-  （`! <文件>：… 回落 N 个用例`），不静默跳过。它适合**未知改动**（改了哪个文件都能找回 import 它的单测），
-  `test:affected` 适合「我知道改的是哪个域」（见第 10 节）。
-- ⚠ **已知边界（实测）**：`--git` 内部只读 `git diff --name-only HEAD`，**新建但还没 `git add` 的文件看不见**；
-  这种情况下它 exit 2 并打一句用法提示，看着像「你参数写错了」。现在绕开：`git add -N <新文件>` 之后再跑，
-  或者直接把路径当参数传（`node tests/which.mjs src/xxx.ts --layer unit`）、或用 `--stdin`。
-  （`pnpm dev-check` 的归因没有这个问题：它读 `git status --untracked-files=all`。）
-- 纯文档改动 → 0 个用例（只剩 `dev-check` 的内容门禁 + 类型/lint）。
+- **只跑受影响文件的单测**，不跑整层。映射由 `tests/which.mjs` 给出：
+  改动文件 → 规则命中（`RULES`）或单测 import 反查 → 用例清单。
+- 映射不出来时**回落 unit 全量**并打印原因（`! <文件>：… 回落 N 个用例`），不静默跳过。
+- 纯文档改动 → 0 个用例（L0 只剩 tsc + lint）。
+- 目标耗时：单测都是毫秒级，实际 < 20s；给 60s 上限是留给 tsc 冷启动。
 - 例：
 
 ```bash
@@ -173,24 +72,16 @@ npm run test:integration -- --baseline          # 集成全量与基线比对，
   - `NEW FAIL`：期望通过但失败 → 非零退出，**必须修或改基线并写理由**；
   - `FIXED?`：基线记为红但这次通过 → 非零退出提醒更新基线（防止基线永久腐烂）。
 - 发布前仍要跑一次 L2，并把「相对基线无新增失败」写进 Issue/CHANGELOG。
-- **上面这些判据由谁执行**：`FIXED?` 在 `tests/run-layer.mjs --baseline` 里；而「`known-red` 条目本身合不合格
-  （reason / 证据 / 承接单 / 到期日 / 是否已过期 / 承接单是否已关闭 / 是不是拿环境问题顶包）」由
-  `pnpm run check:exemptions` 判 —— 两者是同一个纪律的两端，缺一端就会退化成「一张可以随手加行的表」。
-  契约与逐字段要求见 [`docs/testing/exemptions.md`](testing/exemptions.md)。
 
 ## 5. 明确禁止
 
 1. **禁止每次改动跑全量集成。** 一次提交跑 20 个文件 ≈ 10 分钟，等于把门禁变成「没人跑」。
 2. **禁止重复构建多份 dist。** 一轮验证只允许一份标准构建（标准包）或一份内测构建；
    需要两套产物的用例（`mode-switch-plain`）自己按需构建到 `dist-plain/`，不许手工复制目录。
-3. **禁止真机/模拟器测试混入门禁。** `device/` 层需要 AVD，只人工跑；CI 与本门禁不启动模拟器、不做 APK 构建
-   （`assembleRelease` / `assembleDebug` 都不进门禁）。
-   例外只有一条：`checks` job 里的 `cd android && ./gradlew help` —— 它只做**配置阶段求值**（不编译、不打包、
-   不需要模拟器），用来拦「gradle 脚本坏了 → 打不出包」，见第 9.6 节。
+3. **禁止真机/模拟器测试混入门禁。** `device/` 层需要 AVD，只人工跑；CI 与本门禁不启动模拟器、不跑 Gradle。
 4. **禁止为无关用例反复重建产物。** 改 `docs/`、改单测时重建 dist 属于浪费，L0/L1 不做。
 5. **禁止用 skip 掩盖失败。** 期望红的用例照常执行，只在基线清单里标注 `known-red` + 原因；
-   `known-red` 条目必须关联 Issue，修好后从清单删除。**这条不再靠自觉**：`check:exemptions` 会因为
-   缺 reason/承接单/到期日、条目已过期、承接单已关闭、或者「因为缺产物/端口被占」登记成 known-red 而直接红。
+   `known-red` 条目必须关联 Issue，修好后从清单删除。
 6. **禁止并发跑多个集成文件。** 内存有限，多个 Chromium + 多份静态服务会 OOM；串行。
 
 ## 6. 超时与中止规则
@@ -211,17 +102,13 @@ npm run test:integration -- --baseline          # 集成全量与基线比对，
 
 | 场景 | 跑什么 | 预期耗时 |
 | --- | --- | --- |
-| **刚改完任何东西（默认动作）** | `pnpm dev-check`（内容门禁 + 类型 + lint；红可归因，见第 2 节） | 12~18s |
-| **提交前只想过一遍最便宜的** | `pnpm dev-check -- --content`（27 道纯内容门禁） | ~4s |
-| 改一个 `.ts` 逻辑，想知道「该跑哪些用例」 | `pnpm dev-check` + `tests/which.mjs --git --layer unit`；要连单测一起跑就用 `pnpm test:fast` | < 20s / ~40-60s |
+| 改一个 `.ts` 逻辑 | `tests/which.mjs --git --layer unit` | < 20s |
 | 改 UI / 设置页 / 渠道 | `tests/which.mjs --git`（域内 1~2 个集成） | 1~2min |
 | 改构建脚本 / 产物注入 | `internal-build` + `auto-title` | 2~3min |
-| 改 `android/` 的 gradle 脚本（`build.gradle` / `variables.gradle`） | `pnpm exec cap sync android && cd android && ./gradlew help --no-daemon`（先看第 9.6 节） | 20~40s（warm 缓存） |
 | 改 `deploy/dl-release/`（发布服务端 / APK 门禁 / 变体） | `pnpm run test:dl-release`（37 条）或 `node tests/run-layer.mjs server` | < 15s |
 | **新增 / 修改一道 CI 门禁** | `node tests/run-layer.mjs unit --only gate-negative-controls`（先看第 9 节） | < 30s |
 | **判断一条红是 flaky / 真红 / runner-dependent** | `node tests/run-layer.mjs --cross-runner-scan`（先看第 11.5 节） | < 10s |
 | **改跨 runner 判据本身** | `node tests/run-layer.mjs --selftest-cross-runner`（四拍自证 + 两条负向对照） | < 10s |
-| **改合并批次 / 逐文件判定本身**（`merged-*` / `tap.mjs` / `merge-verdict.mjs`） | `node --test tests/unit/runner-verdict-self-check.test.mjs`（必失败→FAIL / 体外的失败→FAIL / 改回旧逻辑→自检红，先看第 11.8 节） | < 5s |
 | 合并候选 | L0 + L1 | < 5min |
 | 发版前一次 | `npm test` + `npm run test:integration -- --baseline` | 10~15min |
 | 真机 / 链接导入原生 | `npm run test:device`（人工，需 AVD） | 3~8min |
@@ -231,10 +118,6 @@ npm run test:integration -- --baseline          # 集成全量与基线比对，
 ## 9. 门禁自身的负向对照（Issue #369）
 
 **一条硬规矩：新增或修改一道门禁时，必须同时提交一条负向对照。没有负向对照的门禁不许进 CI。**
-
-本节只管**负向对照**（证明门禁会咬）。门禁的另外三件事 —— **为什么存在（一句话事故）、红了找谁、
-加/删/豁免的准入** —— 写在 [`testing/gates-ledger.md`](testing/gates-ledger.md)：**加门禁前先过它的
-§3 四问**，否则这一节的负向对照只是在给一道没人说得清理由的门禁做背书。
 
 ### 9.1 为什么这条规矩必须写死
 
@@ -281,12 +164,9 @@ npm run test:integration -- --baseline          # 集成全量与基线比对，
 
 所以：**用例进 `tests/unit/`（`run-layer` 枚举得到、CI 每次跑），必错输入与骨架进 `tests/gates/`。**
 
-### 9.4 现状清单（2026-11-21，#697 后 ci.yml 里的 32 道门禁）
+### 9.4 现状清单（2026-11-20，ci.yml 里的 21 道门禁）
 
 > 口径：ci.yml 里每一条 `run: pnpm run <gate>` 算一道。单元层那一步是 `run: pnpm test`（整层），不在此列。
->
-> **标题里的数字是 2026-11-21 的快照，不要照它维护**：新接线的门禁会立刻让它过期（`docs/testing/gates-ledger.md`
-> 因此刻意不写计数）。现算一份：`grep -o 'run: pnpm run [a-z:-]*' .github/workflows/ci.yml | sort -u`。
 
 | 门禁 | 负向对照 | 注入 / 反例 | 落在哪 |
 | --- | --- | --- | --- |
@@ -303,7 +183,7 @@ npm run test:integration -- --baseline          # 集成全量与基线比对，
 | `type` | ✅ 注入（#369） | fixture 里的 TS2322 拷进 `src/` | 同上 |
 | `lint` | ✅ 注入（#369） | fixture 里的 `debugger` 拷进 `src/` | 同上 |
 | `build:internal` | ✅ 注入（#369） | 临时副本里注入语法错模块并让 entry 真的 import | 同上 |
-| `build`（黄金 job 的标准包） | ✅ 注入（#369） | 同上，N3 对**两条命令**都断言「注入后必红」（共用 `scripts/build.mjs`） | 同上 |
+| `build`（黄金 job 的标准包） | ✅ 注入（#369） | 同上，N3 对**两条命令**都断言「注入后必红」（共用 `老壳构建脚本`） | 同上 |
 | `test:golden` | ⚠️ **缺口**（自带硬门，非检测对照） | 缺产物 / 产物种类不对 → 直接红、不 SKIP；端到端负向对照要真浏览器，见 `KNOWN_GAPS` | `tests/run-golden.mjs` |
 | `check:log-coverage` | ⚠️ **缺口** | 脚本自带 `--selftest`（3 个反例），但 CI 调用没带 flag | `scripts/check-log-coverage.mjs` |
 | `check:i18n`（#413 接线） | ✅ CI 注入 | CI 删掉 zh 的一条真实文案（`compatBootTitle`）→ R1「只在 en 里」必红，还原后绿 | `.github/workflows/ci.yml` |
@@ -311,12 +191,9 @@ npm run test:integration -- --baseline          # 集成全量与基线比对，
 | `check:capabilities`（#413 接线） | ⚠️ **缺口** | 默认 warn 档永远 `exit 0`（10 处能力假设缺陷在案，见 `KNOWN_GAPS`）；`--strict` 档才有红可打 | `scripts/check-capabilities.mjs` |
 | `test:dl-release`（#415 接线） | ✅ 注入（#415） | 往 `deploy/dl-release/test` 拷一条**必红**用例 → `node --test deploy/dl-release/test/*.test.mjs` 必须 exit≠0，删掉后 exit 0（N7；同时钉住「入口被加 `\|\| true` / `continue-on-error` / glob 改窄」三种软化） | `tests/unit/gate-negative-controls.test.mjs` |
 | `check:doc-refs`（本轮接线） | ✅ CI 注入 | CI 往 `docs/` 塞一份写着不存在路径的 md → 必 exit 1，删掉后 exit 0 | `.github/workflows/ci.yml` |
-| `check:case-collision`（#557 新建） | ✅ CI 注入 + 自带 `--selftest` | CI 在 `src/` 下造一对仅大小写不同的模块文件（同一个名字、只差大小写）→ 必 exit 1，删掉后 exit 0；脚本 `--selftest` 另有 4 条反例（R1 路径 / R2 目录 / R3 模块 stem / `.d.ts`）+ 2 条正例 | `.github/workflows/ci.yml` / `scripts/check-case-collision.mjs` |
-| `check:db-version`（#547 新建） | ✅ CI 注入 | CI 往 `tests/unit/check-ip-version.test.mjs` 追加一行 `indexedDB.open('chat-demo', 99)` → 必 exit 1，且必须报出「文件:行 硬编码版本 99」并指到注入文件（两条都查，防止扫描目录被改窄后仍然 exit≠0），还原后 exit 0；脚本另有 `--selftest`（13 条：注释/字符串放行、变量放行、`openDB<…>` 泛型必报） | `.github/workflows/ci.yml` / `scripts/check-db-version.mjs` |
-| `check:keystore`（#697 修 + 接线） | ✅ 注入 + CI 注入 | 形状四拍：键名错 / 路径错 / 口令错 / 别名错 → exit 1 且点名；缺文件 → exit 2；**指纹不符 → exit 1 且点名「期望 X 实际 Y（来源 config/appIdentity.json）」**（#697 之前这条是死代码：期望值还去 `android/app/build.gradle` 找字面量，而 #271 之后它只记在 `config/appIdentity.json`，于是比较分支永不进入） | `tests/unit/gate-negative-controls.test.mjs`（N8）/ `.github/workflows/ci.yml` |
-| `check:consume-api`（#487 接线） | ✅ CI 注入 | CI 往 `src/` 塞一条**白名单外**的 `/api/v1/**` 路径字面量（`/api/v1/__gate_neg_not_whitelisted`）→ R3 必 exit 1 且指到注入文件，删掉后 exit 0（不用脚本自带的 `--selftest`：那条只证明 R2，白名单 R3 才是主判据） | `.github/workflows/ci.yml` |
-| `check:release-traceability`（v1.4.5 事故新建） | ✅ CI 注入 + L0 | CI 造一个**不在** `origin/main` 历史里的 tag（`git commit-tree` 造一个父提交是 main 的提交，只写对象、不动工作区/分支/远端）→ 必 exit 1 且点名 tag 与 sha，指回 `origin/main` → exit 0（四拍，还原放 `trap`）；判据是**祖先关系**，不是 `git diff <tag> main`（那次差异里 7 行是注释、两个文件根本不进包）。L0（`tests/unit/release-traceability.test.mjs`）另钉 ci.yml 造不出来的形态：annotated tag 必须先 deref / gh 不可用 → exit 2（不许伪装成「不在 main 上」）/ 浅克隆与缺 `origin/main` → exit 2 并点明修法 / `--offline-skip` 在 CI 里被硬禁 / **豁免清单**（#651 追加）：命中 → `[ALLOW]` 且 exit 0、`reviewAfter` 过期（`--now` 注入）→ exit 1、`--strict`（CI 自动等价开启）缺 `reason`/`reviewAfter` → exit 1、清单里的 tag 已不存在 → `[WARN]` 点名清理 | `.github/workflows/ci.yml` / `tests/unit/release-traceability.test.mjs` |
-| `check:public-artifact-redaction`（#745 第 3 步新建） | ✅ 自带（单测五拍） | **不在 ci.yml**（发布前手动跑，需要已构建的 APK；不计入本节 32 道计数，见 `docs/RELEASE-CHECKLIST.md` B3b）：临时产物目录里塞内网 IP → exit 1 且点名到 config 字段；端口表从配置动态派生（换配置后旧端口不报、新端口才报）；`--allow-host` + `--allow-port` 双给 → exit 0 且打印放行清单，**只给主机仍然红**；非 zip / 空目录 / 无输入 → exit 2；XML 命名空间与 `redacted.local` 跳过并计数、不误报 | `tests/unit/public-artifact-redaction.test.mjs` |
+| `check:script-targets`（#81 接线） | ✅ CI 注入 | CI 给 `package.json` 塞一条指向不存在脚本的 `node` 目标 → 必 exit 1，还原后 exit 0 | `.github/workflows/ci.yml` |
+| `@jingluo/mobile typecheck`（#53 接线） | ⚠️ **部分** | 阻断档已进 CI（`pnpm --filter @jingluo/mobile run typecheck`），普通类型错误必红；但 typed routes 声明 `.expo/types/router.d.ts` **只有 Metro dev server 生成**，CI 检出里没有它 → 写错路由仍然不报（实测 `/logn` exit 0；补上生成物后 exit 1）。这一层由 `check:mobile-routes` 兜住 | `.github/workflows/ci.yml` |
+| `check:mobile-routes`（#53 接线） | ✅ CI 注入 | CI 把 `router.push('/login')` 改成 `'/logn'` → 必 exit 1，还原后 exit 0 | `.github/workflows/ci.yml` |
 
 「登记」不是给人看的注释：`tests/unit/gate-negative-controls.test.mjs` 的 `N6` 用例会读
 `.github/workflows/ci.yml`，**每出现一条 `run: pnpm run <gate>`，登记表里就必须有一条**，否则这个用例红，
@@ -335,35 +212,9 @@ npm run test:integration -- --baseline          # 集成全量与基线比对，
 任何一环断了直接红，报错指到**该补的那一环**（补 ci.yml 的对照步骤），而不是回来补测试里的一行正则。
 "只 echo 不判定"的步骤不算对照：`exit 1` 必须是独立命令行，文案里出现 `exit 1` 不算数。
 
-### 9.4a `check:doc-refs` 的引用解析口径（写死，别再猜）
-
-文档里的「文件:行号」按什么基准解析，只有这一套口径（判据实现见 `scripts/check-doc-refs.mjs` 脚本头
-「相对路径引用」与「`.github/**` 的引用」两节，反例见 `--selftest` ⑦–⑪）：
-
-| 引用写法 | 解析基准 | 判不了的时候 |
-| --- | --- | --- |
-| `src/services/api/client.ts`、`android/app/build.gradle`（带 `/`、首段是仓库根下的真实目录） | **仓库根** | 文件不存在 → 红 |
-| `components/settings/Settings.module.css`（首段不是仓库根下的条目，即省略了 `src/`） | 全仓**路径后缀唯一匹配** | 零匹配 / 多匹配 → WARN 点名 |
-| `releases.json`、`metrics.json`（裸名、不带行号） | 不判（远端清单 / 采集产物，不是仓库文件） | 只记账 |
-| `.github/workflows/ci.yml:104` | **仓库根**（前导点算路径的一部分，不算「名字的尾巴」） | 文件不存在 / 行号错 → 红 |
-| `./build-apk.sh`、`./src/main.tsx` | ① **文档所在目录** → ② **仓库根** | 两段都不中 → 红，并把试过的两段基址印出来 |
-| `../shared/build-types.mjs`（markdown 链接的常规写法） | ① **文档所在目录**（= 仓库根的 `shared/build-types.mjs`）→ ② 仓库根 | 同上 |
-| 两层上跳（`../..` + 文件名，在 `docs/` 下会越出仓库根） | **刻意不支持** → 显式红（`relative-escape`），不许静默跳过 | — |
-| `from './client.js'`（import 说明符） | 不判：基准是**导入它的那个模块**，不是仓库根也不是文档目录 | 只记 `module-specifier` 账 |
-
-两条容易踩的：
-
-1. **相对路径两段基址是顺序固定的**（先文档目录、后仓库根），不是"哪个中了算哪个"：两段落在**两个不同**
-   文件时判 WARN 要求补成仓库相对路径 —— 否则同一个 `./x` 在两份文档里会指向两个不同的文件，而门禁全绿。
-2. **删除线 `~~…~~` 是「曾存在、现已删除」的显式标记**，不判定但会计数打印。引用一个已删除的文件
-   （例如 `~~.github/workflows/release.yml~~`）就该这么写，别为了让门禁绿而删掉那段说明。
-
-账本口径（`scripts/audit-debt/check-doc-refs.json`）：**只许等于现状**。死引用永不记账；行号漂移按到期日
-记账；**账面比实际多也判红**（修好了但没销账 = 账本在骗人，与 `check:ui-shots` 同一口径）。
-
 ### 9.5 `build` 为什么**能**做负向对照（成本实测，别再当"不适用"）
 
-`build`（`node scripts/build.mjs --internal`）曾被登记为"慢，可能不适用"。实测**没必要放弃**：
+`build`（`老壳构建脚本`）曾被登记为"慢，可能不适用"。实测**没必要放弃**：
 
 | 口径 | 实测耗时 |
 | --- | --- |
@@ -373,42 +224,14 @@ npm run test:integration -- --baseline          # 集成全量与基线比对，
 代价这么低是因为两条口径：
 
 1. **注入在仓库的临时副本里做**，不碰工作树：只拷 `src/`、`shared/`、`config/`、`scripts/`、
-   `package.json`、`rspack.config.ts`、`tsconfig.json`、`LICENSE`（约 8 MB），`node_modules` 用软链
+   `package.json`、`老壳打包配置`、`tsconfig.json`、`LICENSE`（约 8 MB），`node_modules` 用软链
    （305 MB 不复制）。
 2. **注入必须让 entry 真的 import 那个坏模块**：rspack 只编译**进图**的模块，孤立丢一个语法错文件到
-   `src/` 底下不会红（实测：编译成功、`[build] OK`）。所以用例往副本的 `src/main.tsx` 末尾加一行
+   `src/` 底下不会红（实测：编译成功、`[build] OK`）。所以用例往副本的 `老壳 Web 入口` 末尾加一行
    `import './…-probe'` —— 这一步才是"注入"。
 
 因此 `build` 有真负向对照，不再登记为"不适用"。ci.yml 里的**两条**构建命令（`build:internal` 与黄金 job 的
 `build`）共用同一个包装脚本，N3 对两条都做了一遍，避免出现「内测包有对照、标准包没有」的半覆盖。
-
-### 9.6 `gradle help`：**JS 侧全绿 ≠ 出得了包**（Issue #563）
-
-**这句话是这条门禁唯一的存在理由，请照着念一遍**：`type` / `lint` / `pnpm test` / 产物扫描全绿，
-**不等于**这个仓库出得了包。
-
-证据是 #557：main 上 22 道门禁全绿，`./gradlew` 直接 FAILURE —— `android/app/build.gradle:148`
-把 Groovy 闭包的箭头写在了 `}` 外面（`{ String name, int from } ->`），gradle 在**配置阶段**
-就 `Unexpected input: '->' @ line 148` 退出，APK 根本走不到编译。这一行**没有任何 JS 侧门禁看得见**：
-tsc 不读 `.gradle`、oxlint 只扫 `src`、单测不碰 Android、产物扫描只看 `dist/`。
-所以补的这一条不在「JS 门禁」的延长线上，它补的是一个**盲区**：
-
-| 项 | 值 |
-| --- | --- |
-| 步骤 | `cd android && ./gradlew help --no-daemon --console=plain`（`checks` job，排在 `Build (internal)` 之后） |
-| 前置 | `pnpm exec cap sync android`（`android/capacitor-cordova-android-plugins/` 与 assets 是 **cap 生成物、不入库**；不加这一步，干净 checkout 上必然红在 `Could not read script …/cordova.variables.gradle`——那是假红，不是门禁在工作） |
-| 缓存 | `~/.gradle/caches` + `~/.gradle/wrapper`（`actions/cache`，key 含 wrapper / gradle 脚本的 hash） |
-| 上限 | `timeout-minutes: 5`（冷缓存首跑要下 `gradle-8.14.3-all`）；超时即红，不静默拖慢 PR |
-| 实测（CI，冷缓存首跑：`~/.gradle` 全空，gradle 发行版是真下的） | **34s**（run `44741030036`，`13:05:17 → 13:05:51`）；同 job 全程 142s → 远低于「>3 分钟才退到只在 main 跑」的阈值，故 PR 与 main 都跑 |
-| 实测（本机 warm 缓存，Linux + JDK 21） | 首次 35.6s / 二次 19.9s；**注入 #557 那个语法错后 12.7s FAILED**，报错逐字复现 `151: Unexpected input: '->'`；还原后 19.9s OK |
-| 为什么不用 `assembleRelease` | 太贵（真下 AGP 依赖 + 打 dex，分钟级）。`help` 属于 configuration 阶段，`build.gradle` / `app/build.gradle` / `capacitor.build.gradle` / `settings.gradle` 都会被求值——语法错、`apply from` 到不存在的文件、未知属性全在这一步红 |
-
-**它不是一道 `pnpm run <gate>`，所以**
-（1）不进 9.4 的 25 道计数；
-（2）不走 C8 的「gate → script → 真判定步骤」派生链（那套链条的起点是 `package.json` 的 script）；
-（3）负向对照因此**不进 ci.yml**（每加一次注入就要多跑一次 gradle，成本与收益不成比例），
-而是以「本机四拍 + 结论写进 #563」的形式留证：**正例 OK → 注入 #557 那种闭包语法错 → 必红且报错点对 → 还原 → OK**。
-以后要加第二条 gradle 类门禁（例如 `./gradlew tasks --all`），先把这条的负向对照补成 CI 步骤，再加新的。
 
 
 ---
@@ -424,11 +247,10 @@ tsc 不读 `.gradle`、oxlint 只扫 `src`、单测不碰 Android、产物扫描
 
 | 场景 | 命令 | 声明预算 | 实际做了什么 |
 | --- | --- | --- | --- |
-| 改完那一刻（每改一次都该跑） | `pnpm dev-check` | 12~18s（无硬预算；超了先看是哪一道慢，见下） | 32 道已有内容门禁（并发跑）+ `tsc` + `oxlint`；**红可归因**：只把「落在你改动集里的」算红，HEAD 上本来就红的不阻塞（第 2 节） |
-| 要「行为级」一轮（类型 + 单测子集 + 黄金） | `pnpm test:fast` | **≤60s（超出 exit 1）** | `tsc` + L0 快速子集（`tests/unit` 减去 `tests/fast-subset.json` 登记的 20 个慢文件，默认并发 3）+ 黄金套件 4 条主路径 |
+| 提交前 / 推送前 | `pnpm test:fast` | **≤60s（超出 exit 1）** | `tsc` + L0 快速子集（`tests/unit` 减去 `tests/fast-subset.json` 登记的 20 个慢文件，默认并发 3）+ 黄金套件 4 条主路径 |
 | 改完一处、想知道「就这一处该跑什么」 | `pnpm test:affected -- <改动路径...>` | 秒级~1min | 按 `tests/domain-map.json` 的 10 个域挑 unit + regression + golden，并把选中的用例真的跑掉；集成用例只列出、要 `--with-integration` 才跑 |
 | 合并前 / 发版前 | `pnpm test:full` | 分钟~20 分钟 | unit 全量 + regression + golden + integration（集成层 `--baseline`，只判「不新增失败」） |
-| 想知道「现在整体长什么样」 | `pnpm test:report` | < 2s | 生成 `docs/testing/report.md`（各层文件数/用例数/上次实测耗时、每域功能点覆盖、known-red/flaky 清单） |
+| 想知道「现在整体长什么样」 | `pnpm test:report` | < 2s | 生成 testing 看板报告 `report.md`（各层文件数/用例数/上次实测耗时、每域功能点覆盖、known-red/flaky 清单） |
 
 三条「为什么这么定」：
 
@@ -460,7 +282,7 @@ tsc 不读 `.gradle`、oxlint 只扫 `src`、单测不碰 Android、产物扫描
 适合**未知变更**（改了哪个文件都能找回 import 它的单测）；`test:affected` 靠**域级 glob 映射**，
 适合「我知道改的是哪个域，要把这个域的用例一次挑全」（含 regression / golden / integration）。
 
-### 10.3 看板（`docs/testing/report.md`）
+### 10.3 看板（`report.md`，由 `test-report` 生成）
 
 - 生成器：`scripts/test-report.mjs`；**不接 CI（本单）**，接线留 follow-up（`ci.yml` 同时有别的改动在进行）。
 - 文件数**实时**清点；用例数与耗时只来自 `tests/timing-baseline.json` 的上次实测（逐条带 `measuredAt` 与采集命令）。
@@ -485,7 +307,7 @@ tsc 不读 `.gradle`、oxlint 只扫 `src`、单测不碰 Android、产物扫描
 | 环节 | 行为 | 证据出口 |
 | --- | --- | --- |
 | 失败用例 | 自动**重跑 1 次**（`--no-retry` 可关） | 终端 `↻ 红了…按 flaky 判据重跑一次` |
-| 重跑通过 | 标 `PASS(flaky)`，当绿放行，但**必须留痕**（默认只**观察**、不写仓库，见 11.1.1） | 终端 `FLAKY <文件>` / `--json` 的 `flaky` 字段 / job summary |
+| 重跑通过 | 标 `PASS(flaky)`，当绿放行，但**必须登记** | 终端 `FLAKY <文件>` / `--json` 的 `flaky` 字段 / job summary |
 | 重跑仍红 | 真红，照旧失败 | `--json` 的 `results[].ok=false` |
 | 连续 3 次 flaky | 进 **quarantine**：默认跳过该用例（`--include-quarantined` / `--case` 可强制跑） | 终端 `QUARANTINED`、job summary |
 | quarantine 期间 | **每 7 天**提醒一次修复（同一天只提醒一次） | 终端 `⏰ flaky 每周提醒` |
@@ -496,46 +318,10 @@ tsc 不读 `.gradle`、oxlint 只扫 `src`、单测不碰 Android、产物扫描
 | 每次 run | **三态**判定（真红 / flaky / runner-dependent）落到终态、`--json` 与 job summary | job summary 的「三态」表 |
 | 每次 run | 时序窗口**静态提示**（`waitForTimeout` / 固定 sleep / 依赖动画时长），警告级、不阻塞 | 终端 `⚠ 时序窗口静态提示` / `--json` 的 `timingWarnings` |
 
-登记簿：`tests/flaky-registry.json`，每条 `{ test, kind, firstSeen, count, lastSeen, runners[], evidence[], reason?, followUp? }`
+登记簿：`tests/flaky-registry.json`，每条 `{ test, kind, firstSeen, count, lastSeen, runners[], evidence[] }`
 + `streak` / `history` / `quarantinedAt` / `lastGreen` / `lastRedAt`
 （`kind` = `"same-runner"` | `"cross-runner"`；形状与判据见 `scripts/flaky-registry.mjs` 文件头）。
-**别手改字段**：登记只能靠 `--record-flaky` + 人写的 `reason` / `followUp`（见下节）；
-唯一需要人动手的是把 quarantine 里的用例修掉、把 cross-runner 的用例改成等终态。
-
-#### 11.1.1 写入口径：普通跑测试**只读**，登记是一次决定
-
-> 这条是 2026-11 补的（门禁优化）。以前 `run-layer` 跑完一轮就无条件 `writeFile` 登记簿，于是：
->
-> 1. **它污染「改了哪些文件」**。`tests/flaky-registry.json` 是 git 跟踪的，跑一次 `pnpm test`
->    工作区就多一处 `M`（哪怕只是把 `lastGreen` 从旧时刻刷成现在，或者新登记一条别人的用例）。
->    本地入口 `pnpm dev-check` 正是用 `git status --untracked-files=all` 算「你改了哪些文件」、
->    再据此判断「这条红是不是你造成的」—— 测试一跑，归因就不可信，而「红可归因」是这套门禁的地基。
-> 2. **它让豁免不需要人做决定**。原来 `reason` 是 runner 自己拼的
->    `红：local:host#normal / 绿：local:host#busy` —— 那不是判定，是「我刚看见两次结果不同」。
->    于是「豁免必须带 reason / evidence / followUp / 到期日，且必须是一次决定」直接被后门废掉。
-
-| 场景 | 行为 |
-| --- | --- |
-| 默认（`pnpm test` / `node tests/run-layer.mjs unit` 等） | 登记簿**只读**；本轮观察到的抖动写进**不跟踪**的观察记录：`<OS 临时目录>/deepseek-app-flaky-observations/observed-<commit>.json`（`--registry-out <path>` 可改）。终端明说「本次观察到 N 次抖动，已写到 <path>；要登记请跑 `<命令>`」 |
-| 显式登记 | `--record-flaky --reason "<为什么这是抖动，不是真红>" --follow-up "<谁在什么时候修>"`。**缺一条就拒绝写入**（exit 2，一个用例都不跑），`reason` 若仍是自动拼装的「红：…/绿：…」也拒绝 |
-| `--cross-runner-scan` | 与上面同一口径：默认只产报告 + 观察记录，`--record-flaky`（带 reason/followUp）才写仓库 |
-| 观察记录 vs 登记簿 | 观察记录 `{ kind: "flaky-observation", observed: {...}, wouldRecord: {...} }` 是**证据**：不放行任何文件、不参与隔离判定；登记簿才是**决定** |
-
-```bash
-# 只看本轮观察到什么（不动仓库；默认就是这个行为）
-node tests/run-layer.mjs unit
-
-# 真的登记一条（人写的理由 + 跟进，缺一条会被拒）
-node tests/run-layer.mjs unit --record-flaky \
-  --reason "只在 LANG=en_US 下红：i18n 默认语言跟着环境走，这条用例没坏" \
-  --follow-up "#999 钉住语言后复核 / 2026-12-05 前"
-
-# 自证：默认只读 / 显式模式缺 reason 被拒 / 自动拼装的理由写不进去
-node tests/run-layer.mjs --selftest-write-policy
-```
-
-**代价与取舍**：默认模式下 streak / quarantine 计数不再跨轮累积（只有人显式登记时才累积）。
-这是故意的 —— 隔离区（跳过用例）本身就是一种豁免，累积它同样得有人按过手印。
+**别手改字段**：只能通过跑测试更新；唯一需要人介入的是把 quarantine 里的用例修掉、把 cross-runner 的用例改成等终态。
 
 判据的单测：`tests/unit/flaky-registry.test.mjs`（16 条：8 条 #406 的复发/隔离规则 + 8 条 #456 的跨 runner /
 三态 / 静态提示，其中 5 条是「不该命中」的负向对照）。
@@ -572,11 +358,6 @@ node tests/run-layer.mjs --selftest-write-policy
 | **D 功能下线/重复** | 功能已删，或该契约已有专用文件覆盖 | 删测试（段）、删基线条目，并在注释里写明覆盖去哪了 |
 
 **删条目的硬要求**：跑绿 ⇒ `--baseline` 会报 `FIXED?` 并要求删条目；反过来说，条目没删就等于没修好。
-
-> 本节的三条纪律（写 reason + 证据 + followUp、跑绿要删、禁止拿环境问题顶包）与其它五份豁免表
-> （flaky 隔离区 / 对抗基线 / 重复基线 / 重复白名单 / 快速子集排除）共用同一份契约：
-> [`docs/testing/exemptions.md`](testing/exemptions.md)。**豁免条目现在必须有到期日**（`reviewAfter`），
-> 并且到期 / 承接单被关闭 / 已经跑绿 / 对象文件不存在 / 长期没人实跑，`pnpm run check:exemptions` 都会红。
  (test: known-red 清零（7→1）+ flaky 自动登记 + 硬编码端口检查（#406）)
 
 ### 11.5 三种结论的定义与处置（三态，#456）
@@ -597,7 +378,7 @@ node tests/run-layer.mjs --selftest-write-policy
 理由不是洁癖，是**它根本不解决问题**：窗口是产品侧的速度，机器越快窗口越窄；把等待时间调大只是让
 快机器上更容易输，慢机器上继续掩盖竞态。`#406` 的 case 10 就是范例 —— 判据是「等终态轮询 + 前置断言
 `取消落在导入中段`」，删掉了固定 `waitForTimeout(3000)`，窗口万一没兜住就**当场报红说明原因**，
-而不是静默变绿。可复用的写法见 `tests/integration/url-import-stages.test.mjs` 的 `until()` / `gate`。
+而不是静默变绿。可复用的写法见 `URL 导入阶段用例（已删）` 的 `until()` / `gate`。
 
 两条配套纪律：
 
@@ -613,7 +394,7 @@ node tests/run-layer.mjs --selftest-write-policy
 | --- | --- | --- |
 | 1 记录 | 每次 run 写一份 `{ commit, runner, results[] }`；runner 身份 = CI 的 `runner.name`（本地 = hostname + 负载档），附负载快照 `loadavg/cpus/freeMem` | `tests/run-layer.mjs` → `.flaky-runs/`（`FLAKY_RUNS_DIR` 可改） |
 | 2 聚合 | 把同一 commit 的记录放到一起，逐用例比结论 | `node tests/run-layer.mjs --cross-runner-scan --record-dir <dir>`（纯 Node、不跑用例、< 1s） |
-| 3 登记 | 命中的写进 `tests/flaky-registry.json`（`kind`/`runners`/`evidence`），并出 job summary。**默认只写观察记录**（见 11.1.1）；落进仓库要 `--record-flaky --reason ... --follow-up ...` | 同上；同一份证据不重复计数（幂等） |
+| 3 登记 | 命中的写进 `tests/flaky-registry.json`（`kind`/`runners`/`evidence`），并出 job summary | 同上；同一份证据不重复计数（幂等） |
 
 「runner 不同」的口径（为什么要给本地也编个身份）：CI 每个 job 一台新 VM，`runner.name` 不同就是不同机器；
 本地只有一台机器，但它在「空载 / 正常 / 满载」三种状态下就是三种执行环境 —— 这正是要看见的变量，
@@ -646,170 +427,6 @@ node tests/run-layer.mjs --selftest-cross-runner
 - 现状（2026-11-20）：`tests/{unit,integration,e2e,device}` 里 54 个文件、317 处命中 —— 存量清了才谈得上
   把它升级成阻塞门禁（那属于后续单，不在 #456）。
 - 全量清单在 `--json` 报告的 `timingWarnings` 里（终端只打前 8 个文件，避免刷屏）。
-
-### 11.8 合并批次的判定：**不许**只看 `test()` 的 promise（Issue #501，P0）
-
-一句话：**合并批次里「这条用例红了没有」只能取 `node:test` 自己给出的结构化结果；`test()` 返回的
-promise 兑不兑现，与用例过没过无关。**
-
-`node:test` 的 `test()` 在**断言失败时依然 fulfilled**（红只体现在 node 自己的报告与进程退出码上）。
-`tests/helpers/merged-tracker.mjs` 原来就靠它判绿，于是合并批次里：
-
-```text
-assert.equal(1, 2)   →  << FILE … PASS tests=1 pass=1 fail=0   退出码 0
-```
-
-一个进程跑 N 个文件时又没有「单文件退出码」可比，失败就被彻底吞掉 —— unit 层「全绿」的结论
-整个建立在这个看不见断言失败的运行器上。#501 的修法是三层，缺一层都不算修好：
-
-| 层 | 位置 | 作用 |
-| --- | --- | --- |
-| ① 用例体记账 | `tests/helpers/merged-node-test.mjs` + `merged-tracker.mjs` | 包住用例体/嵌套 `t.test`/钩子，捕获**抛出来的错误** → 能指名道姓「哪条红了」 |
-| ② node 的判定（**权威**） | `tests/helpers/tap.mjs` + `merge-verdict.mjs`，runner 用 `--test-reporter=tap --test-reporter-destination=<file>` 取 | 钩子抛错、超时、`t.plan` 数量不符、未捕获异常挂到用例上……**用例体里看不见的失败只有这层能抓** |
-| ③ 整批复核 | `tests/helpers/runtime.mjs`（`runMergedBatch`） | 逐文件计数之和必须等于 TAP 总数、失败数不许少于 TAP 报的；对不上 ⇒ `unreliable` ⇒ 整批退到单文件进程复核（退出码是权威），**绝不放绿** |
-
-三条硬规矩：
-
-1. **不许用「用例数」之外的信号替代判定**：只看进程退出码 → 归因不到文件；只看 promise → 看不见断言
-   失败；两者都会被判成假绿。
-2. **对不上就红，不许降级成绿**：TAP 与逐文件记账不一致时，正确动作是「退到单文件进程复核」，
-   不是「按批内结果放绿」。
-3. **自检必须咬住**：`tests/unit/runner-verdict-self-check.test.mjs` 三拍 —— 必失败用例必须 FAIL、
-   用例体外的失败（`t.plan`/钩子）必须 FAIL、**把判定改回旧逻辑必须变红**。改 `merged-*` / `tap.mjs` /
-   `merge-verdict.mjs` 时这条必须绿；它红了说明判定被改软了，不是「用例过时」。
-
-> 顺带钉住的另一个假绿（#501 自检时发现）：`NODE_TEST_CONTEXT` 会被子进程继承。合并入口继承它就不走
-> 自己的 reporter；单文件 `node --test` 继承它会打印「run() is being called recursively…skipping running
-> files」然后 **exit 0**（一条用例没跑却报绿）。`helpers/runtime.mjs` 现在统一剥掉这两个 env。
-
-### 11.9 INFRA：runner 自己崩了，不算用例失败（Issue #611 / 裁决 #614）
-
-一句话：**`node --test` 的 IPC 反序列化失败是真红的一种，但它不是「用例失败」；判定要把它认出来、
-单独重跑一次，然后**仍然按红上报**（裁决 #614），只是结论必须写清是哪一种红。**
-
-CI 曾出现过这种红，同一份代码本地三种跑法（单跑 / `run-layer --case` / 整层 186 文件）全绿：
-
-```text
->> tests/unit/domain05-download-state-machine.test.mjs
-#   ✓ 206 连续分块…                                  ← 用例已经跑出 ✓
-failureType: 'uncaughtException'
-error: 'Unable to deserialize cloned data due to invalid or unsupported version.'
-stack: … node:internal/test_runner/runner:354 → FileTest.parseMessage
-```
-
-红在 `node --test` **父进程反序列化子进程消息**这一层，不是任何一条断言。判据是**三条同时命中**
-（`tests/helpers/merge-verdict.mjs` 的 `INFRA_IPC_SIGNATURE`，也是 `tests/flaky-registry.json`
-里 `infraSignatures` 登记的那份定义）：
-
-| # | 判据 | 断言失败为什么不会命中 |
-| --- | --- | --- |
-| ① | 文案 `Unable to deserialize cloned data due to invalid or unsupported version` | 文案本身可能被抄进断言信息（本仓库的对照用例就这么干），所以单靠它不算 |
-| ② | `failureType: 'uncaughtException'` | 断言失败是 `testCodeFailure` |
-| ③ | stack 含 `node:internal/test_runner` | 断言的 stack 落在 `tests/…`（reporter 帧也可能带 `node:internal/test_runner`，所以①③之外必须②） |
-
-行为（`withInfraRetry`，在 `tests/run-layer.mjs` 的单文件判定处调用）：
-
-| 情形 | 判定 | 处置 |
-| --- | --- | --- |
-| 三条命中 + 单文件重跑**通过** | `PASS(INFRA-RETRIED)` | 绿，但**不进 flaky 登记簿**（这不是碰运气的 flake）；终端 / `--json` / job summary 各留一份名单 |
-| 三条命中 + 重跑**仍同一签名** | `FAIL(INFRA)` | **CI 红**（#614），结论写「不是用例失败，属 runner IPC 崩」+ 指向 #611 |
-| 三条命中 + 重跑变成**断言红** | `FAIL`（TEST_FAIL） | 按真红上报：INFRA 不许顺手把真红洗成基础设施问题 |
-| 未命中 | 原判定 | 一步都不省（`#406` 重跑 / `#487` 降级 / 基线比对照旧） |
-
-三条硬规矩：
-
-1. **登记的是签名，不是文件**：`tests/flaky-registry.json` 的 `infraSignatures[].tests` 恒为空数组，
-   `mustNotMask` 写明「这是 runner 问题，不许用来掩盖断言失败」。谁把某个用例加进去换绿都是违规。
-2. **负向对照是这条规矩的载体**：`tests/unit/runner-infra-classify-611.test.mjs` 八拍，其中三拍是
-   负向对照 —— 真断言失败（`assert.equal(1, 2)`）必须仍判 TEST_FAIL、把 IPC 文案抄进断言信息仍判
-   TEST_FAIL、INFRA 之后重跑出断言红必须回落成 TEST_FAIL。**改了判定先跑它**。
-3. **降复发选的是「减小日志体积」而不是「排除出合并批次」**：这条 IPC 通道只在 `node --test`
-   （单文件跑法）里存在，合并批次是同一进程内顺序 `import`、根本没有这条通道 —— 把该族排除出批次
-   只会让它**更常**走 `node --test`，复发概率是升不是降。所以改的是 `tests/fixtures/domain05/table.mjs`：
-   表驱动用例**绿时只打一行汇总**，红了才逐行打失败行（含期望/实际，诊断能力不减），
-   把常态日志从「行数 × 一行」压到 1 行。
-
-### 11.10 合并批次的跨文件串扰与 `DEGRADED` 阈值（Issue #513）
-
-一句话：**`DEGRADED > 5` 视为回归，去查串扰，不许当常态。** `DEGRADED` 记的是「结论靠换个进程
-再跑一次才对」的文件数，两种成因分开写理由：**批次资源不足**（崩溃/超时 → 串行重跑绿）与
-**批次跨文件串扰**（批内红 → 单文件重跑绿）。串扰型从前不计入 `DEGRADED`（summary 里恒为 0），
-于是「23 个文件批内红、单跑复核绿」被计数口径直接抹掉 —— 本单第一件事就是把它记进账。
-
-#### 为什么会有串扰（三类机制，都有实测证据）
-
-合并批次（#366）是「一个进程顺序 `import` 十几个文件」。`registerHooks()` 装的解析 hook
-**没有反注册 API**、ESM 模块缓存也不会回滚，所以：
-
-| # | 机制 | 实测形态 |
-| --- | --- | --- |
-| ① | **替身泄漏** | `api-key-failure-374` 调 `installChatBridge()`，把 `diagnostics/collector` 这个模块说明符（解析到 `src/services/diagnostics/collector.ts`）换成 `chat-stubs/collector.mjs`（没有 `recordError`）。同批后面的 4 个 `attachment-*` 加载即失败：`does not provide an export named 'recordError'`。单跑必绿 |
-| ② | **hook 链抢占条件路由** | `api-request-timeout` 的 `catch` 兜底先把 import 说明符 `db.js` 解析成 `db.ts` 成功返回，于是 `chat-retry-retryable` 那套「按 parentURL 换假 db」的分支**根本没进去** → `sendMessage()` 返回 false（`草稿非空时应能发出去`） |
-| ③ | **模块缓存首写者胜 / 模块级单例** | `pdf-parser-480` 先把 `pdfjs-dist` 换成替身，`pdf-parser-partial-480` 拿到同一份实例（`PDF 打开失败`）；`reading-settings` 装上的 settings 订阅活到后面 thinking-* 文件里（`document is not defined`） |
-
-#### 三层处置（按「能不能在进程内修」分）
-
-| 层 | 位置 | 覆盖什么 |
-| --- | --- | --- |
-| ① **文件级状态复位** | `tests/helpers/merged-tracker.mjs` 的 `resetAllTestState()`（合并入口逐文件调用） | `globalThis` 差异、`process.env` 改动、文件漏掉的 `setTimeout/setInterval/setImmediate`、以及用 `onTestStateReset()` **登记**的清场函数。复位动了什么会打 `·· reset <文件>：…`，是「谁在污染」的证据 |
-| ② **分组键认得全** | `tests/run-layer.mjs` 的 `harnessKey()` | 「替身家族」必须从**三处**认出来：字面量 `tests/fixtures/<目录>/`、`fixtureUrl('<目录>/…')` / `new URL('…/fixtures/<目录>/…')`、以及 **helpers 里装上的整族替身**（`installChatBridge` / `installChatEnv` / `installSessionMatrixEnv` / `chatStub`）。少认一处，那一族就会落进 `no-fixture` 桶跟别人抢替身（#513 的 ① 类串扰就是这么来的） |
-| ③ **`UNIT_SOLO` 独占进程** | `tests/run-layer.mjs` 的 `UNIT_SOLO` | ②③ 类（模块缓存 / 模块级单例）在**进程内不可修**：复位清不掉已加载的模块实例与已注册的 hook。登记时必须写清**机制类别 + 实测症状**，而不是塞进某个桶里赌邻居不变 |
-
-#### 反向抽样：批次不许把真红洗成绿
-
-原有兜底是单向的（批内红 → 单文件复核）；「**批内绿、单跑红**」没人看得见。所以每轮从
-`merged: true && ok` 的文件里随机抽 3~5 个，用单文件进程复核：
-
-- 单跑绿 → 一致（印 ✓ + 耗时，作为「批次判定可信」的抽样证据）；
-- 单跑红 → **判定 runner 不可信，本轮判红**（`REVERSE-SAMPLE UNTRUSTWORTHY`），把两边结论都打出来。
-
-口径：抽样种子打在终端上（`REVERSE_SAMPLE_SEED=<seed>` 可原样复现同一批名单）；
-`--reverse-sample N` 改条数；`--no-reverse-sample` 只允许在**明确知道自己在放弃这条保护**时用，
-CI 里不要加。负向对照（不入库，需要时手动跑一遍）：造两个探针 —— A 在 `tmpdir()` 写一个带
-`process.pid` 的标记文件、B 断言该文件存在 —— 两个文件同批跑，B 批内绿、单跑必红；
-`node tests/run-layer.mjs unit --only zz-513probe` 应当打出 `REVERSE-SAMPLE UNTRUSTWORTHY(1)` 且 `exit 1`。
-
-#### 四条硬规矩
-
-1. **`DEGRADED > 5` 就是回归**：先看名单里是「资源型」还是「串扰型」。资源型调 `--jobs` /
-   `TEST_CHILD_HEAP_MB`；串扰型查 `harnessKey` 分组键、把脆弱文件登记 `UNIT_SOLO`，
-   **不许**靠「反正会兜底」把它留在账外。
-2. **不许用改断言的方式治串扰**：批内红单跑绿就是串扰的证据，改断言等于把测试改软。
-3. **新文件并进批次前先跑两次**：`--jobs 1` 跑一遍、`--case` 单跑一遍，结论必须一致。
-   不一致就把**受害者**（依赖条件路由 / 真模块 / 模块级单例只能一个写者）登记 `UNIT_SOLO`。
-4. **抽样与复位都是「保护」，不是「结论」**：抽样一致 ≠ 批次零串扰；`·· reset` 打得再多也不代表
-   复位成功（模块级单例复位不了）。真正可核对的只有：`DEGRADED ≤ 5`、抽样无 UNTRUSTWORTHY、
-   连续三次 `node tests/run-layer.mjs unit` 结果一致。
-
----
-
-### 11.11 超时不算断言失败（Issue #733）
-
-**现象**：`tests/unit/gate-negative-controls.test.mjs` 空载 ~15s（`tests/timing-baseline.json` 的 `layers.gates`），
-负载下实测 157–340s，撞穿 runner 的批内默认超时 180s。超时后进程被停掉、没有 TAP 收尾行，
-报告里只剩一句「批内没跑到收尾行」，**与「断言真红」长得一模一样** —— 单跑 15/15 全绿，
-却骗着人去改一个没坏的断言。这是 #611（INFRA）的同一个病：**「进程怎么死的」和「断言怎么红的」是两件事。**
-
-分类（`tests/run-layer.mjs`）：
-
-| 结局 | 输出 | 汇总 | 处置 |
-| --- | --- | --- | --- |
-| 超时 → 单跑复核**通过** | `<< TIMEOUT <文件>` + `TIMEOUT-PASSED-ON-RERUN` 段 | 独立计数，**不进 FAIL**、不进 PASS | 绿，但绿在复核上：说明档位偏紧，**不要**去改断言 |
-| 超时 → 单跑复核**仍超时** | `<< TIMEOUT <文件>` + `TIMEOUT` 段 | `TIMEOUT n`，**判红**（没定性不许当绿） | 查它是不是真卡死；只是慢就拆小/调档 |
-| 超时 → 单跑复核是**断言红** | `<< FAIL` | 计入 `FAIL` | 超时只是把真红藏起来了，**不许挂在 TIMEOUT 名下蒙混** |
-| 断言失败（与超时无关） | `<< FAIL` | 计入 `FAIL` | 照旧（这条从 #501 起就没变过） |
-
-三条硬约束：
-
-1. **超时的文件必须自动单跑一次**，复核预算取 `max(档位 × 2, 默认档)` —— 用「被判超时的那个数」再跑一遍
-   是循环论证：它必然再超时，什么也证明不了。
-2. **超时档只有一份数据源**：`tests/timing-baseline.json` 的 `timeoutClasses`（`default` 180s / `gate-selfcheck` 600s）
-   与 `fileTimeoutClasses`（逐文件标注）。**不新建第二份基线**，也不许顺手放宽默认档。
-   标注了非默认档的文件**不进合并批次**：批内超时按「一个进程」算，它一慢就会把同批十几个无辜文件一起拖死。
-3. **超时被杀的副作用要认得**：门禁负向对照是「往仓库里塞坏输入 → 必红 → 还原」，进程被 SIGKILL 掐在中间，
-   注入物就留在仓库里（实测：`tests/unit/__gate-neg-*.test.mjs` 这一类注入物），下一次跑会在**正例**上红。
-   所以「档位要给够」不只是为了快 —— 掐断一次会污染下一次。发现残留先 `git status` 清干净再下结论。
-
 
 ---
 
@@ -875,120 +492,3 @@ CI 位置：`.github/workflows/ci.yml` 的 `checks` job，紧跟 `check:manifest
 2. `tests/domain-map.json` + `test:affected` 的层推断基于 `tests/<层>/` 前缀，覆盖不到 `deploy/`；
    `deploy/dl-release/**` 的改动目前只能靠 `test:dl-release` 手动/CI 跑。
 3. `offline-check.sh`（8 组手工断言，要真 APK + 真 aapt2）仍是手工，不在任何自动入口里。
-
-## 13. 登录接缝：`__TEST_AUTH_STATE__`（Issue #487 W1-B 后半 / #510）
-
-**一句话：登录墙接进入口（`src/main.tsx` 把 `<App/>` 包进 `<AuthGate>`）之后，「启动即进主界面」的浏览器用例需要一条**构建期**的接缝；它是构建期常量，不是运行期开关，且产物扫描盯着它。**
-
-### 13.1 为什么需要它
-
-`AuthGate` 未登录冷启动只画登录页，于是所有「打开 App 就点侧栏 / 输入框」的用例
-（黄金回归 G1~G11、L1 的 `feedback-scroll` 等）都拿不到被测界面。它们的被测对象是聊天 / 导入 /
-导出 / 诊断 / 更新这些主路径，**不是**登录流程 —— 登录流程自己有一层用例（登录 / 注册 / 恢复 / 过期）。
-
-### 13.2 为什么不用运行期办法
-
-| 方案 | 为什么不行 |
-| --- | --- |
-| URL 参数（`?test-auth=1`） | 分支会原样留在线上 bundle：任何人拿到包都能绕过登录墙 |
-| localStorage / IndexedDB 标记 | 同上，而且「读到标记就放行」比 URL 还容易被利用；也会和真实凭据落盘混在一起 |
-| 把 `diag-debug` 那套调试入口复用过来 | 调试入口是**诊断**用的只读钩子；让它能改登录态等于把 `?diag-debug` 升级成后门 |
-| 测试里真去点登录表单 | 每条浏览器用例都要搭一个能登录的假后端（含 `settings/public`、`login`、`me`、`refresh`），把 45 条主路径用例全绑在一个和被测对象无关的链路上，且登录页一改全红 |
-
-### 13.3 现在的做法（构建期内联）
-
-- **取值**：`scripts/lib/testAuthSeam.mjs` 是唯一来源（假 token `test-token-not-real`、假会话、开关名、拦截标记）；
-- **注入**：`rspack.config.ts` 的 DefinePlugin 里 `__TEST_AUTH_STATE__` 默认是 `'undefined'`（→ 内联成
-  `undefined` → `AuthGate` 的守卫整段被死代码消除），只有 `TEST_AUTH_SEAM=1` 的**测试构建**注入假会话；
-- **用**：`src/components/auth/AuthGate.tsx` 里 `typeof __TEST_AUTH_STATE__ !== 'undefined' ? … : undefined`
-  —— 有值就把会话灌进 store 并**短路放行**（不读盘、不续期、不调 `me()`）；
-- **谁能开**：CI 的**黄金 job**（G1~G11 要已登录产物）与 **L1 job**（三份变体都要）在构建那一步带
-  `TEST_AUTH_SEAM=1`；`pnpm build` / `pnpm build:internal` / 发版链路一律不带。
-
-`typeof` 写法是为了**没有打包器的场合**（`node --test` 直接 import `.ts`）：未声明标识符上写 `typeof`
-不抛 ReferenceError。它**不是**运行期兜底 —— 产物里那里已经是 `typeof undefined`，没有任何代码去读全局变量
-（`tests/unit/auth-seam.test.mjs` 有一条源码断言钉「`src/**` 不许出现 `globalThis.__TEST_AUTH_STATE__`」）。
-
-### 13.4 三条守卫（缺一条就等于把开关交给运气）
-
-1. **构建时自扫**：`scripts/build.mjs` 每次构建结束立刻扫产物；不带 `TEST_AUTH_SEAM` 的构建里出现标记 → **构建直接失败**。
-2. **CI 门禁**：`pnpm run check:test-seam` 扫 `dist/`（`__TEST_AUTH_STATE__` 或假 token 命中即 exit 1），
-   ci.yml 里紧跟一条负向对照（往产物塞假 token → 必红）；黄金 job 另跑 `--expect-seam` **正向对照**
-   （接缝构建的产物里必须扫得到 —— 否则扫描器恒绿，G1~G11 会以「被登录页挡住」的形式假红）。
-3. **L0 覆盖**：`tests/unit/auth-seam.test.mjs` 钉默认关闭、短路顺序、扫描器对脏目录必红 / 干净目录必绿。
-
-### 13.5 已知边界
-
-- 带接缝的产物（`dist/` 在 golden / L1 job 里）**不是**发版输入的等价物：它多一个假会话分支，
-  但那条分支以外的代码逐字相同（同一份 `rspack.config.ts`，只差一个 DefinePlugin 常量）。
-- 接缝只改**启动判定**：`restoreAuth` 的续期 / `me()` 语义、登录 / 注册 / 退出登录全在别的用例里测，不受它影响。
-- 接缝**不许**在带 `TEST_AUTH_SEAM=1` 的构建上跑「未登录」语义的用例（登录页、注册入口显隐、过期提示）：
-  那些用例必须用不带开关的产物（`DIST_OUT=... pnpm build`）。
-- ci.yml 里 `TEST_AUTH_SEAM` 挂在**job 级**（golden / integration），不是挂在那一步的 `build` 上：
-  `copy-limit` / `update-stuck-button-373` 这类用例会自己 spawn rspack 打 `dist-copy-limit` /
-  `dist-update-373`，它们继承 `process.env` —— 挂在 build 步骤上的话这些自建产物是「未登录」包，
-  用例会以「拿不到侧栏」的形式假红（#510 实测踩过一次）。
-
----
-
-## 14. 本地入口的维护（`dev-check` 门禁表）
-
-### 14.1 一条硬规矩：`check:*` 必须在门禁表里归类
-
-`scripts/dev-check.mjs` 里有一张 `GATES` 表，`package.json` 里**每一个** `check:*` 都必须出现一次，
-`where` 五选一：
-
-| `where` | 含义 | 本地跑吗 |
-| --- | --- | --- |
-| `content` | 纯文本 / 仓库扫描：不依赖产物、网络、本机密钥 | 提交档 + 默认档 |
-| `deep` | 同上，但单条 ≥1s（截图引用 7.8s / 能力文档 2.5s / 静态审计自检 3.9s…） | 只在默认档（pre-push）与 `--deep` |
-| `network` | 判据要**网络 + 凭据**（`gh` + token，如 `check:exemptions`） | 只在 `--deep`；跑不动报「判不了（环境）」，不报红 |
-| `dist` | 判据的输入是 `dist/` 里的产物 | 不跑，`--list` 里带 `reason` |
-| `release` | 要签名材料 / APK / 分发机 / tags 与 origin 历史 | 不跑，`--list` 里带 `reason` |
-
-**为什么需要第五档 `network`（不是把要网络的检查塞进 `content`）**：`content` 档的准入条件是
-「本机**断网也判得动**」，因为它是提交档（pre-commit，~4s）的主体。把 `check:exemptions --strict`
-这种要 `gh` + token 的检查塞进去，唯一的结果是**一断网提交档就红**，而人对一条「总会叫」的命令的
-反应不是修，是 `--no-verify` —— 于是整个本地入口从「它有话说」降级成「它又来了」，
-**红不再等于坏，这个入口的可信度一次性清零**（准绳 1）。
-但把它彻底不跑也不行：`check:exemptions` 守的正是「豁免会不会过期」，被藏起来的豁免就是最会烂的
-那一批（准绳 7）。所以单独一档：默认档 / 提交档都不跑（不占那 4 秒的预算），`--deep`（「审计仓库
-现状」那一刻）跑，跑不动时它 exit 2 = 它自己声明「环境不具备」→ 报**「判不了（环境）」而不是红**。
-「豁免条目真有问题」（exit 1）与「这条判据今天没在工作」（exit 2）必须分开说，混在一起以后谁也
-说不清该改条目还是该修凭据。
-
-**为什么 `check:audit-selftest` 归 `deep` 而不是 `content`（裁决 F）**：`deep` 的定义就是
-「不进 pre-commit（提交一次等待别超过 ~4s）」。这道门禁只跑六遍反例，实测 3.9s（2026-11-26 复测 3.7s），
-归 `content` 会把提交档从 ~3s 抬回 ~7s —— 等于让**每一次** `git commit` 都为一条「门禁自己还咬不咬」的
-元检查付 3.9s。而它证明的正是「我们的门禁真的会咬」，这件事该在**推送 / 合并前**（默认档、`--deep`）验，
-不该在每次提交时付：**摩擦要与风险成正比，也要与频次成正比**。它没有消失，只是从「每天上百次的提交」
-挪到了「每天十来次的推送」；代价是默认档从 6.1s 变成 7.6s（4 核本机、只碰 `scripts/` 的场景）—— 这笔账
-记在这里，别下次又挪回去。
-
-没归类 → `dev-check` 当场 **exit 2** 并点名是哪一道、该加哪一行。为什么这条要机械化：
-新加一道门禁却没进本地入口，它就只活在 CI 里 —— **写了、没人跑、不会红**（#368 那个坑的原形状）。
-
-反向也钉住了：表里每个 id 必须在 `package.json` 里有同名 script，且该 script 里那条
-`scripts/*.mjs` 必须真存在。改个名（`check:dup-impl` → `check-duplicate-impl`）在这里先红，
-而不是等到 CI 步骤 `MODULE_NOT_FOUND`。
-
-### 14.2 这 11 道门禁第一次有了「本地执行入口」
-
-`tests/unit/domain10-gate-wiring.test.mjs` 的 `KNOWN_UNWIRED` 登记了 11 道**有别名但 CI 没接线**的门禁
-（「脚本能判红 ≠ 有人在跑」）。本入口不改 CI（CI 归别处），但让其中 **10 道**在本地真的被跑：
-
-| 门禁 | 以前 | 现在 |
-| --- | --- | --- |
-| `check:identity` `check:guard` `check:gap` `check:focus` `check:gutter` `check:container` `check:compat-baseline` `check:hardcoded-ports` `check:limits` `check:icon` | 只有人手记得才跑（CI 里没有） | 每次 `pnpm dev-check` / 每次 commit 都跑（提交档，合计 ~1.5s） |
-| `check:apk` | 同上 | 仍不本地跑：要一个已构建的 APK 路径（`release` 档，`--list` 里带理由） |
-
-这条不是「新增检查」：10 道脚本一个字没改，只是**执行位置**从「没人跑」变成「每次改完都跑」。
-
-### 14.3 不要做的事
-
-1. **不要为了让 `dev-check` 变绿而加豁免/基线表。** 归因是现场算的（你的改动集 × 门禁点名的文件），
-   没有登记表，所以也没有「豁免会过期」这件事。想放过一条红，就把它修掉或在 Issue 里记它。
-2. **不要在 `dev-check` 里加新判据。** 它只编排。真要加检查 → 加一道 `check:*` 门禁 + 负向对照（第 9 节），
-   然后在 `GATES` 里归一行。
-3. **不要把 `pnpm test:full` 当成「改完就该跑」的那条。** 它是合并前/发版前的全量；每次改动都跑全量
-   等于把门禁变成「没人跑」（第 5 节第 1 条）。

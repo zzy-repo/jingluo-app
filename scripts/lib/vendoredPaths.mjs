@@ -16,7 +16,13 @@
 
 import path from 'node:path'
 
-export const VENDORED_DIRS = Object.freeze(['src/services/memory'])
+export const VENDORED_DIRS = Object.freeze([
+  'src/services/memory',
+  'apps/mobile/src/presentation/chat/whalefall/controlled-html/vendor',
+  'apps/mobile/src/presentation/chat/whalefall/math-mermaid/offline-katex',
+  'apps/mobile/src/presentation/chat/whalefall/math-mermaid/offline-mathjax',
+  'apps/mobile/src/presentation/chat/whalefall/math-mermaid/offline-mermaid',
+])
 
 /**
  * 该路径是否落在 vendored 目录里。接受绝对路径或相对仓库根的路径（两种都判），

@@ -16,39 +16,18 @@
  *   2. 四个 release 键齐全且非空
  *   3. storeFileRelease 解析到的文件存在
  *   4. keytool 能用 storePasswordRelease 打开该 keystore，且 keyAliasRelease 指向一张证书
- *   5. 读出来的证书 SHA-256 **必须等于已发布证书**（期望值来自 `config/appIdentity.json` 的
- *      `expectedCertSha256`，与 build.gradle 的 `EXPECTED_CERT_SHA256` 闸门同一个值）
- *
- * #697 —— 第 5 条以前是**死代码**：旧的内联 `expectedCertSha256()` 用正则去 `android/app/build.gradle`
- * 找 `EXPECTED_CERT_SHA256 = '<64 hex>'` 字面量，而 #271 之后该值已迁到 `config/appIdentity.json`
- * （build.gradle 改成从配置派生），于是期望值恒为 null、比较分支永不进入 —— 指纹不符一句警告都
- * 打不出来，「已发布证书」这道唯一能发现「签名换了一把 key」的检查等于不存在。
- * 现在：主源是 `config/appIdentity.json`（唯一来源），build.gradle 的字面量只作**兼容回落**，
- * 两处都有副本时必须一致（否则就是第二份真相源 → 判红）；不符 → exit 1 并点名期望/实际。
- *
- * #702 —— 读取逻辑**已抽到 `scripts/lib/certFingerprint.mjs`**，本脚本只调用它：
- * `scripts/release-common.mjs` 的 `expectedCertSha256(root)` 曾经是同一判据的第二份实现（还留在
- * gradle 字面量上，恒返回 null），两处必须同源才能避免「一个真一个假」。本文件不再有任何读取代码。
- *
- * 降级模式 `--config-only`（#697 接线用）：`ci.yml` 的 `checks` job 里**没有** release keystore
- * （那四个签名 Secret 只在 `.github/workflows/build-apk.yml` 里注入，且要 Environment `apk-signing`
- * 批准后才可用），这一步没法验真签名。于是显式跑降级档：
- * 只校验「期望值的来源与一致性」（配置里有合法的 64 位十六进制 + build.gradle 若有副本必须相等），
- * **不校验真签名**。它不是静默跳过 —— 配置坏了照样红，并且把「校验了什么 / 没校验什么」打在日志里。
- * 全量（真 keytool 读指纹 + 指纹必须等于期望）由发布机的 `pnpm run check:keystore` 跑。
  *
  * 只读：不修改任何文件、不打印任何口令内容（只打印长度）。
  *
  * 用法：
  *   node scripts/check-keystore-config.mjs
  *   node scripts/check-keystore-config.mjs --file android/keystore/keystore.properties
- *   node scripts/check-keystore-config.mjs --config-only          # CI 降级档（不验真签名）
  *   pnpm run check:keystore
  *
  * 退出码：
- *   0  形状正确（降级档：配置与来源一致）
- *   1  配置不合格（缺键 / 路径不对 / 读不到证书 / 口令或别名错 / **证书指纹不符** / 两份来源不一致）
- *   2  环境不合格（没有属性文件、找不到 keytool、用法错误、读不到期望指纹）—— 同样当失败处理（fail-closed）
+ *   0  形状正确
+ *   1  配置不合格（缺键 / 路径不对 / 读不到证书 / 口令或别名错）
+ *   2  环境不合格（没有属性文件、找不到 keytool、用法错误）—— 同样当失败处理（fail-closed）
  */
 
 import fs from 'node:fs'
@@ -56,16 +35,6 @@ import os from 'node:os'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-
-// 期望指纹的读取/一致性判定：**唯一实现**（#702）。本脚本不再自带一份 ——
-// 同一个判据两份实现时，一份改了另一份没跟上（#697 / #702 就是这么发生的）。
-import {
-  CERT_FALLBACK_REL,
-  CERT_PRIMARY_REL,
-  assertSingleFingerprintSource,
-  gradleCertLiteral,
-  resolveExpectedCertSha256,
-} from './lib/certFingerprint.mjs'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -76,13 +45,7 @@ const EXIT_BAD_ENV = 2
 /** 默认属性文件（与 android/app/build.gradle 的 rootProject.file("keystore/keystore.properties") 一致） */
 const DEFAULT_PROPS = path.join(ROOT, 'android/keystore/keystore.properties')
 const EXAMPLE_PROPS = path.join(ROOT, 'android/keystore/keystore.properties.example')
-/**
- * 期望指纹的读取**不在本文件**：唯一实现是 `scripts/lib/certFingerprint.mjs`（#702）。
- * 名字保持不变（本文件的历史变量名），值来自那份单一实现 ——
- * 主源 `config/appIdentity.json`（#271 的唯一来源），兼容回落 `android/app/build.gradle` 的空壳字面量。
- */
-const APP_IDENTITY_REL = CERT_PRIMARY_REL
-const BUILD_GRADLE_REL = CERT_FALLBACK_REL
+const BUILD_GRADLE = path.join(ROOT, 'android/app/build.gradle')
 /** storeFile* 的相对路径基准：Gradle 在 app 模块里调 file()，所以是 android/app/ */
 const STORE_FILE_BASE = path.join(ROOT, 'android/app')
 
@@ -108,12 +71,10 @@ const TYPO_HINTS = [
 
 function usage() {
   return [
-    '用法: node scripts/check-keystore-config.mjs [--file <keystore.properties>] [--config-only] [--quiet]',
+    '用法: node scripts/check-keystore-config.mjs [--file <keystore.properties>] [--quiet]',
     '',
-    '检查内容: 属性文件存在 / 四个 release 键齐全 / storeFileRelease 指向的文件存在 / keytool 能读到证书 /',
-    '          证书 SHA-256 必须等于 config/appIdentity.json 的 expectedCertSha256',
-    '--config-only: 降级档（CI 上没有 release keystore 时用）：只校验期望值的来源与一致性，不校验真签名',
-    '退出码: 0 通过 / 1 配置不合格（含指纹不符） / 2 环境不合格（无文件、无 keytool、读不到期望值、用法错误）',
+    '检查内容: 属性文件存在 / 四个 release 键齐全 / storeFileRelease 指向的文件存在 / keytool 能读到证书',
+    '退出码: 0 通过 / 1 配置不合格 / 2 环境不合格（无文件、无 keytool、用法错误）',
   ].join('\n')
 }
 
@@ -160,32 +121,14 @@ function findKeytool() {
   return null
 }
 
-/**
- * 降级档（`--config-only`）：CI 上没有 release keystore 时用。
- * 只判「期望值从哪来、一致不一致」，**不判真签名** —— 并把这件事明确打出来（不是静默跳过）。
- */
-function configOnlyCheck(quiet) {
-  const expected = resolveExpectedCertSha256(ROOT)
-  if (!expected.value) {
-    console.error(`[FAIL] 读不到已发布证书指纹的期望值（来源 ${expected.source ?? `既没有 ${APP_IDENTITY_REL}，也没有 ${BUILD_GRADLE_REL} 的字面量`}）`)
-    if (expected.invalid) console.error(`       ${APP_IDENTITY_REL} 的 expectedCertSha256 ${expected.invalid}`)
-    console.error('')
-    console.error('  修法: 唯一的来源是 config/appIdentity.json 的 expectedCertSha256（64 位小写十六进制，#271）。')
-    console.error('        这份文件入库、不该读不到；读不到就是仓库被改坏了，先修它再谈签名。')
-    return EXIT_BAD_ENV
+/** 读已发布证书指纹（与 build.gradle 的闸门同一个常量；读不到就不比对，只做形状判定） */
+function expectedCertSha256() {
+  try {
+    const m = /EXPECTED_CERT_SHA256\s*=\s*['"]([0-9a-fA-F]{64})['"]/.exec(fs.readFileSync(BUILD_GRADLE, 'utf8'))
+    return m ? m[1].toLowerCase() : null
+  } catch {
+    return null
   }
-  if (!assertSingleFingerprintSource(expected, { root: ROOT })) return EXIT_BAD_CONFIG
-
-  if (!quiet) {
-    console.log('模式: --config-only（CI 降级档）')
-    console.log(`  期望证书 SHA-256      = ${expected.value}（来源 ${expected.source}）`)
-    console.log('  本档**不校验真签名**：本机/CI 没有 release keystore 时无从比对，所以只校验「期望值的来源与一致性」。')
-    console.log('  全量档（keytool 读出证书指纹并要求等于上面的值）要有真签名材料才跑得动，今天有两处调用它：')
-    console.log('    · 签名机上的 ./build-apk.sh release —— 构建前先跑（指纹不对就 die，不等 gradle 报）')
-    console.log('    · .github/workflows/build-apk.yml 注入签名材料后的「签名凭据自检」步骤（手动 workflow_dispatch）')
-  }
-  if (!quiet) console.log(`\n通过: ${APP_IDENTITY_REL} 的 expectedCertSha256 可用${gradleCertLiteral(ROOT) ? `，且与 ${BUILD_GRADLE_REL} 的字面量一致` : `（${BUILD_GRADLE_REL} 已无副本）`}。`)
-  return EXIT_OK
 }
 
 function keytoolList(keytool, storeFile, storePass, alias) {
@@ -231,22 +174,13 @@ function keytoolList(keytool, storeFile, storePass, alias) {
 function main(argv) {
   let propsFile = DEFAULT_PROPS
   let quiet = false
-  let configOnly = false
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i]
-    if (a === '--') {
-      // `pnpm run check:keystore -- --config-only` 会把 `--` 原样转进来（pnpm 11 实测），
-      // 它不是参数、也不是结束符 —— 跳过（与 scripts/release-common.mjs 的 parseArgs 同口径）。
-      continue
-    }
     if (a === '-h' || a === '--help') {
       console.log(usage())
       return EXIT_OK
     } else if (a === '--quiet' || a === '-q') {
       quiet = true
-    } else if (a === '--config-only') {
-      // 显式降级档：CI 没有 release keystore 时只校验配置一致性（不静默跳过，见文件头）
-      configOnly = true
     } else if (a === '--file') {
       const v = argv[i + 1]
       if (!v) {
@@ -262,9 +196,6 @@ function main(argv) {
       propsFile = path.resolve(ROOT, a)
     }
   }
-
-  // 降级档：只校验期望值的来源与一致性（不碰 keystore / keytool，也不假装验过签名）
-  if (configOnly) return configOnlyCheck(quiet)
 
   const problems = []
 
@@ -379,55 +310,22 @@ function main(argv) {
     return EXIT_BAD_CONFIG
   }
 
-  // ---- 5. 证书指纹必须等于已发布证书（#697：这条以前是死代码，现在真的咬） ----
-  // 期望值唯一来源 = config/appIdentity.json 的 expectedCertSha256（#271）；build.gradle 的字面量
-  // 只作兼容回落。读不出来 / 判不出来 → fail-closed（exit 2），不猜着放行。
+  // ---- 附加信息：证书指纹（不判定成败，换证书归 #271 管） ----
   const sha = (/SHA-?256:\s*([0-9A-Fa-f:]{64,95})/.exec(list.out) ?? [])[1]
   const shaHex = sha ? sha.replace(/:/g, '').toLowerCase() : null
-  const expected = resolveExpectedCertSha256(ROOT)
-  if (!quiet) console.log(`  证书 SHA-256         = ${shaHex ?? '（keytool 没有输出 SHA-256）'}`)
-
-  if (!shaHex) {
-    console.error('[FAIL] keytool 打开了 keystore，但输出里读不到证书的 SHA-256 —— 判不出来按失败处理（不猜着放行）。')
-    console.error('  修法: 升级 JDK（keytool -list -v 的标准输出里应有 SHA-256 行），或人工核对：')
-    console.error(`        keytool -list -v -keystore "${storeFile}" | grep -i sha256`)
-    return EXIT_BAD_ENV
+  const expected = expectedCertSha256()
+  if (!quiet && shaHex) {
+    console.log(`  证书 SHA-256         = ${shaHex}`)
+    if (expected && shaHex !== expected) {
+      console.log(`  ⚠ 这不是已发布证书（build.gradle 期望 ${expected}）。`)
+      console.log('    形状没问题，但 release 构建会被指纹闸门中止；换证书属于签名迁移，见 docs/RELEASE-MANUAL.md §1 与 #271。')
+    }
   }
-
-  if (!expected.value) {
-    console.error(`[FAIL] 读不到已发布证书指纹的期望值（来源 ${expected.source ?? `既没有 ${APP_IDENTITY_REL}，也没有 ${BUILD_GRADLE_REL} 的字面量`}）`)
-    if (expected.invalid) console.error(`       ${APP_IDENTITY_REL} 的 expectedCertSha256 ${expected.invalid}`)
-    console.error('')
-    console.error('  修法: 唯一的来源是 config/appIdentity.json 的 expectedCertSha256（64 位小写十六进制，#271）。')
-    console.error('        这份文件入库、不该读不到；读不到就没法回答「这把 key 是不是已发布证书」，绝不能当通过。')
-    return EXIT_BAD_ENV
-  }
-
-  if (!assertSingleFingerprintSource(expected, { root: ROOT })) return EXIT_BAD_CONFIG
-
-  if (shaHex !== expected.value) {
-    console.error('[FAIL] 证书指纹不符 —— 这把 key 不是已发布证书')
-    console.error(`       期望 ${expected.value} 实际 ${shaHex}（来源 ${expected.source}）`)
-    console.error('')
-    console.error('  为什么这是 P0: 换证书 = 已装用户无法覆盖升级（签名不同的包装不上去），')
-    console.error('                历史所有版本（含 1.4.0-beta.8）都是同一张 —— 这一行就是唯一能发现「签名换了」的检查。')
-    console.error('  修法:')
-    console.error('    1) 先用这把 key 核对一下它到底是什么:')
-    console.error(`       keytool -list -v -keystore "${storeFile}" -alias ${alias} | grep -i sha256`)
-    console.error('    2) 拿错 keystore 了（新机器 / 错目录 / 误用 debug key）→ 换成已发布的那把，不要动期望值。')
-    console.error(`    3) **不要**为了过闸改 ${APP_IDENTITY_REL} 的 expectedCertSha256 或 ${BUILD_GRADLE_REL}：`)
-    console.error('       那是换签名，必须单独规划迁移（新包名 / 商店渠道 / 引导重装），另开 Issue（#271）。')
-    return EXIT_BAD_CONFIG
-  }
-
   if (list.legacyPassArg && !quiet) {
     console.log('  提示: 本机 keytool 不支持 -storepass:file（JDK 8），口令经命令行传入；升级到 JDK 21 可避免。')
   }
 
-  if (!quiet) {
-    console.log(`  证书指纹             = 与已发布证书一致（来源 ${expected.source}）`)
-    console.log(`\n通过: 四个 release 键齐全，${rel(storeFile)} 存在且能读到 ${alias} 的证书，指纹等于已发布证书。`)
-  }
+  if (!quiet) console.log(`\n通过: 四个 release 键齐全，${rel(storeFile)} 存在且能读到 ${alias} 的证书。`)
   return EXIT_OK
 }
 

@@ -6,19 +6,17 @@
  * fail-fast 入口（脚本/测试 import 它就不该带着错地址继续跑）。门禁只能拿到纯校验部分，
  * 所以这里既没有副作用，也不 import 任何读文件的模块。
  *
- * 校验项（对应 Issue #274 的验收，#869 起结构改了）：
- *   1. 旧池地址（`URL_FIELDS`，现在只剩 `feedbackUrl`）是绝对 http(s) URL；
+ * 校验项（对应 Issue #274 的验收）：
+ *   1. 三份地址是绝对 http(s) URL；
  *   2. 主机在 `allowedHosts` 里 —— 报「配置里的主机与白名单不一致」；
  *   3. 端口在 `allowedPorts` 里 —— 报「配置里的端口与白名单不一致」（负向 2：只改端口不改白名单必须红）；
  *   4. `legacyHosts`（已下线重写表）与 `allowedHosts` 不重叠；
- *   5. 网关 BASE（`consume.baseUrl` / `pay.baseUrl`，#869 单一 BASE）：主机:端口也要登记在同两份白名单里，
- *      且不许是裸 IP（回环的本地联调实例除外）。原来的「三个端点在同一台机器上」不再成立：
- *      旧池机器只剩反馈上传，网关是另一台机器（域名），硬把它们判成同机只会逼人把网关写回 IP。
+ *   5. 三个端点在同一台机器上（本单的前提：一台机器、三个端口）。
  *
  * 校验项（对应 Issue #269，见 `validateDownload`）：
  *   6. `download.primaryBase` / `download.fallbackBase` 存在，且只能是「协议://主机[:端口]」；
  *   7. 回退机必须走 https；两个 base 不许相同（回退要有意义）。
- *   分发地址**不进** `URL_FIELDS`：分发机是另一台机器，并进去只会让「换分发机」把服务端配置一起改坏。
+ *   分发地址**不进** `URL_FIELDS`：第 5 条要求三个端点同机，而分发机是另一台机器。
  */
 
 import path from 'node:path'
@@ -29,37 +27,27 @@ const LIB_DIR = path.dirname(fileURLToPath(import.meta.url))
 /** 配置文件的规范位置：仓库根的 `config/endpoints.json` */
 export const ENDPOINTS_FILE = path.resolve(LIB_DIR, '..', '..', 'config', 'endpoints.json')
 
-/**
- * 旧池地址字段（顺序即报错顺序）。#869 之后只剩 `feedbackUrl`：对话 / 邀请都已迁到统一网关 BASE
- * （`consume.baseUrl`），`chatBaseUrl` / `inviteBaseUrl` 随之删除。
- */
-export const URL_FIELDS = ['feedbackUrl']
-
-/**
- * 网关 BASE 字段（#869 单一 BASE）：形态（https / 前缀 / 废弃域）由 `consumeEndpoints.mjs` 判，
- * 这里只判「主机:端口登记在白名单里、不是裸 IP」。
- */
-export const GATEWAY_FIELDS = [
-  ['consume', 'baseUrl'],
-  ['pay', 'baseUrl'],
-]
-
-const IPV4 = /^d{1,3}(?:.d{1,3}){3}$/u
-/** 本机回环：本地联调实例（`http://127.0.0.1:18000`）是既有例外，不要求登记白名单 */
-const isLoopbackHost = (host) => host === 'localhost' || host === '[::1]' || host === '::1' || /^127./u.test(host)
+/** 三个地址字段（顺序即报错顺序；「三个端口同一台机器」指的就是它们） */
+export const URL_FIELDS = ['chatBaseUrl', 'inviteBaseUrl', 'feedbackUrl']
 
 /**
  * 分发地址字段（Issue #269，顺序即报错顺序）。
  *
- * 为什么不并进 `URL_FIELDS`：分发机是另一台机器（清单 + `/apk/`）。
- * 并进去只会让「换分发机」把服务端配置一起改坏。
+ * 为什么不并进 `URL_FIELDS`：第 6 条校验要求「三个端点在同一台机器上」，而分发机是另一台机器
+ * （清单 + `/apk/`）。并进去只会让「换分发机」把服务端配置一起改坏。
  */
 export const DOWNLOAD_FIELDS = ['primaryBase', 'fallbackBase']
 
 const isNonEmptyString = (value) => typeof value === 'string' && value.trim() !== ''
+const isPlainObject = (value) => typeof value === 'object' && value !== null && !Array.isArray(value)
 const isHostList = (value) => Array.isArray(value) && value.length > 0 && value.every(isNonEmptyString)
 const isPortList = (value) =>
   Array.isArray(value) && value.length > 0 && value.every((n) => Number.isInteger(n) && n > 0 && n < 65536)
+
+/** 消费与支付端点禁止回退到的已废弃主机 / 端口（见 docs/sub2api-client-contract.md） */
+// check-ip-allow：明确禁止 consume / pay 回退到已废弃旧主机 IP
+const DEPRECATED_CONSUME_PAY_HOSTS = new Set(['140.210.13.146'])
+const DEPRECATED_CONSUME_PAY_PORTS = new Set([60013])
 
 /** 解析成 URL；解不开返回 null（校验里统一报错，调用方不用重复 try/catch） */
 export const parseUrl = (value) => {
@@ -124,6 +112,109 @@ export const validateDownload = (raw) => {
   return problems
 }
 
+const urlIdentity = (url) => (url.origin && url.origin !== 'null' ? url.origin : url.href)
+
+const validateServiceBaseUrl = (name, value, legacyHostSet, problems) => {
+  const url = parseUrl(value)
+  if (!url) {
+    problems.push(`${name}.baseUrl 缺失或不是合法的绝对 URL：${JSON.stringify(value)}`)
+    return null
+  }
+  const trimmed = value.trim()
+  if (url.protocol !== 'https:') {
+    problems.push(`${name}.baseUrl 必须走 https：${value}`)
+  }
+  if (trimmed.endsWith('/')) {
+    problems.push(`${name}.baseUrl 末尾不要带 /：${value}`)
+  }
+  if (url.pathname !== '/' || url.search || url.hash || url.username || url.password || trimmed.includes('?') || trimmed.includes('#')) {
+    problems.push(`${name}.baseUrl 只能是「https://主机[:端口]」，不许带路径/查询串/片段/凭据：${value}`)
+  }
+  const hostname = url.hostname.toLowerCase()
+  if (DEPRECATED_CONSUME_PAY_HOSTS.has(hostname)) {
+    problems.push(`${name}.baseUrl 禁止使用已废弃主机 ${url.hostname}：${value}`)
+  } else if (legacyHostSet.has(hostname)) {
+    problems.push(`${name}.baseUrl 命中已下线主机 legacyHosts（${url.hostname}）：${value}`)
+  }
+  const port = portOf(url)
+  if (DEPRECATED_CONSUME_PAY_PORTS.has(port)) {
+    problems.push(`${name}.baseUrl 禁止使用已废弃端口 ${port}：${value}`)
+  }
+  return url
+}
+
+const validateTimeoutGroup = (name, timeoutMs, keys, problems) => {
+  if (!isPlainObject(timeoutMs)) {
+    problems.push(`${name}.timeoutMs 缺失或不是对象：必须配置 ${keys.join(' / ')} 正整数超时（毫秒）`)
+    return
+  }
+  for (const key of keys) {
+    const value = timeoutMs[key]
+    if (!Number.isInteger(value) || value <= 0) {
+      problems.push(`${name}.timeoutMs.${key} 必须是正整数：${JSON.stringify(value)}`)
+    }
+  }
+}
+
+/**
+ * 校验 `consume.*` 与 `pay.*` 端点契约（docs/sub2api-client-contract.md），返回问题清单（空数组 = 通过）。
+ * 规则：强制 HTTPS、严禁尾斜杠/路径/查询串/片段/凭据、consume/pay 同主机须 HTTPS 且 pay.sharedUpstream===true（含 :443 归一化）、
+ * 禁止使用已废弃主机/端口及 legacyHosts、严格匹配 apiV1Prefix/gatewayPrefix、正整数 timeoutMs。
+ */
+export const validateConsumeAndPay = (raw) => {
+  if (!isPlainObject(raw)) return ['配置不是 JSON 对象']
+  const problems = []
+  const legacyHostSet = new Set(
+    Array.isArray(raw.legacyHosts) ? raw.legacyHosts.filter(isNonEmptyString).map((h) => h.trim().toLowerCase()) : [],
+  )
+
+  const hasConsume = isPlainObject(raw.consume)
+  const hasPay = isPlainObject(raw.pay)
+  if (!hasConsume) {
+    problems.push('consume 缺失或不是对象：必须配置 consume.baseUrl / apiV1Prefix / gatewayPrefix / timeoutMs')
+  }
+  if (!hasPay) {
+    problems.push('pay 缺失或不是对象：必须配置 pay.baseUrl / timeoutMs')
+  }
+
+  const consumeUrl = hasConsume ? validateServiceBaseUrl('consume', raw.consume.baseUrl, legacyHostSet, problems) : null
+  const payUrl = hasPay ? validateServiceBaseUrl('pay', raw.pay.baseUrl, legacyHostSet, problems) : null
+
+  // §6.3 第 3 条（已按服务端实证修订）：consume 与 pay 允许同主机——同一 nginx 反代到同一上游是正确拓扑，
+  // 但必须同时满足：① 两端都是 HTTPS（http 同主机一律红）；② pay 块里显式声明 `sharedUpstream: true`
+  // （「共享上游」声明，防止误把两者写成同一地址而无人确认）。HTTPS / 主机白名单 / 端口白名单规则不放宽。
+  if (consumeUrl !== null && payUrl !== null) {
+    // 归一化后比较（剥尾斜杠，忽略 :443）
+    const normUrl = (u) => (typeof u === 'string' ? u.trim().replace(/\/$/, '').replace(/:443$/, '').toLowerCase() : String(u ?? ''))
+    const normalizedConsume = normUrl(typeof raw.consume?.baseUrl === 'string' ? raw.consume.baseUrl : '')
+    const normalizedPay = normUrl(typeof raw.pay?.baseUrl === 'string' ? raw.pay.baseUrl : '')
+    if (normalizedConsume !== '' && normalizedConsume === normalizedPay) {
+      if (consumeUrl.protocol !== 'https:' || payUrl.protocol !== 'https:') {
+        problems.push('consume.baseUrl 与 pay.baseUrl 同主机时两者必须都是 https（§6.3 第 3 条）：' + normalizedConsume)
+      }
+      if (raw.pay.sharedUpstream !== true) {
+        problems.push('consume.baseUrl 与 pay.baseUrl 同为 ' + normalizedConsume + '：同主机仅在 pay.sharedUpstream === true（声明「同一反代、同一上游」，§6.3 第 3 条）时允许；未声明按「职责混用」判红。')
+      }
+    }
+  }
+
+  if (hasConsume) {
+    if (raw.consume.apiV1Prefix !== '/api/v1') {
+      problems.push(`consume.apiV1Prefix 必须等于 '/api/v1'：${JSON.stringify(raw.consume.apiV1Prefix)}`)
+    }
+    if (raw.consume.gatewayPrefix !== '/v1') {
+      problems.push(`consume.gatewayPrefix 必须等于 '/v1'：${JSON.stringify(raw.consume.gatewayPrefix)}`)
+    }
+    validateTimeoutGroup('consume', raw.consume.timeoutMs, ['read', 'write', 'redeem'], problems)
+  }
+
+  if (hasPay) {
+    validateTimeoutGroup('pay', raw.pay.timeoutMs, ['read', 'write'], problems)
+  }
+
+  return problems
+}
+
 /**
  * 校验一份端点配置，返回问题清单（空数组 = 通过）。
  * 每条问题的措辞会原样出现在门禁输出里，所以写清楚「哪个字段、哪份白名单」。
@@ -132,7 +223,7 @@ export const validateEndpoints = (raw) => {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return ['配置不是 JSON 对象']
   const problems = []
 
-  // 1. 旧池地址字段必须是绝对 http(s) URL
+  // 1. 三个地址字段必须是绝对 http(s) URL
   const urls = new Map()
   for (const field of URL_FIELDS) {
     const url = parseUrl(raw[field])
@@ -152,7 +243,7 @@ export const validateEndpoints = (raw) => {
   if (!isHostList(raw.legacyHosts)) problems.push('legacyHosts 必须是非空字符串数组（已下线主机重写表）')
   if (!isPortList(raw.allowedPorts)) problems.push('allowedPorts 必须是非空整数数组（端口白名单）')
 
-  // 3. 主机白名单：旧池地址的主机都得在名单里
+  // 3. 主机白名单：三个地址的主机都得在名单里
   if (isHostList(raw.allowedHosts)) {
     const allowed = new Set(raw.allowedHosts.map((h) => h.trim()))
     for (const [field, url] of urls) {
@@ -165,7 +256,7 @@ export const validateEndpoints = (raw) => {
     }
   }
 
-  // 4. 端口白名单：旧池地址的端口都得在名单里（负向 2：只改端口不改白名单 → 红）
+  // 4. 端口白名单：三个地址的端口都得在名单里（负向 2：只改端口不改白名单 → 红）
   if (isPortList(raw.allowedPorts)) {
     const allowed = new Set(raw.allowedPorts)
     for (const [field, url] of urls) {
@@ -189,35 +280,22 @@ export const validateEndpoints = (raw) => {
     }
   }
 
-  // 6. 网关 BASE（#869 单一 BASE）：主机:端口登记在白名单里，且不是裸 IP。
-  //    取代原来的「三个端点同一台机器」：旧池机器只剩反馈上传，网关是另一台机器（域名），
-  //    所以这里不再要求同机，改成「每个地址都得登记」—— 换网关域名而忘了登记白名单照样红。
-  //    只收紧、不放宽：https 与废弃域仍由 consumeEndpoints.mjs 判，这里不接受通配或额外裸 IP。
-  for (const [section, key] of GATEWAY_FIELDS) {
-    const field = `${section}.${key}`
-    const url = parseUrl(raw[section]?.[key])
-    if (!url) continue // 缺失 / 不合法由 consumeEndpoints.mjs 报，这里不重复
-    if (url.protocol === 'http:' && isLoopbackHost(url.hostname)) continue
-    if (IPV4.test(url.hostname)) {
-      problems.push(`${field} 不许是裸 IP：${url.hostname}（网关 BASE 必须是域名，#869）`)
-      continue
-    }
-    if (isHostList(raw.allowedHosts) && !raw.allowedHosts.some((h) => h.trim() === url.hostname)) {
+  // 6. 三个端口必须是同一台机器（本单的前提：一台机器、三个端口）
+  if (urls.size === URL_FIELDS.length) {
+    const hosts = [...new Set([...urls.values()].map((url) => url.hostname))]
+    if (hosts.length > 1) {
       problems.push(
-        `配置里的主机与白名单不一致：${field} 的主机 ${url.hostname} 不在 allowedHosts ` +
-          `[${raw.allowedHosts.map((h) => h.trim()).join(', ')}] 里（换网关域名要同时改地址与 allowedHosts）`
-      )
-    }
-    if (isPortList(raw.allowedPorts) && !raw.allowedPorts.includes(portOf(url))) {
-      problems.push(
-        `配置里的端口与白名单不一致：${field} 的端口 ${portOf(url)} 不在 allowedPorts ` +
-          `[${raw.allowedPorts.join(', ')}] 里`
+        `三个端点不在同一台机器上：${URL_FIELDS.map((field) => `${field}=${urls.get(field).hostname}`).join(', ')}` +
+          '（确实要拆机器就先改 config/endpoints.json 与这条校验，并在这里写明理由）'
       )
     }
   }
 
   // 7. 分发地址（Issue #269）：形态与互不冲突，规则见 validateDownload
   problems.push(...validateDownload(raw))
+
+  // 8. 消费与支付端点：HTTPS 强制、物理分离、禁止废弃主机/端口、前缀与正整数超时
+  problems.push(...validateConsumeAndPay(raw))
 
   return problems
 }

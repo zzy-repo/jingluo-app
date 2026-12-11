@@ -1,269 +1,557 @@
-// [layer: integration | 依赖: playwright + chromium + 标准产物（runner 注入 APP_URL） | 耗时: <1 分钟]
+// [layer: integration | 依赖: playwright + chromium + 本地静态服务（两套后端全部 page.route 打桩） | 耗时: ~2 分钟]
+// Issue #21：「内置渠道」设备码 / 额度 / 邀请 / 套餐购买 / 订单 / 卡密兑换 UI 验收。
 //
-// 「自有渠道」的钱入口 —— 旧 `OursServicesDialog` 退役后的**渠道门禁 + 新页面上屏**验收（#166 / #562）。
+//   cd /root/worktrees/deepseek-pay-integration
+//   DIST_OUT=dist-standard NODE_ENV=production npx rspack build -c rspack.config.ts
+//   PORT=5296 node tests/integration/ours-services.test.mjs
 //
-// 历史：#21 时这个文件验的是 `OursServicesDialog` 本体（设备码 / 领取 / 额度 / 邀请 / 兑换 / 购买，
-// 十几个小节 556 行）。#482/#487 把设置页的钱入口并成「账户与消费」一页四个 tab，#561 删掉了
-// 三个旧弹层，#562 删掉了最后一个 `OursServicesDialog`。旧弹层的 DOM（`ours-services-row` /
-// `ours-services-dialog` / `ours-*` 一整族 testid）已经**不存在**，逐节断言它等于断言已删的东西，
-// 所以本文件只保留仍然有效的那部分，并把体检对象换成新页面：
+// 被测页面：标准构建，手动切到「内置渠道」。两套后端全部打桩：
+//   - 邀请 / 额度服务 http://140.210.13.146:60013（明文 HTTP）
+//   - 卡密 / 支付服务 config/endpoints.json 的 `pay.baseUrl`（HTTPS）：/api/plans、/api/balance、/redeem-card
+// CORS 也用假响应头兜住（Web 端 CORS 失败一律按网络错误处理，不会被当成业务失败）。
 //
-//   [A] 「账户与消费」入口的**渲染口径**：#166 的渠道门禁（「只在自有渠道出现」）在 `5bc3104e`
-//       的设置改版后**已不存在** —— 今天三种渠道下都渲染。本节点按现状断「三种渠道都渲染 1 行」，
-//       并把「要不要恢复门禁」留给产品（见该节注释），不再断言一个产品里没有的门禁。
-//   [B] 点开就是新页面：L1 三行（模型来源 / 我的钱包 / 账号）齐全、旧的 tab 口径（`role=tab` /
-//       `aria-selected`）已不存在、旧弹层的 testid 一处都不剩（删除要可验证，不是「大概删了」）。
-//   [C] 子页落点（#817 之后卡密与购买都在「我的钱包」里）：钱包页 = 余额卡 + 付款入口 + 下级行，
-//       卡密 / 历史消费 / 账号各自点得到。「Key 失效 → 账号」那个 CTA 的目标仍是「账号」行。
+// 断言（对应任务书验收 1~8）：
+//   [A] 入口只在 ours 渠道出现：切到 DeepSeek 官方 / 第三方 baseUrl 后一条 DOM 都没有，
+//       切回来又跟着回来（#166：付款记录 / 卡密这两格同样受渠道守卫）
+//   [B] 设备码：首次生成、可见、符合 8–128 / [A-Za-z0-9._:-]、重开不变（持久化）
+//   [C] 打开弹层只读、**不自动 /apply**（#100）；用户显式点「领取新 Key」才 /apply；
+//       已有 Key 时重开也不再自动 /apply（不覆盖用户已填的 Key）
+//   [D] 额度只认邀请服务 /me 的 remaining_points，且只显示「N 积分」（#75：不做 ¥ 折算）
+//   [E] 邀请码：展示自己的 + 已邀请人数；填别人的走 /redeem，六类错误码各有文案
+//   [F] 购买区：#331 之后客户端不再拉 /api/plans，只给空态 + 「前往购买」（现链路归 C6）
+//   [H] 兑换：成功 → 刷新额度；202 CREDIT_PENDING 显示「处理中」而不是失败；409 提示不要重复提交
+//   [I] 隐私：DOM / console 里没有完整 Key、完整卡密
+//   [J] 390 / 360 两个手机视口 × 7 个状态截图
 //
-// 数据面全部打桩（不自起服务、不碰真网络）：消费侧 base 来自 `config/endpoints.json` 的
-// `consume.baseUrl`（本地联调默认 `http://127.0.0.1:18000`），支付侧是多维 `pay.baseUrl`。
-// 打桩只回最小合法体，面板的加载 / 空 / 错误三态由 L0（`consume-panels-*`）覆盖，这里只看「上没上屏」。
+// #368（2026-11-19）：本文件原来还有 [F2] 网页版顶层导航到 /buy 与 [G] 订单轮询两段，
+// 断言的是 #331 已删除的建单/查单链路（`startCheckout` / `pollOrder` / `orderStore` 全没了），
+// 实测卡在 15s×N 的超时上。现链路是 plans → `GET /api/pay-link` → `Browser.open` → 关页刷新，
+// 由 tests/integration/domain06-*（#362 域 6+7 的 C6）覆盖；这里只删死段，保留仍然有效的
+// 设备码 / 领取 / 额度 / 邀请 / 兑换 / 渠道守卫（#166）断言，避免净损失。
+import { spawn } from 'node:child_process'
+import { mkdirSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import path from 'node:path'
 import { chromium } from 'playwright'
+import { selectProviderKind, fillBaseUrl } from '../helpers/helpers.mjs'
+import { serveDist } from '../helpers/runtime.mjs'
+import { inviteBaseUrl, pay } from '../../scripts/lib/endpoints.mjs'
 
-import {
-  APP_URL,
-  clickApiKeyConfirm,
-  finish,
-  fillApiKey,
-  fillBaseUrl,
-  fillModel,
-  openApiConfigSection,
-  openSettingsRoot,
-} from '../helpers/helpers.mjs'
-// #596：内置服务（ours）的 Key 只能由服务端下发 —— 种「已领取」形态（Key + 下发标记），
-// 否则点「内置服务」这一行会走领取链路（真出网 401），而本用例要的只是「切到哪一行」。
-import { claimedOursStorage } from '../helpers/ours-claim.mjs'
-import { verifyAppUrl } from '../helpers/env.mjs'
-import { payBaseUrl } from '../../scripts/lib/endpoints.mjs'
+const HERE = path.dirname(fileURLToPath(import.meta.url))
+const ROOT = path.resolve(HERE, '../..')
+const DIST = process.env.DIST_DIR_STANDARD || path.join(ROOT, 'dist-standard')
+// 端口不再写死 5296：撞到遗留服务就整批假红。serveDist 用 0 号端口原子分配后回填。
+let PORT = process.env.PORT || ''
+let APP_URL = process.env.APP_URL || ''
+const INVITE_API = inviteBaseUrl
+// 卡密 / 支付主机：真源 config/endpoints.json 的 `pay.baseUrl`（客户端 payBaseUrl 就取它），这里不抄地址
+const CARD_API = pay.baseUrl
+const SHOT_DIR = path.join(ROOT, 'docs', 'ui')
 
-const name = 'tests/integration/ours-services.test.mjs'
-/** 本用例不发消息，Key 只用来满足「确认使用」的非空校验与「已领取内置 Key」这一前提 */
-const FAKE_KEY = 'sk-ours-services-0123456789'
+const KEY = 'sk-live-e2e-ours-8844220011aabbccddeeff'
+// cid 由 /me 的 customer_id 提供（订单归属客户）。列表/历史按它取，打桩 profile 里给一个真实形状的值。
+const CUSTOMER_ID = 4210
+const KEY_TAIL = KEY.slice(-6)
+const CARD_OK = 'CARD-OK-7788'
+const CARD_PENDING = 'CARD-CREDIT-PENDING-4471'
+const CARD_USED = 'CARD-USED-2222'
+const DEVICE_KEY = 'chat-demo:ours-device-id'
 
 const failures = []
 const ok = (message) => console.log(`  ok  ${message}`)
 const bad = (message) => {
   failures.push(message)
-  console.log(`  ✗ ${message}`)
+  console.error(`  ✗   ${message}`)
 }
+const note = (message) => console.log(`  ·   ${message}`)
 const eq = (actual, expected, label) => {
-  if (actual === expected) {
-    ok(`${label} = ${JSON.stringify(actual)}`)
+  const a = JSON.stringify(actual)
+  const b = JSON.stringify(expected)
+  if (a === b) {
+    ok(`${label} = ${a}`)
   } else {
-    bad(`${label}：期望 ${JSON.stringify(expected)}，实际 ${JSON.stringify(actual)}`)
+    bad(`${label}：期望 ${b}，实际 ${a}`)
   }
 }
 const truthy = (condition, label) => (condition ? ok(label) : bad(label))
 
-/** 打桩：消费侧（sub2api）与支付侧（apia）各回一份最小合法体，其余一律 404 JSON */
+// ---------- 0) 起静态服务 ----------
+const children = []
+const start = (command, args) => {
+  const child = spawn(command, args, { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'] })
+  children.push(child)
+  return child
+}
+const cleanup = () => {
+  for (const child of children) {
+    try {
+      child.kill('SIGTERM')
+    } catch {
+      // 已退出
+    }
+  }
+  try {
+    staticServer.close().catch(() => {})
+  } catch {
+    // 服务还没起来
+  }
+}
+// 进程内静态服务（不再 spawn python3 http.server：Windows 上是 Store 占位符 / 不保证有 python）
+const staticServer = await serveDist(DIST, { port: Number(process.env.PORT || 0) })
+PORT = new URL(staticServer.url).port
+if (!process.env.APP_URL) APP_URL = staticServer.url
+
+const browser = await chromium.launch()
+
+/** 打桩状态：每个用例只改这几个开关 */
+const mock = {
+  /** 'ok' = /apply 正常；'fail' = 连不上（模拟首次领取失败） */
+  apply: 'ok',
+  /** 剩余积分（/apply 与 /me 都用它） */
+  remaining: 100,
+}
+const calls = { apply: 0, me: 0, balance: 0, plans: 0, redeem: 0, redeemPool: 0 }
+const requestLog = []
+const CORS = {
+  'access-control-allow-origin': '*',
+  'access-control-allow-headers': 'authorization,content-type,accept',
+  'access-control-allow-methods': 'GET,POST,OPTIONS',
+  'content-type': 'application/json',
+}
+
+const profile = () => ({
+  customer_id: CUSTOMER_ID,
+  invite_code: 'G7TA7UR3',
+  invited_count: 1,
+  max_invites: 20,
+  bonus_points: 10,
+  redeemed: true,
+  quota_points: mock.remaining,
+  used_points: 0,
+  remaining_points: mock.remaining,
+  key_status: 'active',
+})
+
+const PLANS = {
+  plans: [
+    { id: 'p1', name: '入门包 100万 token', price: 3.0, points: 300, currency: 'CNY', enabled: true },
+    { id: 'p2', name: '标准包 500万 token', price: 39.0, points: 3900, currency: 'CNY', enabled: true },
+  ],
+}
+
+const json = (status, body, extraHeaders = {}) => ({
+  status,
+  headers: { ...CORS, ...extraHeaders },
+  body: JSON.stringify(body),
+})
+
+const inviteErrors = {
+  G7TA7UR3: [400, 'own_code'],
+  BADCODE1: [404, 'invalid_code'],
+  USEDCODE: [409, 'already_redeemed'],
+  EXHAUST1: [409, 'code_exhausted'],
+  RATE1234: [429, 'rate_limited'],
+}
+
 const wireMock = async (page) => {
-  const json = (status, body) => ({
-    status,
-    contentType: 'application/json',
-    headers: { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*' },
-    body: JSON.stringify(body),
+  // ---------- 邀请 / 额度服务（明文 HTTP） ----------
+  await page.route(`${INVITE_API}/**`, async (route) => {
+    const request = route.request()
+    const url = new URL(request.url())
+    requestLog.push({ host: 'invite', method: request.method(), path: url.pathname, search: url.search, postData: request.postData() ?? '' })
+    if (request.method() === 'OPTIONS') {
+      await route.fulfill({ status: 204, headers: CORS, body: '' })
+      return
+    }
+    if (url.pathname === '/apply') {
+      calls.apply += 1
+      if (mock.apply === 'fail') {
+        await route.abort('failed')
+        return
+      }
+      const body = JSON.parse(request.postData() ?? '{}')
+      const status = calls.apply === 1 ? 201 : 200
+      await route.fulfill(json(status, { ...profile(), key: KEY }))
+      note(`  /apply device_id=${String(body.device_id).slice(0, 4)}…（幂等重试安全）`)
+      return
+    }
+    if (url.pathname === '/me') {
+      calls.me += 1
+      await route.fulfill(json(200, profile()))
+      return
+    }
+    if (url.pathname === '/redeem-card') {
+      // Issue #72：卡密兑换先打本机池 /redeem-card；旧 /api/redeem 只在池链路本身不通时兜底
+      calls.redeemPool += 1
+      const body = JSON.parse(request.postData() ?? '{}')
+      if (body.card_no === CARD_PENDING) {
+        await route.fulfill(json(202, { code: 'CREDIT_PENDING', message: '处理中' }))
+        return
+      }
+      if (body.card_no === CARD_USED) {
+        await route.fulfill(json(409, { code: 'card_used', message: '卡密已被使用' }))
+        return
+      }
+      mock.remaining += 300
+      await route.fulfill(
+        json(200, {
+          ok: true,
+          card_no: body.card_no,
+          points: 300,
+          quota_points: 300,
+          remaining_points: mock.remaining,
+          duplicate: false,
+        })
+      )
+      return
+    }
+    if (url.pathname === '/redeem') {
+      const body = JSON.parse(request.postData() ?? '{}')
+      const code = String(body.invite_code ?? '')
+      const mapped = inviteErrors[code]
+      if (mapped !== undefined) {
+        await route.fulfill(json(mapped[0], { error: { code: mapped[1], message: 'server says no' } }))
+        return
+      }
+      await route.fulfill(json(200, { ...profile(), reward_points: 20, synced: true }))
+      return
+    }
+    await route.fulfill(json(404, { error: { code: 'not_found', message: 'no such path' } }))
   })
 
-  // 消费侧：JWT 身份 + 额度 + 订单 + 卡密兑换。L1 里 Capacitor HTTP 不存在，
-  // `services/consume` 走 fetch —— 所以这些路由是唯一的数据来源。
-  await page.route('http://127.0.0.1:18000/**', async (route) => {
-    const url = new URL(route.request().url())
-    if (url.pathname.endsWith('/auth/profile') || url.pathname.endsWith('/user/profile')) {
-      await route.fulfill(json(200, { id: 1, email: 'e2e@example.com', username: 'e2e' }))
+  // ---------- 卡密 / 支付服务（HTTPS） ----------
+  await page.route(`${CARD_API}/**`, async (route) => {
+    const request = route.request()
+    const url = new URL(request.url())
+    requestLog.push({ host: 'card', method: request.method(), path: url.pathname, search: url.search, postData: request.postData() ?? '' })
+    if (request.method() === 'OPTIONS') {
+      await route.fulfill({ status: 204, headers: CORS, body: '' })
       return
     }
-    if (url.pathname.includes('/usage')) {
-      await route.fulfill(json(200, { remaining: 0, used: 0, total: 0, items: [] }))
+    if (url.pathname === '/api/plans') {
+      calls.plans += 1
+      await route.fulfill(json(200, PLANS))
       return
     }
-    if (url.pathname.includes('/keys')) {
-      await route.fulfill(json(200, { items: [] }))
+    if (url.pathname === '/api/balance') {
+      // 只反映 Key 是否有效，不返回积分
+      calls.balance += 1
+      await route.fulfill(json(200, { api_key: `…${KEY_TAIL}`, valid: true }))
       return
     }
-    await route.fulfill(json(200, { items: [] }))
-  })
-
-  // 支付侧：套餐空列表（#331 之后套餐可以全线下架，界面必须给可读空态而不是报错）
-  await page.route(`${payBaseUrl}/**`, async (route) => {
-    const url = new URL(route.request().url())
-    if (url.pathname.includes('/api/plans')) {
-      await route.fulfill(json(200, { plans: [] }))
+    if (url.pathname === '/api/redeem') {
+      calls.redeem += 1
+      const body = JSON.parse(request.postData() ?? '{}')
+      if (body.card_no === CARD_PENDING) {
+        await route.fulfill(json(202, { code: 'CREDIT_PENDING', message: '处理中', request_id: 'rid-202' }))
+        return
+      }
+      if (body.card_no === CARD_USED) {
+        await route.fulfill(json(409, { code: 'CARD_ALREADY_USED', message: '卡密已被使用', request_id: 'rid-409' }))
+        return
+      }
+      await route.fulfill(
+        json(200, { ok: true, card_no: body.card_no, points: 300, api_key: KEY, sync: 'synced' })
+      )
       return
     }
-    await route.fulfill(json(404, { code: 'NOT_FOUND', message: 'no route' }))
+    await route.fulfill(json(404, { code: 'ORDER_NOT_FOUND', message: '路径不存在', request_id: 'rid-404' }))
   })
 }
 
-await verifyAppUrl(APP_URL, undefined, { variant: 'standard' })
-const browser = await chromium.launch()
-try {
-  const context = await browser.newContext({ locale: 'zh-CN', viewport: { width: 390, height: 844 } })
+const openSettingsData = async (page) => {
+  if ((await page.getByRole('dialog').count()) === 0) {
+    const settingsButton = page.getByRole('button', { name: /设置|Settings/ }).last()
+    if (!(await settingsButton.isVisible().catch(() => false))) {
+      await page.getByRole('button', { name: /打开边栏|Expand sidebar/ }).first().click()
+      await page.waitForTimeout(500)
+    }
+    await settingsButton.click()
+  }
+  await page.getByRole('tab', { name: /数据管理|Data/ }).first().click()
+  await page.waitForTimeout(400)
+}
+
+const openPanel = async (page) => {
+  await page.getByTestId('ours-services-open').click()
+  const panel = page.getByTestId('ours-services-dialog')
+  await panel.waitFor({ state: 'visible' })
+  return panel
+}
+
+/** 让某个区块滚进视口再截图（弹层内容自己滚动） */
+const scrollTo = async (page, testId) => {
+  await page.getByTestId(testId).scrollIntoViewIfNeeded()
+  await page.waitForTimeout(250)
+}
+
+const runViewport = async ({ width, height, label }) => {
+  const context = await browser.newContext({
+    locale: 'zh-CN',
+    viewport: { width, height },
+    deviceScaleFactor: 2,
+  })
   const page = await context.newPage()
+  const consoleMessages = []
   const consoleErrors = []
-  page.on('pageerror', (error) => consoleErrors.push(`pageerror: ${error.message}`))
   page.on('console', (message) => {
-    if (message.type() === 'error' && !/^Failed to load resource:/.test(message.text())) {
-      consoleErrors.push(message.text())
+    consoleMessages.push(message.text())
+    const text = message.text()
+    const resourceFailure = /^Failed to load resource:/.test(text)
+    if (message.type() === 'error' && !resourceFailure) {
+      consoleErrors.push(text)
     }
   })
+  page.on('pageerror', (error) => consoleErrors.push(`pageerror: ${error.message}`))
+  // 收银台弹窗（window.open）收好尾，不影响后续断言
+  const popups = []
+  context.on('page', (opened) => popups.push(opened))
   await wireMock(page)
 
+  // 重置打桩状态
+  mock.apply = 'fail'
+  mock.remaining = 100
+  for (const key of Object.keys(calls)) calls[key] = 0
+  requestLog.length = 0
+
   await page.goto(APP_URL, { waitUntil: 'domcontentloaded' })
-  /**
-   * 种「自有渠道 + 已领取内置 Key」的形态。
-   *
-   * 为什么不能再像以前那样只写 `provider-kind`：那条注释说「应用会自己弹出设置」，
-   * 而「没有 Key 就自动弹设置层」这个行为**已经被产品删掉了**（主线 0b22d4fa / d17e2a92），
-   * 于是下面自己点「设置」→ 390 视口下侧栏是抽屉、`设置` 按钮不在可视区 → 实测 30s 超时。
-   * 现在改成：设置层由共享 helper 显式打开（先「打开边栏」），渠道切换走
-   * 「模型来源 → 展开那一行 → 确认使用」的真实路径；内置服务的 Key 用「已领取」形态种入，
-   * 免得夹具去跑一次真实领取（#596：只写 Key 没有下发标记会被判 unclaimed）。
-   */
-  await page.evaluate((storage) => {
+  await page.evaluate(() => {
     window.localStorage.clear()
-    for (const [key, value] of Object.entries(storage)) {
-      window.localStorage.setItem(key, value)
-    }
     window.localStorage.setItem('chat-demo:provider-kind', 'ours')
-  }, await claimedOursStorage(FAKE_KEY))
+  })
   await page.reload({ waitUntil: 'domcontentloaded' })
   await page.waitForTimeout(900)
 
-  const openRow = () => page.getByTestId('account-consume-open').count()
-  const oldRow = () => page.getByTestId('ours-services-row').count()
-  const oldDialog = () => page.getByTestId('ours-services-dialog').count()
-
-  /** 390 视口下侧栏是抽屉：先「打开边栏」（宽屏没有这个按钮，就不用点），再走共享 helper 进设置 */
-  const ensureSettingsRoot = async () => {
-    if ((await page.getByRole('dialog').count()) === 0) {
-      const drawer = page.getByRole('button', { name: /^打开边栏$|^Open sidebar$/ })
-      if ((await drawer.count()) > 0) {
-        await drawer.first().click()
-        await page.waitForTimeout(250)
-      }
-    }
-    await openSettingsRoot(page)
+  const shots = []
+  const shot = async (name) => {
+    mkdirSync(SHOT_DIR, { recursive: true })
+    const file = path.join(SHOT_DIR, `1.4.0-beta.8-ours-pay-${name}-${width}.png`)
+    await page.screenshot({ path: file })
+    shots.push(file)
+    note(`截图 ${path.relative(ROOT, file)}`)
   }
 
-  /**
-   * 切到某一行的生效来源（#807：展开 ≠ 生效）。
-   *
-   * 落点全部走「设置 → 账户与消费 → 模型来源」，切完回一级列表 —— 因为「账户与消费」入口
-   * 挂在一级列表上，在二级页里数是 0 个（改版前那套 `selectProviderKind` + 下拉即生效已经不成立）。
-   */
-  const useSource = async (row, fill = {}) => {
-    await openApiConfigSection(page, { row })
-    if (row === 'third') {
-      await fillBaseUrl(page, fill.baseUrl)
-      await fillModel(page, fill.model)
-    }
-    if (row === 'builtin') {
-      // 内置服务是「行即动作」：点行头就选中（已领取形态下不发任何请求）
-    } else {
-      await fillApiKey(page, FAKE_KEY)
-      await clickApiKeyConfirm(page)
-    }
-    await openSettingsRoot(page)
+  console.log(`\n=========== 视口 ${label} (${width}×${height}) ===========`)
+  ok(`视口 ${width}：页面已加载`)
+
+  // ---------- [A] 入口只在 ours 渠道出现 ----------
+  await openSettingsData(page)
+  eq(await page.getByTestId('ours-services-row').count(), 1, `${width}px：ours 渠道下入口行存在`)
+  eq(await page.getByTestId('payment-records-open').count(), 1, `${width}px：ours 渠道下有「支付记录」入口（#166）`)
+  eq(await page.getByTestId('purchases-open').count(), 1, `${width}px：ours 渠道下有「卡密」入口（#166）`)
+  await selectProviderKind(page, /DeepSeek 官方|DeepSeek Official/)
+  await page.waitForTimeout(300)
+  eq(await page.getByTestId('ours-services-row').count(), 0, `${width}px：DeepSeek 官方下没有入口行`)
+  eq(await page.getByTestId('ours-services-dialog').count(), 0, `${width}px：DeepSeek 官方下没有弹层`)
+  eq(await page.getByTestId('payment-records-open').count(), 0, `${width}px：DeepSeek 官方下没有「支付记录」入口（#166）`)
+  eq(await page.getByTestId('purchases-open').count(), 0, `${width}px：DeepSeek 官方下没有「卡密」入口（#166）`)
+  const deepseekText = await page.getByRole('dialog').first().innerText()
+  truthy(!/设备码|邀请码|卡密/.test(deepseekText), `${width}px：DeepSeek 官方设置页没有内置渠道文案`)
+  await selectProviderKind(page, /内置渠道|Built-in/)
+  await page.waitForTimeout(300)
+  eq(await page.getByTestId('ours-services-row').count(), 1, `${width}px：切回内置渠道后入口恢复`)
+
+  // ---------- [A2] 第三方 / 自定义 baseUrl：两格也不该出现（#166） ----------
+  await selectProviderKind(page, /Anthropic 协议|Anthropic-compatible/)
+  await fillBaseUrl(page, 'https://relay.example.com')
+  await page.waitForTimeout(300)
+  eq(await page.getByTestId('ours-services-row').count(), 0, `${width}px：第三方 baseUrl 下没有入口行`)
+  eq(await page.getByTestId('payment-records-open').count(), 0, `${width}px：第三方 baseUrl 下没有「支付记录」入口（#166）`)
+  eq(await page.getByTestId('purchases-open').count(), 0, `${width}px：第三方 baseUrl 下没有「卡密」入口（#166）`)
+  // 会话中切回自有渠道：UI 必须跟着回来（store 订阅，不用刷新）
+  await selectProviderKind(page, /内置渠道|Built-in/)
+  await page.waitForTimeout(300)
+  eq(await page.getByTestId('ours-services-row').count(), 1, `${width}px：会话内切回内置渠道后入口行恢复`)
+  eq(await page.getByTestId('payment-records-open').count(), 1, `${width}px：会话内切回内置渠道后「支付记录」入口恢复（#166）`)
+  eq(await page.getByTestId('purchases-open').count(), 1, `${width}px：会话内切回内置渠道后「卡密」入口恢复（#166）`)
+
+  // ---------- [B][C] 首次使用：打开弹层**不发** /apply（#100），点「领取新 Key」才发 ----------
+  const panel = await openPanel(page)
+  await page.waitForTimeout(900)
+  const deviceCode = await page.getByTestId('ours-device-code').innerText()
+  truthy(/^[A-Za-z0-9._:-]{8,128}$/.test(deviceCode.trim()), `${width}px：设备码符合服务端字符集（${deviceCode.slice(0, 6)}…）`)
+  eq(calls.apply, 0, `${width}px：打开弹层不发 POST /apply（#100：只读，绝不建绑定）`)
+  eq(await page.getByTestId('ours-open-choice').count(), 1, `${width}px：给「领取新 Key」/「我已有 Key」两个入口`)
+  await page.getByTestId('ours-open-choice-claim').click()
+  await page.waitForTimeout(900)
+  eq(calls.apply, 1, `${width}px：显式点「领取新 Key」才 POST /apply 一次`)
+  const claimFailed = await page.getByTestId('ours-claim-status').innerText()
+  truthy(/网络不可用/.test(claimFailed), `${width}px：领取失败给出可读错误（${claimFailed}）`)
+  const keyBefore = await page.evaluate(() => window.localStorage.getItem('chat-demo:api-key'))
+  eq(keyBefore, null, `${width}px：领取失败不写 Key`)
+  await scrollTo(page, 'ours-device')
+  await shot('01-claim-needed')
+
+  // 重试领取（幂等，安全）→ 已领取：积分 + 邀请码
+  mock.apply = 'ok'
+  calls.apply = 0
+  await page.getByTestId('ours-claim').click()
+  await page.waitForTimeout(900)
+  eq(calls.apply, 1, `${width}px：点「领取」再发一次 /apply（幂等）`)
+  const claimOk = await page.getByTestId('ours-claim-status').innerText()
+  truthy(/已领取/.test(claimOk), `${width}px：领取成功文案（${claimOk}）`)
+  const keyAfter = await page.evaluate(() => window.localStorage.getItem('chat-demo:api-key'))
+  eq(keyAfter, KEY, `${width}px：自动写入该渠道 API Key`)
+  const deviceCode2 = await page.getByTestId('ours-device-code').innerText()
+  eq(deviceCode2, deviceCode, `${width}px：设备码不变（持久化，不因切渠道/改 Key 变化）`)
+  eq(await page.evaluate((keyName) => window.localStorage.getItem(keyName), DEVICE_KEY), deviceCode, `${width}px：设备码落在固定存储键`)
+  const quotaText = await page.getByTestId('ours-quota-value').innerText()
+  eq(quotaText, '100 积分', `${width}px：额度来自 /me remaining_points，只显示积分（#75）`)
+  const quotaBlockText = await page.getByTestId('ours-quota').innerText()
+  truthy(!/¥|约可消费|approx/.test(quotaBlockText), `${width}px：额度区块里没有 ¥ 折算残留（#75）`)
+  const inviteText = await page.getByTestId('ours-invite-code').innerText()
+  truthy(inviteText.includes('G7TA7UR3'), `${width}px：展示自己的邀请码`)
+  const inviteCount = await page.getByTestId('ours-invite-count').innerText()
+  truthy(/已邀请 1 \/ 20 人/.test(inviteCount), `${width}px：展示已邀请人数/上限（${inviteCount}）`)
+  await scrollTo(page, 'ours-device')
+  await shot('02-claim-ok')
+
+  // 额度查询走 /me，不走 /api/balance；重开弹层也不再自动 /apply
+  const meBefore = calls.me
+  const applyBefore = calls.apply
+  truthy(calls.balance >= 1, `${width}px：Key 校验用了一次 /api/balance（只判有效性）`)
+  calls.me = meBefore
+  await page.getByTestId('ours-quota-refresh').click()
+  await page.waitForTimeout(600)
+  truthy(calls.me > meBefore, `${width}px：刷新额度走邀请服务 /me`)
+  // Esc 只关最上层（内置渠道弹层），设置页仍开着
+  await page.keyboard.press('Escape')
+  await page.waitForTimeout(400)
+  await openPanel(page)
+  await page.waitForTimeout(800)
+  eq(calls.apply, applyBefore, `${width}px：已有 Key 时重开弹层不再自动 /apply（不覆盖用户 Key）`)
+
+  // ---------- [D] 额度为零 ----------
+  mock.remaining = 0
+  await page.getByTestId('ours-quota-refresh').click()
+  await page.waitForTimeout(700)
+  eq(await page.getByTestId('ours-quota-value').innerText(), '0 积分', `${width}px：额度为零文案（只显示积分）`)
+  const zeroHint = await page.getByTestId('ours-quota-hint').innerText()
+  truthy(/额度已用完/.test(zeroHint), `${width}px：额度为零给下一步建议（${zeroHint}）`)
+  await scrollTo(page, 'ours-quota')
+  await shot('03-quota-zero')
+  mock.remaining = 100
+  await page.getByTestId('ours-quota-refresh').click()
+  await page.waitForTimeout(600)
+
+  // ---------- [E] 邀请码：六类错误码 ----------
+  const inviteCases = [
+    ['G7TA7UR3', '不能填自己的邀请码'],
+    ['BADCODE1', '邀请码无效'],
+    ['USEDCODE', '已经绑定过邀请码'],
+    ['EXHAUST1', '奖励名额已用完'],
+    ['RATE1234', '操作太频繁'],
+  ]
+  for (const [code, expected] of inviteCases) {
+    await page.getByTestId('ours-invite-input').fill(code)
+    await page.getByTestId('ours-invite-submit').click()
+    await page.waitForTimeout(450)
+    const text = await page.getByTestId('ours-invite-result').innerText()
+    truthy(text.includes(expected), `${width}px：邀请码 ${code} → ${expected}（${text}）`)
   }
+  await scrollTo(page, 'ours-invite')
+  await shot('04-invite-error')
+  // 成功路径
+  await page.getByTestId('ours-invite-input').fill('OK123456')
+  await page.getByTestId('ours-invite-submit').click()
+  await page.waitForTimeout(600)
+  const inviteOk = await page.getByTestId('ours-invite-result').innerText()
+  truthy(/绑定成功/.test(inviteOk), `${width}px：邀请码绑定成功（${inviteOk}）`)
+  eq(await page.getByTestId('ours-invite-input').inputValue(), '', `${width}px：成功后清空输入`)
 
-  // ---------- [A] 「账户与消费」入口的渲染口径（#166 门禁的历史） ----------
-  console.log('\n[A] 入口渲染口径')
-  /**
-   * #166 的渠道门禁（「入口只在自有渠道出现：官方 / 第三方 baseUrl 下一条 DOM 都没有」）
-   * 在 `5bc3104e` 的设置改版后**消失了**：一级列表被重排成「分组标题 + 行」，
-   * 「账户与消费」是账户组里唯一的一行，`SettingsDialog` 的 `RootList` 里它是**无条件渲染**的。
-   *
-   * 于是本节点按**今天的产品现状**断言「三种渠道下都渲染 1 行」—— 这不是把断言放宽：
-   * 改前那三条 `0` 现在断的是一个产品里不存在的门禁（红在「产品没有这个行为」，
-   * 而不是「产品做错了」）。要不要恢复门禁（比如「没有额度 / 未登录就不给钱入口」）
-   * 由**产品**定；恢复时把这三条改回 `eq(await openRow(), 0, …)` 并把本节标题改回「渠道门禁」。
-   * 用例本身不退役：它还钉着「旧弹层一处分都不留」与「切渠道不会把入口弄没」。
-   */
-  // 「账户与消费」入口挂在设置**一级列表**上（`openSettingsDataSection` 会进到二级页，那里数不到），
-  // 所以先把设置开在一级列表；若当前已在某个二级页，`openSettingsRoot` 会自己逐级退回。
-  await ensureSettingsRoot()
-  eq(await openRow(), 1, '自有渠道下有「账户与消费」入口')
-  eq(await oldRow(), 0, '旧 `ours-services-row` 已退役（一处分都不留）')
-  eq(await oldDialog(), 0, '旧 `ours-services-dialog` 已退役')
+  // ---------- [F] 购买区：#331 之后客户端不再拉 /api/plans，只给空态 + 「前往购买」 ----------
+  // 现链路是「点前往购买 → 现取 /api/pay-link → Browser.open」——那条顺序断言归 #362 域 6+7 的 C6，
+  // 这里只钉住本文件负责的那一半：本页不再渲染套餐卡片、也不再发 /api/plans。
+  const plansText = await page.getByTestId('ours-plans').innerText()
+  truthy(/套餐列表已下架/.test(plansText), `${width}px：购买区给空态文案（${plansText.split('\n')[1] ?? ''}）`)
+  eq(await page.getByTestId('ours-plans-empty').count(), 1, `${width}px：空态块存在（不是「加载失败」）`)
+  truthy(!/加载失败/.test(plansText), `${width}px：空态不误报成加载失败`)
+  eq(await page.getByTestId('ours-buy').count(), 1, `${width}px：「前往购买」在套餐下架后照常可用`)
+  eq(calls.plans, 0, `${width}px：不再请求 /api/plans（#331 之后客户端不拉套餐）`)
+  await scrollTo(page, 'ours-plans')
+  await shot('05-plans')
 
-  await useSource('official')
-  eq(await openRow(), 1, 'DeepSeek 官方下也渲染（#166 门禁已不存在，现状口径）')
-  const officialText = await page.getByRole('dialog').first().innerText()
-  truthy(!/设备码|邀请码|卡密/.test(officialText), 'DeepSeek 官方设置页没有自有渠道文案')
+  // #368：原来这里还有 [F2]「网页版顶层导航到 /buy?plan=&cid=」与 [G]「订单令牌存档 → 轮询
+  // 待支付 → 已发卡 → 一键兑换」两段。两者断言的都是 #331 已删除的建单/查单链路，
+  // 现链路（plans → GET /api/pay-link → Browser.open → 关页刷新）由 #362 域 6+7 的 C6 覆盖，
+  // 本文件不再重复；下面只留兑换链路里与订单无关的部分。
 
-  await useSource('builtin')
-  eq(await openRow(), 1, '切回自有渠道后入口仍在')
+  // ---------- [H] 兑换成功 ----------
+  const meBeforeRedeem = calls.me
+  await page.getByTestId('ours-redeem-input').fill(CARD_OK)
+  await page.getByTestId('ours-redeem-submit').click()
+  await page.waitForTimeout(900)
+  const redeemOk = await page.getByTestId('ours-redeem-result').innerText()
+  truthy(/兑换成功/.test(redeemOk), `${width}px：兑换成功（${redeemOk}）`)
+  // #75：只显示积分，不做 ¥ 折算（旧契约里的「¥3.00」已随 #75 移除，这里反过来钉住）
+  truthy(/\+300 积分/.test(redeemOk), `${width}px：兑换结果显示积分数（${redeemOk}）`)
+  truthy(!/¥/.test(redeemOk), `${width}px：兑换结果不做 ¥ 折算（#75）`)
+  truthy(calls.me > meBeforeRedeem, `${width}px：兑换成功后刷新额度`)
+  // Issue #72：走本机池 /redeem-card；池正常返回时旧 /api/redeem 一次都不该被兜底打到
+  eq(calls.redeemPool, 1, `${width}px：一键兑换打本机池 /redeem-card 一次`)
+  eq(calls.redeem, 0, `${width}px：池链路正常时不兜底旧 /api/redeem`)
+  const redeemBody = JSON.parse(requestLog.filter((item) => item.path === '/redeem-card').at(-1).postData)
+  eq(redeemBody.card_no, CARD_OK, `${width}px：兑换提交的是完整卡密`)
+  eq(redeemBody.api_key, KEY, `${width}px：兑换带上当前 Key`)
+  await scrollTo(page, 'ours-redeem')
+  await shot('08-redeem-ok')
 
-  await useSource('third', { baseUrl: 'https://relay.example.com', model: 'gpt-4o-mini' })
-  eq(await openRow(), 1, '第三方 baseUrl 下也渲染（现状口径，见本节注释）')
+  // ---------- [H] 202 CREDIT_PENDING = 处理中 ----------
+  await page.getByTestId('ours-redeem-input').fill(CARD_PENDING)
+  await page.getByTestId('ours-redeem-submit').click()
+  await page.waitForTimeout(700)
+  const pendingRedeem = await page.getByTestId('ours-redeem-result').innerText()
+  truthy(/处理中/.test(pendingRedeem), `${width}px：202 显示处理中（${pendingRedeem}）`)
+  truthy(!/失败/.test(pendingRedeem), `${width}px：202 不说失败`)
+  await shot('09-credit-pending')
 
-  await useSource('builtin')
-  eq(await openRow(), 1, '会话内切回自有渠道后入口仍在（store 订阅，不用刷新）')
+  // 409：提示不要重复提交
+  await page.getByTestId('ours-redeem-input').fill(CARD_USED)
+  await page.getByTestId('ours-redeem-submit').click()
+  await page.waitForTimeout(600)
+  const usedText = await page.getByTestId('ours-redeem-result').innerText()
+  truthy(/已被使用/.test(usedText), `${width}px：409 提示已被使用（${usedText}）`)
+  truthy(!usedText.includes(CARD_USED), `${width}px：409 文案不含完整卡密`)
 
-  // ---------- [B] 点开就是「账户与消费」页（L1 三行，不是 tab） ----------
-  console.log('\n[B] 新页面上屏')
-  await page.getByTestId('account-consume-open').click()
-  const panel = page.getByTestId('account-consume-page')
-  await panel.waitFor({ state: 'visible', timeout: 10000 })
-  ok('点「账户与消费」打开的是新页面')
-  eq(await oldDialog(), 0, '打开后也没有旧弹层')
-  // #817：「我的额度」这一页已删（余额卡里的入口也删了），四 tab 的老口径收成三个可达入口 ——
-  // 卡密与购买（都在「我的钱包」子页里）/ 账号；L1 上是「模型来源 / 我的钱包 / 账号」三行。
-  eq(await page.getByTestId('account-consume-tab-quota').count(), 0, '「我的额度」入口已删（#817）')
-  for (const row of ['account-consume-source', 'account-consume-wallet', 'account-consume-tab-account']) {
-    eq(await page.getByTestId(row).count(), 1, `L1 三行里有「${row}」`)
+  // ---------- [I] 秘密不外泄 ----------
+  const panelText = await panel.innerText()
+  truthy(!panelText.includes(KEY), `${width}px：DOM 不含完整 Key`)
+  truthy(!panelText.includes(CARD_OK), `${width}px：DOM 不含完整卡密`)
+  truthy(!panelText.includes(CARD_PENDING), `${width}px：DOM 不含输入框里的完整卡密`)
+  const consoleText = consoleMessages.join('\n')
+  truthy(!consoleText.includes(KEY), `${width}px：console 不含完整 Key`)
+  truthy(!consoleText.includes(CARD_OK), `${width}px：console 不含完整卡密`)
+  truthy(!consoleText.includes(deviceCode), `${width}px：console 不含完整设备码`)
+  eq(consoleErrors.length, 0, `${width}px：console error = 0${consoleErrors.length > 0 ? `（${consoleErrors.join(' | ')}）` : ''}`)
+
+  for (const popup of popups) {
+    await popup.close().catch(() => {})
   }
-  /**
-   * 这一页**不再是 tab 面板**（#817：四个 tab 压成三行 + 子页）。改前这里按 `aria-selected`
-   * 判「默认落在我的卡密」，而今天根本没有 `role=tab` 的结构 —— 那条断言断的是一个不存在的
-   * 结构（节点不在时 `getAttribute` 还会挂 30s，把红拖成超时）。这里改断**现状**：
-   * 账户与消费页上没有 tab 角色，卡密 / 购买都在「我的钱包」子页里（下一节逐条点）。
-   */
-  eq(await page.getByRole('tab').count(), 0, '账户与消费页不再有 tab 角色（#817：改成三行 + 子页）')
-
-  // ---------- [C] 子页落点：我的钱包（余额卡 + 付款入口 + 卡密 / 历史消费）→ 我的卡密 / 账号 ----------
-  console.log('\n[C] 子页落点')
-  await page.getByTestId('account-consume-wallet').click()
-  await page.waitForTimeout(600)
-  truthy(
-    (await page.getByTestId('account-consume-wallet-head').count()) > 0,
-    '「我的钱包」页有余额卡 + 付款入口那一行'
-  )
-  // 购买入口（#817：付款入口搬进「我的钱包」页首，点它进购买子页）
-  eq(await page.getByTestId('account-consume-wallet-pay').count(), 1, '「我的钱包」页有购买入口')
-  // 卡密入口（#817：卡密在「我的钱包」页里，不是 tab）
-  eq(await page.getByTestId('account-consume-tab-cards').count(), 1, '卡密入口在「我的钱包」页里')
-  eq(await page.getByTestId('account-consume-history').count(), 1, '历史消费入口在「我的钱包」页里')
-
-  await page.getByTestId('account-consume-tab-cards').click()
-  await page.waitForTimeout(600)
-  truthy((await page.getByTestId('account-consume-cards').count()) > 0, '「我的卡密」页上屏（卡密列表）')
-  // 卡密页的「返回」落在「我的钱包」（子页层级 L1 → 钱包 → 卡密），不是直接跳回 L1
-  await page.getByTestId('account-consume-back').click()
-  await page.waitForTimeout(400)
-  truthy((await page.getByTestId('account-consume-wallet-head').count()) > 0, '卡密页「返回」落在「我的钱包」')
-
-  // 购买：钱包页首的付款入口 → 购买子页（套餐列表由 wireMock 给空列表，这里只看落点）
-  await page.getByTestId('account-consume-wallet-pay').click()
-  await page.waitForTimeout(600)
-  truthy((await page.getByTestId('account-consume-buy').count()) > 0, '付款入口进的是购买子页')
-  await page.getByTestId('account-consume-back').click()
-  await page.waitForTimeout(400)
-
-  // 账号行（「Key 失效 → 账号」那个 CTA 的目标）：从钱包返回 L1 再点进去，要有内容
-  await page.getByTestId('account-consume-back').click()
-  await page.waitForTimeout(400)
-  await page.getByTestId('account-consume-tab-account').click()
-  await page.waitForTimeout(600)
-  truthy((await page.getByTestId('account-consume-page').innerText()).length > 0, '「账号」页有内容')
-
-  truthy(consoleErrors.length === 0, `没有 console / pageerror：${consoleErrors.slice(0, 3).join(' | ')}`)
   await context.close()
-} catch (error) {
-  // 原来只有 try/finally：中途抛异常（选择器点不到 / 那一屏的结构变了）时 finally 会先打印 PASS
-  // 再让异常冒泡，日志上像通过、runner 仍判 FAIL，后面的小节也一起消失。补 catch，让失败如实报。
-  bad(`用例异常：${error instanceof Error ? error.message.split('\n')[0] : String(error)}`)
-} finally {
-  await finish(browser, name, failures)
+  return shots
 }
+
+let shots = []
+try {
+  shots = shots.concat(await runViewport({ width: 390, height: 844, label: '390' }))
+  shots = shots.concat(await runViewport({ width: 360, height: 780, label: '360' }))
+} catch (error) {
+  bad(`用例执行异常：${error instanceof Error ? error.stack : String(error)}`)
+} finally {
+  await browser.close()
+  cleanup()
+}
+
+console.log('\n截图：')
+for (const file of shots) {
+  console.log(`  ${file}`)
+}
+console.log('')
+if (failures.length > 0) {
+  console.error(`✗ ${failures.length} 项失败`)
+  for (const failure of failures) {
+    console.error(`  - ${failure}`)
+  }
+  process.exit(1)
+}
+console.log(`✓ 全部通过（截图 ${shots.length} 张）`)

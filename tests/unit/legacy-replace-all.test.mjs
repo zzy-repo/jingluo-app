@@ -11,28 +11,13 @@
 //   5 不改入参（返回新串）
 //   6 宿主已有原生实现（更新的 WebView）时不被覆盖
 //
-// 为什么能直接 import 源码 .ts：node 22 的 type stripping + 下面的 resolve hook（与
-// tests/unit/legacy-polyfills.test.mjs 同一套手法）。
-// #507：`__ENDPOINTS__` 全局兜底 —— 装载即挂（幂等）。单跑本文件（不经 run-layer 的 `--import` 预加载）也不会
-// `ReferenceError: __ENDPOINTS__ is not defined`；走门禁时与预加载是同一份模块，无副作用叠加。
-import '../helpers/injected.mjs'
-
+// 为什么能直接 import 源码 .ts：node 22 的 type stripping + `installTsResolve()`
+// （`tests/helpers/dom-env.mjs` 的统一实现，装的就是 resolve hook）。
+import { installTsResolve } from '../helpers/dom-env.mjs'
 import assert from 'node:assert/strict'
-import { registerHooks } from 'node:module'
 import { test } from 'node:test'
 
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    try {
-      return nextResolve(specifier, context)
-    } catch (error) {
-      if (specifier.startsWith('.') && specifier.endsWith('.js')) {
-        return nextResolve(specifier.slice(0, -3) + '.ts', context)
-      }
-      throw error
-    }
-  },
-})
+installTsResolve()
 
 const MODULE = '../../src/polyfills/legacy.ts'
 

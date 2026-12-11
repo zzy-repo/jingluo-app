@@ -1,4 +1,4 @@
-import { INTERNAL_BUILD } from '../services/api/internalBuild.js'
+import { INTERNAL_BUILD } from '../services/internalBuildFlag.js'
 import { useSettings, type Locale } from '../services/settings.js'
 import { en } from './en.js'
 import { zh } from './zh.js'
@@ -137,10 +137,39 @@ const fill = (
     return placeholder
   })
 
+/**
+ * 合并后的词表只读视图（zh 为基准语言，en 与之同键）。
+ *
+ * 为什么公开：主词典 = `zh.ts` / `en.ts` 的顶层字面量 + `fragments/*.ts` 的展开，**片段文件
+ * 本身不是接口**。需要「按 key 取原文、自己插值」的调用方（账号取词器要 en→zh 回落；chat
+ * 富文本 VM 固定取中文）原先直接深引 `src/i18n/fragments/w14-0x.js`，片段一改结构调用方就被
+ * 牵动。现在统一从这里取 —— 加词条仍然只改片段，调用方一行都不用动。
+ *
+ * 只用来看/取原文：要插值配 `formatMessage`，要按当前语言取词用 `translate` / `useTranslate`。
+ */
+export const messages = { zh, en } as const
+
+/**
+ * 模板插值：`{name}` → 参数值，**未命中的占位符原样保留**（不静默替换成空串），也不做缺参上报。
+ *
+ * 与 `translate()` 内部 `fill()` 的唯一区别就是「上报」：`fill()` 会记一条 `missing_param`
+ * 诊断；这里是纯字符串变换 —— 调用方自己从词表取原文时，要不要上报应由调用方决定。
+ */
+export const formatMessage = (
+  template: string,
+  params: Readonly<Record<string, string | number>> = {}
+): string => {
+  let text = template
+  for (const [name, value] of Object.entries(params)) {
+    text = text.replaceAll(`{${name}}`, String(value))
+  }
+  return text
+}
+
 const createTranslate =
-  (messages: Record<TranslationKey, string>) =>
+  (table: Record<TranslationKey, string>) =>
   (key: TranslationKey, params?: TranslationParams): string => {
-    const template = messages[key]
+    const template = table[key]
     if (typeof template !== 'string') {
       // 缺 key 的唯一定义点：不抛错、不查别的语言，报告后返回兜底
       report('missing_key', String(key))

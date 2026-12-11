@@ -1,0 +1,19 @@
+diff --git a/android/build.gradle.kts b/android/build.gradle.kts
+index 46728e5..f0c01b5 100644
+--- a/android/build.gradle.kts
++++ b/android/build.gradle.kts
+@@ -212,7 +212,13 @@ android {
+                     "-DREANIMATED_PROFILING=$REANIMATED_PROFILING",
+                     "-DREANIMATED_VERSION=$REANIMATED_VERSION",
+                     "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
+-                    "-DREANIMATED_FEATURE_FLAGS=$REANIMATED_FEATURE_FLAGS"
++                    "-DREANIMATED_FEATURE_FLAGS=$REANIMATED_FEATURE_FLAGS",
++                    // RNLAB (#9): Windows 长路径 —— 让 CMake 对超长对象名做哈希缩短，
++                    // 规避 ninja "mkdir(...): No such file or directory"。
++                    "-DCMAKE_OBJECT_PATH_MAX=110",
++                    // RNLAB (#9): 关掉 ninja 对 build.ninja 的自动再生成，规避
++                    // "manifest 'build.ninja' still dirty after 100 tries" 死循环。
++                    "-DCMAKE_SUPPRESS_REGENERATION=ON"
+                 )
+                 abiFilters.addAll(reactNativeArchitectures())
+                 targets("reanimated")

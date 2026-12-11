@@ -1,0 +1,171 @@
+{
+  "case": "login",
+  "title": "登录页（/login）",
+  "priority": "P1",
+  "generatedAt": "2026-11-30T04:14:46.994Z",
+  "gitCommit": "d304f04",
+  "gitCommitFull": "d304f041be978b82e6608c5a517d5d8dfa015b44",
+  "gitDirty": true,
+  "command": "node scripts/visual-regression.mjs --update-baseline --i-have-reviewed",
+  "appUrl": "http://127.0.0.1:8095",
+  "dpr": 1,
+  "viewportHeight": 760,
+  "pixelChannelTolerance": 8,
+  "pixelDiffLimit": 0.001,
+  "expect": {
+    "route": "/login",
+    "subtitle": "用邮箱和密码登录，token 只保存在系统安全存储里",
+    "screenTop": 188,
+    "fieldInset": 29,
+    "fieldGap": 62,
+    "submitGap": 26,
+    "submitInset": 16,
+    "submitHeight": 40,
+    "dismissTestIds": [
+      "w8.common.modalConfirm",
+      "w8.common.modalCancel"
+    ]
+  },
+  "measured": {
+    "360": {
+      "pathname": "/login",
+      "viewport": {
+        "width": 360,
+        "height": 760
+      },
+      "boxes": {
+        "w8.accounts.loginScreen": {
+          "x": 0,
+          "y": 188,
+          "width": 360,
+          "height": 572
+        },
+        "w8.accounts.loginToRegister": {
+          "x": 312,
+          "y": 204,
+          "width": 32,
+          "height": 24
+        },
+        "w8.accounts.loginEmail": {
+          "x": 29,
+          "y": 296,
+          "width": 302,
+          "height": 20
+        },
+        "w8.accounts.loginPassword": {
+          "x": 29,
+          "y": 378,
+          "width": 224,
+          "height": 20
+        },
+        "w8.accounts.loginPasswordToggle": {
+          "x": 274,
+          "y": 364,
+          "width": 70,
+          "height": 48
+        },
+        "w8.accounts.loginSubmit": {
+          "x": 16,
+          "y": 424,
+          "width": 328,
+          "height": 40
+        },
+        "w8.accounts.loginForgot": {
+          "x": 139.5,
+          "y": 499,
+          "width": 81,
+          "height": 28
+        }
+      },
+      "subtitle": {
+        "text": "用邮箱和密码登录，token 只保存在系统安全存储里",
+        "testid": null,
+        "rect": {
+          "x": 16,
+          "y": 204,
+          "width": 284,
+          "height": 40
+        }
+      },
+      "labels": [
+        "用邮箱和密码登录，token 只保存在系统安全存储里",
+        "注册",
+        "邮箱",
+        "密码",
+        "显示密码",
+        "登录",
+        "忘记密码？"
+      ]
+    },
+    "390": {
+      "pathname": "/login",
+      "viewport": {
+        "width": 390,
+        "height": 760
+      },
+      "boxes": {
+        "w8.accounts.loginScreen": {
+          "x": 0,
+          "y": 188,
+          "width": 390,
+          "height": 572
+        },
+        "w8.accounts.loginToRegister": {
+          "x": 342,
+          "y": 204,
+          "width": 32,
+          "height": 24
+        },
+        "w8.accounts.loginEmail": {
+          "x": 29,
+          "y": 280,
+          "width": 332,
+          "height": 20
+        },
+        "w8.accounts.loginPassword": {
+          "x": 29,
+          "y": 362,
+          "width": 254,
+          "height": 20
+        },
+        "w8.accounts.loginPasswordToggle": {
+          "x": 304,
+          "y": 348,
+          "width": 70,
+          "height": 48
+        },
+        "w8.accounts.loginSubmit": {
+          "x": 16,
+          "y": 408,
+          "width": 358,
+          "height": 40
+        },
+        "w8.accounts.loginForgot": {
+          "x": 154.5,
+          "y": 483,
+          "width": 81,
+          "height": 28
+        }
+      },
+      "subtitle": {
+        "text": "用邮箱和密码登录，token 只保存在系统安全存储里",
+        "testid": null,
+        "rect": {
+          "x": 16,
+          "y": 204,
+          "width": 314,
+          "height": 20
+        }
+      },
+      "labels": [
+        "用邮箱和密码登录，token 只保存在系统安全存储里",
+        "注册",
+        "邮箱",
+        "密码",
+        "显示密码",
+        "登录",
+        "忘记密码？"
+      ]
+    }
+  }
+}

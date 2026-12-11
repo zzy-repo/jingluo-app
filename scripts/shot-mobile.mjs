@@ -23,7 +23,7 @@
  * 本脚本**只截图、只量数**，不改任何 src 代码（发现问题写进 Issue 评论，另开单修）。
  */
 import { createReadStream } from 'node:fs'
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { mkdir, stat, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -31,18 +31,57 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { zipSync, strToU8 } from 'fflate'
 import { chromium } from 'playwright'
 
-// 消费层（sub2api）地址同样来自 `config/endpoints.json`（#274）：#608 的已登录态要点打桩，
-// 这里不许写字面量端口，否则本机改了 `config/endpoints.json` 之后这张截图会静默打到别处。
-import {
-  consumeApiV1Prefix,
-  consumeBaseUrl,
-  consumeGatewayPrefix,
-  inferenceBaseUrl,
-  payBaseUrl,
-} from './lib/endpoints.mjs'
+import { inviteBaseUrl, pay } from './lib/endpoints.mjs'
+// 支付记录时间线的夹具与单测共用一份（tests/fixtures/domain06-07/ours-trail.mjs）：
+// 截图里看到的五状态 + 长链路就是单测断言的那几条，不另造一份假数据。
+import { cardTrailRedeemed, orderTrailResponse, trailPage } from '../tests/fixtures/domain06-07/ours-trail.mjs'
 // #386 的「流式中」截图要把 streaming 这个状态撑开：用同一份 ours 上游契约回 SSE（含 CORS 头），
 // 只是刻意延后 4 秒再回，好在上翻之后再截。
 import { OURS_CHAT_PATH, OURS_CORS, openAiSse } from '../tests/fixtures/domain03-04/ours-upstream.mjs'
+
+/**
+ * #326（支付记录分页 + 状态筛选）专用夹具：45 条订单 = 20 + 20 + 5 三页，按状态配额分布
+ * （fulfilled 18 / created 9 / expired 9 / failed 9），所以切到「已关闭」正好筛出 9 条。
+ *
+ * 两点刻意的取舍：
+ *  - **不放 `PAID`**：该状态会触发 4 秒静默轮询，量数与截图之间内容会被换掉；分页要的是稳定帧，
+ *    「已支付·等待发卡」那条分支由 #189 场景（`payment-trail`）覆盖。
+ *  - **单号唯一**：客户端按 `out_trade_no` 去重，夹具里留重复单号会把「翻页重复」这个缺陷掩盖掉。
+ */
+/**
+ * #325 卡密溯源场景的拦截配置。**故意做成可变对象**：场景里查完「自己的卡」后
+ * 把 `cardStatus` 改成 404 再点一次，模拟「拿自己的 Key 查别人的卡」——
+ * `routeTrail` 的闭包和 `run` 拿到的是同一份，所以改一处就换口径。
+ */
+const cardTrailDef = { page: trailPage, card: cardTrailRedeemed }
+
+const pagedTrailPage = (() => {
+  const templateOf = (status) => trailPage.orders.find((item) => item.status === status)
+  const quota = [
+    ['FULFILLED', 18],
+    ['CREATED', 9],
+    ['EXPIRED', 9],
+    ['FAILED', 9],
+  ]
+  const orders = []
+  for (const [status, count] of quota) {
+    const template = templateOf(status)
+    if (template === undefined) throw new Error(`夹具里没有 ${status} 状态的订单，分页场景无法生成`)
+    for (let index = 0; index < count; index += 1) {
+      orders.push({ ...template, out_trade_no: `CP2026111900${String(1000 + orders.length)}` })
+    }
+  }
+  return { ...trailPage, total: orders.length, orders }
+})()
+
+/** 等列表里的订单条数到达 `expected`（「加载更多」是异步追加，不等就量会量到旧帧） */
+const waitForOrderCount = async (page, expected) => {
+  await page.waitForFunction(
+    (count) => document.querySelectorAll('[data-testid="trail-order"]').length === count,
+    expected,
+    { timeout: 15000 }
+  )
+}
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(HERE, '..')
@@ -56,94 +95,18 @@ export const DEFAULT_VIEWPORTS = ['390', '360']
 export const DEFAULT_PORT = 5420
 export const DEFAULT_DIST = 'dist'
 
-/**
- * 与 src/services/chat/db.ts 的 DB_VERSION 保持一致；fixture 建库结构必须与之一致。
- * #480 把库升到 v13（新增 `attachments` / `attachmentTexts` 两个 store）：这里只建基线四张表 +
- * `sessionSummaries`，附件两张表交给应用自己的 v12 → v13 升级路径去建 —— 顺带每次截图都走一遍真升级。
- *
- * #399 把库升到 v14（新增窗口记忆 `sessionMemory` + `sessionId` 索引）之后，这个常量停在了 13：
- * 冷启动的 warmer 页会先把库按 14 建出来，`seedInPage` 再 `open(…, 13)` 直接 VersionError ——
- * 于是**全部 `--page` 场景一条都跑不起来**（与 #486 无关，存量问题）。常量必须跟着 `db.ts` 走。
- *
- * #831 把库升到 v15（`sessionSummaries` 新增 `branchOf` 索引）时它还是 14 —— 同一条坑，
- * 顺手一起跟上了：**任何一次 DB_VERSION 变更都必须改这里**，否则带 `sessions` 的截图场景全灭。
- */
+/** 与 src/services/chat/db.ts 的 DB_VERSION 保持一致；fixture 建库结构必须与之一致 */
 export const DB_VERSION = 15
 /** 假 Key：只喂给界面让「服务配置」不是空态；订单接口被 route 拦掉，不会真的发出去 */
 const FIXTURE_API_KEY = 'sk-shot-mobile-fixture-0000'
 /**
- * #235：套餐 / 档案都是只读接口，打桩地址与集成测试同一份（明文邀请服 + 卡密主站）。
+ * #235：套餐 / 档案都是只读接口，打桩地址与集成测试同一份（邀请服 + 卡密主站）。
  * 邀请服地址来自 config/endpoints.json（#274），这里不再写字面量。
+ * 卡密主站也是从同一份配置取的 `pay.baseUrl`（客户端 payBaseUrl 就取它）；
+ * Playwright 的 route 规则必须覆盖客户端真正会打的地址，所以按真源拼（与 tests 夹具同口径）。
  */
-// #869 单一 BASE：邀请与卡密原来是两个地址，现在同一个 origin（Playwright 后注册的路由先匹配，具体路径优先于 `/**` 兜底）。
-const SHOT_INVITE_API = payBaseUrl
-const SHOT_CARD_API = payBaseUrl
-
-/**
- * #608「账号」tab 截图用的假账号：字段名与 sub2api 的 `User` DTO 一致（snake_case），
- * 映射交给消费层（`toConsumeUser` / `toAuthUser`），这里不预先 camelCase 化。
- * 金额 / 额度一律服务端说了算 —— 这几个数只为了让界面有东西可读，不参与任何推导。
- */
-const SHOT_ACCOUNT_USER = {
-  id: 2,
-  email: 'demo@example.com',
-  username: 'demo',
-  role: 'user',
-  balance: 128.5,
-  frozen_balance: 0,
-  concurrency: 5,
-  status: 'active',
-  identities: { email: { bound: true } },
-}
-
-/**
- * 原生桥桩（Capacitor 替身）—— 与 `tests/golden/g15-purchase.test.mjs` /
- * `g16-account-optional.test.mjs` 同一套配方（出处见 `tests/golden/README.md`）。
- *
- * 为什么截图需要它：消费层（`services/consume/http.ts`，#484 §4.6）**只走原生**
- * `CapacitorHttp` —— sub2api 的 CORS 默认拒绝所有跨域，WebView 里裸 fetch 必然失败，
- * 所以浏览器里 `Capacitor.isNativePlatform()` 为假时它直接返回 `unsupported`，面板上只会出现
- * 「当前版本不支持这个功能」（#487 留下的旧链路截图就是那样）。也就是说：**浏览器里这套接口
- * 一个请求都发不出去**，「已登录态到底长什么样」根本拍不到。
- *
- * 做法：`window.androidBridge` 存在 → 平台判定为 android → `isNativePlatform()` 为真；
- * `window.Capacitor.PluginHeaders` 把 `CapacitorHttp.request` 声明成 promise 方法 → 核心层调
- * `nativePromise` 而不是 web 实现。这里让 `nativePromise` **在页面里真发一次 `fetch`** ——
- * 于是请求仍然落在本场景自己的 `page.route` 路由表上（打桩、CORS 预检、响应映射全部照旧），
- * 替身只负责「让原生通道存在」，不替用例改任何响应。
- */
-const nativeBridgeStub = () => {
-  window.androidBridge = { postMessage: () => {} }
-  window.Capacitor = {
-    // `request` 供消费层（`consume/http.ts` 只走 CapacitorHttp.request）；
-    // `get` 供连通性探测（`api/client.ts` 的 `probeProvider` 在原生平台走 `CapacitorHttp.get`）。
-    // 只多声明一个方法，两者都由下面的 `nativePromise` 转成一次 fetch，不改任何产品行为。
-    PluginHeaders: [
-      { name: 'CapacitorHttp', methods: [{ name: 'request', rtype: 'promise' }, { name: 'get', rtype: 'promise' }] },
-    ],
-    nativePromise: async (plugin, method, options) => {
-      if (plugin !== 'CapacitorHttp') {
-        return {}
-      }
-      const headers = {}
-      for (const [name, value] of Object.entries(options?.headers ?? {})) {
-        headers[String(name).toLowerCase()] = String(value)
-      }
-      const init = { method: String(options?.method ?? 'GET'), headers }
-      if (typeof options?.data === 'string' && options.data !== '') {
-        init.body = options.data
-      }
-      const response = await fetch(String(options?.url ?? ''), init)
-      const text = await response.text()
-      const responseHeaders = {}
-      response.headers.forEach((value, key) => {
-        responseHeaders[key] = value
-      })
-      return { status: response.status, headers: responseHeaders, data: text, url: response.url }
-    },
-    nativeCallback: async () => '',
-  }
-}
+const SHOT_INVITE_API = inviteBaseUrl
+const SHOT_CARD_API = pay.baseUrl
 
 // ---------------------------------------------------------------- 参数与命名（纯函数，单测直接 import）
 
@@ -352,10 +315,6 @@ const seedInPage = async ({ sessions, version }) => {
       if (!summaries.indexNames.contains('fileIds')) {
         summaries.createIndex('fileIds', 'fileIds', { multiEntry: true })
       }
-      // #831：`branchOf` 索引（`src/services/chat/db.ts` 的 v14 → v15 迁移里同一个 keyPath）
-      if (!summaries.indexNames.contains('branchOf')) {
-        summaries.createIndex('branchOf', 'branchOf.sessionId')
-      }
       if (!opened.objectStoreNames.contains('appAssets')) {
         opened.createObjectStore('appAssets', { keyPath: 'key' })
       }
@@ -373,8 +332,6 @@ const seedInPage = async ({ sessions, version }) => {
         createdAt: session.createdAt,
         updatedAt: session.updatedAt,
         fileIds: [],
-        // #831：分支会话的来源徽标读的就是摘要上的 branchOf —— 不写进来，截图里就永远看不到徽标
-        ...(session.branchOf === undefined ? {} : { branchOf: session.branchOf }),
       })
     }
     tx.oncomplete = () => resolve()
@@ -426,67 +383,6 @@ const makeLongSession = () => {
     messages,
   }
 }
-
-/**
- * #831 截图样本：父会话（3 轮 6 条）+ 它的**完整分支** + 一条父会话不在本机的分支。
- *
- * 三条会话覆盖徽标的两态与「跳回父会话」：父子都在 → 徽标「分支」可点；
- * 父会话不在这台设备（导入到别的机器 / 父会话被删）→ 徽标降级「来源已不在本机」（不可点）。
- */
-export const BRANCH_PARENT_TITLE = '截图-分支父会话'
-export const BRANCH_CHILD_TITLE = '截图-分支父会话（分支）'
-export const BRANCH_ORPHAN_TITLE = '截图-父会话不在本机'
-
-const BRANCH_ROUNDS = [
-  ['这一轮先问：会话级分支和消息级分支有什么区别？', '消息级分支是同一条会话里的多个回答版本；会话级分支是另起一条独立会话，两边互不影响。'],
-  ['那从中间某条消息分叉呢？', '分叉点之后的消息不会带入新会话，确认弹层里会写明「之后的 M 条不会带入」。'],
-  ['附件会被复制一份吗？', '不会。附件按 id / sha256 按引用共享，存储里只有一份；原件不在本机时降级成「附件不可用」。'],
-]
-
-const branchMessages = (prefix) => {
-  const now = Date.now()
-  return BRANCH_ROUNDS.flatMap(([question, answer], index) => [
-    userMessage(`shot-831-${prefix}-u${index}`, question, now + index * 2000),
-    assistantMessage(
-      `shot-831-${prefix}-a${index}`,
-      [{ type: 'text', text: answer }],
-      now + index * 2000 + 900
-    ),
-  ])
-}
-
-const makeBranchParent = () => ({
-  id: 'shot-831-parent',
-  title: BRANCH_PARENT_TITLE,
-  createdAt: Date.now() - 60000,
-  updatedAt: Date.now() - 60000 + 6000,
-  messages: branchMessages('parent'),
-})
-
-const makeBranchChild = () => ({
-  id: 'shot-831-child',
-  title: BRANCH_CHILD_TITLE,
-  createdAt: Date.now() - 30000,
-  updatedAt: Date.now() - 30000 + 6000,
-  messages: branchMessages('child'),
-  branchOf: { sessionId: 'shot-831-parent', createdAt: Date.now() - 30000 },
-})
-
-const makeBranchOrphan = () => ({
-  id: 'shot-831-orphan',
-  title: BRANCH_ORPHAN_TITLE,
-  createdAt: Date.now() - 20000,
-  updatedAt: Date.now() - 20000,
-  messages: [
-    userMessage('shot-831-orphan-u0', '这个包是从另一台设备导过来的', Date.now() - 20000),
-    assistantMessage(
-      'shot-831-orphan-a0',
-      [{ type: 'text', text: '父会话不在本机，徽标降级为「来源已不在本机」，导入本身是成功的。' }],
-      Date.now() - 19000
-    ),
-  ],
-  branchOf: { sessionId: 'shot-831-missing-parent', createdAt: Date.now() - 20000 },
-})
 
 /** #102 用的阅读样本会话：正文里放一句带标记的话，量字号时按这句话找元素 */
 export const READING_SAMPLE_MARKER = '字号样本：这一行用来对比阅读设置的档位。'
@@ -698,66 +594,6 @@ const measureSkippedBox = () => {
     viewportWidth,
     horizontalOverflow: node.scrollWidth > node.clientWidth + 1,
     rowsBeyondViewport: rows.filter((row) => row.getBoundingClientRect().right > viewportWidth + 1).length,
-  }
-}
-
-/**
- * 量 A7 那一格「账户与消费」（#487 阶段② 的验收判据，不是「看着像」）：
- *
- *   - `account-consume-open` 只能有 **1** 个（三个钱入口合成一格，多一个就是没合干净）；
- *   - 旧三个入口（`payment-records-open` / `purchases-open` / `payment-trail-open`）必须 **各 0 个**
- *     —— 它们真的搬进新页面了，而不是藏在别处；
- *   - 设置页正文里不许再出现「付款记录 / 我的购买 / 支付记录」三种旧叫法（同一件东西两份名字，
- *     用户会以为是两件事）；
- *   - 窄档不许横向溢出；「查看」按钮的点击区高度 ≥ 44px（移动端下限）；
- *   - 这一格必须**完整落在视口内**，否则这张图证明不了「设置里一眼就能看到」。
- */
-const measureAccountConsumeEntry = () => {
-  const open = document.querySelector('[data-testid="account-consume-open"]')
-  const round = (value) => Math.round(value)
-  const box = (rect) =>
-    rect === null
-      ? null
-      : { x: round(rect.x), y: round(rect.y), width: round(rect.width), height: round(rect.height) }
-  const count = (testid) => document.querySelectorAll(`[data-testid="${testid}"]`).length
-  const viewport = { width: document.documentElement.clientWidth, height: document.documentElement.clientHeight }
-  // 正文文本取「数据管理」那一栏的可视文本，去掉按钮里的「查看」这类噪声后再判断旧叫法
-  const text = (document.body.innerText ?? '').replace(/\s+/gu, ' ')
-  const legacyWordings = ['付款记录', '我的购买', '支付记录'].filter((word) => text.includes(word))
-  if (open === null) {
-    return {
-      present: false,
-      accountConsumeOpen: 0,
-      legacyEntries: {
-        'payment-records-open': count('payment-records-open'),
-        'purchases-open': count('purchases-open'),
-        'payment-trail-open': count('payment-trail-open'),
-      },
-      legacyWordings,
-      horizontalOverflow: document.documentElement.scrollWidth > viewport.width + 1,
-      viewport,
-    }
-  }
-  const rect = open.getBoundingClientRect()
-  const cell = open.closest('div')
-  const row = cell === null ? null : cell.parentElement
-  const rowRect = row === null ? null : row.getBoundingClientRect()
-  return {
-    present: true,
-    accountConsumeOpen: count('account-consume-open'),
-    legacyEntries: {
-      'payment-records-open': count('payment-records-open'),
-      'purchases-open': count('purchases-open'),
-      'payment-trail-open': count('payment-trail-open'),
-    },
-    legacyWordings,
-    label: (row?.innerText ?? '').replace(/\s+/gu, ' ').trim(),
-    button: box(rect),
-    row: box(rowRect),
-    inViewport: rect.top >= 0 && rect.bottom <= viewport.height + 1,
-    clickTargetHeight: round(rect.height),
-    horizontalOverflow: document.documentElement.scrollWidth > viewport.width + 1,
-    viewport,
   }
 }
 
@@ -1099,326 +935,64 @@ const routeOrders = async (context, makeBody) => {
   })
 }
 
-// ---------------------------------------------------------------- #480 文档附件场景夹具
-
 /**
- * 手搓一份最小 PDF（真文本层，Helvetica / ASCII）。
+ * 拦 `GET /api/trail` / `/api/order/trail` / `/api/card/trail`（#189 截图用）。
  *
- * 为什么自己拼而不是拿现成文件：截图要两种**真实解析行为**，都在文件字节里决定，不靠桩：
- *  - `pages.length` 很大 → 逐页取文本要好几秒，`parsing` 态的进度条与取消按钮才有稳定的取证窗口；
- *  - 某一页 `corrupt: true` → 该页内容流声明 `FlateDecode` 但数据是坏的，pdfjs 取这一页文本时抛错，
- *    `parsePdfFile` 按「单页失败不中断整篇」记账 → `extractedPages < pages` + 「第 N 页提取失败」warning
- *    → manager 落 `partial`。这是**真文件**造成的 partial（`pdftotext` 对同一份文件也报
- *    `Unknown compression method in flate stream` 并跳过那一页），不是往解析器里注故障。
- *
- * 文字只用 ASCII：`/Length` 与实际字节数必须逐字节相等，多字节字符会让长度算错、把好页也拖坏。
+ * 与 `routeOrders` 同一套坑：查询串要用正则匹配路径、OPTIONS 预检要 204 + 齐 CORS 头，
+ * 否则请求会真的打到线上域名（截出来是「正在读取支付记录…」的假象）。
+ * `/api/trail` 真的按 limit / offset / status 过滤，截到的是「发了一次请求再渲染」的结果。
  */
-const buildShotPdf = (pages) => {
-  const escapeText = (value) => value.replace(/([()\\])/gu, '\\$1')
-  const pageStream = (lines) =>
-    `BT /F1 10 Tf 20 180 Td 12 TL ${lines.map((line) => `(${escapeText(line)}) Tj T*`).join(' ')} ET`
-  const pageIds = pages.map((_, index) => 3 + index)
-  const contentIds = pages.map((_, index) => 3 + pages.length + index)
-  const fontId = 3 + pages.length * 2
-  const objects = [
-    [1, '<</Type/Catalog/Pages 2 0 R>>'],
-    [2, `<</Type/Pages/Kids[${pageIds.map((id) => `${id} 0 R`).join(' ')}]/Count ${pages.length}>>`],
-  ]
-  pages.forEach((_, index) => {
-    objects.push([
-      pageIds[index],
-      `<</Type/Page/Parent 2 0 R/MediaBox[0 0 420 300]/Contents ${contentIds[index]} 0 R/Resources<</Font<</F1 ${fontId} 0 R>>>>>>`,
-    ])
-  })
-  pages.forEach((page, index) => {
-    if (page.corrupt === true) {
-      // 合法 zlib 头 + 半截 deflate 数据：解不开，但整份文件的结构（xref / 对象偏移）仍然完好，
-      // 所以坏的是「这一页」而不是「整篇」（整篇坏会走 openFailed，那是另一条分支）
-      const payload = 'x\u009c\u0093\u00f3'
-      objects.push([
-        contentIds[index],
-        `<</Length ${payload.length}/Filter/FlateDecode>>\nstream\n${payload}\nendstream`,
-      ])
+const routeTrail = async (context, def) => {
+  await context.route(/\/api\/(?:trail|order\/trail|card\/trail)(?:\?|$)/u, async (route) => {
+    const request = route.request()
+    const headers = {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Headers': 'authorization,accept,content-type',
+      'Access-Control-Allow-Methods': 'GET,OPTIONS',
+      'Access-Control-Max-Age': '600',
+    }
+    if (request.method() === 'OPTIONS') {
+      await route.fulfill({ status: 204, headers })
       return
     }
-    const stream = pageStream(page.lines)
-    objects.push([contentIds[index], `<</Length ${stream.length}>>\nstream\n${stream}\nendstream`])
-  })
-  objects.push([fontId, '<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>'])
-
-  const chunks = ['%PDF-1.4\n']
-  const offsets = new Map()
-  let cursor = chunks[0].length
-  for (const [id, body] of objects) {
-    offsets.set(id, cursor)
-    const piece = `${id} 0 obj\n${body}\nendobj\n`
-    chunks.push(piece)
-    cursor += piece.length
-  }
-  const maxId = Math.max(...objects.map(([id]) => id))
-  const xrefStart = cursor
-  chunks.push(`xref\n0 ${maxId + 1}\n`, '0000000000 65535 f \n')
-  for (let id = 1; id <= maxId; id += 1) {
-    chunks.push(`${String(offsets.get(id) ?? 0).padStart(10, '0')} 00000 n \n`)
-  }
-  chunks.push(`trailer\n<</Size ${maxId + 1}/Root 1 0 R>>\nstartxref\n${xrefStart}\n%%EOF\n`)
-  return Buffer.from(chunks.join(''), 'latin1')
-}
-
-/**
- * 「解析要好几秒」的那份 PDF：页多、每页字少。
- * 每页 2 行是为了把总字符数压在 `ATTACHMENT_LIMITS.maxExtractedChars`（40 万）之内 ——
- * 超了 manager 会额外记一条「超过单份注入预算」warning，那是另一个话题（注入预算），
- * 不该混进「解析进度」这张图里。
- *
- * 页数**必须 ≤ `pdfMaxPages`（500）**：这个夹具原本是 1600 页（#555 时期还没有页数上限），
- * #599 加了「超过 500 页直接抛 `tooManyPages`」之后，1600 页的样本在**取第一页之前**就被拒了，
- * 进度条永远走不到 2%，本场景会挂。#574 重拍时按上限改成 480 页（仍是「页多」的量级）。
- */
-const SLOW_PDF_PAGES = 480
-const makeSlowPdf = () => {
-  const pages = []
-  for (let index = 1; index <= SLOW_PDF_PAGES; index += 1) {
-    pages.push({
-      // 只用 ASCII：`/Length` 必须与实际字节数一致，多字节字符会让页内容流错位，
-      // 结果是「整篇看起来像没有文本层」（noTextLayer），而不是我们想看到的进度
-      lines: [
-        `Slow 480 fixture page ${index} line 1: page-by-page text extraction keeps the progress bar moving.`,
-        `Slow 480 fixture page ${index} line 2: ascii only, so every stream length is exact.`,
-      ],
-    })
-  }
-  return buildShotPdf(pages)
-}
-
-/**
- * 扫描版 PDF 的等价物：3 页、结构完好、**每页都没有文本对象**（`BT ET` 空文本块）。
- *
- * 这不是伪造错误码，而是「扫描件」在解析器眼里的本质 —— pdfjs 取得到页、取得到内容流，
- * 但 `getTextContent()` 一个字符都没有 → 平均每页 0 字符 < `pdfMinCharsPerPage` →
- * 解析器按 `noTextLayer` 硬失败（#480 §5.3）。#574 用它证明「扫描版」在界面上说的是
- * 那句明确提示，而不是「未知问题」。
- */
-const makeTextlessPdf = () =>
-  buildShotPdf([
-    { lines: [] },
-    { lines: [] },
-    { lines: [] },
-  ])
-
-/**
- * 超过页数上限的 PDF：**800 页**（上限 500，见 `src/services/limits.ts` 的 `pdfMaxPages`）。
- * 页数检查在取任何一页之前，所以这份样本解析得很快，也不会读满内存。
- */
-const TOO_MANY_PAGES = 800
-const makeTooManyPagesPdf = () => {
-  const pages = []
-  for (let index = 1; index <= TOO_MANY_PAGES; index += 1) {
-    pages.push({ lines: [`Over-limit fixture page ${index}`] })
-  }
-  return buildShotPdf(pages)
-}
-
-/** 3 页里第 2 页内容流坏掉：真 partial（`第 2 页提取失败` + `第 2/3 页`） */
-const makePartialPdf = () =>
-  buildShotPdf([
-    { lines: ['Hello 480 partial page 1', 'second line page 1'] },
-    { corrupt: true, lines: ['Hello 480 partial page 2'] },
-    { lines: ['Hello 480 partial page 3', 'second line page 3'] },
-  ])
-
-/** 消息内附件的正文标记：只该出现在文档与请求体里，不该出现在消息气泡 / 卡片 / 面板上 */
-const DOC_ONLY_MARKER = '480 截图夹具：这句话只应出现在文档里，不该出现在消息气泡里。'
-const makeMessageDocTxt = () =>
-  Buffer.from(
-    [
-      DOC_ONLY_MARKER,
-      '第二段：这份 TXT 会走真实的解析链路（编码识别 → 规范化 → 落库 → 注入）。',
-      '第三段：消息里只保留附件 id 引用，卡片上只有文件名 / 大小 / 状态。',
-    ].join('\n\n'),
-    'utf8'
-  )
-
-/** 输入区文档入口的文案（与 i18n 一致；改文案时这里要跟着改，否则截图会等不到元素） */
-const ATTACH_LABELS = {
-  pickEnabled: '添加文档（TXT / DOCX / PDF）',
-  openDetail: '查看附件详情',
-  cancelParse: '取消解析',
-  retryParse: '重新解析',
-  statusSuccess: '已就绪',
-  statusFailed: '解析失败，点击查看原因',
-  statusCancelled: '解析已取消',
-  failureUnknown: '解析过程中出现了未知问题',
-}
-
-/**
- * 量输入区的文档附件入口：可用态（`AttachmentPicker`）与禁用态（`aria-disabled` + toast 原因）的差别。
- * 判据取**无障碍属性**而不是类名：禁用的是 `aria-disabled="true"` + `attachChannelUnsupported` 文案。
- */
-const measureDocEntry = (labels) => {
-  const round = (value) => Math.round(value * 10) / 10
-  const buttons = Array.from(document.querySelectorAll('button[aria-label]'))
-  const byLabel = (pattern) =>
-    buttons.find((button) => pattern.test(button.getAttribute('aria-label') ?? '')) ?? null
-  const describe = (button) => {
-    if (button === null) {
-      return null
-    }
-    const rect = button.getBoundingClientRect()
-    const style = getComputedStyle(button)
-    return {
-      ariaLabel: button.getAttribute('aria-label'),
-      ariaDisabled: button.getAttribute('aria-disabled'),
-      disabled: button.disabled,
-      opacity: style.opacity,
-      cursor: style.cursor,
-      box: { width: round(rect.width), height: round(rect.height) },
-    }
-  }
-  const enabled = byLabel(/添加文档/u)
-  const disabled = byLabel(/当前渠道不支持文档附件/u)
-  const inputs = Array.from(document.querySelectorAll('input[type="file"]')).map((input) => ({
-    accept: input.getAttribute('accept'),
-    multiple: input.multiple,
-    hidden: input.hidden,
-  }))
-  return {
-    // 当前渠道：三张「可用态」截图的像素是一样的（入口长相同一张），靠这一项证明
-    // 确实是切到不同渠道之后的同一处渲染，而不是把一张图复制三份
-    channelKind: (() => {
-      try {
-        return localStorage.getItem('chat-demo:provider-kind')
-      } catch {
-        return null
+    const url = new URL(request.url())
+    // 卡号查询单独一档状态码（#325）：要截「他人卡 404」又不能让 `/api/trail` 一起红，
+    // 所以 `cardStatus` 只作用在 `/api/card/trail` 上（`status` 仍是三个接口共用的老口径）。
+    const isCardTrail = url.pathname === '/api/card/trail'
+    let body
+    if (url.pathname === '/api/order/trail') {
+      body = def.order ?? orderTrailResponse
+    } else if (isCardTrail) {
+      const cardStatus = def.cardStatus ?? def.status ?? 200
+      body =
+        cardStatus >= 400
+          ? (def.cardError ?? { code: 'CARD_NOT_FOUND', message: '卡密不存在', request_id: 'card-325' })
+          : (def.card ?? cardTrailRedeemed)
+    } else {
+      const page = def.page ?? trailPage
+      const limit = Number(url.searchParams.get('limit') ?? page.limit)
+      const offset = Number(url.searchParams.get('offset') ?? 0)
+      const status = (url.searchParams.get('status') ?? '').trim().toUpperCase()
+      const matched =
+        status === ''
+          ? page.orders
+          : page.orders.filter((item) => String(item.status).toUpperCase() === status)
+      body = {
+        ...page,
+        total: matched.length,
+        limit,
+        offset,
+        orders: matched.slice(offset, offset + limit),
       }
-    })(),
-    enabled: enabled !== null,
-    disabled: disabled !== null,
-    entry: describe(enabled ?? disabled),
-    docInputs: inputs.filter((input) => input.accept === '.txt,.docx,.pdf').length,
-    allFileInputs: inputs.length,
-    expectedPickLabel: labels.pickEnabled,
-  }
-}
-
-/** 读当前 toast（`role="status"`）：禁用入口点下去必须给一句带原因的人话 */
-const readToast = () => {
-  const node = document.querySelector('[role="status"]')
-  return node === null ? null : (node.textContent ?? '').replace(/\s+/gu, ' ').trim()
-}
-
-/**
- * 量附件卡片（输入区 / 消息内同一组件，只有 `variant` 不同）。
- *
- * 卡片没有 `data-testid`（#541 明确复用既有 `FileCard`、不新加测试钩子），所以按**语义**找：
- * `AttachmentCard` 给卡片的 `activator.label` 就是「查看附件详情」。
- * 进度条 / 角标 / 状态行按 CSS Module 的**类名前缀**取（构建后形如 `progressBar-_282ec`）。
- */
-const measureAttachmentCards = () => {
-  const round = (value) => Math.round(value * 10) / 10
-  const text = (node) => (node === null ? '' : (node.textContent ?? '').replace(/\s+/gu, ' ').trim())
-  const hasClass = (node, prefix) =>
-    Array.from(node.classList).some((name) => name.startsWith(`${prefix}-`))
-  const pick = (root, prefix, selector = 'div,span') =>
-    Array.from(root.querySelectorAll(selector)).find((node) => hasClass(node, prefix)) ?? null
-  const viewportWidth = document.documentElement.clientWidth
-  const cards = Array.from(document.querySelectorAll('[role="button"][aria-label]')).filter(
-    (node) => node.getAttribute('aria-label') === '查看附件详情'
-  )
-  const panels = Array.from(document.querySelectorAll('[role="dialog"]')).map((panel) => {
-    const rect = panel.getBoundingClientRect()
-    const warnings = Array.from(panel.querySelectorAll('li')).map((item) => text(item))
-    return {
-      label: panel.getAttribute('aria-label'),
-      title: text(pick(panel, 'title')),
-      meta: text(pick(panel, 'meta')),
-      failureTitle: text(pick(panel, 'failureTitle')),
-      raw: text(pick(panel, 'rawText')),
-      warnings,
-      actions: Array.from(panel.querySelectorAll('button'))
-        .map((button) => button.getAttribute('aria-label') ?? text(button))
-        .filter((label) => label !== ''),
-      box: {
-        left: round(rect.left),
-        right: round(rect.right),
-        width: round(rect.width),
-        insideViewport:
-          rect.left >= 0 && rect.right <= viewportWidth + 1 && rect.top >= 0 && rect.bottom <= window.innerHeight + 1,
-      },
-      // 位置怎么定下来的（inline style 是 `useAnchoredPosition` 算出来的结果，
-      // 越界时靠它判断是「算错了」还是「宽度根本放不下」）
-      position: {
-        inline: panel.getAttribute('style'),
-        computedLeft: getComputedStyle(panel).left,
-        computedTop: getComputedStyle(panel).top,
-        maxHeight: getComputedStyle(panel).maxHeight,
-      },
     }
+    await route.fulfill({
+      status: isCardTrail ? (def.cardStatus ?? def.status ?? 200) : (def.status ?? 200),
+      contentType: 'application/json',
+      headers,
+      body: JSON.stringify(body),
+    })
   })
-  const read = (card) => {
-    const rect = card.getBoundingClientRect()
-    const style = getComputedStyle(card)
-    const bar = pick(card, 'progressBar', 'span')
-    const track = pick(card, 'progress')
-    const corner = pick(card, 'warnCorner', 'span')
-    return {
-      variant: hasClass(card, 'messageCard') ? 'message' : 'draft',
-      expanded: card.getAttribute('aria-expanded') === 'true',
-      name: text(pick(card, 'caption')),
-      subCaption: text(pick(card, 'subCaption')),
-      status: text(pick(card, 'statusText')),
-      corner: corner === null ? null : { count: text(corner), title: corner.getAttribute('title') },
-      progress:
-        bar === null
-          ? null
-          : {
-              text: text(pick(card, 'statusText')),
-              width: round(bar.getBoundingClientRect().width),
-              trackWidth: track === null ? null : round(track.getBoundingClientRect().width),
-            },
-      actions: Array.from(card.querySelectorAll('button'))
-        .map((button) => button.getAttribute('aria-label') ?? text(button))
-        .filter((label) => label !== ''),
-      borderColor: style.borderTopColor,
-      background: style.backgroundColor,
-      box: {
-        left: round(rect.left),
-        right: round(rect.right),
-        width: round(rect.width),
-        height: round(rect.height),
-        insideViewport: rect.left >= 0 && rect.right <= viewportWidth + 1,
-      },
-    }
-  }
-  const overflow = []
-  for (const element of document.querySelectorAll('*')) {
-    const rect = element.getBoundingClientRect()
-    if (rect.width > 0 && rect.right > viewportWidth + 1) {
-      overflow.push({
-        tag: element.tagName,
-        right: round(rect.right),
-        text: (element.textContent ?? '').slice(0, 24),
-      })
-    }
-  }
-  return {
-    cardCount: cards.length,
-    cards: cards.map(read),
-    panels,
-    viewportWidth,
-    documentScrollWidth: Math.round(document.documentElement.scrollWidth),
-    bodyScrollWidth: Math.round(document.body.scrollWidth),
-    overflowCount: overflow.length,
-    overflowSamples: overflow.slice(0, 5),
-  }
 }
-
-/**
- * 页面上**看得见的文字**（`innerText`）：用来断言「文档正文没有漏到界面上」。
- * §3.5 要求卡片与面板只显示元信息 —— 所以把文档正文里那句独一无二的标记拿去搜，
- * 消息气泡、卡片、详情面板整页都不该出现它。
- */
-const readVisibleText = () => (document.body.innerText ?? '').replace(/\s+/gu, ' ').trim()
 
 // ---------------------------------------------------------------- UI 动作
 
@@ -1434,8 +1008,9 @@ const S = {
   optionXLarge: '特大',
   optionBold: '粗体',
   optionRelaxed: '宽松',
-  // #562：钱入口并成「账户与消费」一页（旧 `ours-services-open` 已随弹层删除）
-  accountConsumeOpen: '[data-testid="account-consume-open"]',
+  paymentRecordsOpen: '[data-testid="payment-records-open"]',
+  paymentTrailOpen: '[data-testid="payment-trail-open"]',
+  oursServicesOpen: '[data-testid="ours-services-open"]',
   douyinCopy: '[data-testid="douyin-id-copy"]',
   titleButton: 'button[aria-label*="回到首条消息"]',
 }
@@ -1449,73 +1024,6 @@ const openSiderIfNeeded = async (page) => {
   await menu.waitFor({ state: 'visible', timeout: 8000 })
   await menu.click()
   await page.waitForTimeout(320)
-}
-
-/**
- * #480：输入区那个隐藏的文档 `<input type="file">`。
- *
- * **不能**用 `accept*=".docx"` 找：「图片 / 文件上传」那个入口的 `ACCEPT` 白名单里同样有
- * pdf / txt / docx（历史上 Files API 也传文档），按包含关系找会选中错的那个 input。
- * 文档入口的 accept 是 `ACCEPT_DOCUMENTS = SUPPORTED_EXTENSIONS.join(',')`，只这三样，按**精确值**取。
- */
-const ATTACH_DOC_ACCEPT = '.txt,.docx,.pdf'
-const attachDocInput = (page) =>
-  page.locator(`input[type="file"][accept="${ATTACH_DOC_ACCEPT}"]`).first()
-
-/**
- * 等附件卡片从「等待解析 / 解析中」落到终态（成功 / partial / 失败 / 已取消）。
- * 判据取卡片第三行状态文案：`parsing` 才有进度，终态一定没有「解析中」这行。
- */
-const waitForAttachSettled = async (page, timeout = 60000) => {
-  await page.waitForFunction(
-    () => {
-      const cards = Array.from(document.querySelectorAll('[role="button"][aria-label]')).filter(
-        (node) => node.getAttribute('aria-label') === '查看附件详情'
-      )
-      if (cards.length === 0) {
-        return false
-      }
-      return cards.every((card) => {
-        const lines = Array.from(card.querySelectorAll('div')).map((node) =>
-          (node.textContent ?? '').trim()
-        )
-        return !lines.some((line) => line.startsWith('解析中') || line === '等待解析')
-      })
-    },
-    undefined,
-    { timeout }
-  )
-  // 让状态行的过渡动画走完再截图
-  await page.waitForTimeout(260)
-}
-
-/**
- * 等输入区的附件卡片**达到 N 张**（新塞进去的文件在 React 里是下一帧才出现）。
- *
- * 只 `waitForAttachSettled()` 是不够的：它判的是「现有卡片都落终态」，而新卡还没挂上去时
- * 上一张已经是终态了 —— 于是它立刻返回，量到的却是「解析中 · 校验文件」那一帧（#574 重拍时踩到）。
- */
-const waitForAttachCardCount = async (page, count, timeout = 20000) => {
-  await page.waitForFunction(
-    (expected) => {
-      const cards = Array.from(document.querySelectorAll('[role="button"][aria-label]')).filter(
-        (node) => node.getAttribute('aria-label') === '查看附件详情'
-      )
-      return cards.length >= expected
-    },
-    count,
-    { timeout }
-  )
-}
-
-/** 点开第一张附件卡片的详情面板（`AttachmentCard` 的整卡就是激活器） */
-const openAttachPanel = async (page) => {
-  await page
-    .locator('[role="button"][aria-label="查看附件详情"]')
-    .first()
-    .click()
-  await page.getByRole('dialog', { name: '查看附件详情' }).waitFor({ state: 'visible', timeout: 8000 })
-  await page.waitForTimeout(260)
 }
 
 const openSession = async (page, title) => {
@@ -1641,209 +1149,19 @@ const dialogClip = async (page, minHeight = 200) =>
  *  - `dir`        截图默认落地目录（`--out=` 可覆盖）
  *  - `title`      一句话说明（`--list` 会打印）
  *  - `sessions`   IndexedDB fixture，返回要写进 `chat-demo` 的会话数组
+ *  - `mockOrders` 是否把 `GET /api/orders` 换成空订单响应（只在付款记录场景打开）
  *  - `mockPurchases` 用给定订单回真实的 `GET /api/orders`（带 limit/offset/status 过滤），
  *    这样分页与筛选 tab 截到的是「真的走了一遍请求」的结果，见 #158
- *  - `providerKind` 覆盖 localStorage 里的渠道类型（默认 deepseek）；自有渠道的入口只在 ours 下出现
+ *  - `trail`      用给定夹具回 `GET /api/trail` / `/api/order/trail` / `/api/card/trail`（#189）
+ *  - `providerKind` 覆盖 localStorage 里的渠道类型（默认 deepseek）；#189 的入口只在 ours 下出现
  *  - `run`        该场景的截图与量数步骤
  */
-// ---------------------------------------------------------------- #486 P0 渲染样本
-
-/** 会话标题：截图里靠它进会话 */
-const MARKDOWN_SESSION_TITLE = '截图-Markdown-渲染-486'
-
-/**
- * 代码块内容：第 4 行故意写得比任何一档视口都长 —— 「换行关掉」时必须出现横向滚动，
- * 否则那张图证明不了开关真的生效。行数固定 14 行，行号断言按 `MARKDOWN_CODE_LINES` 数。
- */
-const MARKDOWN_CODE = [
-  'def summarize(items):',
-  '    """把明细汇总成一张表：这段是块注释，故意跨两行',
-  '    用来验证跨行 token 在行号切分后仍然完整。"""',
-  '    total = sum(item["amount"] for item in items if item["amount"] is not None and not item["refunded"])  # 这一行故意写得很长，用来验证「自动换行 / 横向滚动」的切换',
-  '    rows = []',
-  '    for item in items:',
-  '        rows.append([item["name"], item["amount"]])',
-  '    return {',
-  '        "total": total,',
-  '        "count": len(items),',
-  '        "rows": rows,',
-  '    }',
-  '',
-  'print(summarize([]))',
-].join('\n')
-const MARKDOWN_CODE_LINES = MARKDOWN_CODE.split('\n').length
-
-/** 表格样本：一列左对齐、一列居中、一列右对齐；含行内代码与强调，复制出来才能验序列化 */
-const MARKDOWN_TABLE = [
-  '| 能力 | 开关位置 | 默认值 |',
-  '| :--- | :---: | ---: |',
-  '| 行号 | 标题栏「行号」 | 关 |',
-  '| 换行 | 标题栏「换行」 | `开` |',
-  '| 公式复制 | 公式右上角 | **悬停出现** |',
-].join('\n')
-
-/** 行间公式：复制出来应当是纯 TeX（不含 `$$`） */
-const MARKDOWN_MATH = '\\int_0^1 x^2\\,\\mathrm{d}x = \\frac{1}{3}'
-
-const makeMarkdownSession = () => {
-  const now = Date.now()
-  const fence = '```'
-  const text = [
-    '## Markdown 渲染细节（#486 P0）',
-    '行内公式 $a^2 + b^2 = c^2$ 用来验行内公式的复制入口；下面依次是代码块、表格与行间公式。',
-    [`${fence}python`, MARKDOWN_CODE, fence].join('\n'),
-    MARKDOWN_TABLE,
-    ['$$', MARKDOWN_MATH, '$$'].join('\n'),
-  ].join('\n\n')
-  return {
-    id: 'shot-markdown-486',
-    title: MARKDOWN_SESSION_TITLE,
-    createdAt: now,
-    updatedAt: now + 2000,
-    messages: [
-      userMessage('shot-markdown-u1', '给我一段带代码块、表格和公式的回答。', now),
-      assistantMessage('shot-markdown-a1', [{ type: 'text', text }], now + 1),
-    ],
-  }
-}
-
-
-// ---------------------------------------------------------------- #821 KaTeX 不支持宏
-
-/** 会话标题：截图里靠它进会话 */
-const KATEX_821_SESSION_TITLE = '截图-KaTeX-不支持宏-821'
-
-/**
- * 票面「美化4.1（安卓深色）」的真实输出：一个用排版宏「画」出来的气泡卡片。
- *
- * `\sf` 开无衬线，四个模块用 `\\[2pt]` 分隔：标题栏（`\colorbox` 底色 + `\raisebox` 叠头像 +
- * `\rule` 画分隔线）／名字行（`\scalebox` 缩放 + 时间戳）／气泡正文（`\smash` + `\rotatebox`
- * 角标）／已读行。**`\scalebox` 与 `\rotatebox` 是 KaTeX 没有的命令**，改动前一个就把整块
- * 打成 ParseError → 整块换成原文（一屏反斜杠）。
- */
-const KATEX_821_BEAUTY = [
-  '\\[',
-  '\\sf',
-  '\\colorbox{#1e1e20}{\\textcolor{#e6e6e6}{\\text{  DeepSeek  }}}\\hspace{-0.33em}\\raisebox{70pt}[0pt][0pt]{\\text{◖◗}}\\hspace{-2em}\\rule{30em}{0pt}',
-  '\\\\[2pt]',
-  '\\scalebox{1.2}[1.2]{\\text{小助手}}\\hspace{-0.33em}\\colorbox{#2b2b2b}{\\text{\\textcolor{#fff}{ 今天 14:02 }}}',
-  '\\\\[6pt]',
-  '\\smash{\\text{◖◗}}\\hspace{-0.33em}\\colorbox{#2b2b2b}{\\text{\\textcolor{#e6e6e6}{ 你好，我是助手 }}}\\raisebox{70pt}[0pt][0pt]{\\rotatebox{15}{\\text{o}}}',
-  '\\\\[2pt]',
-  '\\rule{30em}{0pt}\\hspace{-2em}\\text{\\textcolor{#888}{已读}}',
-  '\\]',
-].join('\n')
-
-const makeKatex821Session = () => {
-  const now = Date.now()
-  return {
-    id: 'shot-katex-821',
-    title: KATEX_821_SESSION_TITLE,
-    createdAt: now,
-    updatedAt: now + 2000,
-    messages: [
-      userMessage('shot-katex-821-u1', '用美化4.1（安卓深色）给我排一条气泡消息。', now),
-      assistantMessage(
-        'shot-katex-821-a1',
-        [
-          {
-            type: 'text',
-            text: [
-              '美化4.1（安卓深色）排出来的气泡：',
-              KATEX_821_BEAUTY,
-              '行内那次也要稳住：$\\scalebox{1.2}{\\text{行内}} 不该整段变成源码$，正常公式 $a^2+b^2=c^2$ 仍然照常渲染。',
-              // 第二段：A 方案救不回来的命令（KaTeX 没有 tikz 环境）—— 走 B/C 的降级分支
-              [
-                '\\[',
-                '\\rule{20em}{0.4pt}',
-                '\\\\[2pt]',
-                '\\begin{tikzpicture}\\draw (0,0)--(1,1);\\end{tikzpicture}',
-                '\\\\[2pt]',
-                '\\text{上一行是画图命令，KaTeX 没有实现}',
-                '\\]',
-              ].join('\n'),
-            ].join('\n\n'),
-          },
-        ],
-        now + 1
-      ),
-    ],
-  }
-}
-
-/** 页面里量一遍：渲染了哪些、泄露了哪些、有没有横向溢出 */
-const KATEX_821_PROBE = () => {
-  // 改动前渲染失败时根本没有 `.md-math-block`（整块被换成 `<p>` 原文），所以按「公式容器」取
-  const mathBlocks = Array.from(document.querySelectorAll('.ds-markdown-math, .ds-markdown-paragraph'))
-  /**
-   * 源码外露的判据：**可见文本**里出现 TeX 命令。两个例外必须先摘掉，否则会误报：
-   * `.md-math-unsupported`（降级块里本来就该显示原文）与 `.katex-mathml`（KaTeX 藏起来的 MathML annotation）。
-   */
-  const visibleTextOf = (element) => {
-    const clone = element.cloneNode(true)
-    // 内联 script 的源码在 textContent 里也算「文字」，会把 `\btoken` 这种误报成外露的 TeX
-    for (const node of clone.querySelectorAll('.md-math-unsupported, .katex-mathml, script, style')) {
-      node.remove()
-    }
-    return clone.textContent ?? ''
-  }
-  /** 只看正文（`.ds-markdown`）：改动前失败时正文是 `<p>` 原文，也在里面 */
-  const bodyText = () => {
-    const marks = Array.from(document.querySelectorAll('.ds-markdown'))
-    return marks.length > 0 ? marks.map(visibleTextOf).join(' ') : visibleTextOf(document.body)
-  }
-  const leakedCommands = (bodyText().match(/\\[a-zA-Z]{3,}/gu) ?? []).sort()
-  /** 尺寸参数残渣（`\raisebox` 的可选参数曾被当文字打出来） */
-  const leakedSizes =
-    bodyText().match(/\[\s*[-+]?\d+(?:\.\d+)?\s*(?:pt|em|ex|mm|cm|px)\s*\]/gu) ?? []
-  const scrollable = /(auto|scroll|overlay)/
-  const absorbed = (element) => {
-    let node = element.parentElement
-    while (node !== null) {
-      if (scrollable.test(getComputedStyle(node).overflowX)) {
-        return true
-      }
-      node = node.parentElement
-    }
-    return false
-  }
-  let overflowCount = 0
-  let worst = 0
-  for (const element of document.querySelectorAll('body *')) {
-    const excess = element.getBoundingClientRect().right - document.documentElement.clientWidth
-    if (excess > 1 && !absorbed(element)) {
-      overflowCount += 1
-      worst = Math.max(worst, Math.round(excess))
-    }
-  }
-  return {
-    mathBlockCount: mathBlocks.length,
-    /** KaTeX 自己的红字错误块：改动前后都应该是 0（改动前是原文，不是红字） */
-    katexErrorBlocks: document.querySelectorAll('.katex-error').length,
-    /** 真正渲染出来的 KaTeX 子树（MathML 存在 = 渲染成功） */
-    katexSubtrees: document.querySelectorAll('.katex-mathml').length,
-    /** 降级视图里的「能渲染的模块」行数 */
-    degradedLines: document.querySelectorAll('.md-math-degraded-line').length,
-    /** 降级视图里的「这一行用了不支持的排版命令」块数 */
-    unsupportedBlocks: document.querySelectorAll('.md-math-unsupported').length,
-    /** 可折叠的「查看原文」入口（B/C 方案的兜底开关） */
-    sourceToggles: document.querySelectorAll('.md-math-unsupported-detail > summary').length,
-    /** 近似提示（A 方案做过映射时出现） */
-    simplifiedNotes: document.querySelectorAll('.md-math-degraded-note').length,
-    leakedCommands,
-    leakedSizes,
-    documentScrollWidth: document.documentElement.scrollWidth,
-    viewportWidth: document.documentElement.clientWidth,
-    overflowCount,
-    worstOverflowPx: worst,
-  }
-}
-
 export const PAGES = {
   'header-scroll-top': {
     dir: 'docs/ui/106-mobile-header-scroll-top',
     title: '#106 移动端顶栏：「双击回顶」提示、44px 点击区、双击后回到首条消息',
     sessions: () => [makeLongSession()],
+    mockOrders: false,
     run: async (ctx) => {
       const { page, shot, record, warn } = ctx
       await openSession(page, LONG_SESSION_TITLE)
@@ -1897,6 +1215,7 @@ export const PAGES = {
     dir: 'docs/ui/386-scroll-to-bottom',
     title: '#386 输入框上方「回到底部」小箭头：上翻浮现 / 点击回底 / 流式中的新内容圆点 / 深色主题',
     sessions: () => [makeLongSession()],
+    mockOrders: false,
     // 流式那条要真的走 ours 上游（被 route 打到本地桩），所以渠道也切到 ours
     providerKind: 'ours',
     run: async (ctx) => {
@@ -2024,6 +1343,7 @@ export const PAGES = {
     dir: 'docs/ui/102-reading-settings',
     title: '#102 设置 → 通用设置 → 阅读设置：三个下拉的渲染，默认档与最大档的文字渲染对比',
     sessions: () => [makeReadingSession()],
+    mockOrders: false,
     run: async (ctx) => {
       const { page, shot, record, warn } = ctx
       await openSession(page, READING_SESSION_TITLE)
@@ -2088,10 +1408,449 @@ export const PAGES = {
     },
   },
 
+  'payment-records': {
+    dir: 'docs/ui/115-payment-records',
+    title: '#115 设置 → 数据管理 → 付款记录：入口与弹层（当前无订单，只截空状态）',
+    sessions: () => [makeReadingSession()],
+    mockOrders: true,
+    run: async (ctx) => {
+      const { page, shot, record } = ctx
+      await openSettings(page, S.tabData)
+      const entry = page.locator(S.paymentRecordsOpen)
+      await entry.scrollIntoViewIfNeeded()
+      await page.waitForTimeout(240)
+      await shot('01-settings-data-entry')
+      await entry.click()
+      await page.waitForTimeout(700)
+      // 付款记录是叠在设置面板之上的第二层对话框：取 DOM 里最后一个可见的，别把外层设置面板的量进去
+      const dialog = await page.evaluate(() => {
+        const dialogs = Array.from(document.querySelectorAll('[role="dialog"]')).filter((element) => {
+          const rect = element.getBoundingClientRect()
+          return rect.width > 200 && rect.height > 100
+        })
+        const element = dialogs[dialogs.length - 1]
+        if (element === undefined) return null
+        const rect = element.getBoundingClientRect()
+        return {
+          layers: dialogs.length,
+          text: (element.innerText ?? '').trim(),
+          box: {
+            x: Math.round(rect.x),
+            y: Math.round(rect.y),
+            width: Math.round(rect.width),
+            height: Math.round(rect.height),
+          },
+        }
+      })
+      if (dialog === null) {
+        throw new Error('付款记录弹层没有打开')
+      }
+      record('dialog', dialog)
+      record('state', {
+        empty: dialog.text.includes('还没有付款记录'),
+        error: /Unauthorized|请求失败|网络错误|订单查询失败/i.test(dialog.text),
+      })
+      await shot('02-payment-records')
+      await shot('03-payment-records-closeup', {
+        clip: { x: dialog.box.x, y: dialog.box.y, width: dialog.box.width, height: dialog.box.height },
+      })
+    },
+  },
+
+  'payment-trail': {
+    dir: 'docs/ui/189-payment-trail',
+    title: '#189 设置 → 数据管理 → 支付记录：订单与卡密全程时间线（五状态 / 已关闭≠失败 / 长链路滚动）',
+    sessions: () => [makeReadingSession()],
+    mockOrders: false,
+    // 这条入口只在自有渠道出现（#166 的门禁思路），所以把渠道类型切到 ours；
+    // 默认的 deepseek 下它不该出现，这一点由单测 shouldShowPaymentTrail 断言，截图不重复证明。
+    providerKind: 'ours',
+    trail: { page: trailPage },
+    run: async (ctx) => {
+      const { page, shot, record, warn } = ctx
+      // 量数：弹层里真的渲染了多少单、多少事件、滚动容器够不够滚、有没有横向溢出
+      const measure = () =>
+        page.evaluate(() => {
+          const root = document.querySelector('[data-testid="payment-trail"]')
+          const viewportWidth = document.documentElement.clientWidth
+          const overflowing = []
+          if (root !== null) {
+            for (const node of root.querySelectorAll('*')) {
+              const rect = node.getBoundingClientRect()
+              if (rect.width > 0 && rect.right > viewportWidth + 1) {
+                overflowing.push({
+                  tag: node.tagName,
+                  right: Math.round(rect.right),
+                  text: (node.textContent ?? '').slice(0, 20),
+                })
+              }
+            }
+          }
+          // 滚动发生在哪一层由布局决定，不写死选择器：从 trail-root 往上找第一个真溢出的
+          let host = null
+          for (let node = root; node !== null; node = node.parentElement) {
+            if (node.scrollHeight - node.clientHeight > 2) {
+              host = node
+              break
+            }
+          }
+          const statuses = Array.from(root?.querySelectorAll('[data-testid="trail-order"]') ?? []).map(
+            (node) => node.getAttribute('data-status')
+          )
+          const tones = Array.from(root?.querySelectorAll('[data-testid="trail-order"]') ?? []).map(
+            (node) => node.getAttribute('data-tone')
+          )
+          return {
+            viewportWidth,
+            documentScrollWidth: Math.round(document.documentElement.scrollWidth),
+            orderCount: root?.querySelectorAll('[data-testid="trail-order"]').length ?? 0,
+            eventCount: root?.querySelectorAll('[data-testid="trail-event"]').length ?? 0,
+            cardCount: root?.querySelectorAll('[data-testid="trail-card"]').length ?? 0,
+            backfilledCount: root?.querySelectorAll('[data-testid="trail-backfilled"]').length ?? 0,
+            nextStepCount: root?.querySelectorAll('[data-testid="trail-next-step"]').length ?? 0,
+            statuses,
+            tones,
+            scrollable:
+              host === null
+                ? null
+                : {
+                    scrollHeight: Math.round(host.scrollHeight),
+                    clientHeight: Math.round(host.clientHeight),
+                    scrollTop: Math.round(host.scrollTop),
+                  },
+            overflowCount: overflowing.length,
+            overflowSamples: overflowing.slice(0, 5),
+          }
+        })
+
+      await openSettings(page, S.tabData)
+      const entry = page.locator(S.paymentTrailOpen)
+      await entry.waitFor({ state: 'visible', timeout: 10000 })
+      await entry.scrollIntoViewIfNeeded()
+      await page.waitForTimeout(240)
+      await shot('01-settings-data-entry')
+
+      await entry.click()
+      const root = page.locator('[data-testid="payment-trail"]')
+      await root.waitFor({ state: 'visible', timeout: 10000 })
+      await page.waitForTimeout(700)
+      const top = await measure()
+      record('list', top)
+      if (top.orderCount === 0) {
+        throw new Error('支付记录弹层里一单都没有：路由没拦住或渲染报错')
+      }
+      if (!top.statuses.includes('expired') || !top.tones.includes('muted')) {
+        warn(`已关闭的订单没有走弱化色调：statuses=${top.statuses} tones=${top.tones}`)
+      }
+      await shot('02-trail-list')
+
+      // 长链路：最后一单有 9 个事件（含补录），滚到底再截一张，证明长列表在弹层内部滚动
+      const lastOrder = page.locator('[data-testid="trail-order"]').last()
+      await lastOrder.scrollIntoViewIfNeeded()
+      await page.waitForTimeout(420)
+      const bottom = await measure()
+      record('longOrder', bottom)
+      if (bottom.scrollable === null) {
+        warn('弹层里没有可滚动的容器：长列表会撑破视口')
+      } else if (bottom.scrollable.scrollHeight <= bottom.scrollable.clientHeight) {
+        warn(`长列表没溢出：scrollHeight=${bottom.scrollable.scrollHeight} clientHeight=${bottom.scrollable.clientHeight}`)
+      }
+      await shot('03-trail-long-order')
+    },
+  },
+
+  /**
+   * #326 验收：支付记录的分页 + 状态筛选。
+   *
+   * 与上面 `payment-trail` 分开一条场景（目录也分开），理由：那条是 #189 的证据，夹具是 6 条订单、
+   * 本来就「一屏到底」；分页要看的是 45 条（20 + 20 + 5）三页的追加行为与末页，混在一起会互相覆盖截图。
+   *
+   * 45 条按五状态轮转生成（各 9 条），这样「已关闭」页签筛出来的正好 9 条，能同时证明
+   * ①加载更多按 20 递增 ②末页按钮换成「已经到底了」③切筛选后列表与 total 一起重置
+   * ④页签条在 390 / 360 两档都不横向溢出。
+   */
+  'payment-trail-paging': {
+    dir: 'docs/ui/326-payment-trail',
+    title: '#326 支付记录：分页（20/页 + 加载更多）与状态筛选（全部 / 五状态）',
+    sessions: () => [makeReadingSession()],
+    mockOrders: false,
+    providerKind: 'ours',
+    trail: { page: pagedTrailPage },
+    run: async (ctx) => {
+      const { page, shot, record, warn } = ctx
+      /** 量数：页签文案、列表条数、统计条、底部状态块，以及有没有横向溢出 */
+      const measure = () =>
+        page.evaluate(() => {
+          const root = document.querySelector('[data-testid="payment-trail"]')
+          const viewportWidth = document.documentElement.clientWidth
+          const overflowing = []
+          if (root !== null) {
+            for (const node of root.querySelectorAll('*')) {
+              const rect = node.getBoundingClientRect()
+              if (rect.width > 0 && rect.right > viewportWidth + 1) {
+                overflowing.push({ tag: node.tagName, right: Math.round(rect.right) })
+              }
+            }
+          }
+          const tabs = Array.from(root?.querySelectorAll('[role="tab"]') ?? []).map((node) => ({
+            text: (node.textContent ?? '').trim(),
+            selected: node.getAttribute('aria-selected') === 'true',
+          }))
+          const nos = Array.from(root?.querySelectorAll('[data-testid="trail-order"]') ?? []).map(
+            (node) => node.getAttribute('data-out-trade-no')
+          )
+          return {
+            viewportWidth,
+            documentScrollWidth: Math.round(document.documentElement.scrollWidth),
+            tabs,
+            orderCount: nos.length,
+            uniqueOrderCount: new Set(nos).size,
+            statuses: Array.from(root?.querySelectorAll('[data-testid="trail-order"]') ?? []).map(
+              (node) => node.getAttribute('data-status')
+            ),
+            summary: (root?.querySelector('[data-testid="trail-summary"]')?.textContent ?? '').trim(),
+            loadMore: root?.querySelector('[data-testid="trail-load-more"]') !== null,
+            loadingMore: root?.querySelector('[data-testid="trail-loading-more"]') !== null,
+            moreError: root?.querySelector('[data-testid="trail-more-error"]') !== null,
+            end: root?.querySelector('[data-testid="trail-end"]') !== null,
+            endText: (root?.querySelector('[data-testid="trail-end"]')?.textContent ?? '').trim(),
+            overflowCount: overflowing.length,
+            overflowSamples: overflowing.slice(0, 5),
+          }
+        })
+
+      await openSettings(page, S.tabData)
+      const entry = page.locator(S.paymentTrailOpen)
+      await entry.waitFor({ state: 'visible', timeout: 10000 })
+      await entry.click()
+      const root = page.locator('[data-testid="payment-trail"]')
+      await root.waitFor({ state: 'visible', timeout: 10000 })
+      await page.waitForTimeout(700)
+
+      const first = await measure()
+      record('page1', first)
+      if (first.orderCount !== 20) {
+        throw new Error(`第一页应该是 20 条，实际 ${first.orderCount} 条（分页参数没生效？）`)
+      }
+      if (!first.loadMore) {
+        throw new Error('第一页底部没有「加载更多」按钮')
+      }
+      if (first.tabs.length !== 6 || !first.tabs.some((tab) => tab.selected && tab.text === '全部')) {
+        throw new Error(`页签条不对：${JSON.stringify(first.tabs)}`)
+      }
+      if (!first.summary.includes('共 45 笔')) {
+        throw new Error(`统计条没有按服务端 total 显示 45 笔：${first.summary}`)
+      }
+      if (first.overflowCount > 0) {
+        warn(`页签条 / 卡片横向溢出 ${first.overflowCount} 处：${JSON.stringify(first.overflowSamples)}`)
+      }
+      await shot('01-trail-paging-first-page')
+
+      // 第 2 页：点一次「加载更多」，已渲染的 20 条必须原地保留
+      await page.locator('[data-testid="trail-load-more"]').scrollIntoViewIfNeeded()
+      await page.waitForTimeout(200)
+      await shot('02-trail-load-more-button')
+      await page.locator('[data-testid="trail-load-more"]').click()
+      await waitForOrderCount(page, 40)
+      const second = await measure()
+      record('page2', second)
+      if (second.orderCount !== 40 || second.uniqueOrderCount !== 40) {
+        throw new Error(`第 2 页应累加到 40 条且不重复，实际 ${second.orderCount}/${second.uniqueOrderCount}`)
+      }
+      if (!second.summary.includes('共 45 笔')) {
+        throw new Error(`翻页把统计条改掉了：${second.summary}`)
+      }
+      // 截「追加出来的那一段」：滚到最后一单，画面里是第 21 条起的新记录（而不是又一张首屏）
+      await page.locator('[data-testid="trail-order"]').last().scrollIntoViewIfNeeded()
+      await page.waitForTimeout(320)
+      await shot('03-trail-second-page')
+
+      // 第 3 页：末页应把按钮换成「已经到底了」
+      await page.locator('[data-testid="trail-load-more"]').scrollIntoViewIfNeeded()
+      await page.locator('[data-testid="trail-load-more"]').click()
+      await waitForOrderCount(page, 45)
+      const last = await measure()
+      record('page3', last)
+      if (last.orderCount !== 45 || last.uniqueOrderCount !== 45) {
+        throw new Error(`末页应有 45 条不重复记录，实际 ${last.orderCount}/${last.uniqueOrderCount}`)
+      }
+      if (last.loadMore || !last.end) {
+        throw new Error(`末页应换「已经到底了」：loadMore=${last.loadMore} end=${last.end}`)
+      }
+      // 「已经到底了」在最后一单下面：滚到底才截得到（否则画面里只有卡片、看不出末页状态）
+      await page.locator('[data-testid="trail-end"]').scrollIntoViewIfNeeded()
+      await page.waitForTimeout(320)
+      await shot('04-trail-end-of-list')
+
+      // 状态筛选：切到「已关闭」→ 只剩 expired，且 total 换成筛选后的数字
+      await page.locator('[data-testid="trail-tab-expired"]').scrollIntoViewIfNeeded()
+      await page.locator('[data-testid="trail-tab-expired"]').click()
+      await page.waitForTimeout(700)
+      const filtered = await measure()
+      record('filteredExpired', filtered)
+      if (filtered.orderCount !== 9 || filtered.statuses.some((status) => status !== 'expired')) {
+        throw new Error(`「已关闭」页签应只剩 9 条 expired，实际 ${filtered.orderCount} 条 ${JSON.stringify(filtered.statuses)}`)
+      }
+      if (!filtered.summary.includes('共 9 笔') || filtered.loadMore) {
+        throw new Error(`筛选后统计条 / 底部状态不对：${filtered.summary} loadMore=${filtered.loadMore}`)
+      }
+      await shot('05-trail-filter-expired')
+
+      // 切回「全部」：恢复 20 条第一页（offset 重新从 0 开始）
+      await page.locator('[data-testid="trail-tab-all"]').click()
+      await page.waitForTimeout(700)
+      const back = await measure()
+      record('backToAll', back)
+      if (back.orderCount !== 20 || !back.summary.includes('共 45 笔')) {
+        throw new Error(`切回「全部」没有重新从第一页开始：${back.orderCount} 条 / ${back.summary}`)
+      }
+      await shot('06-trail-back-to-all')
+    },
+  },
+
+  /**
+   * #325 验收：卡密溯源从死代码接上界面（`/api/card/trail` 原本零界面入口）。
+   *
+   * 这条场景要证明的是「入口 + 三态 + 权限边界」，不是又一张列表截图：
+   *  ① 支付记录里**已发卡**的卡密块上有「查这张卡」（`trail-card-lookup`）；
+   *  ② 点开是卡密溯源弹层：卡号只有后 4 位，能看到关联订单号 / 积分 / 兑换来源；
+   *  ③ 同一张卡按「他人卡」口径回 404 → 只有一句「没有找到这笔记录」，
+   *     既不是空态，也不带金额 / 订单号（服务端不区分「不存在」与「不是你的」，界面也不许猜）。
+   *
+   * 三个接口的拦截沿用 `routeTrail`；`cardStatus` 只作用在 `/api/card/trail` 上，
+   * 否则第 ③ 步会把支付记录列表一起打成错误态。
+   */
+  'card-trail-lookup': {
+    dir: 'docs/ui/325-card-trail',
+    title: '#325 支付记录 → 卡密块「查这张卡」：卡密溯源弹层（已兑换 / 他人卡 404）',
+    sessions: () => [makeReadingSession()],
+    mockOrders: false,
+    providerKind: 'ours',
+    trail: cardTrailDef,
+    run: async (ctx) => {
+      const { page, shot, record, warn } = ctx
+      // 每个视口重跑时先复位：360 档不能带着上一档的 404 开局
+      cardTrailDef.cardStatus = 200
+
+      /** 量数：入口 / 面板文案 / 掩码 / 横向溢出；`errorText` 给第 ③ 步用 */
+      const measure = () =>
+        page.evaluate(() => {
+          const viewportWidth = document.documentElement.clientWidth
+          const overflowing = []
+          for (const node of document.querySelectorAll(
+            '[data-testid="trail-card-lookup"], [data-testid="trail-card-panel"], [data-testid="trail-error"]'
+          )) {
+            const rect = node.getBoundingClientRect()
+            if (rect.width > 0 && rect.right > viewportWidth + 1) {
+              overflowing.push({ right: Math.round(rect.right) })
+            }
+          }
+          const panel = document.querySelector('[data-testid="trail-card-panel"]')
+          const errorNode = document.querySelector('[data-testid="trail-error"]')
+          const bodyText = document.body.textContent ?? ''
+          return {
+            viewportWidth,
+            documentScrollWidth: Math.round(document.documentElement.scrollWidth),
+            cardCount: document.querySelectorAll('[data-testid="trail-card"]').length,
+            lookupCount: document.querySelectorAll('[data-testid="trail-card-lookup"]').length,
+            lookupText: (document.querySelector('[data-testid="trail-card-lookup"]')?.textContent ?? '').trim(),
+            panelVisible: panel !== null,
+            panelText: (panel?.textContent ?? '').replace(/\s+/gu, ' ').trim(),
+            sourceText: (document.querySelector('[data-testid="trail-card-source"]')?.textContent ?? '').trim(),
+            hasMaskedCard: bodyText.includes('••••'),
+            fullCardInDom: bodyText.includes('MUSE-3CYP-5NA3-AHSE-A3SR'),
+            errorText: (errorNode?.textContent ?? '').replace(/\s+/gu, ' ').trim(),
+            overflowCount: overflowing.length,
+            overflowSamples: overflowing.slice(0, 5),
+          }
+        })
+
+      await openSettings(page, S.tabData)
+      const entry = page.locator(S.paymentTrailOpen)
+      await entry.waitFor({ state: 'visible', timeout: 10000 })
+      await entry.click()
+      const root = page.locator('[data-testid="payment-trail"]')
+      await root.waitFor({ state: 'visible', timeout: 10000 })
+      await page.waitForTimeout(700)
+
+      const list = await measure()
+      record('list', list)
+      if (list.cardCount < 1) {
+        throw new Error('支付记录里一个卡密块都没有：夹具或卡密渲染不对')
+      }
+      if (list.lookupCount < 1) {
+        throw new Error('已发卡的卡密块上没有「查这张卡」入口（#325 的入口没接上）')
+      }
+      if (list.fullCardInDom) {
+        throw new Error('完整卡号漏进了 DOM：截图 / 转发会把卡密带出去')
+      }
+      const firstLookup = page.locator('[data-testid="trail-card-lookup"]').first()
+      await firstLookup.scrollIntoViewIfNeeded()
+      await page.waitForTimeout(260)
+      await shot('01-trail-card-lookup-entry')
+
+      // ② 点开：卡密溯源弹层（已兑换的卡）
+      await firstLookup.click()
+      await page.locator('[data-testid="trail-card-panel"]').waitFor({ state: 'visible', timeout: 10000 })
+      await page.waitForTimeout(420)
+      const panel = await measure()
+      record('panel', panel)
+      if (!panel.panelVisible) {
+        throw new Error('点了「查这张卡」没有出现溯源面板')
+      }
+      if (panel.fullCardInDom || !panel.panelText.includes('••••A3SR')) {
+        throw new Error(`面板里的卡号不是掩码：${panel.panelText}`)
+      }
+      if (!panel.panelText.includes('CP20261119063300003')) {
+        throw new Error(`面板里没有关联订单号：${panel.panelText}`)
+      }
+      if (!panel.sourceText.includes('本 App 内兑换')) {
+        throw new Error(`兑换来源没渲染（#325 关闭条件点名要它）：${panel.sourceText}`)
+      }
+      if (panel.overflowCount > 0) {
+        warn(`溯源面板横向溢出 ${panel.overflowCount} 处：${JSON.stringify(panel.overflowSamples)}`)
+      }
+      await shot('02-card-trail-panel')
+
+      // 关掉溯源弹层：Esc 只关最上层（叠放栈），关了要确认下层支付记录还在
+      await page.keyboard.press('Escape')
+      await page.waitForTimeout(360)
+      if ((await measure()).panelVisible) {
+        await page.locator('button[aria-label="关闭"]').last().click()
+        await page.waitForTimeout(360)
+      }
+      if ((await measure()).panelVisible) {
+        throw new Error('溯源弹层关不掉：下一步点不到列表')
+      }
+
+      // ③ 他人卡：服务端 404 → 只有一句「没有找到这笔记录」，不带金额 / 订单号
+      cardTrailDef.cardStatus = 404
+      await page.locator('[data-testid="trail-card-lookup"]').first().click()
+      await page.locator('[data-testid="trail-error"]').last().waitFor({ state: 'visible', timeout: 10000 })
+      await page.waitForTimeout(320)
+      const notFound = await measure()
+      record('otherUser404', notFound)
+      if (!notFound.errorText.includes('没有找到这笔记录')) {
+        throw new Error(`404 的文案不对：#325 要求统一「没有找到这笔记录」，实际 ${notFound.errorText}`)
+      }
+      if (notFound.panelVisible) {
+        throw new Error('404 被渲染成了面板：那一刻界面在说「这张卡有记录」')
+      }
+      if (notFound.errorText.includes('CP20261119063300003') || notFound.errorText.includes('¥')) {
+        throw new Error(`404 文案里带了订单信息（等于确认了这张卡存在）：${notFound.errorText}`)
+      }
+      // 这一步的 404 是刻意造的：控制台那条 `Failed to load resource ... 404` 属于预期，
+      // 不是缺陷（metrics 的 consoleErrors 会带上它，这里显式说明一句）
+      warn('第 ③ 步的 404 是刻意造的：consoleErrors 里那条 404 资源错误属于预期')
+      await shot('03-card-trail-other-user-404')
+    },
+  },
+
   'ours-buy-inapp': {
     dir: 'docs/ui/235-pay-return',
-    title: '#235 设置 → 数据管理 → 账户与消费 → 购买：套餐列表 / 去支付 / 收银台提示（390 与 360 两档）',
+    title: '#235 设置 → 数据管理 → 内置渠道：套餐列表 / 去支付 / 收银台提示（390 与 360 两档）',
     sessions: () => [makeReadingSession()],
+    mockOrders: false,
     // 入口只在自有渠道出现（#166 的门禁思路），与支付记录/我的购买同一份判定
     providerKind: 'ours',
     run: async (ctx) => {
@@ -2138,32 +1897,28 @@ export const PAGES = {
         await route.fulfill(json({ valid: true }))
       })
 
-      // #562：旧 `OursServicesDialog` 已退役，「套餐 / 去支付」这一段搬进「账户与消费」页的
-      // 「购买」tab（`components/consume/BuyTab.tsx`）。入口 testid 也从 `ours-services-open`
-      // 换成 `account-consume-open`，页面根节点是 `account-consume-page`。
       await openSettings(page, S.tabData)
-      const entry = page.locator(S.accountConsumeOpen)
+      const entry = page.locator(S.oursServicesOpen)
       await entry.waitFor({ state: 'visible', timeout: 10000 })
       await entry.scrollIntoViewIfNeeded()
       await page.waitForTimeout(240)
       await entry.click()
 
-      const dialog = page.locator('[data-testid="account-consume-page"]')
+      const dialog = page.locator('[data-testid="ours-services-dialog"]')
       await dialog.waitFor({ state: 'visible', timeout: 10000 })
-      await page.getByTestId('account-consume-tab-buy').click()
       await page.waitForTimeout(700)
 
-      const plans = page.locator('[data-testid="account-consume-buy-plan"]').first()
+      const plans = page.locator('[data-testid="ours-plans"]')
       await plans.scrollIntoViewIfNeeded()
       await page.waitForTimeout(360)
-      const buy = page.locator('[data-testid="account-consume-buy-open"]').first()
+      const buy = page.locator('[data-testid="ours-buy"]')
+      const notice = page.locator('[data-testid="ours-pay-notice"]')
       const buyBox = await buy.boundingBox()
-      // 「购买」tab 的说明文案就在列表上方（`oursPayHint`）；通道不可用的状态行只在失败态出现，
-      // 这里按「有提示就记下来」处理，不把「本次没触发失败」当成漏改。
-      const notice = page.locator('[data-testid="account-consume-buy"] p').first()
-      const noticeText = (await notice.textContent().catch(() => '')) ?? ''
+      const noticeText = (await notice.textContent()) ?? ''
+      // 计划里换了「App 内打开收银台」的说明文案：这段是原生端文案，
+      // Chromium 视口里 isNativePlatform() 为 false，会渲染网页版那条 —— 记下来，别当成漏改。
       record('purchase', {
-        plans: await page.locator('[data-testid="account-consume-buy-plan"]').count(),
+        plans: await page.locator('[data-testid="ours-plans"] [data-testid^="ours-plan-"]').count(),
         buyBox: buyBox === null ? null : { w: Math.round(buyBox.width), h: Math.round(buyBox.height) },
         notice: noticeText.trim(),
         nativeCopy: noticeText.includes('App 内'),
@@ -2171,6 +1926,8 @@ export const PAGES = {
       if (buyBox === null || buyBox.height < 44) {
         warn(`「去支付」点击区不足 44px：${buyBox === null ? 'null' : Math.round(buyBox.height)}`)
       }
+      // 套餐列表、去支付按钮和提示在同一屏里（两档宽度都如此），一张就够：
+      // 提示文案紧跟按钮，不另起一张一模一样的图。
       await shot('01-plans-and-pay')
       const clip = await dialogClip(page)
       if (clip !== null) {
@@ -2179,24 +1936,21 @@ export const PAGES = {
     },
   },
 
-  'account-consume': {
-    dir: 'docs/ui/account-consume',
-    title:
-      '#487 设置 → 数据管理 → 账户与消费：我的卡密（未兑换 / 已兑换 / 复制 / 兑换结果）/ 购买（套餐 / 收款页）/ 我的额度 / 账号 四个 tab（390 与 360 两档）',
+  purchases: {
+    dir: 'docs/ui/158-purchases',
+    title: '#158 设置 → 数据管理 → 我的购买：列表 / 待支付筛选 / 展开完整卡号 / 空态（390 与 360 两档）',
     sessions: () => [makeReadingSession()],
-    // 入口仍然只在自有渠道出现（#166 的判据没变，只是三联格并成了一格）
-    providerKind: 'ours',
-    // 「我的卡密」的数据就是 apia 的 GET /api/orders：按真契约形状回两张卡 ——
-    // 一张 issued/leased（未兑换）、一张 redeemed/used（已兑换），列表的两种状态各截一张。
+    mockOrders: false,
+    // 时间按「秒」，与 /api/orders 一致；status 大写、status_text 中文，都是后端真实形状
     mockPurchases: {
-      totalPaidYuan: 40,
+      totalPaidYuan: 138.8,
       orders: [
         {
-          out_trade_no: 'CP202611200000001',
-          plan_id: 'standard',
-          plan_name: '标准包 500万 token',
-          plan_points: 3900,
-          amount_yuan: 39.0,
+          out_trade_no: 'CP202611190000001',
+          plan_id: 'starter',
+          plan_name: '体验套餐',
+          plan_points: 300,
+          amount_yuan: 1.0,
           status: 'FULFILLED',
           status_text: '已完成',
           card_no: 'MUSE-3CYP-5NA3-AHSE-A3SR',
@@ -2206,137 +1960,233 @@ export const PAGES = {
           paid_at: 1795055460,
         },
         {
-          out_trade_no: 'CP202611190000002',
-          plan_id: 'starter',
-          plan_name: '体验包 100万 token',
-          plan_points: 300,
-          amount_yuan: 1.0,
+          out_trade_no: 'CP202611180000002',
+          plan_id: 'pro',
+          plan_name: '进阶套餐',
+          plan_points: 6000,
+          amount_yuan: 29.9,
           status: 'FULFILLED',
           status_text: '已完成',
-          card_no: 'MUSE-9KQ2-7WHB-TT44-Q7ZM',
+          card_no: 'MUSE-7QKD-2MPR-9XCE-B8TW',
           card_status: 'used',
           redeem_state: 'redeemed',
           created_at: 1794969000,
           paid_at: 1794969060,
         },
+        {
+          out_trade_no: 'CP202611170000003',
+          plan_id: 'standard',
+          plan_name: '标准套餐',
+          plan_points: 1800,
+          amount_yuan: 9.9,
+          status: 'PENDING',
+          status_text: '待支付',
+          card_no: null,
+          card_status: null,
+          redeem_state: null,
+          created_at: 1794882600,
+          paid_at: null,
+        },
+        {
+          out_trade_no: 'CP202611160000004',
+          plan_id: 'starter',
+          plan_name: '体验套餐',
+          plan_points: 300,
+          amount_yuan: 1.0,
+          status: 'EXPIRED',
+          status_text: '已过期',
+          card_no: null,
+          card_status: null,
+          redeem_state: null,
+          created_at: 1794796200,
+          paid_at: null,
+        },
+        {
+          out_trade_no: 'CP202611150000005',
+          plan_id: 'premium',
+          plan_name: '尊享套餐',
+          plan_points: 22000,
+          amount_yuan: 99.0,
+          status: 'FULFILLED',
+          status_text: '已完成',
+          card_no: 'MUSE-5HTN-8VKB-3DRQ-C6YL',
+          card_status: 'used',
+          redeem_state: 'redeemed',
+          created_at: 1794709800,
+          paid_at: 1794709860,
+        },
       ],
     },
     run: async (ctx) => {
-      const { page, shot, record, warn } = ctx
-      const json = (body) => ({
-        status: 200,
-        headers: { 'content-type': 'application/json', 'access-control-allow-origin': '*' },
-        body: JSON.stringify(body),
-      })
-      await page.route(`${SHOT_CARD_API}/api/plans`, async (route) => {
-        await route.fulfill(
-          json({
-            plans: [
-              { id: 'p1', name: '入门包 100万 token', price: 3.0, points: 300, currency: 'CNY', enabled: true },
-              { id: 'p2', name: '标准包 500万 token', price: 39.0, points: 3900, currency: 'CNY', enabled: true },
-            ],
-          })
-        )
-      })
-      await page.route(`${SHOT_CARD_API}/api/pay-link`, async (route) => {
-        await route.fulfill(json({ ok: true, url: 'https://pay.example.com/checkout/shot', note: '' }))
-      })
+      const { page, shot, record } = ctx
+      // 量「有没有横向溢出」：视口 + 弹层根节点两级，外加把越界的元素点名
+      const measure = () =>
+        page.evaluate(() => {
+          const root = document.querySelector('[data-testid="purchases-root"]')
+          const viewportWidth = document.documentElement.clientWidth
+          const overflowing = []
+          if (root !== null) {
+            for (const node of root.querySelectorAll('*')) {
+              const rect = node.getBoundingClientRect()
+              if (rect.width > 0 && rect.right > viewportWidth + 1) {
+                overflowing.push({
+                  tag: node.tagName,
+                  right: Math.round(rect.right),
+                  text: (node.textContent ?? '').slice(0, 20),
+                })
+              }
+            }
+          }
+          return {
+            viewportWidth,
+            documentScrollWidth: Math.round(document.documentElement.scrollWidth),
+            rootWidth: root === null ? null : Math.round(root.getBoundingClientRect().width),
+            rootScrollWidth: root === null ? null : Math.round(root.scrollWidth),
+            rootClientWidth: root === null ? null : Math.round(root.clientWidth),
+            rootHorizontalOverflow:
+              root === null ? null : root.scrollWidth > root.clientWidth + 1,
+            overflowCount: overflowing.length,
+            overflowSamples: overflowing.slice(0, 5),
+            countText: document.querySelector('[data-testid="purchases-count"]')?.textContent ?? '',
+            itemCount: document.querySelectorAll('[data-testid="purchase-item"]').length,
+            hasRedeem: document.querySelector('[data-testid="purchase-redeem"]') !== null,
+            hasPay: document.querySelector('[data-testid="purchase-pay"]') !== null,
+            hasEmpty: document.querySelector('[data-testid="purchases-empty"]') !== null,
+          }
+        })
 
       await openSettings(page, S.tabData)
-      const entry = page.locator('[data-testid="account-consume-open"]')
-      await entry.waitFor({ state: 'visible', timeout: 10000 })
+      const entry = page.locator('[data-testid="purchases-open"]')
       await entry.scrollIntoViewIfNeeded()
       await page.waitForTimeout(240)
+      await shot('01-settings-data-entry')
+
       await entry.click()
-
-      const panel = page.locator('[data-testid="account-consume-page"]')
-      await panel.waitFor({ state: 'visible', timeout: 10000 })
+      const root = page.locator('[data-testid="purchases-root"]')
+      await root.waitFor({ state: 'visible', timeout: 10000 })
       await page.waitForTimeout(700)
+      record('list', await measure())
+      await shot('02-list')
 
-      // ① 四个 tab 一行放得下、弹层不横向溢出（390 与 360 都要成立）
-      const layout = await page.evaluate(() => {
-        // 注意作用域：设置层自己也有一个 role="tablist"（通用设置 / 数据管理），
-        // 直接从 document 取第一个会把两张截图量成设置页的 tab —— 必须从本页往上找它自己的弹层。
-        const body = document.querySelector('[data-testid="account-consume-page"]')
-        const dialog = body === null ? null : body.closest('[role="dialog"]')
-        const tablist = dialog === null ? null : dialog.querySelector('[role="tablist"]')
-        if (tablist === null || body === null) {
-          return null
-        }
-        const tabs = Array.from(tablist.querySelectorAll('[role="tab"]')).map((tab) => {
-          const rect = tab.getBoundingClientRect()
-          return { w: Math.round(rect.width), h: Math.round(rect.height), top: Math.round(rect.top) }
-        })
-        const box = body.getBoundingClientRect()
-        return {
-          tabs,
-          tabRows: new Set(tabs.map((tab) => tab.top)).size,
-          panelRight: Math.round(box.right),
-          viewport: document.documentElement.clientWidth,
-          scrollWidth: document.documentElement.scrollWidth,
-        }
-      })
-      record('layout', layout)
-      if (layout === null) {
-        warn('没量到 tablist / 页面主体：布局断言无从判断')
-      } else {
-        if (layout.tabRows !== 1) {
-          warn(`四个 tab 折成了 ${layout.tabRows} 行（390/360 两档要求同一行）`)
-        }
-        const tooShort = layout.tabs.filter((tab) => tab.h < 32)
-        if (tooShort.length > 0) {
-          warn(`有 ${tooShort.length} 个 tab 的点击高度不足 32px：${JSON.stringify(tooShort)}`)
-        }
-        if (layout.scrollWidth > layout.viewport) {
-          warn(`页面出现横向滚动：scrollWidth=${layout.scrollWidth} > viewport=${layout.viewport}`)
-        }
-      }
+      // 筛选 tab：待支付 —— 这一档只剩「去支付」，没有任何「去兑换」
+      await page.locator('[data-testid="purchases-tab-pending"]').click()
+      await page.waitForTimeout(500)
+      record('filtered', await measure())
+      await shot('03-filtered-pending')
 
-      // ③ Tab 1「我的卡密」：两种状态（未兑换 / 已兑换）+ 复制 + 去兑换
-      const rows = page.locator('[data-testid="account-consume-card-row"]')
-      record('cards', {
-        count: await rows.count(),
-        rows: (await rows.allInnerTexts()).map((text) => text.replace(/\s+/g, ' ').trim()),
-      })
-      if ((await rows.count()) !== 2) {
-        warn(`卡密列表应有 2 条（未兑换 + 已兑换），实际 ${await rows.count()}`)
-      }
-      await shot('01-my-cards')
-
-      // ④ 兑换：Chromium 里 CapacitorHttp 不可用（isNativePlatform() === false），
-      //    所以这一次一定「拿不到响应」。截的是**真实发生的那一态**，不是摆拍成功页；
-      //    redeemed / processing / pending→重试 三态由 tests/unit/consume-envelope.test.mjs 覆盖。
-      await page.getByTestId('account-consume-redeem-input').fill('MUSE-3CYP-5NA3-AHSE-A3SR')
-      await page.getByTestId('account-consume-redeem-submit').click()
-      const redeemStatus = page.getByTestId('account-consume-redeem-status')
-      await redeemStatus.waitFor({ state: 'visible', timeout: 10000 })
-      record('redeemStatus', { text: (await redeemStatus.innerText()).replace(/\s+/g, ' ').trim() })
-      await shot('02-redeem-result')
-
-      // ⑤ Tab 2「购买」：套餐列表（apia /api/plans）
-      await page.getByTestId('account-consume-tab-buy').click()
-      await page.getByTestId('account-consume-buy-plan').first().waitFor({ state: 'visible', timeout: 10000 })
+      // 回到全部，展开一条「已兑换」的完整卡号（只在用户点开之后才进 DOM）
+      await page.locator('[data-testid="purchases-tab-all"]').click()
+      await page.waitForTimeout(500)
+      const toggle = page.locator('[data-testid="purchase-card-toggle"]').first()
+      await toggle.scrollIntoViewIfNeeded()
+      await toggle.click()
       await page.waitForTimeout(320)
-      record('buyPlans', { count: await page.getByTestId('account-consume-buy-plan').count() })
-      await shot('03-buy-plans')
+      record('expanded', await measure())
+      await shot('04-redeemed-expanded')
 
-      // ⑥ 点「去支付」：非原生环境 openPayLinkInApp() 恒为 false → 必须给可读提示，不许整页跳走
-      await page.getByTestId('account-consume-buy-open').first().click()
-      const buyStatus = page.getByTestId('account-consume-buy-status')
-      await buyStatus.waitFor({ state: 'visible', timeout: 10000 })
-      record('buyOpen', { text: (await buyStatus.innerText()).replace(/\s+/g, ' ').trim() })
-      await shot('04-buy-open-unavailable')
+      // 空态：把订单接口临时换成空列表再点「刷新」，走的是同一条真实请求路径
+      // （page 级 route 优先于 context 级，正则 + CORS 头的坑见 routeOrders 的注释）
+      await page.route(/\/api\/orders(?:\?|$)/u, (route) =>
+        route.fulfill({
+          status: route.request().method() === 'OPTIONS' ? 204 : 200,
+          headers: {
+            'Access-Control-Allow-Origin': '*',
+            'Access-Control-Allow-Headers': 'authorization,accept,content-type',
+            'Access-Control-Allow-Methods': 'GET,OPTIONS',
+          },
+          ...(route.request().method() === 'OPTIONS'
+            ? {}
+            : {
+                contentType: 'application/json',
+                body: JSON.stringify({
+                  customer_id: 10,
+                  total: 0,
+                  limit: 20,
+                  offset: 0,
+                  total_paid_yuan: 0,
+                  orders: [],
+                }),
+              }),
+        })
+      )
+      await page.locator('[data-testid="purchases-refresh"]').click()
+      await page.waitForTimeout(600)
+      record('empty', await measure())
+      await shot('05-empty')
+    },
+  },
 
-      // ⑦ #817：「我的额度」整页退场（余额卡里的入口也删了）—— 这一拍改成钱包页首：
-      //    余额卡 + 付款入口**同一行**（`account-consume-wallet-head`）。
-      //    `docs/ui/account-consume/` 里那张 `05-quota-panel` 是 #487 时代的历史取证，不重截。
-      await page.getByTestId('account-consume-wallet').click()
-      await page.getByTestId('account-consume-wallet-head').waitFor({ state: 'visible', timeout: 10000 })
-      await page.waitForTimeout(900)
-      await shot('05-wallet-head')
-      await page.getByTestId('account-consume-tab-account').click()
-      await page.waitForTimeout(900)
-      await shot('06-account-panel')
+  'purchases-dark': {
+    dir: 'docs/ui/158-purchases',
+    title: '#158 我的购买：深色主题下列表（颜色全部走主题变量，不写死 hex）',
+    sessions: () => [makeReadingSession()],
+    mockOrders: false,
+    colorScheme: 'dark',
+    // 与 purchases 场景同一套订单，只是浏览器按深色偏好渲染
+    mockPurchases: {
+      totalPaidYuan: 138.8,
+      orders: [
+        {
+          out_trade_no: 'CP202611190000001',
+          plan_id: 'starter',
+          plan_name: '体验套餐',
+          plan_points: 300,
+          amount_yuan: 1.0,
+          status: 'FULFILLED',
+          status_text: '已完成',
+          card_no: 'MUSE-3CYP-5NA3-AHSE-A3SR',
+          card_status: 'leased',
+          redeem_state: 'issued',
+          created_at: 1795055400,
+          paid_at: 1795055460,
+        },
+        {
+          out_trade_no: 'CP202611180000002',
+          plan_id: 'pro',
+          plan_name: '进阶套餐',
+          plan_points: 6000,
+          amount_yuan: 29.9,
+          status: 'FULFILLED',
+          status_text: '已完成',
+          card_no: 'MUSE-7QKD-2MPR-9XCE-B8TW',
+          card_status: 'used',
+          redeem_state: 'redeemed',
+          created_at: 1794969000,
+          paid_at: 1794969060,
+        },
+        {
+          out_trade_no: 'CP202611170000003',
+          plan_id: 'standard',
+          plan_name: '标准套餐',
+          plan_points: 1800,
+          amount_yuan: 9.9,
+          status: 'PENDING',
+          status_text: '待支付',
+          card_no: null,
+          card_status: null,
+          redeem_state: null,
+          created_at: 1794882600,
+          paid_at: null,
+        },
+      ],
+    },
+    run: async (ctx) => {
+      const { page, shot, record } = ctx
+      await openSettings(page, S.tabData)
+      const entry = page.locator('[data-testid="purchases-open"]')
+      await entry.scrollIntoViewIfNeeded()
+      await entry.click()
+      await page.locator('[data-testid="purchases-root"]').waitFor({ state: 'visible', timeout: 10000 })
+      await page.waitForTimeout(700)
+      record(
+        'theme',
+        await page.evaluate(() => ({
+          dark: document.body.getAttribute('data-ds-dark-theme'),
+          items: document.querySelectorAll('[data-testid="purchase-item"]').length,
+          summary: document.querySelector('[data-testid="purchases-summary"]')?.textContent ?? '',
+        }))
+      )
+      await shot('01-list-dark')
     },
   },
 
@@ -2344,6 +2194,7 @@ export const PAGES = {
     dir: 'docs/ui/49-import-skipped',
     title: '#49 设置 → 数据管理 → 导入历史：部分损坏的包照样导入，界面列出跳过的条数与逐条定位',
     sessions: () => [makeReadingSession()],
+    mockOrders: false,
     run: async (ctx) => {
       const { page, shot, record, warn } = ctx
       await openSettings(page, S.tabData)
@@ -2402,147 +2253,11 @@ export const PAGES = {
       })
     },
   },
-  '711-settings-no-memory': {
-    // 与 `before/`（改前对照）并列：默认落 `after/`，两档都在同一目录下
-    dir: 'docs/ui/711-settings-no-memory/after',
-    title: '#711 设置弹窗侧边栏下线「记忆」分组：只剩「通用设置 / 数据管理」两项，且打不开记忆页',
-    // 不 seed 会话：本单只看侧边栏，`seedInPage` 那条路依赖 `DB_VERSION`（main 上脚本还写着 13，
-    // src 已经是 14，任何带 `sessions` 的场景现在都会 VersionError —— 与本单无关，见 PR 的「未测边界」）。
-    run: async (ctx) => {
-      const { page, shot, record, warn } = ctx
-      /**
-       * 横向溢出：`overflowCount` 是本单的硬指标（390 / 360 两档都必须 **0**，口径同 #106），
-       * 每次状态都量一次；非 0 直接抛（`warn` 不进判定，等于没断言）。
-       */
-      const measureOverflow = () =>
-        page.evaluate(() => {
-          const viewportWidth = document.documentElement.clientWidth
-          const overflow = []
-          for (const element of document.querySelectorAll('*')) {
-            const rect = element.getBoundingClientRect()
-            if (rect.width > 0 && rect.right > viewportWidth + 1) {
-              overflow.push({
-                tag: element.tagName,
-                right: Math.round(rect.right),
-                text: (element.textContent ?? '').slice(0, 24),
-              })
-            }
-          }
-          return {
-            viewportWidth,
-            documentScrollWidth: Math.round(document.documentElement.scrollWidth),
-            overflowCount: overflow.length,
-            overflowSamples: overflow.slice(0, 5),
-          }
-        })
-      const overflowSeen = []
-      const requireNoOverflow = async (label) => {
-        const measured = await measureOverflow()
-        overflowSeen.push({ label, overflowCount: measured.overflowCount })
-        if (measured.overflowCount !== 0) {
-          throw new Error(
-            `${label} 出现横向溢出 ${measured.overflowCount} 处：${JSON.stringify(measured.overflowSamples)}`
-          )
-        }
-        return measured
-      }
-
-      /** 侧边栏真相：tab 数量 / 文案 / 当前选中项 / 记忆开关的 testid 命中数 */
-      const readAside = async () => {
-        const tabs = page.getByRole('tab')
-        const texts = (await tabs.allInnerTexts()).map((text) => text.replace(/\s+/gu, ' ').trim())
-        return {
-          tabCount: await tabs.count(),
-          tabTexts: texts,
-          selected: (await page.getByRole('tab', { selected: true }).allInnerTexts()).map((text) =>
-            text.replace(/\s+/gu, ' ').trim()
-          ),
-          memoryTabCount: texts.filter((text) => /记忆|Memory/u.test(text)).length,
-          memoryToggleCount: await page.locator('[data-testid="memory-embedding-toggle"]').count(),
-        }
-      }
-
-      await openSettings(page)
-      const general = await readAside()
-      const dialogText = await page.getByRole('dialog').last().innerText()
-      record('asideGeneral', general)
-      record('dialogText', dialogText.replace(/\s+/gu, ' ').trim().slice(0, 400))
-      record('dialogHasMemoryWord', /记忆/u.test(dialogText))
-      await requireNoOverflow('通用设置')
-
-      // ---- 硬判据：侧边栏只剩两项、没有「记忆」、没有那个 embedding 开关 ----
-      if (general.tabCount !== 2) {
-        throw new Error(`侧边栏应只有 2 项，实际 ${general.tabCount} 项：${JSON.stringify(general.tabTexts)}`)
-      }
-      if (JSON.stringify(general.tabTexts) !== JSON.stringify([S.tabGeneral, S.tabData])) {
-        throw new Error(`侧边栏两项应为「${S.tabGeneral} / ${S.tabData}」，实际 ${JSON.stringify(general.tabTexts)}`)
-      }
-      if (general.memoryTabCount !== 0) {
-        throw new Error(`侧边栏出现了「记忆」项：${JSON.stringify(general.tabTexts)}`)
-      }
-      if (general.memoryToggleCount !== 0) {
-        throw new Error(`DOM 里仍有 memory-embedding-toggle（${general.memoryToggleCount} 个）`)
-      }
-      if (JSON.stringify(general.selected) !== JSON.stringify([S.tabGeneral])) {
-        throw new Error(`默认应落在「${S.tabGeneral}」，实际选中 ${JSON.stringify(general.selected)}`)
-      }
-      await shot('01-侧边栏-通用设置')
-
-      // 侧边栏特写：只看导航条这一块（两项并排、没有第三个 tab）
-      const navBox = await page.getByRole('tablist').first().boundingBox()
-      if (navBox !== null) {
-        await shot('02-侧边栏特写', {
-          clip: {
-            x: Math.max(0, navBox.x - 4),
-            y: Math.max(0, navBox.y - 4),
-            width: Math.min(navBox.width + 8, ctx.size.width),
-            height: navBox.height + 8,
-          },
-        })
-      } else {
-        warn('拿不到侧边栏（role=tablist）的位置，跳过特写')
-      }
-
-      // ---- 剩下那一项仍能打开、面板不是空的 ----
-      await page.getByRole('tab', { name: S.tabData }).click()
-      await page.waitForTimeout(350)
-      const dataPanel = await page.getByRole('tabpanel').first().innerText()
-      const data = await readAside()
-      record('asideData', data)
-      record('dataPanelNonEmpty', dataPanel.trim().length > 20)
-      if (JSON.stringify(data.selected) !== JSON.stringify([S.tabData])) {
-        throw new Error(`点了「${S.tabData}」但选中态不是它：${JSON.stringify(data.selected)}`)
-      }
-      if (dataPanel.trim().length <= 20) {
-        throw new Error(`「${S.tabData}」面板是空的（${dataPanel.length} 字符）`)
-      }
-      // 切到数据管理后依然不许出现记忆开关（两档面板都验一遍）
-      if (data.memoryToggleCount !== 0) {
-        throw new Error(`切到「${S.tabData}」后仍出现 memory-embedding-toggle`)
-      }
-      await requireNoOverflow('数据管理')
-      await shot('03-数据管理')
-
-      // 切回去：general 面板也非空（收窄三元只留一支 general，不能在数据管理之外渲染空白）
-      await page.getByRole('tab', { name: S.tabGeneral }).click()
-      await page.waitForTimeout(350)
-      const generalPanel = await page.getByRole('tabpanel').first().innerText()
-      record('generalPanelNonEmpty', generalPanel.trim().length > 20)
-      record('generalPanelFirstLines', generalPanel.split('\n').filter(Boolean).slice(0, 3))
-      if (generalPanel.trim().length <= 20) {
-        throw new Error(`「${S.tabGeneral}」面板是空的（${generalPanel.length} 字符）`)
-      }
-      await requireNoOverflow('通用设置-回切')
-
-      record('overflowSeen', overflowSeen)
-      record('overflowCount', Math.max(...overflowSeen.map((entry) => entry.overflowCount)))
-    },
-  },
-
   'settings-douyin': {
     dir: 'docs/ui/settings-douyin',
     title: '设置 → 数据管理 → 抖音号：shiro_0824 的胶囊展示（等宽 + 强调色）与点击复制',
     sessions: () => [makeReadingSession()],
+    mockOrders: false,
     run: async (ctx) => {
       const { page, shot, record, warn } = ctx
       await openSettings(page, S.tabData)
@@ -2600,545 +2315,11 @@ export const PAGES = {
     },
   },
 
-  'a7-entry': {
-    dir: 'docs/ui/487-a7-entry',
-    title:
-      '#487 A7：设置 → 数据管理里「付款记录 / 我的购买 / 支付时间线」三个钱入口已合成一格「账户与消费」（390 宽验收）',
-    sessions: () => [makeReadingSession()],
-    // 这一格只在自有渠道出现（#166）：别的渠道没有自己的卡密与套餐
-    providerKind: 'ours',
-    run: async (ctx) => {
-      const { page, shot, record, warn } = ctx
-      await openSettings(page, S.tabData)
-      const entry = page.locator(S.accountConsumeOpen)
-      await entry.waitFor({ state: 'visible', timeout: 15000 })
-      await entry.scrollIntoViewIfNeeded()
-      await page.waitForTimeout(320)
-
-      const measured = await page.evaluate(measureAccountConsumeEntry)
-      record('accountConsumeEntry', measured)
-      if (!measured.present) {
-        throw new Error('设置 → 数据管理里没有「账户与消费」这一格（[data-testid="account-consume-open"]）')
-      }
-      if (measured.accountConsumeOpen !== 1) {
-        warn(`「账户与消费」入口有 ${measured.accountConsumeOpen} 个，应该恰好 1 个（三个入口合成一格）`)
-      }
-      for (const [testid, n] of Object.entries(measured.legacyEntries)) {
-        if (n !== 0) warn(`旧入口 ${testid} 还有 ${n} 个：钱入口没合干净`)
-      }
-      if (measured.legacyWordings.length > 0) {
-        warn(`设置页正文里还有旧叫法：${measured.legacyWordings.join(' / ')}`)
-      }
-      if (measured.horizontalOverflow) warn('设置页横向溢出（scrollWidth > clientWidth）')
-      if (measured.clickTargetHeight < 44) {
-        warn(`「查看」按钮点击区只有 ${measured.clickTargetHeight}px（移动端下限 44px）`)
-      }
-      if (!measured.inViewport) warn('这一格没有完整落在视口内：这张图证明不了「一眼看到」')
-      await shot('01-settings-data-account-consume-entry')
-      const box = measured.row ?? measured.button ?? { x: 0, y: 0, width: ctx.size.width, height: 0 }
-      await shot('02-entry-closeup', {
-        clip: {
-          x: Math.max(0, box.x - 4),
-          y: Math.max(0, box.y - 4),
-          width: Math.min(box.width + 8, ctx.size.width),
-          height: box.height + 8,
-        },
-      })
-    },
-  },
-
-  '727-consume-page': {
-    dir: 'docs/ui/727-consume-page',
-    title:
-      '#727 验收取证（对 main 上的实现拍）：设置 →「账户与消费」一级入口整页 —— 模型来源底部 sheet / 连通性正常态 / 我的钱包余额卡 / 我的卡密 / 历史消费 / 账号（未登录 segmented 卡片 + 已登录资料）· 390 与 360 两档',
-    sessions: () => [makeReadingSession()],
-    // 入口只在自有渠道出现（#166）：卡密与套餐来自 apia，别的渠道没有自己的订单
-    providerKind: 'ours',
-    mockPurchases: {
-      totalPaidYuan: 40,
-      orders: [
-        {
-          out_trade_no: 'CP202611200000727',
-          plan_id: 'standard',
-          plan_name: '标准包 500万 token',
-          plan_points: 3900,
-          amount_yuan: 39,
-          status: 'FULFILLED',
-          status_text: '已完成',
-          card_no: 'MUSE-7270-0000-0000-RRQY',
-          card_status: 'used',
-          redeem_state: 'redeemed',
-          created_at: 1795055400,
-          paid_at: 1795055460,
-        },
-        {
-          out_trade_no: 'CP202611180000728',
-          plan_id: 'starter',
-          plan_name: '入门包 5 元额度',
-          plan_points: 500,
-          amount_yuan: 5,
-          status: 'FULFILLED',
-          status_text: '已完成',
-          card_no: 'MUSE-7270-0000-0000-JP9Q',
-          card_status: 'leased',
-          redeem_state: 'issued',
-          created_at: 1794882600,
-          paid_at: 1794882660,
-        },
-      ],
-    },
-    run: async (ctx) => {
-      const { page, shot, record, warn } = ctx
-      const reply = (body, status = 200) => ({
-        status,
-        headers: { 'content-type': 'application/json', 'access-control-allow-origin': '*' },
-        body: JSON.stringify(body),
-      })
-      const preflight = {
-        status: 204,
-        headers: {
-          'access-control-allow-origin': '*',
-          'access-control-allow-headers': 'authorization,accept,content-type,x-session-id',
-          'access-control-allow-methods': 'GET,POST,PUT,DELETE,OPTIONS',
-          'access-control-max-age': '600',
-        },
-      }
-      /** 消费层统一信封（`services/consume/http.ts` 只认 `{code,message,data}`） */
-      const envelope = (data) => reply({ code: 0, message: 'success', data })
-      /** 横向溢出硬指标（#106 口径）：本页要求 390 / 360 两档每个状态都是 0 */
-      const measureOverflow = () =>
-        page.evaluate(() => {
-          const viewportWidth = document.documentElement.clientWidth
-          const overflow = []
-          for (const element of document.querySelectorAll('*')) {
-            const rect = element.getBoundingClientRect()
-            if (rect.width > 0 && rect.right > viewportWidth + 1) {
-              overflow.push({ tag: element.tagName, right: Math.round(rect.right), text: (element.textContent ?? '').slice(0, 24) })
-            }
-          }
-          return {
-            viewportWidth,
-            documentScrollWidth: Math.round(document.documentElement.scrollWidth),
-            overflowCount: overflow.length,
-            overflowSamples: overflow.slice(0, 5),
-          }
-        })
-      const overflowSeen = []
-      const requireNoOverflow = async (label) => {
-        const measured = await measureOverflow()
-        overflowSeen.push({ label, overflowCount: measured.overflowCount })
-        if (measured.overflowCount !== 0) {
-          throw new Error(`${label} 出现横向溢出 ${measured.overflowCount} 处：${JSON.stringify(measured.overflowSamples)}`)
-        }
-        return measured
-      }
-
-      // 未登录 → 已登录：同一台机器上翻态，接口才给数据（与真实的 `restoreAuth()` 时序一致）
-      let signedIn = false
-      await page.route(`${consumeBaseUrl}${consumeApiV1Prefix}/**`, async (route) => {
-        if (route.request().method() === 'OPTIONS') {
-          await route.fulfill(preflight)
-          return
-        }
-        const { pathname } = new URL(route.request().url())
-        if (pathname.endsWith('/settings/public')) {
-          await route.fulfill(
-            envelope({ registration_enabled: true, email_verify_enabled: false, invitation_code_enabled: true })
-          )
-          return
-        }
-        if (!signedIn) {
-          await route.fulfill(reply({ code: 401, message: 'unauthorized' }, 401))
-          return
-        }
-        if (pathname.endsWith('/auth/me') || pathname.endsWith('/user/profile')) {
-          await route.fulfill(envelope(SHOT_ACCOUNT_USER))
-          return
-        }
-        if (pathname.endsWith('/keys')) {
-          await route.fulfill(
-            envelope({
-              items: [
-                { id: 11, name: '主力 Key', key: 'sk-shot-mobile-fixture-0000', status: 'active', quota: 5000000, quota_used: 1250000, created_at: '2026-11-01T10:00:00+08:00' },
-              ],
-              total: 1,
-              page: 1,
-              page_size: 20,
-              pages: 1,
-            })
-          )
-          return
-        }
-        if (pathname.endsWith('/user/aff')) {
-          await route.fulfill(
-            envelope({ aff_code: 'SHOT727', aff_count: 2, aff_quota: 12.5, aff_frozen_quota: 0, aff_history_quota: 12.5 })
-          )
-          return
-        }
-        // 消费记录（`/api/v1/usage` 一族）：给两条，让「历史消费」不是空态
-        if (pathname.includes('/usage')) {
-          await route.fulfill(
-            envelope({
-              items: [
-                { id: 1, model: 'deepseek-v4.1-flash', created_at: '2026-11-21T14:32:00+08:00', cost: 0.12, requests: 1 },
-                { id: 2, model: 'deepseek-v4.1-flash', created_at: '2026-11-20T21:08:00+08:00', cost: 0.36, requests: 1 },
-              ],
-              total: 2,
-              page: 1,
-              pages: 1,
-            })
-          )
-          return
-        }
-        await route.fulfill(envelope({ items: [], total: 0, page: 1, pages: 0 }))
-      })
-      // 余额链（`GET /v1/usage`，sk- Key 通道，**裸 JSON 不套信封**）：`usage.total.actual_cost` 才是「已用」
-      await page.route(`${consumeBaseUrl}${consumeGatewayPrefix}/**`, async (route) => {
-        if (route.request().method() === 'OPTIONS') {
-          await route.fulfill(preflight)
-          return
-        }
-        await route.fulfill(
-          reply({
-            mode: 'unrestricted',
-            isValid: true,
-            balance: 128.5,
-            remaining: 128.5,
-            unit: 'CNY',
-            rate_limits: [],
-            usage: { total: { requests: 12, input_tokens: 1000, output_tokens: 500, total_tokens: 1500, actual_cost: 12.34 } },
-            quota: { limit: 0, used: 0, remaining: 0, unit: 'CNY' },
-            days_until_expiry: 27,
-          })
-        )
-      })
-      // 连通性：点下去才发请求（复用 `probeProvider` → GET /v1/models）
-      // #812：ours 推理/模型探测打的是登录环境（consume.baseUrl），不再是旧池域 chatBaseUrl
-      await page.route(`${inferenceBaseUrl}/v1/models`, async (route) => {
-        if (route.request().method() === 'OPTIONS') {
-          await route.fulfill(preflight)
-          return
-        }
-        await route.fulfill(reply({ data: [{ id: 'deepseek-v4.1-flash' }, { id: 'deepseek-v4.1-pro' }] }))
-      })
-
-      // 打桩装好之后 reload：`settings/public`（注册开关）与登录恢复都在**首屏**读。
-      // `nativeBridgeStub` 只提供传输（消费层只走 CapacitorHttp），不绕登录、不给产物留旁路。
-      await page.addInitScript(nativeBridgeStub)
-      await page.reload({ waitUntil: 'domcontentloaded' })
-      await page.locator('textarea').first().waitFor({ state: 'visible', timeout: 15000 })
-      await page.waitForTimeout(400)
-
-      /** 打开设置 → 点**一次**「账户与消费」（一级入口）→ 整页 */
-      const openConsumePage = async (label, entryShot) => {
-        await openSettings(page)
-        const entry = page.locator(S.accountConsumeOpen)
-        await entry.waitFor({ state: 'visible', timeout: 15000 })
-        if (entryShot !== undefined) {
-          await page.waitForTimeout(400)
-          await shot(entryShot)
-        }
-        const entryCount = await entry.count()
-        record(label, { entryCount, entryText: (await entry.innerText()).replace(/\s+/gu, ' ').trim() })
-        if (entryCount !== 1) {
-          throw new Error(`设置里「账户与消费」入口有 ${entryCount} 个，必须恰好 1 个（不许两套入口并存）`)
-        }
-        await entry.click()
-        await page.locator('[data-testid="account-consume-page"]').waitFor({ state: 'visible', timeout: 15000 })
-        await page.waitForTimeout(600)
-      }
-
-      const readHome = () =>
-        page.evaluate(() => {
-          const text = (selector) => {
-            const node = document.querySelector(selector)
-            return node === null ? null : (node.innerText ?? '').replace(/\s+/gu, ' ').trim()
-          }
-          // 34px 大标题（`.pageTitle`）：按「算出来的字号」找，不猜 DOM 层级
-          const title = Array.from(document.querySelectorAll('[role="dialog"] *')).find((node) => {
-            const text = (node.textContent ?? '').trim()
-            return text === '账户与消费' && getComputedStyle(node).fontSize === '34px'
-          })
-          const rows = Array.from(document.querySelectorAll('[data-testid^="account-consume-tab-"]')).map((node) => ({
-            text: (node.textContent ?? '').replace(/\s+/gu, ' ').trim(),
-            height: Math.round(node.getBoundingClientRect().height),
-            selected: node.getAttribute('aria-selected'),
-          }))
-          return {
-            titleFontSize: title === null ? null : getComputedStyle(title).fontSize,
-            source: text('[data-testid="account-consume-source"]'),
-            conn: text('[data-testid="account-consume-conn-state"]'),
-            balance: text('[data-testid="account-consume-balance"]'),
-            rows,
-            tabCount: rows.length,
-          }
-        })
-
-      // ── ① 一级入口 + 整页（未登录）─────────────────────────────────────
-      await openConsumePage('entry', '00-settings-entry')
-      const home = await readHome()
-      record('signedOutHome', { ...home, ...(await requireNoOverflow('整页（未登录）')) })
-      if (home.tabCount !== 4) {
-        throw new Error(`四个分区入口应当都在，只有 ${home.tabCount} 个`)
-      }
-      const shortRow = home.rows.filter((row) => row.height < 56)
-      if (shortRow.length > 0) {
-        warn(`有 ${shortRow.length} 行的行高不足 56px：${JSON.stringify(shortRow)}`)
-      }
-      await shot('01-page-home-signed-out')
-
-      // ── ② 模型来源：底部 sheet ─────────────────────────────────────────
-      await page.getByTestId('account-consume-source').click()
-      await page.locator('[data-testid="account-consume-source-sheet"]').waitFor({ state: 'visible', timeout: 10000 })
-      await page.waitForTimeout(400)
-      const sheet = await page.evaluate(() => {
-        const node = document.querySelector('[data-testid="account-consume-source-sheet"]')
-        const rect = node === null ? null : node.getBoundingClientRect()
-        // 只数「可选项」（四个来源），不含 mask / cancel / save 这几个同前缀的兄弟节点
-        const options = Array.from(node?.querySelectorAll('[data-testid^="account-consume-source-"][aria-pressed]') ?? []).map(
-          (item) => (item.textContent ?? '').replace(/\s+/gu, ' ').trim()
-        )
-        return {
-          options,
-          bottomGap: rect === null ? null : Math.round(document.documentElement.clientHeight - rect.bottom),
-          width: rect === null ? null : Math.round(rect.width),
-          viewport: document.documentElement.clientWidth,
-        }
-      })
-      record('sourceSheet', { ...sheet, ...(await requireNoOverflow('模型来源 sheet')) })
-      if (sheet.options.length !== 4) {
-        throw new Error(`模型来源选项应当等于既有 ProviderKind 的 4 条，拿到 ${sheet.options.length} 条`)
-      }
-      await shot('02-source-sheet')
-      await page.getByTestId('account-consume-source-cancel').click()
-      await page.waitForTimeout(300)
-
-      // ── ③ 连通性：点一下才有结果（复用既有 probeProvider）────────────────
-      await page.getByTestId('account-consume-conn').click()
-      await page.waitForFunction(
-        () => {
-          const node = document.querySelector('[data-testid="account-consume-conn-state"]')
-          const text = node === null ? '' : (node.textContent ?? '')
-          return !text.includes('测试中') && !text.includes('未测试')
-        },
-        { timeout: 15000 }
-      )
-      await page.waitForTimeout(300)
-      const conn = await page.evaluate(() => {
-        const node = document.querySelector('[data-testid="account-consume-conn-state"]')
-        const dot = node === null ? null : node.querySelector('i')
-        return {
-          text: node === null ? null : (node.textContent ?? '').replace(/\s+/gu, ' ').trim(),
-          dotColor: dot === null ? null : getComputedStyle(dot).backgroundColor,
-        }
-      })
-      record('connectivity', { ...conn, ...(await requireNoOverflow('连通性（正常）')) })
-      if (conn.text === null || !conn.text.includes('ms')) {
-        throw new Error(`连通性没有落到「正常 N ms」：${String(conn.text)}`)
-      }
-      await shot('03-connectivity-ok')
-
-      // ── ④ 我的卡密（脱敏 + badge + 动作；完整卡密不进 DOM）──────────────
-      await page.getByTestId('account-consume-tab-cards').click()
-      await page.locator('[data-testid="account-consume-card-row"]').first().waitFor({ state: 'visible', timeout: 15000 })
-      await page.waitForTimeout(400)
-      const cards = await page.evaluate(() => {
-        const rows = Array.from(document.querySelectorAll('[data-testid="account-consume-card-row"]'))
-        return {
-          count: rows.length,
-          leaksFullCard: (document.body.innerText ?? '').includes('MUSE-7270-0000-0000-RRQY'),
-          actions: Array.from(rows[0]?.querySelectorAll('button') ?? []).map((node) => (node.textContent ?? '').trim()),
-        }
-      })
-      record('cards', { ...cards, ...(await requireNoOverflow('我的卡密')) })
-      if (cards.leaksFullCard) {
-        throw new Error('完整卡密进了 DOM 文本（只许脱敏显示，全文只进剪贴板）')
-      }
-      await shot('04-cards')
-
-      /**
-       * ── ⑤ 历史消费（**未登录**）：这一张只能是空态，因为 `HistoryView` 在 `signedIn === false`
-       * 时**一个请求都不发**（`HistoryView.tsx` 的 `load()`：没登录 / 没 Key 直接给空列表 ——
-       * 拿 JWT 硬打 `/v1/usage` 只会 401）。所以它不是「mock 形状没被认出来」，
-       * 而是**拍的时间点还没登录**；「有扣费记录」的那一态在 ⑨。
-       */
-      await page.getByTestId('account-consume-history').click()
-      await page.locator('[data-testid="account-consume-history-empty"]').waitFor({ state: 'visible', timeout: 15000 })
-      await page.waitForTimeout(400)
-      const history = await page.evaluate(() => {
-        const body = document.querySelector('[data-testid="account-consume-page"]')
-        const empty = document.querySelector('[data-testid="account-consume-history-empty"]')
-        return {
-          text: body === null ? null : (body.innerText ?? '').replace(/\s+/gu, ' ').trim().slice(0, 400),
-          emptyText: empty === null ? null : (empty.innerText ?? '').replace(/\s+/gu, ' ').trim(),
-          rows: document.querySelectorAll('[data-testid="account-consume-history-row"]').length,
-        }
-      })
-      record('historySignedOut', { ...history, ...(await requireNoOverflow('历史消费（未登录·空态）')) })
-      if (history.rows !== 0 || history.emptyText === null) {
-        throw new Error(`未登录的历史消费应当是空态（不发请求）：rows=${history.rows} empty=${String(history.emptyText)}`)
-      }
-      await shot('05-history')
-
-      // ── ⑥ 账号（未登录）：登录 / 注册入口 + segmented，**不是登录墙** ────────
-      await page.getByTestId('account-consume-tab-account').click()
-      await page.locator('[data-testid="account-optional-notice"]').waitFor({ state: 'visible', timeout: 15000 })
-      await page.waitForTimeout(500)
-      const signedOut = await page.evaluate(() => {
-        const text = (selector) => {
-          const node = document.querySelector(selector)
-          return node === null ? null : (node.innerText ?? '').replace(/\s+/gu, ' ').trim()
-        }
-        const card = document.querySelector('[data-testid="account-auth-card"]')
-        return {
-          notice: text('[data-testid="account-optional-notice"]'),
-          fillKey: document.querySelectorAll('[data-testid="account-fill-key"]').length,
-          authCard: card === null ? 0 : 1,
-          segments: ['login', 'register'].filter(
-            (key) => document.querySelector(`[data-testid="auth-segmented-${key}"]`) !== null
-          ),
-          passwordFields: document.querySelectorAll('input[type="password"]').length,
-        }
-      })
-      record('accountSignedOut', { ...signedOut, ...(await requireNoOverflow('账号（未登录）')) })
-      if (!String(signedOut.notice ?? '').includes('不登录也可以')) {
-        throw new Error(`账号分区未登录态没有「不登录也可以」那句：${String(signedOut.notice)}`)
-      }
-      if (signedOut.segments.length !== 2) {
-        throw new Error(`登录 / 注册的 segmented 应当是两段，拿到 ${JSON.stringify(signedOut.segments)}`)
-      }
-      await shot('06-account-signed-out')
-
-      // ── ⑦ 已登录态：落盘凭据 → reload → 后台恢复真的跑一遍 ────────────────
-      signedIn = true
-      await page.evaluate(({ persisted }) => {
-        localStorage.setItem('chat-demo:auth-token', persisted)
-        // 来源保持 ours（入口只在自有渠道出现，reload 后还要能重新进这一页）
-        localStorage.setItem('chat-demo:provider-kind', 'ours')
-      }, {
-        persisted: JSON.stringify({
-          v: 1,
-          token: { accessToken: 'shot-mobile-access-token', tokenType: 'Bearer', expiresAt: Date.now() + 86_400_000 },
-          user: { id: 2, email: 'demo@example.com', username: 'demo', role: 'user', emailVerified: true },
-        }),
-      })
-      await page.reload({ waitUntil: 'domcontentloaded' })
-      await page.locator('textarea').first().waitFor({ state: 'visible', timeout: 15000 })
-      await openConsumePage('entrySignedIn')
-      const signedInHome = await readHome()
-      record('signedInHome', { ...signedInHome, ...(await requireNoOverflow('整页（已登录）')) })
-      if (!String(signedInHome.balance ?? '').includes('128.50')) {
-        throw new Error(`余额卡没有显示服务端余额（`/v1/usage` 的 balance）：${String(signedInHome.balance)}`)
-      }
-      await shot('07-page-home-signed-in')
-
-      await page.getByTestId('account-consume-tab-account').click()
-      await page.locator('[data-testid="account-consume-profile"]').waitFor({ state: 'visible', timeout: 15000 })
-      await page.waitForTimeout(500)
-      const signedInAccount = await page.evaluate(() => {
-        const text = (selector) => {
-          const node = document.querySelector(selector)
-          return node === null ? null : (node.innerText ?? '').replace(/\s+/gu, ' ').trim()
-        }
-        return {
-          profile: text('[data-testid="account-consume-profile"]'),
-          accountId: text('[data-testid="account-consume-id"]'),
-          bindEmail: text('[data-testid="account-consume-bind-email"]'),
-          loginMethod: text('[data-testid="account-consume-login-method"]'),
-          signOut: document.querySelectorAll('[data-testid="account-consume-signout"]').length,
-          hasSignedOutNotice: document.querySelector('[data-testid="account-optional-notice"]') !== null,
-          tokenOnScreen: (document.body.innerText ?? '').includes('shot-mobile-access-token'),
-        }
-      })
-      record('accountSignedIn', { ...signedInAccount, ...(await requireNoOverflow('账号（已登录）')) })
-      // 资料头显示的是**服务端脱敏后的**邮箱（`d•••@example.com`）：只断言它确实落在资料头里，
-      // 不去要求明文（明文邮箱上屏本身就是 #484 §七 要避免的）
-      if (!String(signedInAccount.profile ?? '').includes('@example.com')) {
-        throw new Error(`已登录态资料头没有邮箱：${String(signedInAccount.profile)}`)
-      }
-      if (signedInAccount.tokenOnScreen) {
-        throw new Error('JWT 字面量出现在界面文本上（#484 §七 第 4 条）')
-      }
-      await shot('08-account-signed-in')
-
-      /**
-       * ── ⑨ 历史消费（**已登录 + 有数据**）─────────────────────────────────
-       *
-       * 为什么必须单独一张：⑤ 那张拍在登录之前，空态是 `HistoryView` 的既定行为（不发请求），
-       * 于是 #727 验收里「历史消费」这一项**只被空态覆盖过** —— 真实扣费记录怎么排版、
-       * 日期怎么分组、金额带不带负号，一次都没进过仓库。这里在 ⑦ 恢复完登录态之后
-       * 再点一次「历史消费」，`/api/v1/usage` 的打桩这时才真的命中（见上面 `signedIn` 开关）。
-       */
-      await page.getByTestId('account-consume-history').click()
-      const historyRows = page.locator('[data-testid="account-consume-history-row"]')
-      await historyRows.first().waitFor({ state: 'visible', timeout: 15000 })
-      await historyRows.first().scrollIntoViewIfNeeded()
-      await page.waitForTimeout(400)
-      const historyData = await page.evaluate(() => {
-        const body = document.querySelector('[data-testid="account-consume-page"]')
-        /**
-         * 记录列表容器按 **`account-consume-history-list`** 取（#763 把重名拆开了）。
-         * 以前 `account-consume-history` 在页面上有**两份**（钱包里那个「历史消费」行按钮 +
-         * `HistoryView` 的根节点），`querySelector` 会拿到行按钮（它里面没有记录行），
-         * 于是这里曾按「里面真的有记录行」挑那一份。现在按钮与列表各有一个名字，直接取即可；
-         * `testIdNodes` 仍然统计按钮那个名字的节点数 —— 重名回归时会变成 2，能被看出来。
-         */
-        const historyNodes = Array.from(document.querySelectorAll('[data-testid="account-consume-history"]'))
-        const container = document.querySelector('[data-testid="account-consume-history-list"]')
-        const rows = Array.from(document.querySelectorAll('[data-testid="account-consume-history-row"]')).map((node) =>
-          (node.innerText ?? '').replace(/\s+/gu, ' ').trim()
-        )
-        const containerText = container === null ? '' : (container.innerText ?? '')
-        return {
-          rows,
-          containerFound: container !== null,
-          testIdNodes: historyNodes.length,
-          // 日期分组的小标题（`.ghead` = `yyyy-mm-dd`）：按日期原文取，
-          // 不认 CSS module 哈希后的类名（类名带 hash，类名后缀不是契约）
-          groups: containerText.match(/\d{4}-\d{2}-\d{2}/gu) ?? [],
-          // 金额一律带负号（原型 `−¥0.12`），且是 `formatCurrency` 那一份口径
-          negativeAmounts: rows.filter((text) => text.includes('−¥')).length,
-          emptyState: document.querySelector('[data-testid="account-consume-history-empty"]') !== null,
-          text: body === null ? null : (body.innerText ?? '').replace(/\s+/gu, ' ').trim().slice(0, 400),
-        }
-      })
-      record('historySignedIn', { ...historyData, ...(await requireNoOverflow('历史消费（已登录·有数据）')) })
-      if (historyData.rows.length < 2) {
-        throw new Error(`已登录的历史消费应有扣费记录（打桩给了 2 条），实际 ${historyData.rows.length} 条`)
-      }
-      if (historyData.groups.length < 2) {
-        throw new Error(`历史消费应按日期分组（两条记录跨两天）：实际分组 ${JSON.stringify(historyData.groups)}`)
-      }
-      if (historyData.negativeAmounts !== historyData.rows.length) {
-        throw new Error(`每条扣费都要带负号：${JSON.stringify(historyData.rows)}`)
-      }
-      if (historyData.emptyState) {
-        throw new Error('已登录且打桩命中时仍显示空态')
-      }
-      // 松开焦点再截：点过的那一行会留一圈 `:focus-visible` 蓝框（行为是对的，但不是这一格要说明的事）
-      await page.evaluate(() => {
-        const active = document.activeElement
-        if (active instanceof HTMLElement) {
-          active.blur()
-        }
-      })
-      await page.waitForTimeout(160)
-      await shot('09-history-signed-in')
-
-      // 顶层标量：`metrics.json` 里直接能读到 `overflowCount`（#727 的硬指标，两档都必须是 0）
-      record('overflowCount', Math.max(...overflowSeen.map((item) => item.overflowCount)))
-      record('overflow', {
-        overflowCount: Math.max(...overflowSeen.map((item) => item.overflowCount)),
-        assertion: 'overflowCount === 0（390 / 360 两档，每个状态各量一次）',
-        states: overflowSeen,
-      })
-    },
-  },
-
   'focus-215': {
     dir: 'docs/ui/215-focus-visible',
     title: ':focus-visible（#215）：键盘走到控件时出焦点环，鼠标点击同一控件不出环',
     sessions: () => [makeReadingSession()],
+    mockOrders: false,
     run: async (ctx) => {
       const { page, shot, record, warn } = ctx
 
@@ -3204,6 +2385,7 @@ export const PAGES = {
     dir: 'docs/ui/324-official-error-classify',
     title: '#324 官方渠道失败分类：模型不可用 / 未识别带状态码与诊断，390 与 360 两档',
     sessions: () => [makeErrorSession()],
+    mockOrders: false,
     run: async (ctx) => {
       const { page, shot, record, warn } = ctx
       await openSession(page, ERROR_SESSION_TITLE)
@@ -3284,6 +2466,7 @@ export const PAGES = {
     dir: 'docs/ui/310-update-failure',
     title: '#310 检查更新失败的分类文案：渠道不可达 / 清单 404 / 清单非法 JSON / 无可用版本',
     sessions: () => [makeReadingSession()],
+    mockOrders: false,
     run: async (ctx) => {
       const { page, shot, record, warn } = ctx
       /**
@@ -3431,1359 +2614,6 @@ export const PAGES = {
       }
     },
   },
-
-  // ------------------------------------------------ #480 文档附件（390 / 360 两档）
-
-  '480-attach-entry': {
-    dir: 'docs/ui/480-attachments',
-    title: '#480 输入区文档入口：anthropic / openai / ours 三渠道可用，DeepSeek 禁用并给出原因（toast）',
-    sessions: () => [makeReadingSession()],
-    run: async (ctx) => {
-      const { page, shot, record, warn } = ctx
-      /**
-       * 换渠道走**设置页里那个「渠道」选择器**（真实用户路径）。
-       *
-       * 为什么不直接改 localStorage 再 reload：`addInitScript` 每次导航都会把
-       * `chat-demo:provider-kind` 重置成本场景的默认渠道（`def.providerKind`），reload 之后就白改了；
-       * 而 store 的初值在模块加载时读进内存，不 reload 又读不到。走 UI 避开这两条，还顺带证明了
-       * 「切渠道 → 入口开关跟着变」是真的接线了（#538 的 UI 门）。
-       */
-      const switchChannel = async (optionLabel) => {
-        // 「渠道」选择器在设置页第二格（服务配置那块），不是「通用设置」
-        await openSettings(page, S.tabData)
-        const trigger = page.getByRole('button', { name: '渠道', exact: true })
-        await trigger.click()
-        const listbox = page.getByRole('listbox', { name: '渠道' })
-        await listbox.waitFor({ state: 'visible', timeout: 5000 })
-        await listbox.getByRole('option', { name: optionLabel, exact: true }).click()
-        await page.waitForTimeout(320)
-        await closeDialog(page)
-        // 设置是从抽屉里进去的：关掉设置还得把抽屉收起来，否则输入区被遮罩盖着，
-        // 截出来的是「侧栏」而不是「附件入口」
-        await closeSider(page, ctx.size)
-        await page.waitForTimeout(320)
-      }
-
-      // ①②③ 三个走「文本注入」的渠道：入口渲染成可选，且背后挂着隐藏的文档 file input
-      const enabled = [
-        ['Anthropic 协议', 'anthropic'],
-        ['OpenAI 兼容', 'openai'],
-        ['我们的渠道', 'ours'],
-      ]
-      for (const [index, [optionLabel, kind]] of enabled.entries()) {
-        await switchChannel(optionLabel)
-        const state = await page.evaluate(measureDocEntry, ATTACH_LABELS)
-        record(`entry-${kind}`, state)
-        if (state.enabled !== true) {
-          throw new Error(`${kind} 渠道（${optionLabel}）的文档入口没有渲染出来（该渠道 acceptsDocuments 为真）`)
-        }
-        if (state.docInputs !== 1) {
-          throw new Error(`${kind} 渠道没有挂上文档 file input（accept="${ATTACH_DOC_ACCEPT}" 找不到）`)
-        }
-        await shot(`0${index + 1}-doc-entry-${kind}-enabled`)
-      }
-
-      // ④ DeepSeek：入口是既有禁用态，点下去必须给一句**带原因**的提示
-      await switchChannel('DeepSeek 官方')
-      const disabled = await page.evaluate(measureDocEntry, ATTACH_LABELS)
-      record('entry-deepseek', disabled)
-      if (disabled.enabled !== false || disabled.disabled !== true) {
-        throw new Error('DeepSeek 渠道的文档入口没有渲染成禁用态（#538 的入口门没生效）')
-      }
-      if (disabled.docInputs !== 0) {
-        throw new Error('DeepSeek 渠道仍然挂着文档 file input：入口藏了但别的路还能塞进来')
-      }
-      await shot('04-doc-entry-deepseek-disabled')
-      await page.evaluate(() => {
-        const button = Array.from(document.querySelectorAll('button[aria-label]')).find((node) =>
-          /当前渠道不支持文档附件/u.test(node.getAttribute('aria-label') ?? '')
-        )
-        if (button !== undefined) {
-          button.click()
-        }
-      })
-      await page.waitForFunction(() => document.querySelector('[role="status"]') !== null, undefined, {
-        timeout: 6000,
-      })
-      const toast = await page.evaluate(readToast)
-      record('deepseekReasonToast', toast)
-      if (toast === null || !toast.includes('不支持文档附件')) {
-        warn(`DeepSeek 禁用入口点下去没给出原因：${String(toast)}`)
-      }
-      await shot('05-doc-entry-deepseek-reason-toast')
-    },
-  },
-
-  '480-attach-parsing': {
-    dir: 'docs/ui/480-attachments',
-    title: '#480 附件卡片 parsing 态：逐页进度条 + 取消按钮，取消后落「已取消」（480 页真 PDF）',
-    sessions: () => [makeReadingSession()],
-    providerKind: 'ours',
-    run: async (ctx) => {
-      const { page, shot, record, warn } = ctx
-      await openSession(page, READING_SESSION_TITLE)
-      const started = Date.now()
-      await attachDocInput(page).setInputFiles({
-        name: '480-长文档-480页.pdf',
-        mimeType: 'application/pdf',
-        buffer: makeSlowPdf(),
-      })
-      // 等到进度真的在动（≥ 2%）：0% 那一帧证明不了「进度在走」
-      await page.waitForFunction(
-        () => {
-          const card = Array.from(document.querySelectorAll('[role="button"][aria-label]')).find(
-            (node) => node.getAttribute('aria-label') === '查看附件详情'
-          )
-          const statusLine = Array.from(card === undefined ? [] : card.querySelectorAll('div'))
-            .map((node) => (node.textContent ?? '').trim())
-            .find((line) => line.startsWith('解析中'))
-          const percent = /解析中 (\d+)%/u.exec(statusLine ?? '')
-          return percent !== null && Number(percent[1]) >= 2
-        },
-        undefined,
-        { timeout: 30000 }
-      )
-      const parsing = await page.evaluate(measureAttachmentCards)
-      record('parsing', parsing)
-      record('parsingAfterMs', Date.now() - started)
-      const card = parsing.cards[0]
-      if (card === undefined) {
-        throw new Error('没等到附件卡片')
-      }
-      if (card.progress === null) {
-        throw new Error('解析中却没有进度条（progress 元素没渲染）')
-      }
-      if (!card.actions.includes(ATTACH_LABELS.cancelParse)) {
-        throw new Error(`解析中的卡片没有「取消解析」按钮：${JSON.stringify(card.actions)}`)
-      }
-      await shot('01-card-parsing-progress')
-
-      // 取消 → 视图立刻转「已取消」（中性色，不给红）：证明取消按钮真的接上了 abort
-      await page.getByRole('button', { name: ATTACH_LABELS.cancelParse }).first().click()
-      await page.waitForTimeout(700)
-      const cancelled = await page.evaluate(measureAttachmentCards)
-      record('cancelled', cancelled)
-      if (cancelled.cards[0]?.status !== ATTACH_LABELS.statusCancelled) {
-        warn(`点了取消，卡片状态却是「${cancelled.cards[0]?.status}」`)
-      }
-      await shot('02-card-cancelled')
-    },
-  },
-
-  '480-attach-partial': {
-    dir: 'docs/ui/480-attachments',
-    title: '#480 附件卡片 partial 态：黄色警告角标 + 点开详情看 warnings（真 PDF 第 2 页内容流损坏）',
-    sessions: () => [makeReadingSession()],
-    providerKind: 'ours',
-    run: async (ctx) => {
-      const { page, shot, record, warn } = ctx
-      await openSession(page, READING_SESSION_TITLE)
-      await attachDocInput(page).setInputFiles({
-        name: '480-部分页提取失败.pdf',
-        mimeType: 'application/pdf',
-        buffer: makePartialPdf(),
-      })
-      await waitForAttachSettled(page)
-      const settled = await page.evaluate(measureAttachmentCards)
-      record('partial', settled)
-      const card = settled.cards[0]
-      if (card === undefined) {
-        throw new Error('没等到附件卡片')
-      }
-      if (!card.status.startsWith('部分内容已就绪')) {
-        throw new Error(`期望 partial（部分内容已就绪），实际「${card.status}」`)
-      }
-      if (card.corner === null) {
-        throw new Error('partial 态的卡片没有黄色警告角标')
-      }
-      await shot('01-card-partial-warn-corner')
-
-      // 点卡片 → 详情面板：warnings 列表（解析器原文）+ 页数元信息
-      await openAttachPanel(page)
-      const opened = await page.evaluate(measureAttachmentCards)
-      const panel = opened.panels[0]
-      record('panel', panel)
-      if (panel === undefined) {
-        throw new Error('点卡片没有弹出详情面板')
-      }
-      if (!panel.warnings.some((warning) => warning.includes('第 2 页提取失败'))) {
-        warn(`详情面板的 warnings 没点名失败页：${JSON.stringify(panel.warnings)}`)
-      }
-      if (!panel.meta.includes('第 2/3 页')) {
-        warn(`详情面板没显示页数元信息：${panel.meta}`)
-      }
-      if (panel.box.insideViewport !== true) {
-        warn(`详情面板超出视口：right=${panel.box.right}（视口宽 ${opened.viewportWidth}）`)
-      }
-      await shot('02-panel-warnings')
-    },
-  },
-
-  '480-attach-failed': {
-    dir: 'docs/ui/480-attachments',
-    title: '#480 附件卡片 failed 态：红色卡片 + 失败原因 + 重新解析（扩展名骗人的 PDF）',
-    sessions: () => [makeReadingSession()],
-    providerKind: 'ours',
-    run: async (ctx) => {
-      const { page, shot, record, warn } = ctx
-      await openSession(page, READING_SESSION_TITLE)
-      await attachDocInput(page).setInputFiles({
-        name: '480-伪装成PDF的文本.pdf',
-        mimeType: 'application/pdf',
-        // 扩展名骗人的「PDF」：没有 `%PDF-` 文件头 → PdfParseError('notPdfFile') → 卡片落 failed。
-        // 不用仓库里的夹具文件：`tests/fixtures/480/` 属于 #545 的验收用例集（PR #545，未并入集成分支），
-        // 截图脚本不该依赖它的存在，所以这里现造同一份「假 PDF」字节。
-        buffer: Buffer.from('this file is plain text renamed to .pdf, no PD F header here\n', 'utf8'),
-      })
-      await waitForAttachSettled(page)
-      const failed = await page.evaluate(measureAttachmentCards)
-      record('failed', failed)
-      const card = failed.cards[0]
-      if (card === undefined) {
-        throw new Error('没等到附件卡片')
-      }
-      if (card.status !== ATTACH_LABELS.statusFailed) {
-        warn(`期望「${ATTACH_LABELS.statusFailed}」，实际「${card.status}」`)
-      }
-      await shot('01-card-failed')
-
-      // 详情面板：失败原因（人话）+ 技术信息原文 + 「重新解析」
-      await openAttachPanel(page)
-      const opened = await page.evaluate(measureAttachmentCards)
-      const panel = opened.panels[0]
-      record('panel', panel)
-      if (panel === undefined) {
-        throw new Error('点卡片没有弹出详情面板')
-      }
-      if (panel.raw.length === 0) {
-        warn('失败面板没有给技术信息原文：排查时唯一的线索缺了')
-      }
-      if (!panel.actions.includes(ATTACH_LABELS.retryParse)) {
-        warn(`失败面板没有「重新解析」按钮：${JSON.stringify(panel.actions)}`)
-      }
-      await shot('02-panel-failure-and-retry')
-
-      // 点「重新解析」：真的又跑了一遍（同一份坏文件 → 仍旧失败），证明按钮不是摆设
-      const retry = page.getByRole('button', { name: ATTACH_LABELS.retryParse }).first()
-      if ((await retry.count()) > 0) {
-        await retry.click()
-        await waitForAttachSettled(page)
-        const again = await page.evaluate(measureAttachmentCards)
-        record('afterRetry', { status: again.cards[0]?.status, cardCount: again.cardCount })
-        await shot('03-after-retry')
-      }
-    },
-  },
-
-  '480-attach-failure-copy': {
-    dir: 'docs/ui/480-attachments',
-    // #574：失败面板**按码给文案**。这两张图就是「不再落「未知问题」」的视觉证据：
-    // 标题是那句人话（带出路），真正的原因原文进「技术信息」折叠区。
-    title: '#480/#574 失败原因按码出文案：扫描版 PDF（noTextLayer）与页数超限（tooManyPages）',
-    sessions: () => [makeReadingSession()],
-    providerKind: 'ours',
-    run: async (ctx) => {
-      const { page, shot, record, warn } = ctx
-      await openSession(page, READING_SESSION_TITLE)
-
-      /**
-       * 一档两张：先传扫描件（无文本层），再传 800 页（超上限），各点开面板截一张。
-       *
-       * 判据是**面板标题的整句**（不是「含某个词」）：本单的回归就是「标题错了但原因还看得见」，
-       * 只查 `raw` 里有没有那句话是查不出这个缺口的（缺口正是 raw 有、标题错）。
-       */
-      const cases = [
-        {
-          state: '01-panel-no-text-layer',
-          name: '480-扫描件-无文本层.pdf',
-          buffer: makeTextlessPdf(),
-          expected: '该 PDF 未检测到可提取的文本，暂不支持扫描版 PDF，请上传包含文本层的 PDF 文件',
-          rawMustInclude: '未检测到可提取的文本',
-          code: 'noTextLayer',
-          index: 0,
-        },
-        {
-          state: '02-panel-too-many-pages',
-          name: `480-超页数-${TOO_MANY_PAGES}页.pdf`,
-          buffer: makeTooManyPagesPdf(),
-          expected: `PDF 共 ${TOO_MANY_PAGES} 页，超过上限 500 页，请拆分后再上传`,
-          rawMustInclude: '页上限',
-          code: 'tooManyPages',
-          index: 1,
-        },
-      ]
-
-      for (const item of cases) {
-        await attachDocInput(page).setInputFiles({
-          name: item.name,
-          mimeType: 'application/pdf',
-          buffer: item.buffer,
-        })
-        // 先等这一张真的挂到列表上（索引 = 第几张），再等它落终态
-        await waitForAttachCardCount(page, item.index + 1)
-        await waitForAttachSettled(page)
-        const settled = await page.evaluate(measureAttachmentCards)
-        record(`${item.code}-cards`, settled.cards)
-        const card = settled.cards[item.index]
-        if (card === undefined) {
-          throw new Error(`${item.code}：没等到第 ${item.index + 1} 张附件卡片`)
-        }
-        if (card.status !== ATTACH_LABELS.statusFailed) {
-          throw new Error(`${item.code}：期望「${ATTACH_LABELS.statusFailed}」，实际「${card.status}」`)
-        }
-
-        // 点开这一张的详情面板（`openAttachPanel` 只点第一张，这里按序号点）
-        await page
-          .locator('[role="button"][aria-label="查看附件详情"]')
-          .nth(item.index)
-          .click()
-        await page
-          .getByRole('dialog', { name: '查看附件详情' })
-          .waitFor({ state: 'visible', timeout: 8000 })
-        await page.waitForTimeout(260)
-        const opened = await page.evaluate(measureAttachmentCards)
-        const panel = opened.panels[0]
-        record(`${item.code}-panel`, panel)
-        if (panel === undefined) {
-          throw new Error(`${item.code}：点卡片没有弹出详情面板`)
-        }
-        // 【本单的核心断言】标题必须是那句人话，不能是兜底
-        if (panel.failureTitle !== item.expected) {
-          throw new Error(
-            `${item.code}：失败标题不对 —— 期望「${item.expected}」，实际「${panel.failureTitle}」` +
-              '（回落成「未知问题」就是 #574 的缺口复发了）'
-          )
-        }
-        if (panel.failureTitle.includes(ATTACH_LABELS.failureUnknown)) {
-          throw new Error(`${item.code}：失败标题落到了「${ATTACH_LABELS.failureUnknown}」兜底`)
-        }
-        if (!panel.raw.includes(item.rawMustInclude)) {
-          warn(`${item.code}：「技术信息」里没有解析器原文（排障依据丢了）：${panel.raw}`)
-        }
-        if (panel.box.insideViewport !== true) {
-          warn(`${item.code}：详情面板超出视口 right=${panel.box.right}（视口宽 ${opened.viewportWidth}）`)
-        }
-        await shot(item.state)
-
-        // 收起面板，避免下一轮的点击被浮层挡住
-        await page.keyboard.press('Escape')
-        await page.getByRole('dialog', { name: '查看附件详情' }).waitFor({ state: 'hidden', timeout: 5000 })
-        await page.waitForTimeout(160)
-      }
-    },
-  },
-
-  '480-attach-in-message': {
-    dir: 'docs/ui/480-attachments',
-    title: '#480 用户消息里的附件卡片：只有元信息（文件名 / 大小 / 状态），正文只在请求体里',
-    sessions: () => [makeReadingSession()],
-    providerKind: 'ours',
-    run: async (ctx) => {
-      const { page, shot, record, warn } = ctx
-      await openSession(page, READING_SESSION_TITLE)
-      // 拦 ours 上游：把**真实请求体**留下来，用来对照「正文进了请求、没进消息」
-      let requestBody = null
-      await page.route(`**${OURS_CHAT_PATH}`, async (route) => {
-        const request = route.request()
-        if (request.method() === 'OPTIONS') {
-          await route.fulfill({ status: 204, headers: OURS_CORS })
-          return
-        }
-        requestBody = request.postData()
-        await route.fulfill({
-          status: 200,
-          headers: { ...OURS_CORS, 'content-type': 'text/event-stream' },
-          body: openAiSse('收到这份文档了，正文我读到了。'),
-        })
-      })
-
-      await attachDocInput(page).setInputFiles({
-        name: '480-会议纪要.txt',
-        mimeType: 'text/plain',
-        buffer: makeMessageDocTxt(),
-      })
-      await waitForAttachSettled(page)
-      const draft = await page.evaluate(measureAttachmentCards)
-      record('draft', draft)
-      if (draft.cards[0]?.status !== ATTACH_LABELS.statusSuccess) {
-        warn(`草稿卡片状态不是「${ATTACH_LABELS.statusSuccess}」：${draft.cards[0]?.status}`)
-      }
-      await shot('01-draft-card-ready')
-
-      const textarea = page.locator('textarea').last()
-      await textarea.click()
-      await textarea.fill('这份文档你看到了吗？')
-      await page.getByRole('button', { name: /^发送$|^Send$/u }).first().click()
-      await page.getByText('收到这份文档了，正文我读到了。').first().waitFor({ timeout: 15000 })
-      await page.waitForTimeout(400)
-
-      const message = await page.evaluate(measureAttachmentCards)
-      record('message', message)
-      const visibleText = await page.evaluate(readVisibleText)
-      record('messageCard', {
-        cards: message.cards.map((item) => ({
-          variant: item.variant,
-          name: item.name,
-          subCaption: item.subCaption,
-          status: item.status,
-        })),
-        bodyHasDocumentText: visibleText.includes(DOC_ONLY_MARKER),
-      })
-      if (message.cards.length === 0) {
-        throw new Error('消息里没有渲染附件卡片')
-      }
-      if (message.cards.some((item) => item.variant !== 'message')) {
-        warn('消息里的附件卡片没有走 message 变体')
-      }
-      if (visibleText.includes(DOC_ONLY_MARKER)) {
-        throw new Error('文档正文漏到界面上了（§3.5 只允许元信息）')
-      }
-      record('requestBody', {
-        captured: requestBody !== null,
-        chars: requestBody === null ? 0 : requestBody.length,
-        hasDocumentText: requestBody !== null && requestBody.includes(DOC_ONLY_MARKER),
-      })
-      if (requestBody === null) {
-        warn('没能抓到请求体：注入是否真的发生无法对照')
-      } else if (!requestBody.includes(DOC_ONLY_MARKER)) {
-        warn('请求体里没有文档正文：注入没生效（或标记被转义）')
-      }
-
-      await shot('02-message-attachment-card')
-
-      // 消息里的卡片点开：还是只有元信息（页数 / 字符数 / 警告条数），没有正文
-      await openAttachPanel(page)
-      const opened = await page.evaluate(measureAttachmentCards)
-      record('messagePanel', opened.panels[0])
-      const panelText = await page.evaluate(readVisibleText)
-      if (panelText.includes(DOC_ONLY_MARKER)) {
-        throw new Error('详情面板里出现了文档正文')
-      }
-      await shot('03-message-panel-metadata')
-    },
-  },
-
-  /**
-   * #608 拆掉登录墙的三份验收证据 —— 为什么必须新拍，而不是复用 #487 的旧图：
-   * 拆墙**之前**「未登录」只有一种界面（整屏登录页），所以「未登录进 App 能直接看到主界面」
-   * 这件事没有任何历史截图能证明；而「账号」tab 在未登录 / 已登录下的差别（引导态 vs 数据态）
-   * 正是这次改动的落点，两态都得留证据。
-   *
-   * 已登录那张**不是摆拍**：先往 localStorage 写一份真实格式的落盘凭据
-   * （`chat-demo:auth-token` = `{v:1,token,user}`，见 `services/auth/store.ts`）再整页 reload，
-   * 让 `main.tsx` 的后台 `restoreAuth()` 真的走一遍（`/auth/me` + `/user/profile` + `/keys` +
-   * `/user/aff` 全由本页打桩）。登录态的唯一真值来源仍是 `useAuthStore`，没有第二条旁路。
-   *
-   * 未登录那张的反向证据同样重要：sub2api 一律回 **401**（真实口径），首屏照样进得去 ——
-   * 这正是「登录墙没了」与「接口挡着」两件事互不干扰的证明。
-   */
-  '487-account-optional': {
-    dir: 'docs/ui/487-account-optional',
-    title:
-      '#608 拆掉登录墙：未登录直接进主界面（无登录墙）/ 账号 tab 的未登录引导 + 可选登录卡 / 已登录态（390 与 360 两档）',
-    sessions: () => [makeReadingSession()],
-    providerKind: 'ours',
-    // 打开这一页默认落在「我的卡密」，它会拉 apia 的订单（fetch 通道）：按真契约形状回一条，
-    // 免得本页 console 里全是跨域报错、把真正的失败盖住（卡密内容不是本单要看的东西）。
-    mockPurchases: {
-      totalPaidYuan: 0,
-      orders: [
-        {
-          out_trade_no: 'CP202611200000608',
-          plan_id: 'standard',
-          plan_name: '标准包 500万 token',
-          plan_points: 3900,
-          amount_yuan: 39,
-          status: 'FULFILLED',
-          status_text: '已完成',
-          card_no: 'MUSE-6080-0000-0000-0001',
-          card_status: 'leased',
-          redeem_state: 'issued',
-          created_at: 1795055400,
-          paid_at: 1795055460,
-        },
-      ],
-    },
-    run: async (ctx) => {
-      const { page, shot, record, warn } = ctx
-      const reply = (body, status = 200) => ({
-        status,
-        headers: { 'content-type': 'application/json', 'access-control-allow-origin': '*' },
-        body: JSON.stringify(body),
-      })
-      /**
-       * 横向溢出：`overflowCount` 是本单的硬指标（390 / 360 两档都必须是 **0**，见 #106 的口径）。
-       * 量的是文档范围（设置弹层与「账户与消费」页都在里面），每次 `record` 都带上这个数，
-       * `metrics.json` 的顶层 `overflowCount` 会取所有记录里的最大值 —— 也就是「这一档最坏的那一屏」。
-       */
-      const measureOverflow = () =>
-        page.evaluate(() => {
-          const viewportWidth = document.documentElement.clientWidth
-          const overflow = []
-          for (const element of document.querySelectorAll('*')) {
-            const rect = element.getBoundingClientRect()
-            if (rect.width > 0 && rect.right > viewportWidth + 1) {
-              overflow.push({ tag: element.tagName, right: Math.round(rect.right), text: (element.textContent ?? '').slice(0, 24) })
-            }
-          }
-          return {
-            viewportWidth,
-            documentScrollWidth: Math.round(document.documentElement.scrollWidth),
-            overflowCount: overflow.length,
-            overflowSamples: overflow.slice(0, 5),
-          }
-        })
-      /** 每次量到的溢出都记在这里：结尾汇总成 `metrics.json` 顶层的 `overflowCount` */
-      const overflowSeen = []
-      /** 溢出必须是 0：这一条不许只 warn（`warn` 不进 CI 判定，等于没断言） */
-      const requireNoOverflow = async (label) => {
-        const measured = await measureOverflow()
-        overflowSeen.push({ label, overflowCount: measured.overflowCount })
-        if (measured.overflowCount !== 0) {
-          throw new Error(`${label} 出现横向溢出 ${measured.overflowCount} 处：${JSON.stringify(measured.overflowSamples)}`)
-        }
-        return measured
-      }
-      /** 消费层统一信封 `{code:0,message:'success',data}`（`services/consume/http.ts` 只认这个形状） */
-      const envelope = (data) => reply({ code: 0, message: 'success', data })
-
-      // 先「未登录」，拍完前两张再翻成「已登录」并 reload —— 一个路由处理器管两种态，
-      // 比注册两套 route 更接近真实：同一台机器上登录态翻了，接口才开始给数据。
-      let signedIn = false
-      await page.route(`${consumeBaseUrl}${consumeApiV1Prefix}/**`, async (route) => {
-        // 带 `Authorization` 的跨域请求会先发预检：预检必须自己回，否则真实请求根本发不出去
-        if (route.request().method() === 'OPTIONS') {
-          await route.fulfill({
-            status: 204,
-            headers: {
-              'access-control-allow-origin': '*',
-              'access-control-allow-headers': 'authorization,accept,content-type,x-session-id',
-              'access-control-allow-methods': 'GET,POST,PUT,DELETE,OPTIONS',
-              'access-control-max-age': '600',
-            },
-          })
-          return
-        }
-        const { pathname } = new URL(route.request().url())
-        // 开关是**公开**接口（`auth: null`）：未登录也必须读得到，注册入口的显隐全靠它
-        if (pathname.endsWith('/settings/public')) {
-          await route.fulfill(
-            envelope({ registration_enabled: true, email_verify_enabled: false, invitation_code_enabled: true })
-          )
-          return
-        }
-        if (!signedIn) {
-          await route.fulfill(reply({ code: 401, message: 'unauthorized' }, 401))
-          return
-        }
-        if (pathname.endsWith('/auth/me') || pathname.endsWith('/user/profile')) {
-          await route.fulfill(envelope(SHOT_ACCOUNT_USER))
-          return
-        }
-        if (pathname.endsWith('/keys')) {
-          await route.fulfill(
-            envelope({
-              items: [
-                { id: 11, name: '主力 Key', key: 'sk-shot-mobile-fixture-0000', status: 'active', quota: 5000000, quota_used: 1250000, created_at: '2026-11-01T10:00:00+08:00' },
-                { id: 12, name: '备用 Key', key: 'sk-shot-mobile-fixture-1111', status: 'inactive', quota: 1000000, quota_used: 0, created_at: '2026-11-12T10:00:00+08:00' },
-              ],
-              total: 2,
-              page: 1,
-              page_size: 20,
-              pages: 1,
-            })
-          )
-          return
-        }
-        if (pathname.endsWith('/user/aff')) {
-          await route.fulfill(
-            envelope({ aff_code: 'SHOT608', aff_count: 3, aff_quota: 12.5, aff_frozen_quota: 0, aff_history_quota: 12.5 })
-          )
-          return
-        }
-        // 其余（额度 / 卡密 / 订单）这一页不看，给空信封即可，别让 401 把面板画成错误态
-        await route.fulfill(envelope({}))
-      })
-
-      // ── ① 未登录冷启动：主界面必须在，登录墙必须不在 ───────────────────────
-      await page.locator('textarea').first().waitFor({ state: 'visible', timeout: 15000 })
-      await page.waitForTimeout(500)
-      const boot = await page.evaluate(() => {
-        const text = (document.body.innerText ?? '').replace(/\s+/gu, ' ')
-        return {
-          hasComposer: document.querySelector('textarea') !== null,
-          // 登录墙的判据：整屏表单会带一个密码框；没有它才叫「拆掉了」
-          passwordFields: document.querySelectorAll('input[type="password"]').length,
-          hasAuthCard: document.querySelector('[data-testid="account-auth-card"]') !== null,
-          hasSiderEntry: Array.from(document.querySelectorAll('button')).some((button) =>
-            ['打开边栏', '设置'].includes((button.textContent ?? '').trim())
-          ),
-          head: text.slice(0, 160),
-        }
-      })
-      record('signedOutBoot', { ...boot, ...(await requireNoOverflow('首屏（未登录）')) })
-      if (!boot.hasComposer) {
-        throw new Error('未登录冷启动没有输入框：登录墙没拆干净（首屏进不了主界面）')
-      }
-      if (boot.passwordFields > 0) {
-        throw new Error('未登录冷启动出现了密码输入框：首屏仍被登录页挡着')
-      }
-      await shot('01-signed-out-boot-main-ui')
-
-      // ── ② 设置 → 数据管理 → 账户与消费 → 「账号」tab（未登录态）────────────
-      const openAccountTab = async () => {
-        await openSettings(page, S.tabData)
-        const entry = page.locator(S.accountConsumeOpen)
-        await entry.waitFor({ state: 'visible', timeout: 10000 })
-        await entry.scrollIntoViewIfNeeded()
-        await page.waitForTimeout(240)
-        await entry.click()
-        await page.locator('[data-testid="account-consume-page"]').waitFor({ state: 'visible', timeout: 10000 })
-        await page.getByTestId('account-consume-tab-account').click()
-        await page.waitForTimeout(700)
-      }
-
-      await openAccountTab()
-      const signedOut = await page.evaluate(() => {
-        const read = (selector) => {
-          const node = document.querySelector(selector)
-          return node === null ? null : (node.innerText ?? '').replace(/\s+/gu, ' ').trim()
-        }
-        const body = document.querySelector('[data-testid="account-consume-page"]')
-        const dialog = body === null ? null : body.closest('[role="dialog"]')
-        const card = document.querySelector('[data-testid="account-auth-card"]')
-        return {
-          notice: read('[data-testid="account-optional-notice"]'),
-          signedOutState: read('[data-testid="account-signed-out-state"]'),
-          keep: read('[data-testid="account-optional-keep"]'),
-          // 局部登录卡的判据：卡在、且**表单真的渲染出来了**（有密码框）
-          hasInlineAuthCard: card !== null,
-          inlineCardHasPassword: card === null ? false : card.querySelector('input[type="password"]') !== null,
-          // 未登录时不该有「已登录」才有的东西
-          hasLoggedInStatus: document.querySelector('[data-testid="account-optional-status"]') !== null,
-          dialogWidth: dialog === null ? null : Math.round(dialog.getBoundingClientRect().width),
-          viewport: document.documentElement.clientWidth,
-          scrollWidth: document.documentElement.scrollWidth,
-        }
-      })
-      record('signedOutAccountTab', { ...signedOut, ...(await requireNoOverflow('账号 tab（未登录）')) })
-      if (signedOut.notice === null || !signedOut.notice.includes('不登录也可以')) {
-        throw new Error(`未登录态顶部没有「不登录也可以」那句：${String(signedOut.notice)}`)
-      }
-      if (!signedOut.inlineCardHasPassword) {
-        throw new Error('未登录态的局部登录卡没渲染出表单（密码框缺失）')
-      }
-      if (signedOut.hasLoggedInStatus) {
-        throw new Error('未登录却显示了「已登录」状态行')
-      }
-      if (signedOut.scrollWidth > signedOut.viewport) {
-        warn(`未登录态出现横向滚动：scrollWidth=${signedOut.scrollWidth} > viewport=${signedOut.viewport}`)
-      }
-      await shot('02-signed-out-account-tab')
-
-      // 局部登录卡拉到视口中央再拍一张：它是这次改动的核心（登录从「墙」变成「可选的一块」）
-      await page.locator('[data-testid="account-auth-card"]').scrollIntoViewIfNeeded()
-      await page.waitForTimeout(320)
-      const inline = await page.evaluate(() => {
-        const card = document.querySelector('[data-testid="account-auth-card"]')
-        const dialog = card === null ? null : card.closest('[role="dialog"]')
-        const cardRect = card === null ? null : card.getBoundingClientRect()
-        const dialogRect = dialog === null ? null : dialog.getBoundingClientRect()
-        return {
-          cardWidth: cardRect === null ? null : Math.round(cardRect.width),
-          dialogWidth: dialogRect === null ? null : Math.round(dialogRect.width),
-          // 局部形态**不许**占满一屏：卡高必须小于弹层可视高度（`min-height: 100vh` 会顶破这里）
-          cardHeight: cardRect === null ? null : Math.round(cardRect.height),
-          viewportHeight: document.documentElement.clientHeight,
-        }
-      })
-      record('inlineLoginCard', { ...inline, ...(await requireNoOverflow('局部登录卡')) })
-      if (inline.cardHeight !== null && inline.cardHeight >= inline.viewportHeight) {
-        warn(`局部登录卡高度 ${inline.cardHeight} ≥ 视口高 ${inline.viewportHeight}：embedded 形态没生效`)
-      }
-      await shot('03-signed-out-inline-login-card')
-
-      // ── ③ 钱包页首（未登录）：余额卡给「—」/「…」+ 付款入口在同一行 ────────────
-      //    #817 之前这一拍截的是「我的额度」未登录引导态；那个面板已整页删除，
-      //    现在断的是新页首（余额卡 + 付款入口），并顺手证明额度入口真的不在了。
-      await page.getByTestId('account-consume-wallet').click()
-      await page.locator('[data-testid="account-consume-wallet-head"]').waitFor({ state: 'visible', timeout: 10000 })
-      await page.waitForTimeout(400)
-      const walletHead = await page.evaluate(() => {
-        const head = document.querySelector('[data-testid="account-consume-wallet-head"]')
-        const card = document.querySelector('[data-testid="account-consume-balance"]')
-        const pay = document.querySelector('[data-testid="account-consume-wallet-pay"]')
-        return {
-          headText: head === null ? null : (head.innerText ?? '').replace(/\s+/gu, ' ').trim(),
-          // 入口与余额卡必须是**同一行**（y 轴中点差在 2px 内）
-          sameRow:
-            card !== null &&
-            pay !== null &&
-            Math.abs(
-              card.getBoundingClientRect().top + card.getBoundingClientRect().height / 2 -
-                (pay.getBoundingClientRect().top + pay.getBoundingClientRect().height / 2)
-            ) < 2,
-          quotaEntries: document.querySelectorAll('[data-testid="account-consume-tab-quota"]').length,
-        }
-      })
-      record('signedOutWalletHead', { ...walletHead, ...(await requireNoOverflow('钱包页首（未登录）')) })
-      if (walletHead.headText === null || !walletHead.headText.includes('剩余余额')) {
-        throw new Error(`钱包页首没有余额卡：${String(walletHead.headText)}`)
-      }
-      if (walletHead.sameRow !== true) {
-        throw new Error('余额卡与付款入口不在同一行（#817 的版式契约）')
-      }
-      if (walletHead.quotaEntries !== 0) {
-        throw new Error(`「我的额度」入口还在（#817 之后必须删掉），实际 ${walletHead.quotaEntries} 个`)
-      }
-      await shot('04-signed-out-wallet-head')
-
-      // ── ④ 已登录态：写落盘凭据 → reload → 后台恢复真的跑一次 ────────────────
-      signedIn = true
-      await page.evaluate(
-        ({ persisted }) => {
-          localStorage.setItem('chat-demo:auth-token', persisted)
-        },
-        {
-          persisted: JSON.stringify({
-            v: 1,
-            token: {
-              accessToken: 'shot-mobile-access-token',
-              tokenType: 'Bearer',
-              // 远未来：不触发续期，让恢复只走 `me()` 这一条（截图不该依赖 refresh 的时序）
-              expiresAt: Date.now() + 86_400_000,
-            },
-            user: { id: 2, email: 'demo@example.com', username: 'demo', role: 'user', emailVerified: true },
-          }),
-        }
-      )
-      /**
-       * 原生桥桩（**只在这一步注入**，注释见模块顶部的 `nativeBridgeStub`）。
-       *
-       * 它不改产品行为：没有绕过登录（凭据是真格式的落盘值，`restoreAuth()` 真跑一遍），
-       * 也没有给产物留旁路（这是截图脚本，不进 bundle）。**只在 ③ 之前**注入 ——
-       * ①② 两张图仍是浏览器真实行为（未登录、不发请求），不为拍照去改被测物。
-       */
-      await page.addInitScript(nativeBridgeStub)
-      await page.reload({ waitUntil: 'domcontentloaded' })
-      await page.locator('textarea').first().waitFor({ state: 'visible', timeout: 15000 })
-      await openAccountTab()
-      await page.locator('[data-testid="account-optional-status"]').waitFor({ state: 'visible', timeout: 15000 })
-      const signedInState = await page.evaluate(() => {
-        const read = (selector) => {
-          const node = document.querySelector(selector)
-          return node === null ? null : (node.innerText ?? '').replace(/\s+/gu, ' ').trim()
-        }
-        return {
-          status: read('[data-testid="account-optional-status"]'),
-          profile: read('[data-testid="account-profile"]'),
-          keyRows: document.querySelectorAll('[data-testid="account-key-row"]').length,
-          hasSignedOutNotice: document.querySelector('[data-testid="account-optional-notice"]') !== null,
-          scrollWidth: document.documentElement.scrollWidth,
-          viewport: document.documentElement.clientWidth,
-          // 凭据不许上屏（#484 §七 第 4 条）：整页文本里不能出现 token 字面量
-          tokenOnScreen: (document.body.innerText ?? '').includes('shot-mobile-access-token'),
-        }
-      })
-      record('signedInAccountTab', { ...signedInState, ...(await requireNoOverflow('账号 tab（已登录）')) })
-      if (signedInState.status === null || !signedInState.status.includes('demo@example.com')) {
-        throw new Error(`已登录态没有显示账号邮箱：${String(signedInState.status)}`)
-      }
-      if (signedInState.hasSignedOutNotice) {
-        throw new Error('已登录却仍在显示未登录引导')
-      }
-      if (signedInState.tokenOnScreen) {
-        throw new Error('JWT 字面量出现在界面文本上（#484 §七 第 4 条）')
-      }
-      await shot('05-signed-in-account-tab')
-
-      // 收口：顶层 `overflowCount` = 这一档里所有状态的最大值（本单要求是 0）。
-      // 逐状态已经在上面各自断言过；这里落一个总账，让人只看 metrics.json 也能核对「两档都是 0」。
-      record('overflow', {
-        overflowCount: Math.max(...overflowSeen.map((entry) => entry.overflowCount)),
-        assertion: 'overflowCount === 0（390 / 360 两档，每个状态各量一次）',
-        states: overflowSeen,
-      })
-    },
-  },
-
-  'katex-unsupported-821': {
-    dir: 'docs/ui/821-katex-macros',
-    title: '#821 KaTeX 不支持宏（美化包气泡）：按模块降级、可读原文、390/360 不横向溢出',
-    sessions: () => [makeKatex821Session()],
-    run: async (ctx) => {
-      const { page, shot, record, warn } = ctx
-      // KaTeX 的「No character metrics」是 console.warn（不是 error），单收一份用来解释 ◖◗
-      const warnings = []
-      page.on('console', (message) => {
-        if (message.type() === 'warning') warnings.push(message.text())
-      })
-      await openSession(page, KATEX_821_SESSION_TITLE)
-      // KaTeX 是懒加载的：等「出结果」——渲染成功 / 降级提示 / 或（改动前那种）原文段落
-      await page
-        .waitForFunction(
-          () =>
-            document.querySelector('.katex-mathml') !== null ||
-            document.querySelector('.md-math-unsupported') !== null ||
-            /\\[a-zA-Z]{3,}/u.test(document.body === null ? '' : document.body.innerText),
-          undefined,
-          { timeout: 20000 }
-        )
-        .catch(() => warn('20s 内没有任何结果：页面可能还停在 KaTeX 加载中'))
-      await page.waitForTimeout(400)
-
-      const probe = await page.evaluate(KATEX_821_PROBE)
-      record('render', probe)
-      record('katexWarnings', [...new Set(warnings)].slice(0, 5))
-      await shot('01-full')
-      const mathBox = await page.locator('.md-math-block, .ds-markdown').first().boundingBox()
-      if (mathBox !== null) {
-        await shot('02-bubble-closeup', {
-          clip: {
-            x: 0,
-            y: Math.max(0, mathBox.y - 8),
-            width: ctx.size.width,
-            height: Math.min(mathBox.height + 16, ctx.size.height - 8),
-          },
-        })
-      }
-      // 「查看原文」开关：有降级块就能展开，展开后再截一张
-      const toggle = page.locator('.md-math-unsupported-detail > summary').first()
-      if ((await toggle.count()) > 0) {
-        await toggle.click()
-        await page.waitForTimeout(250)
-        await shot('03-source-toggle-opened')
-      }
-
-      if (probe.overflowCount > 0) {
-        throw new Error(
-          `横向溢出 ${probe.overflowCount} 处（最宽多出 ${probe.worstOverflowPx}px）：${ctx.size.label}`
-        )
-      }
-      if (probe.katexErrorBlocks > 0) {
-        throw new Error(`出现 ${probe.katexErrorBlocks} 个 katex-error 红字错误块`)
-      }
-      if (probe.leakedCommands.length > 0 || probe.leakedSizes.length > 0) {
-        throw new Error(
-          `源码外露：气泡里露出 ${probe.leakedCommands.length} 个 TeX 命令、${probe.leakedSizes.length} 处尺寸残渣（${[...probe.leakedCommands, ...probe.leakedSizes].slice(0, 6).join(' ')}）`
-        )
-      }
-      if (probe.katexSubtrees === 0) {
-        throw new Error('一个 KaTeX 子树都没有：气泡完全没渲染出来')
-      }
-      if (probe.simplifiedNotes === 0) {
-        throw new Error('丢过缩放/旋转却没有「部分排版命令已简化显示」提示')
-      }
-      // 第二段里有一个 KaTeX 真没有的命令（tikz 环境）：必须降级成可读提示 + 「查看原文」
-      if (probe.unsupportedBlocks === 0) {
-        throw new Error('整段不可渲染时没有降级成可读提示（应该出现「这一行用了不支持的排版命令」）')
-      }
-      if (probe.sourceToggles !== probe.unsupportedBlocks) {
-        throw new Error(`降级块数量与「查看原文」开关对不上：${probe.unsupportedBlocks} vs ${probe.sourceToggles}`)
-      }
-    },
-  },
-
-  '486-markdown-render': {
-    dir: 'docs/ui/486-markdown-render',
-    title: '#486 P0：代码块行号 / 自动换行（持久化）、公式源码复制、表格复制 GFM、代码下载',
-    sessions: () => [makeMarkdownSession()],
-    run: async (ctx) => {
-      const { page, shot, record, warn } = ctx
-      await openSession(page, MARKDOWN_SESSION_TITLE)
-      const codeBlock = page.locator('.md-code-block').first()
-      await codeBlock.waitFor({ state: 'visible', timeout: 15000 })
-      // KaTeX 是懒加载的：annotation 出现 = MathML 子树真的渲染完（复制公式就是从它取原文）
-      // MathML 子树对肉眼是隐藏的（KaTeX 用 clip 藏起来），所以等 attached 而不是 visible
-      await page.waitForSelector('.katex-mathml annotation[encoding="application/x-tex"]', {
-        state: 'attached',
-        timeout: 20000,
-      })
-      await page.waitForTimeout(300)
-
-      /**
-       * 横向溢出：`overflowCount` 是本车道的硬指标（390 / 360 两档都必须是 0）。
-       * 每换一个状态量一次，只 `warn` 不算断言 —— 这里直接抛错。
-       */
-      let worstOverflow = 0
-      const checkOverflow = async (label) => {
-        const measured = await page.evaluate(() => {
-          const width = document.documentElement.clientWidth
-          /**
-           * 口径：宽表 / 长代码行**故意**在自己的滚动容器里横向滚（`.markdown-table-wrapper`、
-           * `.md-code-block > pre`），那部分溢出不撑破页面，不算「横向溢出」；
-           * 只要有一个祖先能吃掉这个宽度（`overflow-x` 是 auto / scroll / overlay），就不记。
-           * 这条口径能同时抓住「表格把页面撑宽」和「代码块把页面撑宽」—— 那时文档自己会滚。
-           */
-          const absorbedByScrollAncestor = (element) => {
-            let node = element.parentElement
-            while (node !== null) {
-              if (/(auto|scroll|overlay)/u.test(getComputedStyle(node).overflowX)) {
-                return true
-              }
-              node = node.parentElement
-            }
-            return false
-          }
-          const offenders = []
-          for (const element of document.querySelectorAll('*')) {
-            const rect = element.getBoundingClientRect()
-            if (rect.width > 0 && rect.right > width + 1 && !absorbedByScrollAncestor(element)) {
-              offenders.push(`${element.tagName}.${String(element.className).slice(0, 24)}`)
-            }
-          }
-          return {
-            viewportWidth: width,
-            documentScrollWidth: Math.round(document.documentElement.scrollWidth),
-            documentOverflow: document.documentElement.scrollWidth > width + 1,
-            overflowCount: offenders.length,
-            overflowSamples: offenders.slice(0, 4),
-          }
-        })
-        record(`overflow-${label}`, measured)
-        worstOverflow = Math.max(worstOverflow, measured.overflowCount)
-        if (measured.overflowCount !== 0) {
-          throw new Error(`${label} 出现横向溢出 ${measured.overflowCount} 处：${JSON.stringify(measured.overflowSamples)}`)
-        }
-        return measured
-      }
-
-      /**
-       * 行号与源码列的几何关系（量数，不靠看图）：
-       *   gutterGap  —— 行号右边缘到源码起点的像素空隙（小于 2px 就是「数字贴着代码」）
-       *   wrappedLine —— 取第一条**折行**的代码行，量它的第二段（续行）左边缘与首段左边缘的差
-       *                  （悬挂缩进生效时两者应当相等，误差 ≤1px）
-       */
-      const gutterGeometry = () =>
-        codeBlock.evaluate((root) => {
-          const lines = Array.from(root.querySelectorAll('.md-code-block-line'))
-          if (lines.length === 0) {
-            return { gutterGap: null, wrappedLine: null }
-          }
-          const rangeOf = (line, afterGutter) => {
-            const range = document.createRange()
-            range.selectNodeContents(line)
-            if (afterGutter) {
-              const gutter = line.querySelector('.md-code-block-lineno')
-              if (gutter === null) return null
-              range.setStartAfter(gutter)
-            }
-            return range
-          }
-          const first = lines[0]
-          const firstRange = rangeOf(first, true)
-          const firstRects = firstRange === null ? [] : Array.from(firstRange.getClientRects())
-          // 量的是「数字字形」的右边缘（行号槽本身有 padding，槽的 box 右边缘看不出空隙）
-          const numberRange = document.createRange()
-          numberRange.selectNodeContents(first.querySelector('.md-code-block-lineno'))
-          const numberRect = numberRange.getBoundingClientRect()
-          const wrappedLine = (() => {
-            for (const line of lines) {
-              const range = rangeOf(line, true)
-              const rects = range === null ? [] : Array.from(range.getClientRects())
-              if (rects.length > 1) {
-                return {
-                  text: (line.textContent ?? '').slice(0, 12),
-                  segments: rects.length,
-                  firstLeft: Math.round(rects[0].left * 10) / 10,
-                  continuationLeft: Math.round(rects[1].left * 10) / 10,
-                  delta: Math.round((rects[1].left - rects[0].left) * 10) / 10,
-                }
-              }
-            }
-            return null
-          })()
-          return {
-            gutterGap: firstRects.length === 0 ? null : Math.round((firstRects[0].left - numberRect.right) * 10) / 10,
-            codeColumn: firstRects.length === 0 ? null : Math.round(firstRects[0].left * 10) / 10,
-            wrappedLine,
-          }
-        })
-
-      /** 代码块当前状态：行号个数 / 数字文案 / 换行计算样式 / 是否横向滚动 */
-      const codeState = async () => ({
-        ...(await codeBlock.evaluate((root) => {
-          const pre = root.querySelector('pre')
-          const lines = root.querySelectorAll('.md-code-block-lineno')
-          const style = pre === null ? null : getComputedStyle(pre)
-          return {
-            lineNumbers: root.getAttribute('data-line-numbers'),
-            wrap: root.getAttribute('data-wrap'),
-            whiteSpace: style === null ? null : style.whiteSpace,
-            gutterItems: lines.length,
-            firstLineNo: lines.length === 0 ? null : lines[0].textContent,
-            lastLineNo: lines.length === 0 ? null : lines[lines.length - 1].textContent,
-            preScrollWidth: pre === null ? null : Math.round(pre.scrollWidth),
-            preClientWidth: pre === null ? null : Math.round(pre.clientWidth),
-            horizontalScroll: pre === null ? null : pre.scrollWidth > pre.clientWidth + 1,
-          }
-        })),
-        ...(await gutterGeometry()),
-      })
-
-      const banner = codeBlock.locator('.md-code-block-banner')
-      const lineNumbersButton = banner.getByRole('button', { name: '行号', exact: true })
-      const wrapButton = banner.getByRole('button', { name: '换行', exact: true })
-
-      // ① 默认态 = 改造前的现状：没有行号、长行折行（基线不许被这次改动改动）
-      const initial = await codeState()
-      record('codeDefault', initial)
-      if (initial.lineNumbers !== 'false' || initial.gutterItems !== 0) {
-        throw new Error(`默认态出现了行号：${JSON.stringify(initial)}`)
-      }
-      if (initial.whiteSpace !== 'pre-wrap') {
-        warn(`默认换行不是 pre-wrap（${initial.whiteSpace}）：与改造前的 markdown.css 不一致`)
-      }
-      await shot('01-默认-无行号-折行')
-      await checkOverflow('default')
-
-      // ② 打开行号：每个逻辑行一个数字，行尾 token 不丢
-      await lineNumbersButton.click()
-      await page.waitForTimeout(220)
-      const numbered = await codeState()
-      record('codeLineNumbersOn', numbered)
-      if (numbered.gutterItems !== MARKDOWN_CODE_LINES) {
-        throw new Error(`行号数量 ${numbered.gutterItems} ≠ 代码行数 ${MARKDOWN_CODE_LINES}`)
-      }
-      if (numbered.firstLineNo !== '1' || numbered.lastLineNo !== String(MARKDOWN_CODE_LINES)) {
-        throw new Error(`行号不是 1…${MARKDOWN_CODE_LINES}：${numbered.firstLineNo}…${numbered.lastLineNo}`)
-      }
-      await codeBlock.scrollIntoViewIfNeeded()
-      await shot('02-行号开')
-      await checkOverflow('line-numbers')
-
-      // ③ 关掉换行：切成 white-space: pre，长行横向滚动（pre 内滚，不撑破页面）
-      await wrapButton.click()
-      await page.waitForTimeout(220)
-      const noWrap = await codeState()
-      record('codeWrapOff', noWrap)
-      if (noWrap.whiteSpace !== 'pre') {
-        throw new Error(`关掉换行后 white-space 不是 pre：${noWrap.whiteSpace}`)
-      }
-      if (noWrap.horizontalScroll !== true) {
-        warn('关掉换行后长行没有出现横向滚动（样本行可能不够长）')
-      }
-      await shot('03-行号开-换行关-横向滚动')
-      await checkOverflow('wrap-off')
-
-      // ④ 刷新：两个开关必须还在（这就是「持久化」的证据，不靠读 localStorage 自证）
-      await page.reload({ waitUntil: 'domcontentloaded' })
-      await page.waitForTimeout(400)
-      await openSession(page, MARKDOWN_SESSION_TITLE)
-      await codeBlock.waitFor({ state: 'visible', timeout: 15000 })
-      await page.waitForTimeout(300)
-      const afterReload = await codeState()
-      record('codeAfterReload', afterReload)
-      if (afterReload.lineNumbers !== 'true') {
-        throw new Error(`刷新后行号开关丢了：${JSON.stringify(afterReload)}`)
-      }
-      if (afterReload.wrap !== 'false') {
-        throw new Error(`刷新后换行开关丢了：${JSON.stringify(afterReload)}`)
-      }
-      if (afterReload.gutterItems !== MARKDOWN_CODE_LINES) {
-        throw new Error(`刷新后行号数量 ${afterReload.gutterItems} ≠ ${MARKDOWN_CODE_LINES}`)
-      }
-      await shot('04-刷新后开关仍生效')
-      await checkOverflow('after-reload')
-
-      // ⑤ 换行再打开：行号 + 折行同时开着，行号必须仍与逻辑行对齐
-      await wrapButton.click()
-      await page.waitForTimeout(220)
-      const wrapped = await codeState()
-      record('codeWrapOnWithLineNumbers', wrapped)
-      if (wrapped.whiteSpace !== 'pre-wrap') {
-        throw new Error(`换行打开后 white-space 不是 pre-wrap：${wrapped.whiteSpace}`)
-      }
-      if (wrapped.wrappedLine === null) {
-        warn('样本里没有折行的代码行，续行对齐这条量数没取到（不影响行号本身）')
-      } else if (Math.abs(wrapped.wrappedLine.delta) > 1) {
-        throw new Error(
-          `折行后的续行没有对齐源码列：首段 ${wrapped.wrappedLine.firstLeft} / 续行 ${wrapped.wrappedLine.continuationLeft}`
-        )
-      }
-      if (wrapped.gutterGap !== null && wrapped.gutterGap < 2) {
-        warn(`行号与源码之间只有 ${wrapped.gutterGap}px 空隙（数字贴着代码）`)
-      }
-      await shot('05-行号开-换行开')
-      await checkOverflow('wrap-on')
-
-      // ⑥ 表格一键复制为 GFM
-      const tableBlock = page.locator('.md-table-block').first()
-      await tableBlock.scrollIntoViewIfNeeded()
-      const tableCopy = tableBlock.locator('.md-table-copy')
-      const opacityHidden = await tableCopy.evaluate((el) => getComputedStyle(el).opacity)
-      await tableBlock.hover()
-      await page.waitForTimeout(260)
-      const opacityShown = await tableCopy.evaluate((el) => getComputedStyle(el).opacity)
-      record('tableCopyReveal', { opacityHidden, opacityShown })
-      if (Number(opacityShown) <= Number(opacityHidden)) {
-        warn(`表格复制按钮没有因为悬停显形：${opacityHidden} → ${opacityShown}`)
-      }
-      await shot('06-表格悬停出复制')
-      await tableCopy.click()
-      await page.waitForTimeout(280)
-      const tableClipboard = await page.evaluate(() =>
-        navigator.clipboard.readText().catch((error) => `读不到：${String(error)}`)
-      )
-      record('tableClipboard', { text: tableClipboard })
-      if (!String(tableClipboard).startsWith('| ') || !String(tableClipboard).includes('| :--- |')) {
-        throw new Error(`表格复制出来不是标准 GFM：${JSON.stringify(tableClipboard)}`)
-      }
-      await shot('07-表格已复制')
-      // 复制按钮点完会带焦点（现代内核里鼠标点击不给环，但 83 兜底是给的）：点完收掉，
-      // 免得后面几张图里挂着一圈蓝色焦点环
-      await page.evaluate(() => {
-        if (document.activeElement instanceof HTMLElement) {
-          document.activeElement.blur()
-        }
-      })
-      await page.mouse.move(4, 4)
-      await page.waitForTimeout(200)
-
-      // ⑦ 公式源码复制：从 katex-mathml 的 annotation 取纯 TeX（不带 $$），并给出行内公式的入口
-      const mathBlock = page.locator('.md-math-block').first()
-      await mathBlock.scrollIntoViewIfNeeded()
-      await mathBlock.hover()
-      await page.waitForTimeout(260)
-      await shot('08-行间公式悬停出复制')
-      await mathBlock.locator('.md-math-copy').click()
-      await page.waitForTimeout(280)
-      const mathClipboard = await page.evaluate(() =>
-        navigator.clipboard.readText().catch((error) => `读不到：${String(error)}`)
-      )
-      record('mathClipboard', { text: mathClipboard })
-      if (/^\$/.test(String(mathClipboard))) {
-        throw new Error(`公式复制带了 $ 定界符：${JSON.stringify(mathClipboard)}`)
-      }
-      if (!String(mathClipboard).includes('\\frac')) {
-        warn(`公式复制的不是 TeX 原文：${JSON.stringify(mathClipboard)}`)
-      }
-      await shot('09-行间公式已复制')
-
-      // 行内公式：矩形中心多半落在行盒的空白处（Playwright 的 hover 会判成被段落拦截），
-      // 所以这里走**键盘路径**：聚焦按钮 → 父级 `:focus-within` 显形 → Enter 触发。
-      // 顺带证明「按钮不是不可见的 Tab 停靠点」（它真的能聚焦、能显形、能按下去）。
-      const inlineMath = page.locator('.md-math-inline').first()
-      await inlineMath.scrollIntoViewIfNeeded()
-      const inlineCopy = inlineMath.locator('.md-math-copy')
-      const inlineOpacityBefore = await inlineCopy.evaluate((el) => getComputedStyle(el).opacity)
-      await inlineCopy.focus()
-      await page.waitForTimeout(260)
-      const inlineOpacityFocused = await inlineCopy.evaluate((el) => getComputedStyle(el).opacity)
-      record('inlineMathCopyReveal', {
-        opacityHidden: inlineOpacityBefore,
-        opacityFocused: inlineOpacityFocused,
-      })
-      if (Number(inlineOpacityFocused) <= Number(inlineOpacityBefore)) {
-        warn(`行内公式复制按钮聚焦后没有显形：${inlineOpacityBefore} → ${inlineOpacityFocused}`)
-      }
-      await shot('10-行内公式复制入口-键盘聚焦')
-      await page.keyboard.press('Enter')
-      await page.waitForTimeout(280)
-      const inlineClipboard = await page.evaluate(() =>
-        navigator.clipboard.readText().catch((error) => `读不到：${String(error)}`)
-      )
-      record('inlineMathClipboard', { text: inlineClipboard })
-      if (!String(inlineClipboard).includes('c^2')) {
-        warn(`行内公式复制的不是 TeX 原文：${JSON.stringify(inlineClipboard)}`)
-      }
-      await shot('11-行内公式已复制')
-
-      // ⑧ 代码下载：Web 端走 savePlainText → saveTextFile 的 Blob 分支（与原生 ExportText 同一函数）
-      const downloadButton = banner.getByRole('button', { name: '下载代码', exact: true })
-      const [download] = await Promise.all([
-        page.waitForEvent('download', { timeout: 15000 }),
-        downloadButton.click(),
-      ])
-      const savedPath = await download.path()
-      const savedText = savedPath === null ? '' : await readFile(savedPath, 'utf8')
-      record('codeDownload', {
-        suggestedFilename: download.suggestedFilename(),
-        bytes: savedText.length,
-        firstLine: savedText.split('\n')[0],
-        matchesCodeBlock: savedText === MARKDOWN_CODE,
-      })
-      if (download.suggestedFilename() !== 'snippet.py') {
-        warn(`下载文件名不是按语言猜的 snippet.py：${download.suggestedFilename()}`)
-      }
-      if (savedText !== MARKDOWN_CODE) {
-        throw new Error('下载的文件内容与代码块不一致')
-      }
-      await page.waitForTimeout(260)
-      const downloadToast = await page
-        .getByRole('status')
-        .innerText()
-        .catch(() => '')
-      record('codeDownloadToast', { text: downloadToast.replace(/\s+/gu, ' ').trim() })
-      await shot('12-代码已下载')
-
-      record('overflowCount', worstOverflow)
-      if (worstOverflow !== 0) {
-        throw new Error(`横向溢出最大值 ${worstOverflow}，两档都必须是 0`)
-      }
-    },
-  },
-
-  /**
-   * #831 会话级分支：一张图一件事，两档宽度都跑。
-   *   01 列表里的来源徽标两态（「分支」/「来源已不在本机」）
-   *   02 节点分支的确认弹层（必须写明「之后的 M 条不会带入」）+ 默认名可当场改
-   *   03 新会话详情（徽标 + 点回父会话）
-   *   04 点徽标真的回到父会话
-   *   05 完整分支入口（列表「更多」→「从此会话分支」）的确认弹层
-   */
-  '831-session-branch': {
-    dir: 'docs/ui/831-session-branch',
-    title: '#831 会话级分支：列表来源徽标（两态）/ 节点分支确认弹层 / 新会话详情 / 完整分支入口',
-    sessions: () => [makeBranchParent(), makeBranchChild(), makeBranchOrphan()],
-    run: async (ctx) => {
-      const { page, shot, record } = ctx
-
-      /** 横向溢出：本单硬指标（390 / 360 两档都必须 0，口径同 #106 / #711） */
-      const measureOverflow = () =>
-        page.evaluate(() => {
-          const viewportWidth = document.documentElement.clientWidth
-          const overflow = []
-          for (const element of document.querySelectorAll('*')) {
-            const rect = element.getBoundingClientRect()
-            if (rect.width > 0 && rect.right > viewportWidth + 1) {
-              overflow.push({
-                tag: element.tagName,
-                right: Math.round(rect.right),
-                text: (element.textContent ?? '').slice(0, 24),
-              })
-            }
-          }
-          return {
-            viewportWidth,
-            overflowCount: overflow.length,
-            samples: overflow.slice(0, 5),
-          }
-        })
-      const requireNoOverflow = async (label) => {
-        const measured = await measureOverflow()
-        record(`overflow:${label}`, measured)
-        if (measured.overflowCount !== 0) {
-          throw new Error(`${label} 出现横向溢出 ${measured.overflowCount} 处：${JSON.stringify(measured.samples)}`)
-        }
-      }
-
-      /** 会话列表里所有来源徽标的两态 */
-      const badgeStates = () =>
-        page.evaluate(() =>
-          Array.from(document.querySelectorAll('[data-testid="session-branch-badge"]')).map((node) => ({
-            state: node.getAttribute('data-branch-state'),
-            text: (node.textContent ?? '').trim(),
-            tooltip: node.getAttribute('title'),
-          }))
-        )
-
-      // ---- 01 列表：两态徽标 ----
-      await openSiderIfNeeded(page)
-      const badges = await badgeStates()
-      record('listBadges', badges)
-      await requireNoOverflow('会话列表')
-      const normal = badges.filter((item) => item.state === 'branch')
-      const missing = badges.filter((item) => item.state === 'source-missing')
-      // 三条会话里只有两条是分支出来的（父亲会话本身没有徽标）
-      if (normal.length !== 1 || missing.length !== 1) {
-        throw new Error(`徽标两态数量不对（branch ${normal.length} / missing ${missing.length}）：${JSON.stringify(badges)}`)
-      }
-      if (!normal.every((item) => item.text === '分支')) {
-        throw new Error(`正常态徽标文案不是「分支」：${JSON.stringify(normal)}`)
-      }
-      if (!missing.every((item) => item.text === '来源已不在本机')) {
-        throw new Error(`降级态徽标文案不是「来源已不在本机」：${JSON.stringify(missing)}`)
-      }
-      await shot('01-列表-来源徽标两态')
-
-      // ---- 02 节点分支：从第 2 轮回答处（消息列表第 4 条）分叉 ----
-      await openSession(page, BRANCH_PARENT_TITLE)
-      await page.locator('[data-testid="session-branch-from-message"]').nth(1).click()
-      const confirm = page.locator('[data-testid="session-branch-confirm"]')
-      await confirm.waitFor({ state: 'visible', timeout: 8000 })
-      const nodeConfirm = (await confirm.innerText()).replace(/\s+/gu, ' ').trim()
-      record('nodeConfirm', nodeConfirm)
-      if (!/之后的 2 条不会带入/u.test(nodeConfirm)) {
-        throw new Error(`节点分支确认文案没写清被丢弃的条数：${nodeConfirm}`)
-      }
-      const nameInput = page.locator('[data-testid="session-branch-name-input"]')
-      const defaultName = await nameInput.inputValue()
-      record('defaultName', defaultName)
-      if (defaultName !== BRANCH_CHILD_TITLE) {
-        throw new Error(`默认命名不是「${BRANCH_CHILD_TITLE}」：${defaultName}`)
-      }
-      await requireNoOverflow('节点分支确认弹层')
-      await shot('02-节点分支-确认弹层')
-
-      // ---- 03 当场改名 + 创建 → 新会话详情 ----
-      const renamed = '截图-分叉出来的新会话'
-      await nameInput.fill(renamed)
-      await page.locator('[data-testid="session-branch-create"]').click()
-      const openParent = page.locator('[data-testid="session-branch-open-parent"]')
-      await openParent.waitFor({ state: 'visible', timeout: 10000 })
-      await page.waitForTimeout(500)
-      const created = await page.evaluate(() => {
-        const badge = document.querySelector('[data-testid="session-branch-badge"]')
-        const title = document.querySelector('button[aria-label*="回到首条消息"] span')
-        return {
-          title: title === null ? null : (title.textContent ?? '').trim(),
-          badgeState: badge === null ? null : badge.getAttribute('data-branch-state'),
-          badgeText: badge === null ? null : (badge.textContent ?? '').trim(),
-        }
-      })
-      record('createdDetail', created)
-      await requireNoOverflow('新会话详情')
-      if (created.title !== renamed || created.badgeState !== 'branch') {
-        throw new Error(`新会话详情不对：${JSON.stringify(created)}`)
-      }
-      await shot('03-新会话详情-徽标与跳回父会话')
-
-      // ---- 04 点详情里的徽标真的回到父会话 ----
-      await openParent.click()
-      await page.waitForTimeout(700)
-      const jumped = await page.evaluate(() => {
-        const title = document.querySelector('button[aria-label*="回到首条消息"] span')
-        return title === null ? null : (title.textContent ?? '').trim()
-      })
-      record('jumpedBackTo', jumped)
-      if (jumped !== BRANCH_PARENT_TITLE) {
-        throw new Error(`点徽标没回到父会话，当前标题：${jumped}`)
-      }
-      await shot('04-点徽标跳回父会话')
-
-      // ---- 05 完整分支入口：列表「更多」→「从此会话分支」 ----
-      await openSiderIfNeeded(page)
-      await page.evaluate((title) => {
-        const leaf = Array.from(document.querySelectorAll('div')).find(
-          (node) => node.children.length === 0 && (node.textContent ?? '').trim() === title
-        )
-        if (leaf === undefined) {
-          throw new Error(`找不到会话行：${title}`)
-        }
-        let row = leaf
-        while (row !== null && row.querySelector('button[aria-label="更多"]') === null) {
-          row = row.parentElement
-        }
-        if (row === null) {
-          throw new Error('找不到该行的「更多」按钮')
-        }
-        row.querySelector('button[aria-label="更多"]').click()
-      }, BRANCH_PARENT_TITLE)
-      await page.getByRole('menuitem', { name: '从此会话分支' }).click()
-      await page.locator('[data-testid="session-branch-confirm"]').waitFor({ state: 'visible', timeout: 8000 })
-      const fullConfirm = (await page.locator('[data-testid="session-branch-confirm"]').innerText())
-        .replace(/\s+/gu, ' ')
-        .trim()
-      record('fullConfirm', fullConfirm)
-      if (!/6 条消息/u.test(fullConfirm)) {
-        throw new Error(`完整分支确认文案没写消息条数：${fullConfirm}`)
-      }
-      await requireNoOverflow('完整分支确认弹层')
-      await shot('05-完整分支-确认弹层')
-      await page.getByRole('button', { name: '取消', exact: true }).click()
-    },
-  },
 }
 
 // ---------------------------------------------------------------- 主流程
@@ -4804,18 +2634,16 @@ const printUsage = () => {
 环境变量：SHOT_PAGES / SHOT_VIEWPORTS / SHOT_OUT / SHOT_DIST_DIR / SHOT_PORT
 
 产物：<out>/<宽度>/<场景>-<状态>-<宽度>.png 与 <out>/<宽度>/metrics.json
-      多个场景共用一个 --out 目录时：每个场景落 metrics-<场景>.json，另落一份汇总 metrics.json
 注意：这是浏览器视口截图（设备模拟），不是真机截图。`)
 }
 
-const makeContext = ({ page, def, pageName, viewport, outDir, log, metricsName = 'metrics.json' }) => {
+const makeContext = ({ page, def, pageName, viewport, outDir, log }) => {
   const size = VIEWPORTS[viewport]
   const dir = shotDir(outDir, viewport)
   const relative = (file) => path.relative(ROOT, file).split(path.sep).join('/')
   const metrics = { page: pageName, title: def.title, viewport: Number(viewport), size: size.label, shots: [], notes: [] }
   return {
     page,
-    metricsName,
     size,
     dir,
     metrics,
@@ -4858,27 +2686,6 @@ export const main = async (argv = process.argv.slice(2), env = process.env) => {
     throw new Error(`找不到被测产物：${indexFile}（先 pnpm build:internal，或用 --dist= 指定目录）`)
   }
 
-  /**
-   * 每个「场景 × 视口」都往 `<out>/<宽度>/metrics.json` 落一份；**多个场景共用一个目录时**
-   * （#480 的五个附件场景都落 `docs/ui/480-attachments`）后跑的那份会把前一份覆盖掉，
-   * 于是「两档 overflowCount 是不是 0」这种按目录看的证据就丢了。
-   *
-   * 规则：目录只被一个场景用 → 仍叫 `metrics.json`（老文档里的路径不变）；
-   * 被多个场景共用 → 每个场景落 `metrics-<场景>.json`，再在目录里落一份**汇总** `metrics.json`
-   * （顶层 `overflowCount` 是所有场景里最大的那个，`pages` 里逐场景列出关键量）。
-   */
-  const outDirs = new Map()
-  for (const pageName of pageNames) {
-    for (const viewport of viewportKeys) {
-      const key = `${path.resolve(ROOT, options.out ?? PAGES[pageName].dir)}|${viewport}`
-      outDirs.set(key, (outDirs.get(key) ?? 0) + 1)
-    }
-  }
-  const metricsNameFor = (pageName, viewport) => {
-    const key = `${path.resolve(ROOT, options.out ?? PAGES[pageName].dir)}|${viewport}`
-    return (outDirs.get(key) ?? 1) > 1 ? `metrics-${pageName}.json` : 'metrics.json'
-  }
-
   const log = (message) => console.log(message)
   const server = await startStaticServer(distDir, options.port ?? DEFAULT_PORT)
   log(`· 静态服务 ${server.origin} → ${distDir}`)
@@ -4915,6 +2722,17 @@ export const main = async (argv = process.argv.slice(2), env = process.env) => {
           },
           { apiKey: FIXTURE_API_KEY, providerKind: def.providerKind ?? 'deepseek' }
         )
+        if (def.mockOrders) {
+          // 只拦只读的订单查询，回代码注释里记录的真实响应形状（orders 为空）：
+          // 截到的是「真的没有订单」的空状态，不是伪造的订单列表
+          await routeOrders(context, () => ({ customer_id: 10, total_paid_yuan: 0.0, orders: [] }))
+        }
+
+        if (def.trail) {
+          // #189：三个只读接口都拦，回的是 tests/fixtures/domain06-07/ours-trail.mjs 里那份真契约数据
+          await routeTrail(context, def.trail)
+        }
+
         if (def.mockPurchases) {
           // 只拦只读的订单查询，按真实契约回数据：`status` 大写、`status_text` 中文、
           // 时间和金额都是数字（时间按秒，与服务端一致），并真的按 limit / offset / status 过滤。
@@ -4956,21 +2774,13 @@ export const main = async (argv = process.argv.slice(2), env = process.env) => {
           page.on('pageerror', (error) => consoleErrors.push(String(error)))
           await page.goto(server.origin, { waitUntil: 'domcontentloaded' })
           await page.waitForTimeout(600)
-          const ctx = makeContext({
-            page,
-            def,
-            pageName,
-            viewport,
-            outDir,
-            log,
-            metricsName: metricsNameFor(pageName, viewport),
-          })
+          const ctx = makeContext({ page, def, pageName, viewport, outDir, log })
           await def.run(ctx)
           ctx.record('consoleErrors', consoleErrors.slice(0, 10))
-          const metricsFile = path.join(ctx.dir, ctx.metricsName)
+          const metricsFile = path.join(ctx.dir, 'metrics.json')
           await writeFile(metricsFile, `${JSON.stringify(ctx.metrics, null, 2)}\n`, 'utf8')
           log(`  · 量数落盘 ${path.relative(ROOT, metricsFile).split(path.sep).join('/')}`)
-          results.push({ ...ctx.metrics, outDir: ctx.dir, metricsName: ctx.metricsName })
+          results.push(ctx.metrics)
         } finally {
           await context.close()
         }
@@ -4979,49 +2789,6 @@ export const main = async (argv = process.argv.slice(2), env = process.env) => {
   } finally {
     await browser.close()
     await server.close()
-  }
-  /**
-   * 共用目录的汇总：顶层 `overflowCount` 取该目录里所有场景/视口里最大的那个 ——
-   * 只有它能回答「390 / 360 两档有没有横向溢出」这个按目录验收的问题（0 才算干净）。
-   *
-   * 每个场景自己记的 `record()` 里也可能带 `overflowCount`（卡片、面板、列表各自量过），
-   * 所以先逐场景取「自己所有量数里的最大值」，再对整个目录取最大值。
-   */
-  const maxOverflowOf = (item) => {
-    let max = typeof item.overflowCount === 'number' ? item.overflowCount : 0
-    for (const value of Object.values(item)) {
-      if (value !== null && typeof value === 'object' && typeof value.overflowCount === 'number') {
-        max = Math.max(max, value.overflowCount)
-      }
-    }
-    return max
-  }
-  const groups = new Map()
-  for (const item of results) {
-    const key = `${item.outDir}|${item.viewport}`
-    groups.set(key, [...(groups.get(key) ?? []), item])
-  }
-  for (const [, items] of groups) {
-    if (items.length < 2) {
-      continue
-    }
-    const pages = items.map((item) => ({
-      page: item.page,
-      metrics: item.metricsName,
-      overflowCount: maxOverflowOf(item),
-      shots: item.shots.length,
-      notes: item.notes,
-    }))
-    const summary = {
-      page: `${items.length} 个场景汇总`,
-      viewport: items[0].viewport,
-      size: items[0].size,
-      overflowCount: Math.max(...pages.map((entry) => entry.overflowCount)),
-      pages,
-    }
-    const file = path.join(items[0].outDir, 'metrics.json')
-    await writeFile(file, `${JSON.stringify(summary, null, 2)}\n`, 'utf8')
-    log(`  · 汇总落盘 ${path.relative(ROOT, file).split(path.sep).join('/')}（overflowCount=${summary.overflowCount}）`)
   }
   log(`\n完成：${results.length} 个「场景 × 视口」组合`)
   return 0

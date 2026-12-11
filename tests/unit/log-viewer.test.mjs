@@ -1,16 +1,12 @@
 // [layer: unit | 依赖: 无（纯 Node） | Issue #305]
 //
-// 回归对象：日志展示层 `src/components/settings/logView.ts`（过滤 / 搜索 / 分组 / 单条复制文本）。
+// 回归对象：日志展示层 `src/services/diagnostics/logView.ts`（过滤 / 搜索 / 分组 / 单条复制文本）。
 //
 // 为什么是 `.ts` 而不是 `.tsx`：#189 的教训 —— 展示逻辑写死在组件 JSX 里就只能开浏览器肉眼验，
 // 「过滤后到底是几条」永远没有断言。这里测的是**生产同一份代码**，UI 只负责把结果画出来。
 //
 // 覆盖：#305 验收里的「每条交互都有断言」在纯逻辑侧的对应部分 + 三条负向用例
 // （零条 / 超长 meta / 需脱敏 URL 由采集层负责，这里断言展示层不重复脱敏也不崩）。
-// #507：`__ENDPOINTS__` 全局兜底 —— 装载即挂（幂等）。单跑本文件（不经 run-layer 的 `--import` 预加载）也不会
-// `ReferenceError: __ENDPOINTS__ is not defined`；走门禁时与预加载是同一份模块，无副作用叠加。
-import '../helpers/injected.mjs'
-
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
@@ -28,7 +24,7 @@ import {
   kindsPresent,
   matchesFilter,
   toggleSelection,
-} from '../../src/components/settings/logView.ts'
+} from '../../src/services/diagnostics/logView.ts'
 
 /** 造一条日志：`t` 用基准时间 + 偏移，避免依赖真实时钟 */
 const BASE = 1_700_000_000_000

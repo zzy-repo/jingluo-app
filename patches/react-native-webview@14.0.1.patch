@@ -1,0 +1,436 @@
+diff --git a/android/src/main/java/com/reactnativecommunity/webview/RNCWebView.java b/android/src/main/java/com/reactnativecommunity/webview/RNCWebView.java
+index 80c6803..a04c59d 100644
+--- a/android/src/main/java/com/reactnativecommunity/webview/RNCWebView.java
++++ b/android/src/main/java/com/reactnativecommunity/webview/RNCWebView.java
+@@ -85,6 +85,128 @@ public class RNCWebView extends WebView implements LifecycleEventListener {
+      * Activity Context is required for creation of dialogs internally by WebView
+      * Reactive Native needed for access to ReactNative internal system functionality
+      */
++    private static final java.util.concurrent.atomic.AtomicLong WF_OBJECTS = new java.util.concurrent.atomic.AtomicLong();
++    private final long wfObject = WF_OBJECTS.incrementAndGet();
++    private final java.util.concurrent.atomic.AtomicInteger wfPolicyDenials = new java.util.concurrent.atomic.AtomicInteger();
++    // Per-instance sandbox lock. Default is false so normal networked WebViews
++    // (such as ShareBrowserDialog) retain full upstream behavior.
++    private volatile boolean wfOfflineSandbox = false;
++    private static final class WfInlineDocument {
++        final String url = "https://" + java.util.UUID.randomUUID() + ".wf-inline.invalid/index.html";
++        final String html;
++
++        WfInlineDocument(String html) {
++            this.html = html;
++        }
++    }
++
++    private final java.util.concurrent.atomic.AtomicReference<WfInlineDocument> wfPendingInlineDocument =
++            new java.util.concurrent.atomic.AtomicReference<>();
++
++    private void wfEvent(String event) {
++        if (!wfOfflineSandbox) {
++            return;
++        }
++        android.util.Log.i("WFControlledNative", "pid=" + android.os.Process.myPid() + " object=" + wfObject
++          + " identity=" + System.identityHashCode(this) + " attached=" + isAttachedToWindow() + " " + event);
++    }
++
++    public static boolean wfMatchesSandboxTestId(@Nullable String testId) {
++        if (testId == null || testId.isEmpty()) {
++            return false;
++        }
++        return testId.contains(";wflease=")
++                || testId.startsWith("controlled-html-webview")
++                || testId.startsWith("chat-graphic-")
++                || testId.startsWith("lab-math-work-host")
++                || testId.startsWith("rich-webview");
++    }
++
++    public boolean wfIsOfflineSandbox() {
++        return wfOfflineSandbox;
++    }
++
++    public void wfEnableOfflineSandbox() {
++        if (wfOfflineSandbox) {
++            return;
++        }
++        wfOfflineSandbox = true;
++        final android.webkit.WebSettings settings = getSettings();
++        settings.setBlockNetworkLoads(true);
++        settings.setDomStorageEnabled(false);
++        settings.setGeolocationEnabled(false);
++        settings.setJavaScriptCanOpenWindowsAutomatically(false);
++        settings.setSupportMultipleWindows(false);
++        settings.setSaveFormData(false);
++        settings.setAllowFileAccess(false);
++        settings.setAllowContentAccess(false);
++        settings.setAllowFileAccessFromFileURLs(false);
++        settings.setAllowUniversalAccessFromFileURLs(false);
++        settings.setMixedContentMode(android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW);
++        android.webkit.CookieManager.getInstance().setAcceptThirdPartyCookies(this, false);
++        setDownloadListener(null);
++        wfEvent("sandbox-enabled");
++    }
++
++    void wfDestroyAck(String lease) { wfEvent("destroy-ack slot=" + lease); }
++
++    void wfPolicyDenied(String layer) {
++        if (wfPolicyDenials.getAndIncrement() < 16) {
++            android.util.Log.i("WFControlledNative", "pid=" + android.os.Process.myPid()
++                    + " object=" + wfObject + " policy-denied layer=" + layer);
++        }
++    }
++
++    void wfLoadInlineDocument(String html) {
++        wfEnableOfflineSandbox();
++        final WfInlineDocument document = new WfInlineDocument(html);
++        wfPendingInlineDocument.set(document);
++        try {
++            super.loadUrl(document.url);
++        } catch (RuntimeException failure) {
++            wfPendingInlineDocument.compareAndSet(document, null);
++            throw failure;
++        }
++    }
++
++    @Nullable
++    byte[] wfConsumeInlineDocumentRequest(String url) {
++        final WfInlineDocument document = wfPendingInlineDocument.get();
++        if (document == null || !document.url.equals(url)
++                || !wfPendingInlineDocument.compareAndSet(document, null)) {
++            return null;
++        }
++        final byte[] html = document.html.getBytes(java.nio.charset.StandardCharsets.UTF_8);
++        android.util.Log.i("WFControlledNative", "pid=" + android.os.Process.myPid()
++                + " object=" + wfObject + " policy-allowed layer=inline-document"
++                + " bytes=" + html.length);
++        return html;
++    }
++
++    @Override public void loadUrl(String url) {
++        if (!wfOfflineSandbox || RNCWebViewClient.wfAllowsNavigation(url)) {
++            wfPendingInlineDocument.set(null);
++            super.loadUrl(url);
++        } else {
++            wfPolicyDenied("command");
++        }
++    }
++
++    @Override public void stopLoading() {
++        wfPendingInlineDocument.set(null);
++        super.stopLoading();
++    }
++
++    @Override protected void onAttachedToWindow() {
++        super.onAttachedToWindow();
++        wfEvent("attach");
++    }
++
++    @Override protected void onDetachedFromWindow() {
++        super.onDetachedFromWindow();
++        wfEvent("detach");
++    }
++
+     public RNCWebView(ThemedReactContext reactContext) {
+         super(reactContext);
+         mMessagingJSModule = ((ThemedReactContext) this.getContext()).getReactApplicationContext().getJSModule(RNCWebViewMessagingModule.class);
+@@ -253,6 +375,9 @@ public class RNCWebView extends WebView implements LifecycleEventListener {
+             this.bridgeListener = new WebViewCompat.WebMessageListener() {
+               @Override
+               public void onPostMessage(@NonNull WebView view, @NonNull WebMessageCompat message, @NonNull Uri sourceOrigin, boolean isMainFrame, @NonNull JavaScriptReplyProxy replyProxy) {
++                if (wfOfflineSandbox && !isMainFrame) {
++                    return;
++                }
+                 RNCWebView.this.onMessage(message.getData(), sourceOrigin.toString());
+               }
+             };
+@@ -325,6 +450,12 @@ public class RNCWebView extends WebView implements LifecycleEventListener {
+     }
+ 
+     public void onMessage(String message, String sourceUrl) {
++        if (wfOfflineSandbox && message != null && message.length() <= 256 && message.startsWith("{\"type\":\"wf-controlled-measure\",")) {
++            try {
++                final long token = new org.json.JSONObject(message).getLong("token");
++                wfEvent("measure token=" + token);
++            } catch (org.json.JSONException ignored) { }
++        }
+         ThemedReactContext reactContext = getThemedReactContext();
+         RNCWebView mWebView = this;
+ 
+@@ -416,10 +547,13 @@ public class RNCWebView extends WebView implements LifecycleEventListener {
+ 
+     @Override
+     public void destroy() {
++        wfPendingInlineDocument.set(null);
+         if (mWebChromeClient != null) {
+             mWebChromeClient.onHideCustomView();
+         }
++        wfEvent("destroy-enter");
+         super.destroy();
++        wfEvent("destroy-return");
+     }
+ 
+   public ThemedReactContext getThemedReactContext() {
+diff --git a/android/src/main/java/com/reactnativecommunity/webview/RNCWebViewClient.java b/android/src/main/java/com/reactnativecommunity/webview/RNCWebViewClient.java
+index 209b855..47b1ec4 100644
+--- a/android/src/main/java/com/reactnativecommunity/webview/RNCWebViewClient.java
++++ b/android/src/main/java/com/reactnativecommunity/webview/RNCWebViewClient.java
+@@ -49,6 +49,10 @@ public class RNCWebViewClient extends WebViewClient {
+     @Override
+     public void onPageFinished(WebView webView, String url) {
+         super.onPageFinished(webView, url);
++        if (((RNCWebView) webView).wfIsOfflineSandbox()) {
++            // The offline host has no browsing history. Retire prior virtual documents.
++            webView.clearHistory();
++        }
+         String cookies = CookieManager.getInstance().getCookie(url);
+         if (cookies != null) {
+             CookieManager.getInstance().flush();
+@@ -83,9 +87,73 @@ public class RNCWebViewClient extends WebViewClient {
+       reactWebView.callInjectedJavaScriptBeforeContentLoaded();
+     }
+ 
++    static final String WF_BLANK_URL = "about:blank";
++
++    static boolean wfAllowsNavigation(@Nullable String url) {
++        return WF_BLANK_URL.equals(url);
++    }
++
++    private static String wfResourceCategory(@Nullable String url) {
++        if (url == null) return "missing";
++        if (url.startsWith("data:text/html")) return "data-html";
++        if (url.startsWith("data:")) return "data-other";
++        if (url.startsWith("http:") || url.startsWith("https:")) return "network";
++        if (url.startsWith("file:") || url.startsWith("content:")) return "local";
++        return "other";
++    }
++
++    @Nullable
++    private WebResourceResponse wfResourceResponse(RNCWebView reactView, @Nullable String url, boolean isMainFrame, boolean isGet) {
++        if (wfAllowsNavigation(url)) {
++            return null;
++        }
++        if (isMainFrame && isGet) {
++            final byte[] document = reactView.wfConsumeInlineDocumentRequest(url);
++            if (document != null) {
++                return new WebResourceResponse("text/html", "UTF-8", 200, "OK",
++                        java.util.Collections.singletonMap("Cache-Control", "no-store"),
++                        new java.io.ByteArrayInputStream(document));
++            }
++        }
++        if (!isMainFrame && url != null && (url.startsWith("data:image/png;base64,")
++                || url.startsWith("data:font/woff2;base64,"))) {
++            return null;
++        }
++        reactView.wfPolicyDenied("resource frame=" + (isMainFrame ? "main" : "subresource")
++                + " category=" + wfResourceCategory(url));
++        return new WebResourceResponse("text/plain", "UTF-8", 403, "Forbidden",
++                java.util.Collections.emptyMap(), new java.io.ByteArrayInputStream(new byte[0]));
++    }
++
++    @Override
++    public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
++        final RNCWebView reactView = (RNCWebView) view;
++        if (reactView.wfIsOfflineSandbox()) {
++            return wfResourceResponse(reactView, request.getUrl().toString(), request.isForMainFrame(),
++                    "GET".equals(request.getMethod()));
++        }
++        return super.shouldInterceptRequest(view, request);
++    }
++
++    @Override
++    public WebResourceResponse shouldInterceptRequest(WebView view, String url) {
++        final RNCWebView reactView = (RNCWebView) view;
++        if (reactView.wfIsOfflineSandbox()) {
++            return wfResourceResponse(reactView, url, true, false);
++        }
++        return super.shouldInterceptRequest(view, url);
++    }
++
+     @Override
+     public boolean shouldOverrideUrlLoading(WebView view, String url) {
+         final RNCWebView rncWebView = (RNCWebView) view;
++        if (rncWebView.wfIsOfflineSandbox()) {
++            if (wfAllowsNavigation(url)) {
++                return false;
++            }
++            rncWebView.wfPolicyDenied("navigation");
++            return true;
++        }
+         final boolean isJsDebugging = rncWebView.getReactApplicationContext().getJavaScriptContextHolder().get() == 0;
+ 
+         if (!isJsDebugging && rncWebView.mMessagingJSModule != null) {
+diff --git a/android/src/main/java/com/reactnativecommunity/webview/RNCWebViewManagerImpl.kt b/android/src/main/java/com/reactnativecommunity/webview/RNCWebViewManagerImpl.kt
+index f83033b..8aaff90 100644
+--- a/android/src/main/java/com/reactnativecommunity/webview/RNCWebViewManagerImpl.kt
++++ b/android/src/main/java/com/reactnativecommunity/webview/RNCWebViewManagerImpl.kt
+@@ -17,10 +17,12 @@ import android.webkit.WebSettings
+ import android.webkit.WebView
+ import androidx.webkit.WebSettingsCompat
+ import androidx.webkit.WebViewFeature
++import com.facebook.react.R
+ import com.facebook.react.bridge.ReadableArray
+ import com.facebook.react.bridge.ReadableMap
+ import com.facebook.react.common.MapBuilder
+ import com.facebook.react.common.build.ReactBuildConfig
++import com.facebook.react.modules.core.DeviceEventManagerModule
+ import com.facebook.react.uimanager.ThemedReactContext
+ import org.json.JSONException
+ import org.json.JSONObject
+@@ -268,7 +270,23 @@ class RNCWebViewManagerImpl(private val newArch: Boolean = false) {
+         viewWrapper.webView.setBasicAuthCredential(basicAuthCredential)
+     }
+ 
++    private fun syncOfflineSandboxState(viewWrapper: RNCWebViewWrapper, source: ReadableMap?) {
++        val view = viewWrapper.webView
++        if (view.wfIsOfflineSandbox()) return
++        val wrapperTag = viewWrapper.getTag(R.id.react_test_id) as? String
++        val childTag = view.getTag(R.id.react_test_id) as? String
++        val baseUrl = if (source?.hasKey("baseUrl") == true) source.getString("baseUrl") else null
++        val hasInlineBlankHtml = source?.hasKey("html") == true && RNCWebViewClient.wfAllowsNavigation(baseUrl)
++        if (RNCWebView.wfMatchesSandboxTestId(wrapperTag) ||
++            RNCWebView.wfMatchesSandboxTestId(childTag) ||
++            hasInlineBlankHtml
++        ) {
++            view.wfEnableOfflineSandbox()
++        }
++    }
++
+     fun onAfterUpdateTransaction(viewWrapper: RNCWebViewWrapper) {
++        syncOfflineSandboxState(viewWrapper, mPendingSource)
+         mPendingSource?.let { source ->
+             loadSource(viewWrapper, source)
+         }
+@@ -277,9 +295,19 @@ class RNCWebViewManagerImpl(private val newArch: Boolean = false) {
+ 
+     fun onDropViewInstance(viewWrapper: RNCWebViewWrapper) {
+         val webView = viewWrapper.webView
++        val pattern = Regex(";wflease=([1-9][0-9]{0,15})$")
++        val wrapperLease = pattern.find(viewWrapper.getTag(R.id.react_test_id) as? String ?: "")?.groupValues?.get(1)
++        val childLease = pattern.find(webView.getTag(R.id.react_test_id) as? String ?: "")?.groupValues?.get(1)
++        val lease = if (wrapperLease != null && childLease != null && wrapperLease != childLease) null else wrapperLease ?: childLease
+         webView.themedReactContext.removeLifecycleEventListener(webView)
+         webView.cleanupCallbacksAndDestroy()
+         webView.mWebChromeClient = null
++        val context = webView.themedReactContext
++        if (lease != null && context.hasActiveReactInstance()) {
++            context.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
++                ?.emit("WFWebViewDestroyed", lease)
++            webView.wfDestroyAck(lease)
++        }
+     }
+ 
+     val COMMAND_GO_BACK = 1
+@@ -356,6 +384,10 @@ class RNCWebViewManagerImpl(private val newArch: Boolean = false) {
+ 
+     fun setMixedContentMode(viewWrapper: RNCWebViewWrapper, mixedContentMode: String?) {
+         val view = viewWrapper.webView
++        if (view.wfIsOfflineSandbox()) {
++            view.settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
++            return
++        }
+         if (mixedContentMode == null || "never" == mixedContentMode) {
+             view.settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+         } else if ("always" == mixedContentMode) {
+@@ -366,7 +398,8 @@ class RNCWebViewManagerImpl(private val newArch: Boolean = false) {
+     }
+ 
+     fun setAllowUniversalAccessFromFileURLs(viewWrapper: RNCWebViewWrapper, allow: Boolean) {
+-        viewWrapper.webView.settings.allowUniversalAccessFromFileURLs = allow
++        val view = viewWrapper.webView
++        view.settings.allowUniversalAccessFromFileURLs = if (view.wfIsOfflineSandbox()) false else allow
+     }
+ 
+     private fun getDownloadingMessageOrDefault(): String? {
+@@ -384,6 +417,25 @@ class RNCWebViewManagerImpl(private val newArch: Boolean = false) {
+ 
+     private fun loadSource(viewWrapper: RNCWebViewWrapper, source: ReadableMap?) {
+         val view = viewWrapper.webView
++        if (view.wfIsOfflineSandbox()) {
++            if (source?.hasKey("html") == true) {
++                val html = source.getString("html")
++                val baseUrl = if (source.hasKey("baseUrl")) source.getString("baseUrl") else null
++                if (html != null && (baseUrl.isNullOrEmpty() || RNCWebViewClient.wfAllowsNavigation(baseUrl))) {
++                    view.wfLoadInlineDocument(html)
++                    return
++                }
++                view.wfPolicyDenied("source")
++            } else if (source?.hasKey("uri") == true) {
++                val url = source.getString("uri")
++                val method = if (source.hasKey("method")) source.getString("method") else null
++                if (!RNCWebViewClient.wfAllowsNavigation(url) || (method != null && !method.equals("GET", ignoreCase = true))) {
++                    view.wfPolicyDenied("source")
++                }
++            }
++            view.loadUrl(BLANK_URL)
++            return
++        }
+         if (source != null) {
+             if (source.hasKey("html")) {
+                 val html = source.getString("html")
+@@ -514,7 +566,7 @@ class RNCWebViewManagerImpl(private val newArch: Boolean = false) {
+ 
+     fun setJavaScriptCanOpenWindowsAutomatically(viewWrapper: RNCWebViewWrapper, value: Boolean) {
+         val view = viewWrapper.webView
+-        view.settings.javaScriptCanOpenWindowsAutomatically = value
++        view.settings.javaScriptCanOpenWindowsAutomatically = if (view.wfIsOfflineSandbox()) false else value
+     }
+ 
+     fun setShowsVerticalScrollIndicator(viewWrapper: RNCWebViewWrapper, value: Boolean) {
+@@ -549,12 +601,12 @@ class RNCWebViewManagerImpl(private val newArch: Boolean = false) {
+ 
+     fun setAllowFileAccess(viewWrapper: RNCWebViewWrapper, allowFileAccess: Boolean) {
+         val view = viewWrapper.webView
+-        view.settings.allowFileAccess = allowFileAccess;
++        view.settings.allowFileAccess = if (view.wfIsOfflineSandbox()) false else allowFileAccess;
+     }
+ 
+     fun setAllowFileAccessFromFileURLs(viewWrapper: RNCWebViewWrapper, value: Boolean) {
+         val view = viewWrapper.webView
+-        view.settings.allowFileAccessFromFileURLs = value;
++        view.settings.allowFileAccessFromFileURLs = if (view.wfIsOfflineSandbox()) false else value;
+     }
+ 
+     fun setAllowsFullscreenVideo(viewWrapper: RNCWebViewWrapper, value: Boolean) {
+@@ -586,7 +638,7 @@ class RNCWebViewManagerImpl(private val newArch: Boolean = false) {
+ 
+     fun setDomStorageEnabled(viewWrapper: RNCWebViewWrapper, value: Boolean) {
+         val view = viewWrapper.webView
+-        view.settings.domStorageEnabled = value
++        view.settings.domStorageEnabled = if (view.wfIsOfflineSandbox()) false else value
+     }
+ 
+     fun setDownloadingMessage(value: String?) {
+@@ -619,7 +671,7 @@ class RNCWebViewManagerImpl(private val newArch: Boolean = false) {
+ 
+     fun setGeolocationEnabled(viewWrapper: RNCWebViewWrapper, value: Boolean) {
+         val view = viewWrapper.webView
+-        view.settings.setGeolocationEnabled(value)
++        view.settings.setGeolocationEnabled(if (view.wfIsOfflineSandbox()) false else value)
+     }
+ 
+     fun setLackPermissionToDownloadMessage(value: String?) {
+@@ -676,7 +728,7 @@ class RNCWebViewManagerImpl(private val newArch: Boolean = false) {
+ 
+     fun setSaveFormDataDisabled(viewWrapper: RNCWebViewWrapper, disabled: Boolean) {
+         val view = viewWrapper.webView
+-        view.settings.saveFormData = !disabled
++        view.settings.saveFormData = if (view.wfIsOfflineSandbox()) false else !disabled
+     }
+ 
+     fun setScalesPageToFit(viewWrapper: RNCWebViewWrapper, value: Boolean) {
+@@ -698,7 +750,7 @@ class RNCWebViewManagerImpl(private val newArch: Boolean = false) {
+ 
+     fun setSetSupportMultipleWindows(viewWrapper: RNCWebViewWrapper, value: Boolean) {
+         val view = viewWrapper.webView
+-        view.settings.setSupportMultipleWindows(value)
++        view.settings.setSupportMultipleWindows(if (view.wfIsOfflineSandbox()) false else value)
+     }
+ 
+     fun setTextZoom(viewWrapper: RNCWebViewWrapper, value: Int) {
+@@ -708,7 +760,7 @@ class RNCWebViewManagerImpl(private val newArch: Boolean = false) {
+ 
+     fun setThirdPartyCookiesEnabled(viewWrapper: RNCWebViewWrapper, enabled: Boolean) {
+         val view = viewWrapper.webView
+-        CookieManager.getInstance().setAcceptThirdPartyCookies(view, enabled)
++        CookieManager.getInstance().setAcceptThirdPartyCookies(view, if (view.wfIsOfflineSandbox()) false else enabled)
+     }
+ 
+     fun setWebviewDebuggingEnabled(viewWrapper: RNCWebViewWrapper, enabled: Boolean) {

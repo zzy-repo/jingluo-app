@@ -11,7 +11,7 @@
 //   const { useChatStore } = await import('../../src/services/chat/store.ts')
 //
 // 需要自己造 `__log` 之类全局的用例，可以在调用后用 `globalThis.__log` 读写（本模块已初始化）。
-import { registerHooks } from 'node:module'
+import { installTsResolve } from './dom-env.mjs'
 
 const stub = (name) => new URL(`../fixtures/chat-stubs/${name}`, import.meta.url).href
 
@@ -65,7 +65,8 @@ export const recordError = (message, fields = {}) => {
 const installGlobals = () => {
   // 打包期注入（rspack DefinePlugin）：标准构建 → 默认渠道 deepseek
   globalThis.__ENDPOINTS__ ??= Object.freeze({
-    consume: Object.freeze({ baseUrl: 'https://chat.test.invalid' }),
+    chatBaseUrl: 'https://chat.test.invalid',
+    inviteBaseUrl: 'https://invite.test.invalid',
     feedbackUrl: 'https://feedback.test.invalid',
     legacyHosts: Object.freeze([]),
     allowedHosts: Object.freeze([]),
@@ -106,40 +107,17 @@ export const installChatHostStubs = (options = {}) => {
   installGlobals()
   // db 模块首次求值时读它：预置会话与原件读取入口，不需要用例自己拼 db 替身
   globalThis.__stubChatHost = { sessions: options.sessions ?? [], loadFile: options.loadFile }
-  registerHooks({
-    resolve(specifier, context, nextResolve) {
-      if (specifier === '@capacitor/core') {
-        return { url: stub('capacitor.mjs'), shortCircuit: true }
-      }
-      if (/diagnostics\/collector\.js$/.test(specifier)) {
-        return { url: collectorStub, shortCircuit: true }
-      }
-      /**
-       * 内存 db 的换法**必须写在 `nextResolve` 之前**，不能放进 `catch` 分支。
-       *
-       * 曾经这一段在 catch 里（「先让 node 自己解析，解析失败才换成替身」）。单跑时成立，
-       * 但在合并批次里必红 —— `registerHooks` 的钩子**只增不减**，同批前一个文件（例如
-       * `auto-title-prompt-i18n.test.mjs`）在模块顶层注册了一个通吃兜底
-       * （`.js` 解析失败 → 换成 `.ts`）。于是本钩子里 `nextResolve('./db.js')` 会被**那个**兜底
-       * 解析成功（`./db.ts`），`catch` 根本进不去 → `chat/store.ts` 绑到**真 db** →
-       * 没有 `indexedDB` → `initChat()` 读不到会话 → `sendMessage()` 返回 false。
-       * 现象：`chat-session-id-576` 单跑 7/7 绿，批内 3 条红（`首轮应能发出去`）。
-       * 这就是 #513 记的「先注册的 catch 兜底抢在条件路由前面」那一类，只是**这一类有解**：
-       * 判据（specifier + parentURL）本身就是充分的，不必依赖「解析失败」这个旁观者能改的前置条件。
-       */
-      const parent = String(context.parentURL ?? '')
-      if (specifier === './db.js' && parent.endsWith('/chat/store.ts')) {
-        return { url: fakeDB, shortCircuit: true }
-      }
-      try {
-        return nextResolve(specifier, context)
-      } catch (error) {
-        // 与打包器一致：源码内部用 .js 说明符指向 .ts 文件
-        if (specifier.startsWith('.') && specifier.endsWith('.js')) {
-          return nextResolve(`${specifier.slice(0, -3)}.ts`, context)
-        }
-        throw error
-      }
-    },
+  // `.js → .ts` 由 installTsResolve 统一装（W8-19）：这里只剩「换哪几个模块」这一件事。
+  // 以前收在 `nextResolve` 抛错之后才改后缀，等于「先让 Node 报一次找不到」—— 顺序换了但结果一致，
+  // 且少一次必然失败的解析。
+  installTsResolve({
+    stubs: [
+      [/^@capacitor\/core$/, stub('capacitor.mjs')],
+      [/diagnostics\/collector\.js$/, collectorStub],
+    ],
+    onResolve: (specifier, context) =>
+      specifier === './db.js' && String(context.parentURL ?? '').endsWith('/chat/store.ts')
+        ? fakeDB
+        : undefined,
   })
 }

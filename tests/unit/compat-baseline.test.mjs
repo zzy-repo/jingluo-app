@@ -13,10 +13,6 @@
 //   B 口径自证：伪造错误下限 → 断言必须失败
 //   C 写死的副本：夹具里写回字面量 → 必须被扫出来并指到行号
 //   D 档位单源：probe 的 PRESET_TARGETS 与 matrix-scan 的 WEBVIEW_TARGETS 都等于 probeTiers
-// #507：`__ENDPOINTS__` 全局兜底 —— 装载即挂（幂等）。单跑本文件（不经 run-layer 的 `--import` 预加载）也不会
-// `ReferenceError: __ENDPOINTS__ is not defined`；走门禁时与预加载是同一份模块，无副作用叠加。
-import '../helpers/injected.mjs'
-
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
@@ -24,6 +20,7 @@ import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import {
   checkCompatBaseline,
+  parseApkCompatibility,
   scanHardcodedFloors,
 } from '../../scripts/check-compat-baseline.mjs'
 import {
@@ -37,7 +34,8 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const read = (relative) => readFileSync(path.join(ROOT, relative), 'utf8')
 
 test('A 真实仓库：全部派生点都等于 config/compat.json', async () => {
-  const { problems, notes } = await checkCompatBaseline()
+  const { problems, notes, summary } = await checkCompatBaseline()
+  assert.equal(summary.android.status, 'not-measured')
   assert.deepEqual(problems, [], `门禁应合格，实际：\n${JSON.stringify(problems, null, 2)}`)
   assert.ok(notes.length >= 5, `报告应逐项列出唯一来源与派生点，实际 ${notes.length} 条`)
 })
@@ -67,18 +65,15 @@ test('B 口径自证：伪造一个错误的下限，断言必须失败（不是
   assert.equal(assertBrowserslist([browserslistChromeTarget(), 'edge >= 83']), BASELINE_CHROMIUM)
 })
 
-test('C 夹具写死：build-fixtures 里写回字面量必须被扫出来（负向 2）', () => {
-  const fixture = read('scripts/fixtures/legacy-api-gate/build-fixtures.mjs')
+test('C 派生脚本写死：matrix-scan 里写回字面量必须被扫出来（负向 2）', () => {
+  const target = read('scripts/compat/matrix-scan.mjs')
   assert.deepEqual(
-    scanHardcodedFloors(fixture, 'build-fixtures.mjs'),
+    scanHardcodedFloors(target, 'matrix-scan.mjs'),
     [],
-    '修好之后夹具里不该再有写死的下限副本'
+    '修好之后派生脚本里不该再有写死的下限副本'
   )
-  // 把 issue #276 里那个原始写法塞回去 —— 必须命中，且指到具体行号
-  const regressed = fixture.replace('env: { targets: TARGETS },', "env: { targets: ['chrome >= 83'] },")
-  assert.notEqual(regressed, fixture, '替换点必须真的存在（否则这条负向用例本身失效了）')
-  const hits = scanHardcodedFloors(regressed, 'build-fixtures.mjs')
-  assert.ok(hits.length > 0, '写回字面量必须被扫出来，否则夹具又绕开了唯一来源')
+  const hits = scanHardcodedFloors("const targets = ['chrome >= 83']\n", 'demo.mjs')
+  assert.ok(hits.length > 0, '写回字面量必须被扫出来')
   assert.equal(hits[0].id, 'chrome-floor-literal')
   assert.ok(hits[0].line > 0, '要指到具体行号')
   // 注释里的 83 不算（那是文档价值）：只有代码里的副本才是漂移源
@@ -87,6 +82,43 @@ test('C 夹具写死：build-fixtures 里写回字面量必须被扫出来（负
     [],
     '注释里的数字不该被当成副本'
   )
+})
+
+test('E APK badging reports SDKs and every packaged ABI', () => {
+  const badging = [
+    "package: name='io.example.app' versionCode='55'",
+    "sdkVersion:'24'",
+    "targetSdkVersion:'36'",
+    "native-code: 'x86_64' 'arm64-v8a'",
+    'application-debuggable',
+  ].join('\r\n')
+  assert.deepEqual(parseApkCompatibility(badging), {
+    packageName: 'io.example.app', debuggable: true, minSdk: 24, targetSdk: 36, abis: ['arm64-v8a', 'x86_64'],
+  })
+  assert.throws(() => parseApkCompatibility(badging.replace("targetSdkVersion:'36'", '')), /targetSdkVersion/)
+  assert.throws(() => parseApkCompatibility(badging.replace(/^native-code:.*$/m, '')), /ABI/)
+})
+
+test('APK SDK fields accept current badging and fall back to the binary manifest only when missing', () => {
+  const badging = "package: name='com.example.deepseekchat'\r\nnative-code: 'arm64-v8a'"
+  const manifest = [
+    '    E: uses-sdk (line=8)',
+    '        A: http://schemas.android.com/apk/res/android:minSdkVersion(0x0101020c)=24',
+    '        A: http://schemas.android.com/apk/res/android:targetSdkVersion(0x01010270)=0x24',
+  ].join('\r\n')
+  let reads = 0
+  const parsed = parseApkCompatibility(badging, () => {
+    reads += 1
+    return manifest
+  })
+  assert.equal(reads, 1)
+  assert.equal(parsed.minSdk, 24)
+  assert.equal(parsed.targetSdk, 36)
+  assert.deepEqual(parseApkCompatibility(`${badging}\r\nminSdkVersion:'24'\r\ntargetSdkVersion:'36'`, () => {
+    assert.fail('complete badging must not read the binary manifest')
+  }), parsed)
+  assert.throws(() => parseApkCompatibility(badging, () => manifest.replace('=24', '=invalid')), /minSdkVersion/)
+  assert.throws(() => parseApkCompatibility(`${badging}\nminSdkVersion:'0'`, () => manifest), /minSdkVersion/)
 })
 
 test('D 档位单源：探针与矩阵的档位都派生自 probeTiers', async () => {

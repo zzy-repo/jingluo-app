@@ -1,0 +1,237 @@
+/**
+ * Metro 配置：monorepo watch/paths、NodeNext `.js` → `.ts/.tsx/.jsx` 缓存解析、
+ * Web `wasm` 资源、构建期全局预注入脚本与 Web 开发态消费网关同源反代。
+ */
+const fs = require('node:fs')
+const path = require('node:path')
+const { getDefaultConfig } = require('expo/metro-config')
+
+const projectRoot = __dirname
+const repoRoot = path.resolve(projectRoot, '..', '..')
+const config = getDefaultConfig(projectRoot)
+
+const portIdx = process.argv.indexOf('--port')
+const cliPort = portIdx >= 0 ? process.argv[portIdx + 1] : process.env.PORT
+if (process.env.JINGLUO_ANDROID_IDENTITY === '1' || String(cliPort ?? '').trim() === '8086') {
+  process.env.JINGLUO_ANDROID_IDENTITY = '1'
+  config.cacheVersion = `${config.cacheVersion ?? 'jingluo'}-android-identity`
+}
+
+config.watchFolders = [repoRoot]
+config.resolver.nodeModulesPaths = [path.join(projectRoot, 'node_modules'), path.join(repoRoot, 'node_modules')]
+config.resolver.extraNodeModules = {
+  ...(config.resolver.extraNodeModules ?? {}),
+  '@jingluo/contracts': path.join(repoRoot, 'packages/contracts/src'),
+  '@jingluo/core': path.join(repoRoot, 'packages/core/src'),
+  '@jingluo/infrastructure': path.join(repoRoot, 'packages/infrastructure/src'),
+  '@jingluo/ui-native': path.join(repoRoot, 'packages/ui-native/src'),
+  '@jingluo/design-tokens': path.join(repoRoot, 'packages/design-tokens'),
+  '@jingluo/attachment-sdk': path.join(repoRoot, 'packages/attachment-sdk/src'),
+}
+
+const JS_SPECIFIER = /\.(?:js|jsx|mjs|cjs)$/
+const TS_FALLBACK_EXTS = ['.ts', '.tsx', '.jsx']
+const upstreamResolveRequest = config.resolver.resolveRequest
+const PKG_SUBPATH_ALIASES = {
+  '@jingluo/infrastructure/backup/private-dir': path.join(repoRoot, 'packages/infrastructure/src/backup/private-dir-adapter'),
+  '@jingluo/ui-native/settings': path.join(repoRoot, 'packages/ui-native/src/settings/SettingsDialogShell'),
+}
+
+const resolveCache = new Map()
+const fallbackExtCache = new Map()
+
+config.resolver.resolveRequest = (context, moduleName, platform) => {
+  const origin = context.originModulePath ?? ''
+  const plat = platform ?? ''
+  const cacheKey = `${origin}\0${moduleName}\0${plat}`
+  const cached = resolveCache.get(cacheKey)
+  if (cached !== undefined) {
+    if (fs.existsSync(cached.filePath)) return cached
+    resolveCache.delete(cacheKey)
+  }
+
+  const resolveWith = (specifier) =>
+    upstreamResolveRequest ? upstreamResolveRequest(context, specifier, platform) : context.resolveRequest(context, specifier, platform)
+  const record = (res) => {
+    if (res && typeof res.filePath === 'string' && fs.existsSync(res.filePath)) resolveCache.set(cacheKey, res)
+    return res
+  }
+
+  const aliased = PKG_SUBPATH_ALIASES[moduleName]
+  if (aliased !== undefined) {
+    try { return record(resolveWith(aliased)) } catch { /* fall through */ }
+  }
+
+  const isRelJs = origin !== '' && moduleName.startsWith('.') && JS_SPECIFIER.test(moduleName)
+  const stem = isRelJs ? moduleName.replace(JS_SPECIFIER, '') : null
+  const extKey = stem !== null ? `${path.resolve(path.dirname(origin), stem)}\0${plat}` : null
+  const cachedExt = extKey !== null ? fallbackExtCache.get(extKey) : undefined
+  if (cachedExt !== undefined) {
+    try { return record(resolveWith(`${stem}${cachedExt}`)) } catch { fallbackExtCache.delete(extKey) }
+  }
+
+  try {
+    return record(resolveWith(moduleName))
+  } catch (error) {
+    if (!JS_SPECIFIER.test(moduleName)) throw error
+    const fallbackStem = stem ?? moduleName.replace(JS_SPECIFIER, '')
+    for (const ext of TS_FALLBACK_EXTS) {
+      try {
+        const res = record(resolveWith(`${fallbackStem}${ext}`))
+        if (extKey !== null && res && typeof res.filePath === 'string') fallbackExtCache.set(extKey, ext)
+        return res
+      } catch { /* try next */ }
+    }
+    throw error
+  }
+}
+
+if (!config.resolver.assetExts.includes('wasm')) config.resolver.assetExts = [...config.resolver.assetExts, 'wasm']
+
+// check-config-parity.mjs ⑤ 会校验下方调用里的 __API_ORIGIN__ 字面量
+const rawBuildGlobals = require(path.join(repoRoot, 'scripts', 'lib', 'build-globals.mjs')).loadBuildGlobals({
+  __API_ORIGIN__: 'https://api.deepseek.com',
+}).globals
+
+const devConsumeBaseUrl = String(process.env.JINGLUO_DEV_CONSUME_BASE_URL || '').trim()
+const devPayBaseUrl = String(process.env.JINGLUO_DEV_PAY_BASE_URL || '').trim()
+const BUILD_GLOBALS = devConsumeBaseUrl || devPayBaseUrl
+  ? {
+      ...rawBuildGlobals,
+      __ENDPOINTS__: {
+        ...rawBuildGlobals.__ENDPOINTS__,
+        consume: { ...rawBuildGlobals.__ENDPOINTS__.consume, baseUrl: devConsumeBaseUrl || rawBuildGlobals.__ENDPOINTS__.consume.baseUrl },
+        pay: { ...rawBuildGlobals.__ENDPOINTS__.pay, baseUrl: devPayBaseUrl || rawBuildGlobals.__ENDPOINTS__.pay.baseUrl },
+      },
+    }
+  : rawBuildGlobals
+
+const injectedGlobalsPath = path.join(projectRoot, 'node_modules', '.cache', 'jingluo-metro-globals.js')
+fs.mkdirSync(path.dirname(injectedGlobalsPath), { recursive: true })
+fs.writeFileSync(
+  injectedGlobalsPath,
+  [
+    '// Auto-generated by apps/mobile/metro.config.js',
+    'var g = typeof globalThis !== "undefined" ? globalThis : typeof global !== "undefined" ? global : this;',
+    ...Object.entries(BUILD_GLOBALS).map(([k, v]) => `if (typeof g.${k} === "undefined") g.${k} = ${JSON.stringify(v)};`),
+    '',
+  ].join('\n'),
+  'utf8',
+)
+
+const upstreamGetPolyfills = config.serializer?.getPolyfills
+config.serializer = {
+  ...config.serializer,
+  getPolyfills: (ctx) => [...(typeof upstreamGetPolyfills === 'function' ? upstreamGetPolyfills(ctx) : []), injectedGlobalsPath],
+}
+
+// Web 开发态同源反代（只转发 consume.apiV1Prefix 与 consume.gatewayPrefix）
+const endpointsJson = JSON.parse(fs.readFileSync(path.join(repoRoot, 'config', 'endpoints.json'), 'utf8'))
+const testGatewayEnabled = process.env.NODE_ENV === 'development' && process.env.EXPO_PUBLIC_JINGLUO_TEST_GATEWAY === '1'
+const consumeUpstream = new URL(testGatewayEnabled ? 'http://103.236.96.124:18801' : endpointsJson.consume.baseUrl)
+const testProto = process.env.EXPO_PUBLIC_JINGLUO_TEST_GATEWAY_PROTOCOL
+const testGatewayKey = testGatewayEnabled
+  ? (testProto === 'claude' ? process.env.JINGLUO_TEST_GATEWAY_CLAUDE_KEY : testProto === 'deepseek' ? process.env.JINGLUO_TEST_GATEWAY_DEEPSEEK_KEY : process.env.JINGLUO_TEST_GATEWAY_OPENAI_KEY)?.trim()
+  : undefined
+const testInferencePath = testProto === 'claude' ? '/v1/messages' : testProto === 'openai-chat' || testProto === 'deepseek' ? '/v1/chat/completions' : '/v1/responses'
+const testAccountUpstream = testGatewayEnabled && process.env.JINGLUO_TEST_GATEWAY_ACCOUNT_TUNNEL === '1' ? new URL('http://127.0.0.1:18080') : undefined
+const testAccountPaths = {
+  GET: new Set(['/api/v1/settings/public', '/api/v1/auth/me', '/api/v1/user/profile', '/api/v1/user/aff', '/api/v1/usage', '/api/v1/usage/stats', '/api/v1/redeem/history', '/api/v1/keys', '/api/v1/payment/plans', '/api/v1/payment/orders/my', '/api/v1/announcements']),
+  POST: new Set(['/api/v1/auth/login']),
+}
+const PROXY_PREFIXES = [endpointsJson.consume.apiV1Prefix, endpointsJson.consume.gatewayPrefix]
+const HOP_BY_HOP = ['connection', 'keep-alive', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade']
+const pathnameOf = (url) => (typeof url !== 'string' ? '' : url.includes('?') ? url.slice(0, url.indexOf('?')) : url)
+const isTestAccountReq = (req) => testAccountUpstream !== undefined && testAccountPaths[req.method]?.has(pathnameOf(req.url)) === true
+const shouldProxy = (url) => {
+  const p = pathnameOf(url)
+  return PROXY_PREFIXES.some((prefix) => p === prefix || p.startsWith(`${prefix}/`))
+}
+
+const createProxyRequest = (req) => {
+  const isTestAcct = testGatewayEnabled && isTestAccountReq(req)
+  const upstream = isTestAcct ? testAccountUpstream : consumeUpstream
+  const transport = upstream.protocol === 'https:' ? require('node:https') : require('node:http')
+  const headers = isTestAcct
+    ? { authorization: req.headers.authorization, 'content-type': 'application/json' }
+    : testGatewayEnabled
+      ? testProto === 'claude'
+        ? { 'x-api-key': testGatewayKey, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' }
+        : { authorization: `Bearer ${testGatewayKey}`, 'content-type': 'application/json' }
+      : { ...req.headers }
+  if (headers.authorization === undefined) delete headers.authorization
+  for (const name of HOP_BY_HOP) delete headers[name]
+  headers.host = upstream.host
+  delete headers.origin
+  delete headers.referer
+  return transport.request({
+    protocol: upstream.protocol,
+    hostname: upstream.hostname,
+    port: upstream.port === '' ? (upstream.protocol === 'https:' ? 443 : 80) : Number(upstream.port),
+    method: req.method,
+    path: req.url,
+    headers,
+  })
+}
+
+const consumeProxyMiddleware = (req, res) => {
+  const proxyReq = createProxyRequest(req)
+  proxyReq.on('response', (upRes) => {
+    if (testGatewayEnabled) {
+      const status = upRes.statusCode ?? 502
+      const ct = upRes.headers['content-type'] ?? 'application/json'
+      if ((status >= 300 && status < 400) || !/^(application\/json|text\/event-stream)(?:;|$)/i.test(ct)) {
+        upRes.resume()
+        res.writeHead(502, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: { message: 'Unexpected test gateway response' } }))
+        return
+      }
+      res.writeHead(status, { 'content-type': ct, 'x-content-type-options': 'nosniff', 'cache-control': 'no-store' })
+    } else {
+      res.writeHead(upRes.statusCode ?? 502, upRes.headers)
+    }
+    upRes.pipe(res)
+  })
+  proxyReq.on('error', (error) => {
+    if (res.headersSent) return res.destroy(error)
+    res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' })
+    res.end(JSON.stringify({ code: 502, message: `dev same-origin proxy failed: ${error.message}`, reason: 'DEV_PROXY_UPSTREAM_UNREACHABLE', upstream: consumeUpstream.origin }))
+  })
+  req.pipe(proxyReq)
+}
+
+const upstreamEnhanceMiddleware = config.server?.enhanceMiddleware
+config.server = {
+  ...config.server,
+  enhanceMiddleware: (metroMiddleware, server) => {
+    const base = typeof upstreamEnhanceMiddleware === 'function' ? upstreamEnhanceMiddleware(metroMiddleware, server) : metroMiddleware
+    return (req, res, next) => {
+      if (!shouldProxy(req.url)) return base(req, res, next)
+      if (testGatewayEnabled) {
+        const loopback = req.socket.remoteAddress === '127.0.0.1' || req.socket.remoteAddress === '::ffff:127.0.0.1'
+        const localHost = /^127\.0\.0\.1:\d+$/.test(req.headers.host ?? '')
+        const origin = req.headers.origin
+        const testInfer = req.method === 'POST' && (req.url === testInferencePath || (req.url === '/v1/responses' && testProto === 'openai-chat')) && req.headers.authorization === 'Bearer test-gateway-proxy' && !!testGatewayKey
+        if (!loopback || !localHost || (origin !== undefined && origin !== `http://${req.headers.host}`) || (!testInfer && !isTestAccountReq(req))) {
+          res.writeHead(503, { 'content-type': 'application/json' })
+          return res.end(JSON.stringify({ error: { message: 'Unavailable in the isolated test gateway profile' } }))
+        }
+      }
+      return consumeProxyMiddleware(req, res, next)
+    }
+  },
+}
+
+if (process.env.JINGLUO_ACCEPT_NATIVE === '1') {
+  const acceptResolveRequest = config.resolver.resolveRequest
+  const ACCEPT_SHIM = path.join(__dirname, 'accept-env', 'hostCapabilityShim.ts')
+  config.resolver.resolveRequest = (context, moduleName, platform) => {
+    const result = acceptResolveRequest(context, moduleName, platform)
+    const filePath = result !== null && typeof result === 'object' ? String(result.filePath ?? '') : ''
+    return filePath.replace(/\\/g, '/').endsWith('/presentation/settings/hostCapabilityAdapter.ts')
+      ? { ...result, filePath: ACCEPT_SHIM }
+      : result
+  }
+}
+
+module.exports = config

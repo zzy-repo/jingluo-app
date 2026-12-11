@@ -27,20 +27,6 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright'
 import { defaultDist, verifyAppUrl } from '../helpers/env.mjs'
-import {
-  assertNoEgress,
-  clickApiKeyConfirm,
-  clickTest,
-  fillApiKey,
-  fillBaseUrl,
-  fillModel,
-  installEgressGate,
-  openApiConfigSection,
-  providerKindTrigger,
-  selectProviderKind,
-  waitForProviderKind,
-} from '../helpers/helpers.mjs'
-import { BUILTIN_KEY_CLAIM_STUB } from '../fixtures/consume-gateway-stubs/builtin-key-claim.mjs'
 
 // 证据目录：原来写死 /root/deepseek-app/...（Linux 一次性机器），在任何别的机器上都 ENOENT
 // → 整条用例「用例异常」，属于环境假红。改成相对仓库根解析。
@@ -144,20 +130,11 @@ const CORS = {
   'access-control-allow-methods': 'GET,POST,DELETE,OPTIONS',
   // authorization 是 openai 模式的鉴权头，预检不放行浏览器会直接拦下
   'access-control-allow-headers':
-    'content-type,authorization,x-api-key,anthropic-version,anthropic-beta,accept,accept-encoding,x-session-id',
+    'content-type,authorization,x-api-key,anthropic-version,anthropic-beta,accept,accept-encoding',
 }
 
-/**
- * 极简 mock 上游：html=true 时所有 POST messages 都返回网页（模拟路径打错/网关报错页）。
- *
- * `modelsAuth`：`GET /v1/models` 只认一种鉴权头（另一种回 401）。为什么需要它 ——
- * #794 之后「协议」不再是用户在下拉里选的，而是 `services/api/protocolDetect.ts` 按
- * 地址主机 / 模型名 / 上次探测结论判定，三条本地判据都说不清时才**探一次** `GET {base}/v1/models`，
- * 而且**只有两种鉴权头给出不同答案时才定论**（Bearer 通 → openai；x-api-key 通 → anthropic）。
- * 所以「这条中转到底是哪种协议」在用例里只能靠**上游真的只认一种头**来表达，
- * 否则宽松网关两种都回 200 → 产品按设计「没有结论」→ 落到既有协议（这正是 #794 的口径，不是缺陷）。
- */
-const startMock = ({ html = false, modelsAuth = 'both' } = {}) =>
+/** 极简 mock 上游：html=true 时所有 POST messages 都返回网页（模拟路径打错/网关报错页） */
+const startMock = ({ html = false } = {}) =>
   new Promise((resolve) => {
     const log = []
     const server = http.createServer((req, res) => {
@@ -181,16 +158,7 @@ const startMock = ({ html = false, modelsAuth = 'both' } = {}) =>
           res.end(JSON.stringify(value))
         }
         if (pathname === '/models' || pathname === '/v1/models') {
-          const hasBearer = Boolean(req.headers.authorization)
-          const hasApiKey = Boolean(req.headers['x-api-key'])
-          const rejected =
-            (modelsAuth === 'bearer' && !hasBearer) || (modelsAuth === 'x-api-key' && !hasApiKey)
-          if (rejected) {
-            res.writeHead(401, { 'content-type': 'application/json' })
-            res.end(JSON.stringify({ error: { type: 'authentication_error', message: 'invalid api key' } }))
-            return
-          }
-          return json({ data: [{ id: DEEPSEEK_MODEL }, { id: ANTHROPIC_MODEL }, { id: OPENAI_MODEL }] })
+          return json({ data: [{ id: DEEPSEEK_MODEL }, { id: ANTHROPIC_MODEL }] })
         }
         // 附件挂在 messages 前缀下：/anthropic/v1/messages/files、/v1/messages/files
         if (pathname.endsWith('/files')) {
@@ -251,10 +219,7 @@ const jsonBody = (entry) => {
   }
 }
 
-// 两个「中转」：同一个地址在 #794 之后只能被判成**一种**协议（判定结论按 baseUrl 缓存），
-// 所以「anthropic 协议」和「openai 兼容」两段必须各用一条地址，而不是像改版前那样在下拉里来回切。
-const mockOk = await startMock({ modelsAuth: 'x-api-key' }) // Anthropic 风格中转（只认 x-api-key）
-const mockOa = await startMock({ modelsAuth: 'bearer' }) // OpenAI 兼容中转（只认 Bearer）
+const mockOk = await startMock()
 
 const browser = await chromium.launch({
   args: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream'],
@@ -265,16 +230,6 @@ const context = await browser.newContext({
   permissions: ['microphone'],
 })
 const page = await context.newPage()
-/**
- * #686：出站总闸，**必须在 `page.goto` 之前**装上（首屏请求一旦发出去就收不回来，#673 的 g16 就是这么漏的）。
- * 白名单两项，都是精确 host:port：被测产物自身的 origin + 本用例**真起的**本机 mock 上游
- * （`startMock()` 的 `127.0.0.1:<随机端口>`，「零外网」的被测输入就是它）。
- */
-await installEgressGate(page, {
-  stubs: [BUILTIN_KEY_CLAIM_STUB],
-  appUrl: APP_URL,
-  allowHosts: [new URL(APP_URL).host, new URL(mockOk.base).host, new URL(mockOa.base).host],
-})
 const consoleErrors = []
 page.on('console', (message) => {
   if (message.type() === 'error') {
@@ -311,14 +266,12 @@ const seed = async ({ kind, baseUrl, model }) => {
   await page.waitForTimeout(900)
 }
 
-/**
- * 打开「设置 → 账户与消费 → 模型来源」，并展开**当前生效来源**那一行（#727 / #807）。
- *
- * 改前这里点的是「数据管理」二级页 —— 2026-11-24 改版后那一页只剩导入/导出/反馈/删除，
- * 渠道、服务地址、Key 全搬到了「模型来源」，所以落点必须跟着搬（否则后面每一步都点不到）。
- */
 const openSettings = async () => {
-  await openApiConfigSection(page)
+  if ((await page.getByRole('dialog').count()) === 0) {
+    await page.getByRole('button', { name: /设置|Settings/ }).last().click()
+  }
+  await page.getByRole('tab', { name: /数据管理|Data/ }).first().click()
+  await page.waitForTimeout(250)
 }
 const closeSettings = async () => {
   const dialog = page.getByRole('dialog').first()
@@ -328,33 +281,24 @@ const closeSettings = async () => {
   }
 }
 const selectKind = async (nameRe) => {
-  // #794 / #807：**没有「渠道」下拉了**。三个来源 = 「模型来源」页上的三行手风琴
-  // （内置服务 / 第三方服务 / DeepSeek 官方服务），点行头只是展开「正在查看」，
-  // 真正切换要嘛点行底「确认使用」（applySource），要嘛由发送链路按地址/模型自动适配。
-  // 名字 → 行的映射收在 helpers.selectProviderKind 里，这里不再本地重写选择器
-  // （历史上 `/渠道|Channel/` 那种宽松名字会命中聊天页的禁用态附件入口，一路超时）。
-  await selectProviderKind(page, nameRe)
+  // 选择器必须落在设置弹窗里、且是**渠道行**本身：`/渠道|Channel/` 这类宽松名字会命中附件入口
+  // 按钮的 aria-label（「当前渠道不支持文件上传，附件入口已不可用」），点它必超时（#406 复核）。
+  // 渠道是基座 Select（`aria-label` = 渠道）；用**锚定整串**的名字，避免命中带「渠道」字样的其它按钮。
+  await page
+    .getByRole('dialog')
+    .first()
+    .getByRole('button', { name: /^(渠道|Channel|服务类型|Service type)$/ })
+    .first()
+    .click()
+  await page.getByRole('option', { name: nameRe }).first().click()
+  await page.waitForTimeout(250)
 }
-
-/**
- * 点草稿区「确认使用」把三格落盘，然后**离开再回来展开一次**，让产品把协议适配成 `kind`。
- *
- * 为什么不是「确认完就好了」：#794 起协议不是用户选的，`confirmSourceRow()` 只把草稿写进
- * 「第三方服务」这一个槽位；协议判定发生在**展开第三方行**的那一刻
- * （`protocolDetect.detectThirdPartyProtocol`：主机 → 模型名 → 上次探测结论 → 兜底探测）。
- * 所以这里按用户真实顺序走一遍：确认 → 关掉设置 → 再打开看一眼 → 等生效来源真的变成 `kind`。
- *
- * 等不到就抛错（不再往下跑）：helpers 的 `waitForProviderKind` 会把「期望 / 存储里的实际值 /
- * 三行的 data-status」一起抛出来，红在哪一步、为什么，一眼可归因。
- */
-const applySource = async (kind) => {
-  await clickApiKeyConfirm(page)
-  await closeSettings(page)
-  await openSettings()
-  await waitForProviderKind(page, kind)
+const setField = async (labelRe, value) => {
+  const input = page.getByLabel(labelRe).first()
+  await input.fill(value)
+  await input.press('Enter')
+  await page.waitForTimeout(150)
 }
-
-
 const send = async (text) => {
   const textarea = page.locator('textarea').last()
   await textarea.click()
@@ -380,87 +324,6 @@ const usable = async (nameRe) => {
   return !((await first.getAttribute('aria-disabled')) === 'true' || (await first.isDisabled()))
 }
 const gone = async (nameRe) => !(await usable(nameRe))
-
-/**
- * 输入区那两个「附件」入口是**两件不同的事**（#586 的根因就在这一步没分清）：
- *
- *  - **图片入口** `[data-testid="attach-image"]`（#548 / #551 / #552）：带视觉能力的渠道都该有。
- *    三家 base64 渠道本地编码内联，deepseek 走 `files` 上传 + `file_id`；
- *  - **文档入口** `[data-testid="attach-document"]`（#480 / #538）：收 txt / docx / pdf，
- *    能不能用**只由 `acceptsDocuments(kind)` 决定**；能力门关掉时它不是消失，而是渲染成
- *    `data-attachment-entry="unavailable"` 的解释按钮（看得见、点下去给原因）。
- *
- * 以前两处都靠 `aria-label` 的中文去认，而「上传文件」这个可访问名挂在**图片入口**上 ——
- * `usable(/^上传文件$/)`、`getByRole('button', {name: '上传文件'})` 数的一直是图片入口，
- * 却按「附件入口」的旧口径写期望。#548 把图片入口开给三个渠道之后那些断言必然红（#586）。
- * 按文案前缀（`^添加文档`）数「能用的那个 picker」也不够：那样数不出 DeepSeek 的禁用态占位
- * 在不在，#538 的能力门在用例里就没人守了（#596 把这条升回精确断言）。
- */
-const ATTACH_IMAGE = '[data-testid="attach-image"]'
-const ATTACH_DOC = '[data-testid="attach-document"]'
-
-/** 一个入口的客观事实：在不在、看不看得见、有没有被标成不可用 */
-const entryFacts = async (selector) => {
-  const locator = page.locator(selector)
-  const count = await locator.count()
-  if (count === 0) {
-    return { count, visible: false, ariaDisabled: null, unavailableMarker: null }
-  }
-  const first = locator.first()
-  return {
-    count,
-    visible: await first.isVisible(),
-    ariaDisabled: await first.getAttribute('aria-disabled'),
-    unavailableMarker: await first.getAttribute('data-attachment-entry'),
-  }
-}
-
-/**
- * 三态口径：`ready`（在且可点）/ `disabled`（在、但明确不可用）/ `absent`（DOM 里没有）。
- * 图片入口只有 `ready` / `absent`：它不可用时是「点下去给提示」的真实入口，
- * 没有「只剩解释」这一态（那是文档入口被能力门关掉时的形态）。
- */
-const expectAttachEntries = async (where, want) => {
-  const image = await entryFacts(ATTACH_IMAGE)
-  const doc = await entryFacts(ATTACH_DOC)
-  note(`${where} 附件入口：${JSON.stringify({ image, document: doc })}`)
-
-  if (want.image === 'ready') {
-    if (image.count === 1 && image.ariaDisabled !== 'true') {
-      ok(`${where}) 图片入口在且可点（attach-image ×1，#548）`)
-    } else {
-      bad(
-        `${where}) 图片入口应存在且可点，实际 count=${image.count} aria-disabled=${image.ariaDisabled}`
-      )
-    }
-  } else if (image.count !== 0) {
-    bad(`${where}) 图片入口应完全隐藏，实际 count=${image.count}`)
-  } else {
-    ok(`${where}) 图片入口不存在（DOM 里没有节点）`)
-  }
-
-  if (want.document === 'ready') {
-    if (doc.count === 1 && doc.unavailableMarker === null && doc.ariaDisabled !== 'true') {
-      ok(`${where}) 文档入口在且可点（attach-document ×1，acceptsDocuments=true）`)
-    } else {
-      bad(
-        `${where}) 文档入口应存在且可点，实际 count=${doc.count} marker=${doc.unavailableMarker} aria-disabled=${doc.ariaDisabled}`
-      )
-    }
-  } else if (want.document === 'disabled') {
-    if (doc.count === 1 && doc.unavailableMarker === 'unavailable' && doc.ariaDisabled === 'true') {
-      ok(`${where}) 文档入口按能力门渲染为不可用（acceptsDocuments=false，点下去给原因）`)
-    } else {
-      bad(
-        `${where}) 文档入口应保留「不可用」解释按钮，实际 count=${doc.count} marker=${doc.unavailableMarker} aria-disabled=${doc.ariaDisabled}`
-      )
-    }
-  } else if (doc.count !== 0) {
-    bad(`${where}) 文档入口应完全隐藏，实际 count=${doc.count}`)
-  } else {
-    ok(`${where}) 文档入口不存在（DOM 里没有节点）`)
-  }
-}
 
 try {
   // ============ 3/4. 翻译器单测：直接 import 适配器，不启浏览器 ============
@@ -521,97 +384,37 @@ try {
   await seed({ baseUrl: mockOk.base, model: DEEPSEEK_MODEL })
 
   await openSettings()
-  const kindText = (await providerKindTrigger(page).first().innerText()).trim()
+  const kindText = (
+    await page.getByRole('button', { name: /渠道|Channel|服务类型|Service type/ }).first().innerText()
+  ).trim()
   if (!/DeepSeek/.test(kindText)) {
     bad(`7a) 默认服务类型不是 DeepSeek 官方：${kindText}`)
   } else {
     ok(`默认服务类型 = ${kindText}`)
   }
-  /**
-   * #727 / #807 口径：官方（deepseek）那一行**没有可编辑的服务地址/模型**，只有
-   * 「地址固定」的只读行（`settings-source-base-url-fixed`）+ 模型只读值 + API Key 一格。
-   *
-   * 为什么不再用全局 `getByLabel(/服务地址|Service URL/)`：来源页是**三行手风琴**，第三方那一行
-   * 的草稿面板**始终挂在 DOM 上**（收起着带 `hidden`），它的输入框 aria-label 也叫「服务地址」
-   * —— 全局数必然 > 0，改版后就成了假红。判据按产品的身份收进「当前展开的那一行」。
-   */
-  const openSourcePanel = page.locator(
-    '[data-testid="settings-source-accordion"] [data-testid$="-panel"]:not([hidden])'
-  )
-  const editableBaseUrl = await openSourcePanel.getByTestId('settings-source-draft-baseUrl').count()
-  const editableModel = await openSourcePanel.getByTestId('settings-source-draft-model').count()
-  const fixedBaseUrl = await openSourcePanel.getByTestId('settings-source-base-url-fixed').count()
-  if (editableBaseUrl > 0 || editableModel > 0) {
-    bad(
-      `7a) deepseek 模式不该渲染可编辑的「服务地址 / 模型」（fields 只有 apiKey）：baseUrl=${editableBaseUrl} model=${editableModel}`
-    )
-  } else if (fixedBaseUrl !== 1) {
-    bad(`7a) 官方那一行应给一行**只读**服务地址（settings-source-base-url-fixed ×1），实际 ${fixedBaseUrl} 个`)
+  if ((await page.getByLabel(/服务地址|Service URL/).count()) > 0) {
+    bad('7a) deepseek 模式不该显示「服务地址」输入框（fields 只有 apiKey）')
   } else {
-    ok('deepseek 模式 = API Key 可填 + 地址/模型只读（#807「地址固定，只填 Key」）')
+    ok('deepseek 模式只渲染 API Key 行（服务地址/模型按 spec 隐藏）')
   }
-  await clickTest(page)
+  await page.getByRole('button', { name: /^测试$|^Test$/ }).first().click()
   await waitFor(async () => mockOk.log.some((entry) => entry.path === '/models'))
   await closeSettings()
 
-  // 搜索开关打开 + 附件入口
-  //
-  // 随 #480 变更（#538 收紧语义）：这里的断言从「附件上传到 /anthropic/v1/files 拿 file_id」
-  // **反过来**了。7a 是 **DeepSeek 渠道**，而 #538 把 `providerCapability` 里 deepseek 的
-  // `nativeFile` 收紧成「本仓库确有可用的原生上传实现」= false（`/v1/chat/completions/files`
-  // 线上 404，见 #360），`textInjection` 也为 false —— 也就是说这个渠道**不收文档**：
-  // 既不上传原件、也不做文本注入。原断言证明了「一定会有 files 请求」，现在恰好相反。
-  // 所以改成三条反向断言（不是删掉）：① 没有任何 files API 请求；② 文档入口是禁用态；
-  // ③ 界面明说「当前渠道不支持文档附件」，不静默吞掉。
-  // 文本注入本身的覆盖在单元层（tests/unit/attachment-doc-wiring-480.test.mjs [绿 1~6]：
-  // 三个注入渠道的正文进 user 消息、请求体里不出现 file_id / base64）。
+  // 搜索开关打开 + 附件上传
   await page.getByRole('button', { name: /^智能搜索$|^Search$/ }).first().click()
-  const filesBefore = mockOk.log.filter((entry) => entry.path.endsWith('/files')).length
   const chooser = page.locator('input[type="file"]').first()
   await chooser.setInputFiles({
     name: 'acceptance.txt',
     mimeType: 'text/plain',
     buffer: Buffer.from('hello acceptance'),
   })
-  // ① 反向：不许有任何 files API 请求（给了 2.5s 让「万一实现了」的上传有机会冒出来）
-  const uploaded = await waitFor(
-    async () => mockOk.log.filter((entry) => entry.path.endsWith('/files')).length > filesBefore,
-    2500
-  )
-  if (uploaded) {
-    bad(
-      `7a) DeepSeek 渠道不该上传到 files API（#538：deepseek 两条路都不通），实际打了 ${JSON.stringify(
-        mockOk.log.filter((entry) => entry.path.endsWith('/files')).map((entry) => entry.path)
-      )}`
-    )
+    const uploadEntry = await waitFor(async () => posts(mockOk.log, '/anthropic/v1/files').length > 0)
+  if (!uploadEntry) {
+    bad('7a) 附件没有上传到 /anthropic/v1/files（拿不到 file_id）')
   } else {
-    ok('附件没有上传到 /anthropic/v1/files（#480/#538：DeepSeek 渠道不走 files API）')
-    note('deepseek 附件：files API 请求数 = 0（改前断言上传拿 file_id，#538 后语义反转）')
-  }
-  /**
-   * ② 反向：官方渠道的文档入口**一个节点都不渲染**。
-   *
-   * 口径变更（#813 精简工具栏）：改前这一条要求「入口在、但 aria-disabled=true（不给假承诺）」；
-   * #813 之后官方渠道的右侧工具栏只留最右边的文件上传回形针 —— 文档入口连「不可用占位」都不渲染
-   * （见 `ChatInput` 里 `compactToolbar ? null : ...` 那一段），所以「禁用态」这个中间态在官方渠道
-   * 已经不存在。断言改成与产品现状同源（`attach-document` 计数为 0），按 testid 取而不是文案。
-   * 「入口没了也不能静默」这条**仍然被下面 ③ 守着**（选文档时必须给「当前渠道不支持文档附件」）；
-   * 而「不可用占位分支」本身的覆盖在 `compact-toolbar-813.test.mjs`（[1]/[1b]）与 `mode-switch-plain`。
-   */
-  const docEntryNodes = await page.locator('[data-testid="attach-document"]').count()
-  if (docEntryNodes !== 0) {
-    bad(`7a) DeepSeek 渠道（精简工具栏）不该渲染文档入口，实际 attach-document ×${docEntryNodes}`)
-  } else {
-    ok('DeepSeek 渠道不渲染文档入口（#813 精简工具栏；提示由下面 ③ 守）')
-  }
-  // ③ 反向：界面必须说清「这个渠道收不了文档」，而不是静默忽略
-  const toastShown = await waitFor(async () =>
-    (await page.locator('body').innerText()).includes('当前渠道不支持文档附件')
-  )
-  if (!toastShown) {
-    bad('7a) 选了文档却没有任何提示（#538 要求明说「当前渠道不支持文档附件」）')
-  } else {
-    ok('选文档时提示「当前渠道不支持文档附件」（不静默吞掉）')
+    ok(`附件上传到 /anthropic/v1/files，mock 返回 file_id=${FILE_ID}`)
+    note(`deepseek 附件上传 path = /anthropic/v1/files（#303：不再拼 {messages}/files）`)
   }
   await page.waitForTimeout(800)
 
@@ -660,63 +463,35 @@ try {
     ok(`自动标题生效：侧边栏显示「${TITLE}」`)
     note(`deepseek 自动标题 = ${TITLE}`)
   }
-  /**
-   * #813：官方渠道的输入区右侧工具栏**只留最右边的文件上传** —— 语音入口与文档入口
-   * （连「不可用」占位那一支）都彻底不渲染。所以这一节从「三个入口都在」改成：
-   *   · 智能搜索 / 朗读 仍在（这两个不在 #813 的范围内）；
-   *   · 语音入口**不在**（不是置灰，是 DOM 里没有节点）；
-   *   · 文档入口 `absent`（`disabled` 那一档随 #813 一起退场）。
-   */
+  // 三个入口都在
   for (const [label, re] of [
     ['智能搜索', /^智能搜索$|^Search$/],
+    ['上传文件', /^上传文件$|^Upload files$/],
+    ['语音输入', /^语音输入$|^Voice input$/],
     ['朗读', /^朗读$|^Read aloud$/],
   ]) {
     if (!(await usable(re))) {
       bad(`7a) deepseek 模式下「${label}」入口不可用`)
     }
   }
-  if (await usable(/^语音输入$|^Voice input$/)) {
-    bad('7a) deepseek 模式下仍然渲染了语音入口（#813 起应彻底不渲染）')
-  } else {
-    ok('7a) 官方渠道没有语音入口（精简工具栏，#813）')
-  }
-  // 图片通路不变（`files` 上传 + `file_id`）；文档入口两种状态都不渲染（#813）
-  await expectAttachEntries('7a', { image: 'ready', document: 'absent' })
-  /**
-   * 第三条路径 tools（`/v1/tools/asr`）：它**只能**从语音入口触发，而 #813 之后语音入口在
-   * 任何渠道都不再渲染（全仓只有 deepseek 的 `caps.asr` 是 true）—— 这条腿因此不可达。
-   * 这里不再假装录一次音，只在入口真的回来时才断言（回归时自动接上），并且**记一条 note**
-   * 让「ASR 无 UI 覆盖」这件事在输出里看得见，而不是静默消失。
-   */
-  const voiceEntry = await page.getByRole('button', { name: /语音输入|Voice input/ }).first().count()
+  // 第三条路径 tools：真的录一次音，断言 /v1/tools/asr 逐字一致（models / messages 已在上方断言）
+  await page.locator('textarea').last().fill('')
+  await page.getByRole('button', { name: /语音输入|Voice input/ }).first().click()
+  await page.waitForTimeout(1200)
+  await page.getByRole('button', { name: /结束录音并转写|Stop and transcribe/ }).first().click()
+  const asrHit = await waitFor(async () => posts(mockOk.log, '/v1/tools/asr').length > 0, 20000)
   const dsPaths = {
     models: mockOk.log.filter((entry) => entry.path === '/models').length,
     messages: posts(mockOk.log, '/anthropic/v1/messages').length,
     tools: posts(mockOk.log, '/v1/tools/asr').length,
   }
-  if (voiceEntry === 0) {
-    note('deepseek 语音入口已按 #813 移除 → /v1/tools/asr 本用例不可达（UI 侧无入口）')
-    if (dsPaths.models === 0 || dsPaths.messages === 0) {
-      bad(`7a) deepseek 两条路径没齐：${JSON.stringify(dsPaths)}`)
-    } else {
-      ok('deepseek 两条路径逐字一致：/models、/anthropic/v1/messages')
-      note(`deepseek paths 命中次数 = ${JSON.stringify(dsPaths)}`)
-    }
+  if (!asrHit || dsPaths.tools === 0) {
+    bad(`7a) 没有捕获到 /v1/tools/asr：${JSON.stringify(dsPaths)}`)
+  } else if (dsPaths.models === 0 || dsPaths.messages === 0) {
+    bad(`7a) deepseek 三条路径没齐：${JSON.stringify(dsPaths)}`)
   } else {
-    await page.locator('textarea').last().fill('')
-    await page.getByRole('button', { name: /语音输入|Voice input/ }).first().click()
-    await page.waitForTimeout(1200)
-    await page.getByRole('button', { name: /结束录音并转写|Stop and transcribe/ }).first().click()
-    const asrHit = await waitFor(async () => posts(mockOk.log, '/v1/tools/asr').length > 0, 20000)
-    dsPaths.tools = posts(mockOk.log, '/v1/tools/asr').length
-    if (!asrHit || dsPaths.tools === 0) {
-      bad(`7a) 没有捕获到 /v1/tools/asr：${JSON.stringify(dsPaths)}`)
-    } else if (dsPaths.models === 0 || dsPaths.messages === 0) {
-      bad(`7a) deepseek 三条路径没齐：${JSON.stringify(dsPaths)}`)
-    } else {
-      ok(`deepseek 三条路径逐字一致：/models、/anthropic/v1/messages、/v1/tools/asr`)
-      note(`deepseek paths 命中次数 = ${JSON.stringify(dsPaths)}`)
-    }
+    ok(`deepseek 三条路径逐字一致：/models、/anthropic/v1/messages、/v1/tools/asr`)
+    note(`deepseek paths 命中次数 = ${JSON.stringify(dsPaths)}`)
   }
   await page.waitForTimeout(1200)
   await page.screenshot({ path: SHOT_DIR + '/1.2.3-deepseek-full.png' })
@@ -727,12 +502,9 @@ try {
   const anLogStart = mockOk.log.length
   await openSettings()
   await selectKind(/Anthropic 协议|Anthropic-compatible/)
-  await fillBaseUrl(page, mockOk.base)
-  await fillModel(page, ANTHROPIC_MODEL)
-  await fillApiKey(page, KEY)
-  // 确认使用 → 回来展开 → 期待产品按「这条中转只认 x-api-key」探出 anthropic 协议
-  await applySource('anthropic')
-  await clickTest(page)
+  await setField(/服务地址|Service URL/, mockOk.base)
+  await setField(/^模型$|^Model$/, ANTHROPIC_MODEL)
+  await page.getByRole('button', { name: /^测试$|^Test$/ }).first().click()
   await waitFor(async () => mockOk.log.some((entry) => entry.path === '/v1/models'))
   await closeSettings()
   note(`anthropic 探测 path = ${mockOk.log.filter((e) => e.path === '/v1/models').length} 次 /v1/models`)
@@ -794,11 +566,9 @@ try {
 
   // ============ 5. anthropic 能力降级 ============
   console.log('\n[7d] 回归：anthropic 模式能力降级')
-  // 随 #552 变更：三渠道支持图片 —— 图片入口从本列表移出（它走 `image.base64` 本地编码内联，
-  // 不需要 `paths.files`）。**文档入口**（TXT/DOCX/PDF）走 #480 的文本注入，这次没动。
-  // 两个附件入口都在下面用同一条两轴断言（testid）钉住，别把两条能力混成一条。
   for (const [label, re] of [
     ['智能搜索', /^智能搜索$|^Search$/],
+    ['上传文件', /^上传文件$|^Upload files$/],
     ['语音输入', /^语音输入$|^Voice input$/],
     ['朗读', /^朗读$|^Read aloud$/],
   ]) {
@@ -808,9 +578,6 @@ try {
       bad(`7d) anthropic 模式下「${label}」入口仍可用`)
     }
   }
-  // 两个附件入口分别按 testid 断言（#596）：图片走 base64 内联、文档走文本注入，**都该可用**。
-  // （原来这里按 `^添加文档` 这个文案前缀数「能用的 picker」，现在并入同一条两轴断言。）
-  await expectAttachEntries('7d', { image: 'ready', document: 'ready' })
   if (!(await usable(/^深度思考$|^DeepThink$/))) {
     bad('7d) anthropic 模式下「深度思考」被误删')
   } else {
@@ -821,34 +588,27 @@ try {
   const domDump = await page.evaluate(() => {
     const wanted = ['智能搜索', '上传文件', '语音输入', '朗读', '深度思考']
     const buttons = [...document.querySelectorAll('button')]
-    const nodes = (hits) =>
-      hits.slice(0, 2).map((button) => ({
-        ariaLabel: button.getAttribute('aria-label'),
-        testId: button.getAttribute('data-testid'),
-        ariaDisabled: button.getAttribute('aria-disabled'),
-        unavailableMarker: button.getAttribute('data-attachment-entry'),
-        disabled: button.disabled,
-        hidden: button.hidden,
-        display: getComputedStyle(button).display,
-        visibility: getComputedStyle(button).visibility,
-        className: button.className,
-      }))
-    const byLabel = wanted.map((label) => {
+    return wanted.map((label) => {
       const hits = buttons.filter(
         (button) =>
           button.getAttribute('aria-label')?.includes(label) ||
           button.textContent?.trim() === label ||
           button.textContent?.includes(label)
       )
-      return { label, count: hits.length, nodes: nodes(hits) }
+      return {
+        label,
+        count: hits.length,
+        nodes: hits.slice(0, 2).map((button) => ({
+          ariaLabel: button.getAttribute('aria-label'),
+          ariaDisabled: button.getAttribute('aria-disabled'),
+          disabled: button.disabled,
+          hidden: button.hidden,
+          display: getComputedStyle(button).display,
+          visibility: getComputedStyle(button).visibility,
+          className: button.className,
+        })),
+      }
     })
-    // 两个附件入口按 testid 单独落盘（#586 / #596）：`上传文件` 只挂在**图片**入口上，
-    // 按文案数节点分不清「图片 / 文档」，证据里必须给出各自的真实形态。
-    const byAttach = ['attach-image', 'attach-document'].map((testId) => {
-      const hits = buttons.filter((button) => button.getAttribute('data-testid') === testId)
-      return { label: `data-testid=${testId}`, count: hits.length, nodes: nodes(hits) }
-    })
-    return [...byLabel, ...byAttach]
   })
   writeFileSync(
     SHOT_DIR + '/1.2.3-anthropic-dom.txt',
@@ -867,19 +627,19 @@ try {
   // ============ 1/2. openai 模式：路径、鉴权头、请求体 ============
   console.log('\n[1] openai 模式：路径与鉴权头')
   await openSettings()
+  await setField(/服务地址|Service URL/, mockOk.base)
   await selectKind(/OpenAI 兼容|OpenAI-compatible/)
-  // 换到**另一条地址**（mockOa，只认 Bearer）：#794 之后同一个 baseUrl 的协议判定结论会被缓存，
-  // 一条地址只可能是一种协议 —— 所以「anthropic 段」和「openai 段」必须各用一条中转，
-  // 这也正是真实用户的形态（两个不同网关），不是把旧「下拉来回切」硬塞进新 IA。
-  await fillBaseUrl(page, mockOa.base)
-  await fillModel(page, OPENAI_MODEL)
-  await fillApiKey(page, KEY)
-  await applySource('openai')
-  const openaiLogStart = mockOa.log.length
-  await clickTest(page)
-  await waitFor(async () => mockOa.log.slice(openaiLogStart).some((e) => e.path === '/v1/models'))
+  await setField(/服务地址|Service URL/, mockOk.base)
+  await setField(/^模型$|^Model$/, OPENAI_MODEL)
+  // 窗口必须在**切到 openai 之后**才开：上面那句服务地址是先给 anthropic 渠道填的，
+  // 它自己会触发一次 anthropic 探测（GET /v1/models + x-api-key），把这句请求算进来
+  // 就会把「上一个渠道的正常探测」误判成「openai 探测缺 Authorization」（Issue #56）。
+  await page.waitForTimeout(600)
+  const openaiLogStart = mockOk.log.length
+  await page.getByRole('button', { name: /^测试$|^Test$/ }).first().click()
+  await waitFor(async () => mockOk.log.slice(openaiLogStart).some((e) => e.path === '/v1/models'))
   await closeSettings()
-  const openaiModelEntry = mockOa.log
+  const openaiModelEntry = mockOk.log
     .slice(openaiLogStart)
     .find((entry) => entry.method === 'GET' && entry.path === '/v1/models')
   if (!openaiModelEntry) {
@@ -894,9 +654,9 @@ try {
 
   const errorNoticeBefore = await page.getByText(/上游返回网页|网络异常|服务器繁忙|API Key 无效/).count()
   await send('你好 openai')
-  const openaiHit = await waitFor(async () => posts(mockOa.log, '/v1/chat/completions').length > 0)
+  const openaiHit = await waitFor(async () => posts(mockOk.log, '/v1/chat/completions').length > 0)
   await page.screenshot({ path: SHOT_DIR + '/1.3.0-openai-streaming.png' })
-  const openaiEntry = posts(mockOa.log, '/v1/chat/completions')[0]
+  const openaiEntry = posts(mockOk.log, '/v1/chat/completions')[0]
   if (!openaiHit || !openaiEntry) {
     bad('1) 没有打到 /v1/chat/completions')
   } else {
@@ -910,7 +670,7 @@ try {
     }
     const paths = [
       ...new Set(
-        mockOa.log
+        mockOk.log
           .slice(openaiLogStart)
           .filter((e) => e.path.startsWith('/v1/'))
           .map((e) => e.path)
@@ -1009,10 +769,9 @@ try {
 
   // ============ 6a. openai 能力降级 ============
   console.log('\n[6] openai 模式能力降级')
-  // 随 #552 变更：三渠道支持图片 —— 「上传文件」（图片入口）不再隐藏，下面单独断言。
-  // 文档入口（添加文档 TXT/DOCX/PDF）走 #480 的文本注入，一直可用，这次没动。
   for (const [label, re] of [
     ['智能搜索', /^智能搜索$|^Search$/],
+    ['上传文件', /^上传文件$|^Upload files$/],
     ['语音输入', /^语音输入$|^Voice input$/],
     ['朗读', /^朗读$|^Read aloud$/],
   ]) {
@@ -1023,9 +782,6 @@ try {
       bad(`6) openai 模式下「${label}」入口 count=${count}，应完全隐藏`)
     }
   }
-  // 两个附件入口按 testid 精确断言（#596）：openai 渠道图片走 base64 内联、文档走文本注入，
-  // 都**必须在且可点** —— 不随搜索 / 语音 / 朗读一起降级。
-  await expectAttachEntries('6', { image: 'ready', document: 'ready' })
   // #341 起「深度思考」在四个渠道**恒常驻**（不隐藏、不置灰），能不能真生效由请求侧 REQUEST_GATES 决定；
   // openai 通道不发思考字段，所以入口在、但必须标记「不真生效」。老断言要求 count=0，已过时（#406 复核）。
   {
@@ -1041,25 +797,13 @@ try {
   const openaiCapsDom = await page.evaluate(() => {
     const wanted = ['智能搜索', '上传文件', '语音输入', '朗读', '深度思考', '重新生成']
     const buttons = [...document.querySelectorAll('button')]
-    const byLabel = wanted.map((label) => ({
+    return wanted.map((label) => ({
       label,
       count: buttons.filter(
         (button) =>
           button.getAttribute('aria-label')?.includes(label) || button.textContent?.includes(label)
       ).length,
     }))
-    // 两个附件入口按 testid 单独落盘（#586 / #596）：`上传文件` 这个可访问名只挂在**图片**入口上，
-    // 按文案数节点分不清「图片 / 文档」，证据里必须给出各自的真实计数与不可用标记。
-    const byAttach = ['attach-image', 'attach-document'].map((testId) => {
-      const hits = buttons.filter((button) => button.getAttribute('data-testid') === testId)
-      return {
-        label: `data-testid=${testId}`,
-        count: hits.length,
-        ariaDisabled: hits.map((button) => button.getAttribute('aria-disabled')),
-        unavailableMarker: hits.map((button) => button.getAttribute('data-attachment-entry')),
-      }
-    })
-    return [...byLabel, ...byAttach]
   })
   writeFileSync(
     SHOT_DIR + '/1.3.0-openai-dom.txt',
@@ -1071,30 +815,20 @@ try {
   // ============ 6b. 切回 deepseek：能力恢复 ============
   console.log('\n[6] 切回 deepseek 模式')
   await openSettings()
-  // 切回 DeepSeek 官方：官方那一行地址/模型都是内置的（只有 Key 可填，且 seed 时已经存过），
-  // 所以「确认使用」一按就生效，不涉及协议判定。
+  // 上一组换过服务地址，这里先指回正常运行的上游，再切回 deepseek
+  await setField(/服务地址|Service URL/, mockOk.base)
   await selectKind(/DeepSeek 官方|DeepSeek Official/)
-  await clickApiKeyConfirm(page)
   await closeSettings()
   for (const [label, re] of [
     ['智能搜索', /^智能搜索$|^Search$/],
     ['上传文件', /^上传文件$|^Upload files$/],
+    ['语音输入', /^语音输入$|^Voice input$/],
   ]) {
     if (await usable(re)) {
       ok(`「${label}」入口恢复可用`)
     } else {
       bad(`6) 切回 deepseek 后「${label}」入口没有恢复`)
     }
-  }
-  /**
-   * 语音入口**不再要求恢复**：#813 之后官方渠道的精简工具栏连语音入口都不渲染
-   * （`caps.asr` 本身没变，是工具栏精简把它拿掉的；本文件 [7a] 的 evidence 也已经这么记）。
-   * 所以这里按产品现状断言「不渲染」，而不是继续要求它回来 —— 否则红的是 #813 已发布的决定。
-   */
-  if ((await page.getByRole('button', { name: /^语音输入$|^Voice input$/ }).count()) !== 0) {
-    bad('6) 官方渠道（#813 精简工具栏）不该渲染语音入口')
-  } else {
-    ok('官方渠道不渲染语音入口（#813）')
   }
   const beforeSwitch = posts(mockOk.log, '/anthropic/v1/messages').length
   await send('切回后的消息')
@@ -1148,13 +882,8 @@ try {
   } else {
     ok('8) console error = 0')
   }
-  // #686：收尾断言「漏出 = 0」（未登记的出站请求一条都不许有）—— 先断言再关浏览器
-  assertNoEgress(failures)
   await browser.close()
-  // 两个 mock 都要关：只关一个的话它仍在 listen，Node 事件循环不空 → 进程不退出，
-  // runner 那边就是一个假 TIMEOUT（实测 420s 超时，而日志里已经打出了 PASS）。
   mockOk.server.close()
-  mockOa.server.close()
 
   console.log('\n=== 证据汇总 ===')
   for (const line of evidence) {

@@ -1,0 +1,164 @@
+{
+  "version": 1,
+  "kind": "undeclared-deps",
+  "updatedAt": "2026-11-30",
+  "owner": "ui-mainline",
+  "note": "未声明依赖门禁（scripts/check-undeclared-deps.mjs）的**棘轮基线**：登记当前已知的存量违规，让门禁可以从「只报告」切成「阻断」而不误伤存量。语义是**只减不增** —— 命中基线 = 通过；基线外的新条目 = 失败；基线里已经修掉的条目 = 报「基线过期」，请删掉。新增条目必须同时写 reason（为什么允许）、owner（谁负责清）、issue（关联单号），且必须由 owner 书面同意。详见 docs/GATE-BASELINE.md。",
+  "matchKey": "rule + package + file（不含行号：UI 主线在此文件里上下插行时行号会漂移，按行号匹配会把「挪了一行」误判成新增违规）；count = 该文件允许的 import 处数，多一处即失败。",
+  "entries": [
+    {
+      "rule": "UNDECL-PKG",
+      "member": "@jingluo/mobile",
+      "package": "fflate",
+      "file": "apps/mobile/src/presentation/settings/archiveZip.ts",
+      "line": 15,
+      "count": 1,
+      "reason": "设置页归档导出用 fflate 压缩，属 UI 主线屏幕层；收口动作是 apps/mobile 的 dependencies 补 fflate（版本与根已声明的 0.8.3 对齐），改 package.json 需要一次 install 验证，归 UI 主线的安装批次。",
+      "owner": "ui-mainline",
+      "issue": "#19"
+    },
+    {
+      "rule": "UNDECL-PKG",
+      "member": "@jingluo/ui-native",
+      "package": "react-native-reanimated",
+      "file": "packages/ui-native/src/chat/ReplyArea.tsx",
+      "line": 36,
+      "count": 1,
+      "reason": "聊天区动效/布局动画直接依赖 reanimated（reanimated 4 由 babel preset + react-native-worklets 提供运行时）。收口动作是在 packages/ui-native/package.json 补 peerDependencies，补 peer 会触发 pnpm peer 解析、需要一次 install 验证，归 UI 主线的安装批次。",
+      "owner": "ui-mainline",
+      "issue": "#19"
+    },
+    {
+      "rule": "UNDECL-PKG",
+      "member": "@jingluo/ui-native",
+      "package": "react-native-reanimated",
+      "file": "packages/ui-native/src/chat/ScrollToBottomButton.tsx",
+      "line": 29,
+      "count": 1,
+      "reason": "同上：回到底部按钮的滑入动画用 reanimated，收口动作同一条（ui-native 补 peerDependencies，需一次 install 验证）。",
+      "owner": "ui-mainline",
+      "issue": "#19"
+    },
+    {
+      "rule": "UNDECL-PKG",
+      "member": "@jingluo/ui-native",
+      "package": "react-native-reanimated",
+      "file": "packages/ui-native/src/chat/Spectrum.tsx",
+      "line": 30,
+      "count": 1,
+      "reason": "同上：频谱动画用 reanimated，收口动作同一条（ui-native 补 peerDependencies，需一次 install 验证）。",
+      "owner": "ui-mainline",
+      "issue": "#19"
+    },
+    {
+      "rule": "UNDECL-PKG",
+      "member": "@jingluo/ui-native",
+      "package": "react-native-reanimated",
+      "file": "packages/ui-native/src/chat/StreamCursor.tsx",
+      "line": 28,
+      "count": 1,
+      "reason": "同上：流式光标闪烁动画用 reanimated，收口动作同一条（ui-native 补 peerDependencies，需一次 install 验证）。",
+      "owner": "ui-mainline",
+      "issue": "#19"
+    },
+    {
+      "rule": "UNDECL-PKG",
+      "member": "@jingluo/ui-native",
+      "package": "react-native-reanimated",
+      "file": "packages/ui-native/src/chat/VoiceButton.tsx",
+      "line": 39,
+      "count": 1,
+      "reason": "同上：语音按钮的按压/录音动效用 reanimated，收口动作同一条（ui-native 补 peerDependencies，需一次 install 验证）。",
+      "owner": "ui-mainline",
+      "issue": "#19"
+    },
+    {
+      "rule": "UNDECL-PKG",
+      "member": "@jingluo/ui-native",
+      "package": "react-native-reanimated",
+      "file": "packages/ui-native/src/settings/SettingsDialogShell.tsx",
+      "line": 9,
+      "count": 1,
+      "reason": "同上：设置弹层内部切页的过渡动画用 reanimated，收口动作同一条（ui-native 补 peerDependencies，需一次 install 验证）。",
+      "owner": "ui-mainline",
+      "issue": "#19"
+    },
+    {
+      "rule": "UNDECL-PKG",
+      "member": "@jingluo/ui-native",
+      "package": "react-native-svg",
+      "file": "packages/ui-native/src/chat/DragMask.tsx",
+      "line": 34,
+      "count": 1,
+      "reason": "拖拽遮罩用 react-native-svg 绘制。收口动作是在 packages/ui-native/package.json 补 peerDependencies（与 reanimated 同一批 install 验证），归 UI 主线的安装批次。",
+      "owner": "ui-mainline",
+      "issue": "#19"
+    },
+    {
+      "rule": "UNDECL-PKG",
+      "member": "@jingluo/ui-native",
+      "package": "react-native-svg",
+      "file": "packages/ui-native/src/chat/FileIcon.tsx",
+      "line": 18,
+      "count": 1,
+      "reason": "同上：文件类型图标用 react-native-svg 绘制，收口动作同一条（ui-native 补 peerDependencies）。",
+      "owner": "ui-mainline",
+      "issue": "#19"
+    },
+    {
+      "rule": "UNDECL-PKG",
+      "member": "@jingluo/ui-native",
+      "package": "react-native-svg",
+      "file": "packages/ui-native/src/icons/icons14.tsx",
+      "line": 13,
+      "count": 1,
+      "reason": "同上：14px 图标集用 react-native-svg 绘制，收口动作同一条（ui-native 补 peerDependencies）。",
+      "owner": "ui-mainline",
+      "issue": "#19"
+    },
+    {
+      "rule": "UNDECL-PKG",
+      "member": "@jingluo/ui-native",
+      "package": "react-native-svg",
+      "file": "packages/ui-native/src/icons/icons16.tsx",
+      "line": 13,
+      "count": 1,
+      "reason": "同上：16px 图标集用 react-native-svg 绘制，收口动作同一条（ui-native 补 peerDependencies）。",
+      "owner": "ui-mainline",
+      "issue": "#19"
+    },
+    {
+      "rule": "UNDECL-PKG",
+      "member": "@jingluo/ui-native",
+      "package": "react-native-svg",
+      "file": "packages/ui-native/src/icons/icons20.tsx",
+      "line": 13,
+      "count": 1,
+      "reason": "同上：20px 图标集用 react-native-svg 绘制，收口动作同一条（ui-native 补 peerDependencies）。",
+      "owner": "ui-mainline",
+      "issue": "#19"
+    },
+    {
+      "rule": "UNDECL-PKG",
+      "member": "@jingluo/ui-native",
+      "package": "react-native-svg",
+      "file": "packages/ui-native/src/icons/iconsMisc.tsx",
+      "line": 13,
+      "count": 1,
+      "reason": "同上：杂项图标集用 react-native-svg 绘制，收口动作同一条（ui-native 补 peerDependencies）。",
+      "owner": "ui-mainline",
+      "issue": "#19"
+    },
+    {
+      "rule": "UNDECL-PKG",
+      "member": "@jingluo/ui-native",
+      "package": "@shopify/flash-list",
+      "file": "packages/ui-native/src/components/List.tsx",
+      "line": 22,
+      "count": 1,
+      "reason": "List 组件用 FlashList 做长列表虚拟滚动。packages/ui-native/package.json 的 matrixNote 已登记「补 peer 会触发 pnpm peer 解析，本轮禁止 install，由 Lead 统一决定」，因此与上面三个包同一批 install 处理。",
+      "owner": "ui-mainline",
+      "issue": "#19"
+    }
+  ]
+}

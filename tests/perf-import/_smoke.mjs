@@ -1,0 +1,15 @@
+import { buildBackupSet, createWorkbench, localSession, simpleSession } from './harness.mjs'
+
+const wb = await createWorkbench()
+const set = buildBackupSet({ sessions: [simpleSession({ id: 's1', turns: 2 })] })
+console.log('files', set.files.map((f) => [f.name, f.bytes.length]))
+const result = await wb.importFiles(set.files)
+console.log('sessions', result.sessions)
+console.log('counts', await wb.counts())
+console.log('schema', await wb.schemaObjects())
+console.log('files', await wb.fileDigests())
+console.log('load', JSON.stringify(await wb.loadSession('s1')).slice(0, 300))
+await wb.saveLocalSession(localSession({ id: 'local-1' }))
+const second = await wb.importFiles(set.files)
+console.log('second', second.sessions)
+console.log('counts2', await wb.counts())

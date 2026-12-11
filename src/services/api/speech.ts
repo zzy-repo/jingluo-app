@@ -1,5 +1,6 @@
 import { getBaseUrl, getToolsBaseUrl } from './apiConfig.js'
 import { ApiError, authHeaders, request } from './client.js'
+import type { TtsVoice } from '../ttsVoice.js'
 
 /**
  * 语音接口：
@@ -8,7 +9,8 @@ import { ApiError, authHeaders, request } from './client.js'
  * 前缀与鉴权头都来自当前服务类型的 spec：baseUrl + paths.tools，鉴权按 spec.auth。
  */
 
-export type TtsVoice = 'stella' | 'tide'
+/** 类型定义在无依赖的 ../ttsVoice.ts（settings.ts 也用它）；这里 re-export 保持旧导入路径不变 */
+export type { TtsVoice } from '../ttsVoice.js'
 
 /** TTS 输出的裸 PCM 参数：24kHz、单声道、16-bit 小端 */
 export const TTS_SAMPLE_RATE = 24000

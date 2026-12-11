@@ -6,21 +6,8 @@ import {
   parseSupportedModels,
   UPSTREAM_HTML_CODE,
 } from '../api/errors.js'
-import { getBaseUrl, getProviderKind } from '../api/apiConfig.js'
 import { classifyKeyFailure, type KeyFailure, type KeyFailureKind } from '../api/keyFailure.js'
-import { getSpec } from '../api/providers.js'
-import {
-  errorNoticeAction,
-  errorNoticeRegenerate,
-  pickErrorNotice,
-  type ErrorNoticeContext,
-} from './errorNotice.js'
 import { buildReplyErrorReport, buildUpstreamSnippet } from './replyErrorReport.js'
-import {
-  receivedCharsOf,
-  streamBreakoutTone,
-  type StreamBreakoutSoftTone,
-} from './streamBreakout.js'
 import type { AssistantMessage } from './types.js'
 
 export type Notice = {
@@ -33,8 +20,6 @@ export type Notice = {
    * - `topUp`：充值 / 卡密；
    * - `settings`：打开设置（模型与接口配置都在「数据管理」）——#347 / #353 补的入口，
    *   参数错误与模型不可用这两档以前只会「叫你去看设置」，却没有任何能点的东西。
-   *   **只在真有参数证据时才给**（`errorNotice.ts` 的 `hasParamEvidence`）；
-   *   上游拒答内容那一档**一定不给**：那是内容问题，把人引去改配置只会越改越乱。
    */
   action?: 'apiKey' | 'topUp' | 'settings'
   /**
@@ -60,18 +45,6 @@ export type Notice = {
    * 但「完全看不到上游说了什么」正是 #347 / #353 的问题 —— 折起来让用户主动展开。
    */
   upstream?: string
-  /**
-   * 提示的**视觉语气**（`chat/streamBreakout.ts`）：只有断流两档（连接断掉 / 上游不动）会落这个字段。
-   * `undefined` = 沿用改前的红色错误条（鉴权 / 额度 / 参数 / 网关……都是真错误，语气不该被放宽）；
-   * `soft` = 中性状态行（用户什么都还没看到）；`warn` = 警示状态行（内容已收到，点一下就好）。
-   */
-  tone?: StreamBreakoutSoftTone
-  /**
-   * 要不要给「重新生成」按钮（#771）。`undefined` = 给（沿用改前行为）；
-   * `false` = 终态错误（Key 失效 / 额度不足 / 参数错 / 内容拦截 / 打到了网关），
-   * 同样的请求再发一次也是同一个结果，给个按钮只会让用户白点。
-   */
-  regenerate?: boolean
 }
 
 const getTemplateText = (reply: AssistantMessage) =>
@@ -125,44 +98,6 @@ const keyFailureText = (failure: KeyFailure): string => {
   return `${reason}${tail}；${translate('replyApiKeyQuotaNote')}`
 }
 
-/**
- * 诊断里「我们发的是什么」（#353 第 2 点）：渠道 / 模型 / 接口。
- *
- * 为什么在渲染时算而不是随消息落盘：这三样都是**当前配置**，用户点「复制诊断信息」时
- * 要的正是「我现在这套配置 + 这条上游报错」的组合；重新渲染时读到的与设置页里看到的一致，
- * 不会出现「诊断里说 A、设置页写着 B」。`model` 例外 —— 它来自消息本身（`reply.model`），
- * 因为内置渠道的残留值与导入的历史回复都可能与设置页显示的不同，那种差异正是要看到的。
- *
- * 任何一项取不到就整项省略（`undefined`）：诊断文本宁可少一行，也不写占位符骗人。
- * 接口地址原样交出，由 `scrubReportText` 收敛成「协议//host/***」（查询串里的签名参数必须抹掉）。
- */
-/**
- * 当前渠道 id（`ours` / `deepseek` / `openai` / `anthropic`），取不到时 undefined。
- *
- * 为什么要包一层：首屏 / 导入历史时配置可能还没初始化（`getSpec` 会抛），
- * 而这里只是用来决定 401 那句话该说「重新领取」还是「重新填写」，取不到就按自填 Key 说。
- */
-const providerKindOf = (): string | undefined => {
-  try {
-    return getProviderKind()
-  } catch {
-    return undefined
-  }
-}
-
-const configSnapshot = (model?: string | null) => {
-  const modelName = model?.trim() || undefined
-  try {
-    const spec = getSpec(getProviderKind())
-    // 报告正文是中文产物（标题与字段名都是中文，见 replyErrorReport.ts），渠道名取中文标签；
-    // `kind` 一并写出，客服按 id 对渠道最省事，也不受翻译改名影响。
-    return { provider: `${spec.label.zh}（${spec.kind}）`, model: modelName, endpoint: getBaseUrl() }
-  } catch {
-    // 配置还没初始化（首屏 / 历史导入）：只交模型名，渠道与接口整行省略
-    return { model: modelName }
-  }
-}
-
 /** 回复出错或未正常结束时展示的提示 */
 export const describeReply = (reply: AssistantMessage): Notice | null => {
   if (reply.status === 'error' && reply.error) {
@@ -173,18 +108,6 @@ export const describeReply = (reply: AssistantMessage): Notice | null => {
         ? translate(localMessage.key, localMessage.params)
         : ''
     const message = localized || reply.error.message
-    /**
-     * **上游原文**（不含我们自己落盘的那句本地化文案）：分类与字段解析只许看它。
-     *
-     * 为什么要分一份：`message` 优先取落盘的 `localMessage`，那是**我们自己的话**
-     * （「上游模型拒绝了这条请求…」）。拿它去分类，第二次渲染时上游的拒答特征已经不在里面了
-     * ——分类会退回「参数错」，`upstreamRefusal` 这一档在真实界面上根本走不到
-     * （本地单测却是绿的，因为测试只喂了一次上游原文）。口径与 `errorNotice.ts` 一致：
-     * 我们自己写的文案**不作为**判据证据。
-     */
-    const upstreamMessage = [reply.error.message, reply.error.detail ?? '']
-      .filter((part) => typeof part === 'string' && part.length > 0)
-      .join('\n')
     /**
      * 上游自己写了中文（日/韩同理）：**原话比任何固定文案都具体**，直接展示。
      *
@@ -217,93 +140,39 @@ export const describeReply = (reply: AssistantMessage): Notice | null => {
         message: reply.error?.detail
           ? `${reply.error?.message ?? ''}\n${reply.error.detail}`.trim()
           : reply.error?.message,
-        // 可执行的核对项（#353 第 2 点）：渠道 / 模型 / 接口。三样都取自当前配置，
-        // 只有「贴回去能被复现」这层用处；取值失败不影响诊断本身，缺哪行就不写哪行。
-        ...configSnapshot(reply.model),
-        // 界面走软文案后，`{seconds}` 这类占位符不再入句；数字从诊断里留一份（见入参注释）
-        params: localMessage?.params,
       })
     // 历史补传错误刷新后仍需说明原因，恢复沿用附件卡片或重新生成。
     if (kind === 'upload') {
       return { text: message || translate('uploadFileStatusFailed') }
     }
-    /**
-     * 判定口径与请求层共用一份（#299 / #324）：状态码 + 上游 code + 文案，
-     * 这样「429 + insufficient_quota」也能落到额度档，而不是被当成限流说「请求过于频繁」。
-     * #434：请求层判死的 `upstream_returned_html` 也要原样喂进来 —— 否则 200 + 网页
-     * 会被 2xx 兜底改写成「空响应」，那条文案就又不可达了。
-     */
-    const condition = classifyErrorSignature({
-      status,
-      code:
-        reply.error.upstreamCode ??
-        (reply.error.code === UPSTREAM_HTML_CODE ? UPSTREAM_HTML_CODE : undefined),
-      message: upstreamMessage,
-    })
-    /**
-     * #771：文案 / 「能不能重试」/「要不要给重新生成」不再散在这里的 if 里，
-     * 统一问 `errorNotice.ts` 的那张表；本函数只负责**渲染**（原文折叠区、诊断文本、入口按钮）。
-     * 表里的行与下面的分支一一对应，新增档位时先加表行，再加渲染。
-     */
-    const noticeCtx: ErrorNoticeContext = {
-      kind,
-      code: reply.error.code,
-      status,
-      upstreamCode: reply.error.upstreamCode,
-      condition,
-      providerKind: providerKindOf(),
-      // 字段证据只认上游原文（我们自己那句文案里的词不算证据）
-      field: parseErrorField(upstreamMessage),
-      // 只有「能给人看的中文原话」才算自证（#324）：英文内部报错只进折叠区，不改变分类。
-      hasReadableText: Boolean(readable),
-    }
-    const row = pickErrorNotice(noticeCtx)
-    /** 终态档不给「重新生成」：同样的请求再发一次还是同一个结果（#771 表格的最后一列） */
-    const regenerate = errorNoticeRegenerate(noticeCtx)
-    /**
-     * 断流两档的**视觉语气**（`chat/streamBreakout.ts`）：用户报「流式中断时前端报错」，
-     * 复现看到的是三种断流形态全都穿红色错误条 —— 可其中两种其实已经收到了内容，
-     * 用报错语气说「已经收到的都在」等于自己打自己。语气按「收到过多少字」判：
-     * 一个字都没有 → 软状态行；已经看到内容 → 警示状态行（仍不是红色报错）。
-     *
-     * 文案**不动**（仍是 replyStreamInterrupted / replyWaitingStalled），只换视觉。
-     */
-    const breakout = (breakKind: 'interrupted' | 'idle') =>
-      streamBreakoutTone({
-        receivedChars: receivedCharsOf(reply),
-        // 能走到渲染这一层，说明自动重试的口径已经收敛了（预算用完或本来就不许重发）
-        retried: true,
-        kind: breakKind,
-      })
     // 流断在 message_stop 之前：明说连接中断（已收到的内容照常展示），不要混进「网络异常」
     if (kind === 'interrupted') {
-      // 断流 / 卡住 / 断网这三档以前不给「复制诊断信息」，恰恰是最需要反馈的场景
-      // （2026-11-24：文案定稿后界面不再显示 {seconds} 这类数字，它们只能从这里带出去）
-      return {
-        text: localized || translate('replyStreamInterrupted'),
-        regenerate,
-        diagnostics: diagnosticsOf(),
-        tone: breakout('interrupted'),
-      }
+      return { text: localized || translate('replyStreamInterrupted') }
     }
     // 正文阶段长时间没有新数据（#150）：连接还在，只是上游不动了，说「等待时间过长」而不是「断网」
     if (kind === 'idle') {
-      return {
-        text: localized || translate('replyWaitingStalled'),
-        regenerate,
-        diagnostics: diagnosticsOf(),
-        tone: breakout('idle'),
-      }
+      return { text: localized || translate('replyWaitingStalled') }
     }
     if (kind === 'network') {
-      // 网络不可达 / DNS / 跨域（#771 第 2 类）：明说「不是上游慢」，再给下一步
-      return { text: translate('replyNetworkUnreachable'), regenerate, diagnostics: diagnosticsOf() }
+      return { text: translate('commonNetworkErrorToast') }
     }
     // 上游说「上下文太长」（#122）：这不是重试能解决的，给能照着做的建议
-    if (status === 413 || isContextLimitMessage(upstreamMessage)) {
-      return { text: localized || translate('replyContextLimit'), regenerate: false }
+    if (status === 413 || isContextLimitMessage(message)) {
+      return { text: localized || translate('replyContextLimit') }
     }
-    switch (condition) {
+    switch (
+      // 判定口径与请求层共用一份（#299 / #324）：状态码 + 上游 code + 文案，
+      // 这样「429 + insufficient_quota」也能落到额度档，而不是被当成限流说「请求过于频繁」。
+      // #434：请求层判死的 `upstream_returned_html` 也要原样喂进来 —— 否则 200 + 网页
+      // 会被 2xx 兜底改写成「空响应」，那条文案就又不可达了。
+      classifyErrorSignature({
+        status,
+        code:
+          reply.error.upstreamCode ??
+          (reply.error.code === UPSTREAM_HTML_CODE ? UPSTREAM_HTML_CODE : undefined),
+        message,
+      })
+    ) {
       case 'unauthorized': {
         /**
          * Key 不行（#303 → #374）：不再只给一句「无效或已被删除」。
@@ -322,8 +191,6 @@ export const describeReply = (reply: AssistantMessage): Notice | null => {
         return {
           text: keyFailureText(failure),
           action: 'apiKey',
-          // Key 失效是终态（#771）：同一把 Key 再发一次还是 401，先换 Key 再说
-          regenerate: false,
           // 「换 Key 会影响额度归属」：光说不够，给一个**不动 Key** 就能核对账号的入口
           quotaAction: true,
           upstream: upstreamOf(),
@@ -333,7 +200,7 @@ export const describeReply = (reply: AssistantMessage): Notice | null => {
       case 'insufficientBalance':
         // 额度不足是终态（不参与自动重试）：说清「无法继续生成」，并直接给充值 / 卡密入口。
         // 文案复用已有 key（只改成明确措辞），不新增第二个名字，避免出现两个同义 key。
-        return { text: translate('replyInsufficientBalance'), action: 'topUp', regenerate: false }
+        return { text: translate('replyInsufficientBalance'), action: 'topUp' }
       case 'rateLimited':
         return { text: translate('replyRateLimited') }
       case 'serverBusy':
@@ -341,13 +208,13 @@ export const describeReply = (reply: AssistantMessage): Notice | null => {
         return { text: translate('replyServerBusy') }
       case 'contentFilter':
         // 内容被审核拦截（#324）：重发同样被拦，文案要让人改内容，而不是点重新生成
-        return { ...(readable ?? { text: translate('replyContentFiltered') }), regenerate: false }
+        return readable ?? { text: translate('replyContentFiltered') }
       case 'modelInvalid': {
         // 模型不存在 / 已下线（#324 / #339）：官方端点 400 + invalid_request_error。
         // 只说「去设置里换模型」对内置渠道是死路（那里根本没有模型行，见 #339），
         // 所以把**实际发出的模型名**与**上游列出的可用模型**一起摆出来：
         // 用户/客服一眼就能看出「发的是残留值」，而不用再去翻诊断。
-        const models = parseSupportedModels(upstreamMessage)
+        const models = parseSupportedModels(message)
         const modelName = reply.model?.trim()
         return {
           ...(readable ?? {
@@ -359,50 +226,24 @@ export const describeReply = (reply: AssistantMessage): Notice | null => {
           // 模型不可用的唯一出路是换模型（#347 / #353）：文案以前只说「去设置里换」，
           // 现在给一个真的能点的入口（落到「数据管理」的服务配置）。
           action: 'settings',
-          regenerate: false,
         }
       }
-      case 'upstreamRefusal':
-        /**
-         * 上游拒答**这条提问的内容**（400 / 422 + 拒答原文，或 code=upstream_refusal）。
-         *
-         * 以前它和参数错同档：界面是我们自己的红色提示里塞着上游原文，还挂着
-         * 「打开设置」—— 于是一次内容拒绝被说成「你的配置有问题」，用户被引去乱改模型与地址。
-         * 现在只说三件事：**与设置无关**、可以换说法、或者直接重新生成。
-         *
-         * 上游原文**不进折叠区**：它是模型对内容的态度，不是可排查的配置线索，
-         * 再糊回去只会让用户以为界面上那句话是报错原因；要排查请用「复制诊断信息」。
-         */
-        return {
-          text: localized || translate('replyUpstreamRefusal'),
-          // 没有 action:'settings'（这是内容问题，不是配置问题）
-          regenerate: true,
-          diagnostics: diagnosticsOf(),
-        }
       case 'badRequest': {
         // 参数 / 字段不合法（400 / 422，#324 / #347 / #353）：重试不会有变化。
         //
-        // 「打开设置」**只在真有参数证据时**才给（`errorNotice.ts` 的 `hasParamEvidence`：
-        // `parseErrorField` 点出字段，或上游 code 就在说参数层）。改前这一档无条件给按钮，
-        // 于是上游一句「我无法回答」也会长出一个「打开设置」，把人引到没有要改的配置上。
-        const field = parseErrorField(upstreamMessage)
-        const settingsEntry = errorNoticeAction(noticeCtx)
-        // 上游写了中文就照抄原话（#324 口径）：比任何固定文案都具体；诊断照给
+        // 这一档以前只有一句「请检查设置里的模型与接口配置」：说不出是哪个字段、看不到上游原文、
+        // 也没有能点的入口。现在三件事都补齐：字段名（`parseErrorField`）、可展开的上游原文、
+        // 「打开设置」按钮（模型与地址就在那里面）。
+        const field = parseErrorField(message)
+        // 上游写了中文就照抄原话（#324 口径）：比任何固定文案都具体；入口与诊断照给
         if (readable) {
-          return {
-            text: readable.text,
-            ...(settingsEntry ? { action: settingsEntry } : {}),
-            regenerate: false,
-            diagnostics: diagnosticsOf(),
-          }
+          return { text: readable.text, action: 'settings', diagnostics: diagnosticsOf() }
         }
         return {
           text: field
             ? translate('replyParamInvalid', { status: statusLabel(status), field })
             : translate('replyBadRequest', { status: statusLabel(status) }),
-          ...(settingsEntry ? { action: settingsEntry } : {}),
-          // 参数错重发不会有变化（#771）：先改设置，再重新生成
-          regenerate: false,
+          action: 'settings',
           upstream: upstreamOf(),
           diagnostics: diagnosticsOf(),
         }
@@ -411,16 +252,10 @@ export const describeReply = (reply: AssistantMessage): Notice | null => {
         // 其余被上游拒绝的 4xx（#347）：403 / 404 / 405 / 409 / 415。
         // 它们既不是参数问题（说「检查模型与接口配置」是误导），也不是临时故障。
         if (readable) {
-          return {
-            text: readable.text,
-            regenerate: false,
-            upstream: upstreamOf(),
-            diagnostics: diagnosticsOf(),
-          }
+          return { text: readable.text, upstream: upstreamOf(), diagnostics: diagnosticsOf() }
         }
         return {
           text: translate('replyUpstreamRejected', { status: statusLabel(status) }),
-          regenerate: false,
           upstream: upstreamOf(),
           diagnostics: diagnosticsOf(),
         }
@@ -431,8 +266,6 @@ export const describeReply = (reply: AssistantMessage): Notice | null => {
         // 主文案说人话（网关 / 代理 / 地址填错），响应摘要（content-type + 前 200 字）进折叠区。
         return {
           text: localized || translate('upstreamReturnedHtml'),
-          // 打到了网关 / 路径不对：重发多少次都是同一份 HTML
-          regenerate: false,
           upstream: upstreamOf(),
           diagnostics: diagnosticsOf(),
         }
@@ -442,15 +275,14 @@ export const describeReply = (reply: AssistantMessage): Notice | null => {
       default: {
         // 未识别的错误（#324）：可读的中文原文照常展示，其余升级为「能自证」的提示。
         if (readable) {
-          return { ...readable, regenerate }
+          return readable
         }
         const upstreamCode = reply.error.upstreamCode?.trim() ?? ''
         const hasStatus = typeof status === 'number'
         // **真未知**：没有 HTTP 状态码、没有上游 code、也没有可读文案 ——
-        // 这是表里最后一行（`id === 'unknown'`），也是 `replyUnknownError` 唯一该出现的地方
-        // （#324 / #771 验收口径：能判定的场景走到这里就是 bug）。
-        if (row.id === 'unknown') {
-          return { text: translate('replyUnknownError'), regenerate }
+        // 这才是 `replyUnknownError` 唯一该出现的地方（#324 验收口径）。
+        if (!hasStatus && !upstreamCode) {
+          return { text: translate('replyUnknownError') }
         }
         // 否则把可自证的信息摆到台面上（短码，不贴长 message），并给一份可复制的诊断
         const detail = [
@@ -464,7 +296,6 @@ export const describeReply = (reply: AssistantMessage): Notice | null => {
             isRetryableSignature(status) ? 'replyUnclassifiedRetryable' : 'replyUnclassifiedFatal',
             { detail }
           ),
-          regenerate,
           // 长英文原文不上主文案，但用户**主动展开**能看到（#347）：这就是「至少显示状态码 +
           // 上游首句」的落点，也是以前只能翻日志才看得到的那段话
           upstream: upstreamOf(),

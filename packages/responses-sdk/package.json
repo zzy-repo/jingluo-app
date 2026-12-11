@@ -1,0 +1,13 @@
+{
+  "name": "@jingluo/responses-sdk",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "独立 OpenAI Responses / SR（vLLM Semantic Router）协议 SDK：出站请求、SSE 帧解析、终止判定与增量续接（previous_response_id）。只做协议，不认识 Message / Session，也不依赖附件解析。",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {},
+  "sideEffects": false,
+  "matrixNote": "零第三方依赖：dependencies 为空。唯一的跨界类型依赖是 `@jingluo/contracts/apiWire`（纯类型，零运行期成本），按本仓既有约定 workspace 内部包**不进** dependencies —— 解析靠 tsconfig 的 paths 与 tests/helpers/dom-env.mjs 的 resolveWorkspacePackage（两条必须同步）。禁止依赖 @jingluo/attachment-sdk；禁止 import src/services/**。exports 只开放 \".\"，不写 \"./*\"，避免外部穿透内部文件。"
+}

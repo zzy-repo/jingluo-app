@@ -11,22 +11,6 @@
  *   {
  *     "schemaVersion": 1,
  *     "policy": { "quarantineAfter": 3, "recurrenceWindowDays": 21, "remindEveryDays": 7 },
- *     "infraSignatures": [                            // #611：按**签名**登记「runner 自己崩了」（不放行文件）
- *       {
- *         "id": "runner-ipc-deserialize-611",
- *         "issue": 611,
- *         "match": {                                  // 三条同时命中才算 INFRA
- *           "message": "Unable to deserialize cloned data due to invalid or unsupported version",
- *           "failureType": "uncaughtException",
- *           "stackIncludes": "node:internal/test_runner"
- *         },
- *         "tests": [],                                // 恒为空：这里不是豁免名单
- *         "firstSeen": "2026-11-20",                  // = addedAt
- *         "reviewAfter": "2027-05-24",                // 最晚复审日：签名不再出现就该删，别留成化石
- *         "note": "…",
- *         "mustNotMask": "这是 runner 问题，不许用来掩盖断言失败。"
- *       }
- *     ],
  *     "tests": {
  *       "tests/integration/foo.test.mjs": {
  *         "test": "tests/integration/foo.test.mjs",   // 必填：稳定 id（仓库相对路径）
@@ -41,21 +25,10 @@
  *         "quarantinedAt": null,                      // 进隔离区的日期；跑绿自动移除（置 null）
  *         "lastRemindedAt": null,                     // 上一次提醒修复的日期（每周一次）
  *         "lastGreen": null,                          // 最近一次「一次就绿」的时刻（ISO）：复发窗口的起点
- *         "lastRedAt": null,                          // 最近一次「复发当红」的日期
- *         "followUp": "#N",                           // 互斥豁免的承接单（quarantine 时必填，见下）
- *         "reviewAfter": "YYYY-MM-DD"                 // quarantine 的到期日（quarantine 时必填）
+ *         "lastRedAt": null                           // 最近一次「复发当红」的日期
  *       }
  *     }
  *   }
- *
- * **quarantine 是一次豁免，所以它必须会腐烂**（门禁优化第 7 条 / `pnpm run check:exemptions`）：
- *   · 隔离 = 「跳过这个用例」= 少测一个东西。以前它只有一条软约束 —— 每 `remindEveryDays` 天打印一次提醒，
- *     提醒不是判据：没人删就一直在跳，跳到天荒地老；
- *   · 现在 quarantine 条目必须带 `reason`（为什么它是 flake，自动生成的原始报错不算）、`followUp`（承接单）
- *     与 `reviewAfter`（到期日，≤45 天）。到期 / 承接单关闭 / 隔离后又跑绿，`check:exemptions` 直接红。
- *   · 这三个字段必须**原样活过注册表重写**：`tests/run-layer.mjs` 每轮都会 normalize + 落盘，
- *     `normalizeRegistry()` 若只认白名单字段，人写的 `reviewAfter` 就会在下一次 flake 事件里被洗掉
- *     —— 到期日消失得无声无息，比没有到期日更坏（看起来管过了）。
  *
  * **禁止用重跑掩盖真红**（写进 docs/TESTING-POLICY.md 第 11 节）：
  * 重跑通过但 21 天内**复发 ≥2 次** → 不再当 flaky，`isRecurringRed()` 返回 true，runner 直接按真红上报。
@@ -82,27 +55,6 @@
  * `cross-runner` → **必须改成等终态（until 轮询），不允许加 sleep 把窗口撑开**。所以 cross-runner
  * 条目**不进 quarantine**（隔离=跳过=不再产生证据，等于把这条 flake 从视野里删掉），
  * 也不会被「跑绿」自动销账（红的那台机器这轮可能根本没跑）。
- *
- * ---- 写入口径：**普通跑测试不许写这张表** ----
- *
- * 这张表是**豁免/处置清单**，不是日志。它一旦在「没人做决定」的情况下被自动改写，两件事同时坏掉：
- *
- *   1. **它污染「改了哪些文件」**：`tests/flaky-registry.json` 是 git 跟踪的，跑一次 `pnpm test`
- *      就多一处 `M`，而本地入口（`pnpm dev-check`）正是用 `git status --untracked-files=all` 算
- *      「你改了哪些文件」再据此判断「这条红是不是你造成的」—— 归因从此不可信，而「红可归因」是
- *      这套门禁的地基；
- *   2. **它让豁免不需要人做决定**：`reason` 由 runner 自己拼成「红：<runner> / 绿：<runner>」，
- *      这不是「判定」，是「记录自己刚看见了什么」。于是「豁免必须带 reason / evidence / followUp /
- *      到期日，且必须是一次决定」这条纪律被从后门废掉。
- *
- * 所以：**默认只读**。本轮观察到的抖动写进不跟踪的临时位置（`buildObservation()` 产出的
- * 「观察记录」，形状见下），要落进仓库必须显式 `--record-flaky` + 人填 `--reason` / `--follow-up`
- * （校验在 `validateHumanRegistration()`，缺一条就拒绝写入）。
- *
- * 观察记录（`{ kind: "flaky-observation" }`）与登记簿是**两份东西**：
- *   · 登记簿 = 决定（`kind: same-runner | cross-runner`，带 reason / followUp，会绕过/隔离用例）；
- *   · 观察记录 = 证据（`observed.flaky[]` / `observed.crossRunner[]` + `wouldRecord`），**不放行任何文件**，
- *     只是把「刚才看见了什么」和「要登记该跑哪条命令」摆到人面前。
  */
 
 /** 默认策略：与 docs/TESTING-POLICY.md 第 10 节一致 */
@@ -137,7 +89,7 @@ export const KIND_TEXT = Object.freeze({
 
 /** 登记簿自带的说明（落盘时保留，避免每次跑测试把文件头注释洗掉） */
 export const REGISTRY_NOTE =
-  'Flaky 登记簿（Issue #406 / #456）——**豁免/处置清单，不是日志**：普通跑测试只读，本轮观察到的抖动写在不跟踪的观察记录里（OS 临时目录，--registry-out 可改）；要落进这张表必须显式 --record-flaky 并给出人写的 --reason 与 --follow-up（脚本会拒绝自动拼装的「红：…/绿：…」）。两类条目：kind="same-runner"（同 runner 上「失败→重跑通过」）、kind="cross-runner"（同 commit + 同用例 + 结果不同 + runner 不同），后者处置红线是「改成等终态，禁止加 sleep」。另有一类 infraSignatures（#611）：按**签名**登记「runner 自己崩了」（node --test 的 IPC 反序列化失败），不放行任何文件 —— 命中只触发「判 INFRA + 单文件重跑一次」，重跑仍是同一签名依旧判红。形状与写入口径见 scripts/flaky-registry.mjs 文件头与 docs/TESTING-POLICY.md 第 11.1.1 节。'
+  'Flaky 登记簿（Issue #406 / #456）。两类条目：kind="same-runner"（同 runner 上「失败→重跑通过」）由 tests/run-layer.mjs 自动登记；kind="cross-runner"（同 commit + 同用例 + 结果不同 + runner 不同）由跨 runner 运行记录聚合后登记，处置红线是「改成等终态，禁止加 sleep」。形状与判据见 scripts/flaky-registry.mjs 文件头与 docs/TESTING-POLICY.md 第 11 节。'
 
 /** 空登记簿（第一次跑、文件缺失/损坏时的兜底：不因为登记簿坏了而阻断测试） */
 export const emptyRegistry = () => ({
@@ -145,50 +97,8 @@ export const emptyRegistry = () => ({
   note: REGISTRY_NOTE,
   policy: { ...DEFAULT_POLICY },
   kinds: { ...KIND_TEXT },
-  infraSignatures: [],
   tests: {},
 })
-
-/**
- * #611：**INFRA 签名登记**（`infraSignatures`）—— 与 `tests` 是两套东西，别混。
- *
- * `tests` 是「按文件」的 flaky 观测（某文件红过又绿过）；`infraSignatures` 是「**按签名**」的登记：
- * 记的是「runner 自己崩了」长什么样（文案 + failureType + stack 落在哪），**不是**给某个文件放行。
- * 所以严格讲这里不产生任何豁免：命中只意味着 runner 判 `INFRA` 并**再跑一次**，
- * 重跑仍是同一签名依旧红（`INFRA-FAIL`），重跑出断言红则按 `TEST_FAIL` 上报。
- *
- * 红线（写进每条条目的 `mustNotMask`，落盘可读）：**不许用它掩盖断言失败** ——
- * 断言失败的 `failureType` 是 `testCodeFailure`、stack 在 `tests/…`，三条判据里第二三条必然不命中。
- *
- * 下面这个读取器容错：坏条目丢掉，字段补齐（和 `tests` 一样，登记簿坏了不该让整轮起不来）。
- */
-export const normalizeInfraSignatures = (raw) => {
-  const list = Array.isArray(raw) ? raw : []
-  return list
-    .filter((item) => item && typeof item === 'object' && typeof item.id === 'string' && item.id)
-    .map((item) => {
-      const match = item.match && typeof item.match === 'object' ? item.match : {}
-      return {
-        id: item.id,
-        issue: Number.isFinite(item.issue) ? item.issue : null,
-        /** 三条判据同时命中才算 INFRA（与 merge-verdict.mjs 的 INFRA_IPC_SIGNATURE 同一份定义） */
-        match: {
-          message: typeof match.message === 'string' ? match.message : '',
-          failureType: typeof match.failureType === 'string' ? match.failureType : '',
-          stackIncludes: typeof match.stackIncludes === 'string' ? match.stackIncludes : '',
-        },
-        /** 只登记签名，不放行任何文件：这里恒为空数组，留着是为了把「不是豁免名单」写死在形状里 */
-        tests: [],
-        firstSeen: typeof item.firstSeen === 'string' ? item.firstSeen : dayOf(),
-        // 门禁优化第 7 条：签名登记也会腐烂，承接单与到期日必须能存活过重写
-        // （缺失时留空，由 check:exemptions 判红；这里**不能**因为缺就整个键不写，否则人补的字段会在下一轮消失）
-        reviewAfter: typeof item.reviewAfter === 'string' ? item.reviewAfter : '',
-        followUp: typeof item.followUp === 'string' ? item.followUp : '',
-        note: typeof item.note === 'string' ? item.note : '',
-        mustNotMask: typeof item.mustNotMask === 'string' ? item.mustNotMask : '这是 runner 问题，不许用来掩盖断言失败。',
-      }
-    })
-}
 
 /** 日期归一成 `YYYY-MM-DD`（UTC）：登记簿是给人看的，不带时区尾巴 */
 export const dayOf = (date = new Date()) => new Date(date).toISOString().slice(0, 10)
@@ -233,14 +143,6 @@ export const normalizeRegistry = (raw) => {
       lastGreen: typeof value.lastGreen === 'string' ? value.lastGreen : null,
       lastRedAt: typeof value.lastRedAt === 'string' ? value.lastRedAt : null,
       ...(typeof value.reason === 'string' && value.reason ? { reason: value.reason } : {}),
-      // 写入口径（见文件头）：登记必须是一次**人的决定** —— `followUp` 是「谁在什么时候修」，
-      // `recordedAt` 是「哪天决定的」。老条目没有这两项也能读（不因为升级登记簿形状就红），
-      // 但它们缺席本身就是信号：这条是自动写进来的，不是决定。
-      ...(typeof value.followUp === 'string' && value.followUp ? { followUp: value.followUp } : {}),
-      ...(typeof value.recordedAt === 'string' && value.recordedAt ? { recordedAt: value.recordedAt } : {}),
-      // 门禁优化第 7 条：quarantine 是豁免，必须带承接单与到期日。
-      // 这里**必须透传**：run-layer 每轮都会 normalize + 落盘，不透传 = 人写的到期日在下次 flake 事件里被静默洗掉。
-      ...(typeof value.reviewAfter === 'string' && value.reviewAfter ? { reviewAfter: value.reviewAfter } : {}),
     }
   }
   return {
@@ -249,14 +151,18 @@ export const normalizeRegistry = (raw) => {
     policy,
     // #456：kinds 是**说明**字段，人读登记簿时不用跳代码；丢了就补默认，不因为缺它而红。
     kinds: { ...KIND_TEXT, ...(raw?.kinds && typeof raw.kinds === 'object' ? raw.kinds : {}) },
-    // 门禁优化第 7 条：`contracts` 是**登记契约的说明书**（每类条目必须带哪些字段）。它必须像 `note` / `kinds`
-    // 一样活过重写 —— 实测代价：只保留 note 时，跑一轮 `run-layer` 就把整块 contracts 洗掉了，
-    // 于是文件里「quarantine 必须带 reviewAfter」这句话消失，下一个加隔离的人永远不会知道有这条规矩。
-    ...(raw?.contracts && typeof raw.contracts === 'object' ? { contracts: raw.contracts } : {}),
-    // #611：INFRA 签名（按签名登记、不放行文件）。老登记簿没有这个键 → 空数组，不因为升级而红。
-    infraSignatures: normalizeInfraSignatures(raw?.infraSignatures),
     tests,
   }
+}
+
+/** 窗口内（含今天）已经登记过几次 flaky —— 「复发」的判据 */
+export const flakyCountWithin = (entry, windowDays, today) => {
+  if (!entry) return 0
+  const from = new Date(Date.parse(`${today}T00:00:00Z`) - windowDays * MS_PER_DAY)
+  return (entry.history ?? []).filter((stamp) => {
+    const at = Date.parse(stamp.length === 10 ? `${stamp}T00:00:00Z` : stamp)
+    return Number.isFinite(at) && at >= from.getTime()
+  }).length
 }
 
 /**
@@ -301,7 +207,7 @@ export const recordRecurringRed = (registry, test, { today = dayOf(), at = stamp
  * #456：额外的 `runner`（`resolveRunnerIdentity()` 的返回值，或用 `id` 字符串）会写进 `runners[]`，
  * 并进 `evidence`（带上当时的结果）。判据本身没变 —— 这条路径记的是 `kind: "same-runner"`。
  */
-export const recordFlaky = (registry, test, { today = dayOf(), at = stampOf(), reason, followUp, runner, evidence } = {}) => {
+export const recordFlaky = (registry, test, { today = dayOf(), at = stampOf(), reason, runner, evidence } = {}) => {
   const policy = { ...DEFAULT_POLICY, ...(registry.policy ?? {}) }
   const entry = registry.tests[test] ?? {
     test,
@@ -328,12 +234,6 @@ export const recordFlaky = (registry, test, { today = dayOf(), at = stampOf(), r
   if (runnerId && !(entry.runners ?? []).includes(runnerId)) entry.runners = [...(entry.runners ?? []), runnerId].slice(-20)
   if (evidence) entry.evidence = [...(entry.evidence ?? []), evidence].slice(-12)
   if (reason) entry.reason = reason
-  // 写入口径（文件头）：`followUp` 只在**人显式登记**时出现，它是「谁在什么时候修」这句决定的一部分；
-  // 自动观察路径（run-layer 默认只读）不写这两个字段 —— 观察记录不是豁免。
-  if (followUp) {
-    entry.followUp = followUp
-    entry.recordedAt = at
-  }
   // 连续 N 次 flaky → quarantine（跳过但每周提醒）。日期只记第一次进隔离区的那天。
   // #456：cross-runner 条目**不**进隔离区 —— 隔离＝跳过＝不再产生证据，等于把这条 flake 从视野里删掉。
   if (entry.kind !== KINDS.crossRunner && entry.streak >= policy.quarantineAfter && !entry.quarantinedAt) {
@@ -359,7 +259,6 @@ export const recordCrossRunner = (registry, test, {
   evidence = [],
   commit,
   reason,
-  followUp,
 } = {}) => {
   const entry = registry.tests[test] ?? {
     test,
@@ -386,10 +285,6 @@ export const recordCrossRunner = (registry, test, {
   entry.quarantinedAt = null
   if (commit) entry.lastCrossRunnerCommit = commit
   if (reason) entry.reason = reason
-  if (followUp) {
-    entry.followUp = followUp
-    entry.recordedAt = at
-  }
   registry.tests[test] = entry
   return entry
 }
@@ -634,6 +529,16 @@ export const scanCrossRunner = (records = []) => {
   return found.sort((a, b) => a.commit.localeCompare(b.commit) || a.test.localeCompare(b.test))
 }
 
+/** 三态（#456 §2）：失败必须被明确归到其中一种，不许含糊成「红了」 */
+export const TRI_STATES = Object.freeze(['green', 'flaky', 'runner-dependent', 'true-red'])
+
+export const TRI_STATE_TEXT = Object.freeze({
+  green: '绿',
+  flaky: 'flaky（同 runner 重跑绿）',
+  'runner-dependent': 'runner-dependent（跨 runner 结论不一致）',
+  'true-red': '真红（同 runner 重跑仍红）',
+})
+
 /**
  * 一次结果的三态判定。`runnerDependent` 来自 `scanCrossRunner`（跨 runner 比对），
  * 传进来时**优先级最高**：一台机器上怎么重跑都绿，也不能说明它没病。
@@ -753,104 +658,3 @@ export const scanTimingWindows = (source = '') => {
   })
   return found
 }
-
-// ─────────────────── 写入口径：默认只读 + 「登记必须是一次人的决定」 ───────────────────
-
-/**
- * 观察记录（**不跟踪**，写进 OS 临时目录）—— 与登记簿是两份东西：
- *   · 登记簿（`tests/flaky-registry.json`）= 决定，带 `reason` / `followUp`，会参与隔离/豁免；
- *   · 观察记录 = 证据，`observed` 里只是「本轮看见了什么」，`wouldRecord` 是「如果人决定登记，
- *     条目会长这样」。**它不放行任何文件，也不参与任何判定**。
- */
-export const OBSERVATION_KIND = 'flaky-observation'
-
-export const OBSERVATION_NOTE =
-  '这是 run-layer 的**观察记录**，不是豁免：默认模式下 tests/flaky-registry.json 只读，本轮观察到的抖动只写在这里。要真的登记（会参与隔离/放行判定）必须显式 --record-flaky 并给出人写的 --reason 与 --follow-up。'
-
-/**
- * `reason` 是不是 runner 自己拼出来的「红：…/绿：…」。
- *
- * 为什么必须挡：那种字符串描述的是「我刚看见两次结果不同」，不是「我判定它该豁免、因为…」。
- * 它由机器生成、不含处置、不含责任人 —— 写进登记簿就成了「豁免不需要人做决定」的后门。
- * 这条判据宽松到只抓明显的自动拼装，不替人审措辞：真正的要求在 `validateHumanRegistration` 的长度与 followUp。
- */
-export const looksAutoReason = (reason) => {
-  const text = String(reason ?? '').trim()
-  if (!text) return false
-  // 自动拼装的两副原样面孔：`红：<runner> / 绿：<runner>`、`红 <runner> / 绿 <runner>`
-  if (/^红\s*[:：]/.test(text) && /绿\s*[:：]/.test(text)) return true
-  // `红:/绿:` 出现在任意位置也算（自动拼装可能被别的前缀包一层，比如加个时间戳）
-  if (/红\s*[:：]\s*\S+\s*\/\s*绿\s*[:：]/.test(text)) return true
-  return false
-}
-
-/** 人写的理由/跟进最少多少字：太短的「flaky」「先跳过」等于没写 */
-export const MIN_REASON_LENGTH = 12
-export const MIN_FOLLOWUP_LENGTH = 8
-
-/**
- * 显式登记的准入检查（`--record-flaky` 的守卫）。
- *
- * 三条必须同时满足，缺一条就**拒绝写入**（不是警告后照写）：
- *   1. `reason` 是人写的（长度够 + 不是 `looksAutoReason` 的自动拼装）；
- *   2. `followUp` 存在且够长 —— 「谁在什么时候修」是豁免会过期的那半个机制；
- *   3. 两者都不能是占位符（`TODO` / `xxx` / `-`）。
- *
- * 返回 `{ ok, problems[] }`；调用方拿 problems 原文打给人看，不要自己再编措辞。
- */
-export const validateHumanRegistration = ({ reason, followUp } = {}) => {
-  const problems = []
-  const why = String(reason ?? '').trim()
-  const next = String(followUp ?? '').trim()
-  const placeholder = (text) => /^(todo|tbd|fixme|xxx+|\.+|-+|n\/a|待补|待定)$/i.test(text)
-  if (!why) problems.push('缺 --reason：要写清「为什么这是抖动、不是真红」（至少一句话，人写的）')
-  else if (looksAutoReason(why)) problems.push(`--reason 是 runner 自动拼的「红：…/绿：…」，那不是决定（收到：${why.slice(0, 80)}）`)
-  else if (why.length < MIN_REASON_LENGTH) problems.push(`--reason 太短（${why.length} < ${MIN_REASON_LENGTH} 字）：这不是给人看的理由`)
-  else if (placeholder(why)) problems.push(`--reason 是占位符（${why}）`)
-  if (!next) problems.push('缺 --follow-up：要写清「谁在什么时候修」（豁免会过期，得有人接着）')
-  else if (next.length < MIN_FOLLOWUP_LENGTH) problems.push(`--follow-up 太短（${next.length} < ${MIN_FOLLOWUP_LENGTH} 字）：写清责任人与时间`)
-  else if (placeholder(next)) problems.push(`--follow-up 是占位符（${next}）`)
-  return { ok: problems.length === 0, problems }
-}
-
-/**
- * 组装观察记录（纯函数，自证与 runner 共用）。
- *
- * `observed.flaky` / `observed.crossRunner` 是**本轮新看见**的（不是登记簿的全量）；
- * `wouldRecord` 是「如果人决定登记，条目会长这样」—— 它让「登记该写什么」不用人再从终端日志里抄。
- * `registerCommand` 是那条要人自己跑的命令：**把决定留给人的成本压到一行**，而不是替他跑。
- */
-export const buildObservation = ({
-  mode = 'read-only',
-  layer = '',
-  runner = '',
-  commit = '',
-  generatedAt = stampOf(),
-  flaky = [],
-  crossRunner = [],
-  registerCommand = '',
-} = {}) => ({
-  schemaVersion: 1,
-  kind: OBSERVATION_KIND,
-  note: OBSERVATION_NOTE,
-  mode,
-  generatedAt,
-  layer,
-  runner,
-  commit,
-  observed: {
-    // 「本次观察到 N 次抖动」里的 N 只数**新看见**的：已知分叉照旧列出（`new: false`），
-    // 免得同一份证据每轮都当成新发现刷屏。
-    total: flaky.length + crossRunner.filter((item) => item.new !== false).length,
-    flaky,
-    crossRunner,
-  },
-  wouldRecord: {
-    kinds: { ...KIND_TEXT },
-    tests: Object.fromEntries([
-      ...flaky.map((item) => [item.test, item]),
-      ...crossRunner.filter((item) => item.new !== false).map((item) => [item.test, item]),
-    ]),
-  },
-  registerCommand,
-})

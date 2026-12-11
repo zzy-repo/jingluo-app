@@ -37,21 +37,6 @@
 2. **一个 host 承载两套前缀**：sub2api 的 `/api/v1`（JWT）与 `/v1`（sk- Key）在**同一个 host** 上，中间没有重写规则（`server/router.go` 的 `v1 := r.Group("/api/v1")` 与网关 group 是两处独立注册）。所以配置里只需要一个 `baseUrl` + 两个前缀常量。
 3. **旧池域没有过渡期**：`device_id` 体系随旧池域一起废弃（§7 第 3 条）。要读额度只能走 `/v1/usage` 或 `/api/v1/user/profile`。
 
-### 1.1 金额口径（唯一，别再发明第二套）
-
-> **1 元 = 1 额度，无 USD 概念。**
-
-- sub2api 里所有金额字段（`balance` / `frozen_balance` / `quota` / `quota_used` / `actual_cost` /
-  `aff_quota` / `redeem.value`）的 **1 个余额单位就是 1 元**，客户端**不做汇率、不做单位换算**
-  （早前按 sub2api 文档理解的「USD 余额」作废，见后端 `8b12ab2`）。
-- 旧邀请 / 卡密体系记的是**积分**，折算关系只有一条：**100 积分 = 1 元**（同一份后端提交）。
-  迁移接口返回 `{amount, currency:"CNY"}`，`amount` 已经是元，客户端**再除 100 就是错**。
-- `currency` 是**数据**，不是常量：解析层原样保留后端给的币种码，只有显示 helper
-  （`src/utils/money.ts` 的 `CURRENCY_SYMBOLS`）把它映射成符号（`CNY`→`¥`）；认不得的币种码
-  退化成「数字 + 币种码」（`1,234.50 ABC`），**不许**用 `¥` 顶替。
-- 展示统一两位小数、千分位不随 locale 变；金额文案只从 `src/utils/money.ts` 出，别在组件里
-  `toFixed` / 拼 `$`。
-
 ---
 
 ## 2. 鉴权（两条独立通道，不许混用）
@@ -71,7 +56,7 @@
 - **不许把 JWT 存进 IndexedDB 明文**：用现有安全存储，或至少与 Key 同一等级；JWT 与 Key 分开存、分别清理。
 - **token 过期用 `POST /api/v1/auth/refresh` 刷新；刷新失败就清登录态并回登录页**，不要静默重试、不要在弹窗里自动轮询。
 - **两套不许互串**：拿 JWT 打 `/v1/usage` → `401 INVALID_API_KEY`；拿 sk- Key 打 `/api/v1/keys` → `401 INVALID_TOKEN`。串了就是客户端 bug，不是用户错。
-- Key/卡密只露尾：Key 6 位、卡密 4 位（既有 `mask` 约定，见 `src/services/ours/mask.ts`）。
+- Key/卡密只露尾：Key 6 位、卡密 4 位（既有 `mask` 约定，见 `ours 脱敏模块`）。
 
 ---
 
@@ -93,9 +78,9 @@
 | POST | `/api/v1/auth/refresh` | 刷新 token（限流 30/min） | `routes/auth.go:54` |
 | POST | `/api/v1/auth/forgot-password` | 找回密码第一步（5/min） | `routes/auth.go:68` |
 | POST | `/api/v1/auth/reset-password` | 找回密码第二步（10/min） | `routes/auth.go:72` |
-| GET | `/api/v1/auth/me` | 当前用户（**仅供对照服务端路由**：#676 §二 要求客户端不依赖它，改用 `/user/profile`） | `routes/auth.go:257` |
+| GET | `/api/v1/auth/me` | 当前用户 | `routes/auth.go:257` |
 | POST | `/api/v1/auth/revoke-all-sessions` | 退出所有设备 | `routes/auth.go:259` |
-| GET | `/api/v1/user/profile` | 账号资料 / 邮箱绑定态 / 余额（元） | `routes/user.go:31`；`handler/user_handler.go:533-565` |
+| GET | `/api/v1/user/profile` | 账号资料 / 邮箱绑定态 / 余额（USD） | `routes/user.go:31`；`handler/user_handler.go:533-565` |
 
 ### 3.1b 邀请体系（复用 sub2api，本地仅 UI）
 
@@ -103,11 +88,11 @@
 | --- | --- | --- | --- | --- |
 | POST | `/api/v1/auth/validate-invitation-code` | 无（10/min） | 注册前预校验邀请码（返回 `valid` / `error_code`；`INVITATION_CODE_DISABLED` = 功能未开） | `routes/auth.go:64`；`handler/auth_handler.go:539-560` |
 | POST | `/api/v1/auth/register`（带 `invitation_code` / `aff_code`） | 无（5/min） | **邀请关系只能在注册时一次填定** | `routes/auth.go:35`；`service/auth_service.go:281,994`（`BindInviterByCode`） |
-| GET | `/api/v1/user/aff` | JWT | 我的邀请：`aff_code` / `aff_count` / `aff_quota`（返利，单位元） | `routes/user.go:41`；`service/affiliate_service.go:87-100` |
+| GET | `/api/v1/user/aff` | JWT | 我的邀请：`aff_code` / `aff_count` / `aff_quota`（返利按 USD） | `routes/user.go:41`；`service/affiliate_service.go:87-100` |
 
 **语义变化（UI 跟着改）**
 
-- 旧：「填别人的邀请码 → 我立刻得积分」。新：邀请码在**注册时**填，返利按**比例**结算（金额单位元），入口在「我的邀请」页展示（`effective_rebate_rate_percent`，`service/affiliate_service.go:293-328`）。
+- 旧：「填别人的邀请码 → 我立刻得积分」。新：邀请码在**注册时**填，返利按 USD 比例结算，入口在「我的邀请」页展示（`effective_rebate_rate_percent`，`service/affiliate_service.go:293-328`）。
 - `circular_invite` / `already_redeemed` 这类旧文案**不再适用，删掉**。
 - **未找到**「登录后补填邀请码」的端点 —— 不要试图用别的方式实现它（研究结论，见 §3.7）。
 
@@ -134,13 +119,13 @@
 | 方法 | 路径 | 用途 | 来源 |
 | --- | --- | --- | --- |
 | GET | `/api/v1/keys` | 列表（分页 `page` / `page_size` / `search` / `status` / `group_id` / `sort_*`） | `routes/user.go:85`；分页形状 `pkg/response/response.go:25-32` |
-| POST | `/api/v1/keys` | 创建（`name` 必填；`quota`(元, 0=不限)、`expires_in_days`、`group_id`、可选 `custom_key`） | `routes/user.go:87`；`handler/api_key_handler.go:34-47` |
+| POST | `/api/v1/keys` | 创建（`name` 必填；`quota`(USD, 0=不限)、`expires_in_days`、`group_id`、可选 `custom_key`） | `routes/user.go:87`；`handler/api_key_handler.go:34-47` |
 | GET | `/api/v1/keys/:id` | 详情 | `routes/user.go:86` |
 | PUT | `/api/v1/keys/:id` | 改名/停用/改额度（**请求体没有 `key` 字段**，无法原位换值） | `routes/user.go:88`；`handler/api_key_handler.go:50-59` |
 | DELETE | `/api/v1/keys/:id` | 删除 | `routes/user.go:89` |
 
 `APIKey` DTO 关键字段（`handler/dto/types.go:56-75`）：`{id, user_id, key, name, group_id, status,
-quota(元，0=不限), quota_used(元), expires_at, last_used_at, …}`。**`quota:0` = 不限，不是零额度。**
+quota(USD，0=不限), quota_used(USD), expires_at, last_used_at, …}`。**`quota:0` = 不限，不是零额度。**
 
 ### 3.3 额度与用量
 
@@ -154,9 +139,9 @@ quota(元，0=不限), quota_used(元), expires_at, last_used_at, …}`。**`quo
 
 `GET /v1/usage` 的三种形态（**解析器必须全兼容**，来源 `handler/gateway_handler.go:1706-1861`）：
 
-- `mode:"quota_limited"` → `quota:{limit,used,remaining,unit}` + `rate_limits[]`（`unit` 是**币种码**，正常 `"CNY"`；按值渲染，见 §1.1）（`gateway_handler.go:1706-1790`）
+- `mode:"quota_limited"` → `quota:{limit,used,remaining,unit:"USD"}` + `rate_limits[]`（`gateway_handler.go:1706-1790`）
 - 订阅组 Key → `mode:"unrestricted"` + `subscription:{daily_usage_usd,…}`（`gateway_handler.go:1799-1837`）
-- 钱包余额模式 → `mode:"unrestricted"` + `remaining` / `balance`（元）（`gateway_handler.go:1839-1861`）
+- 钱包余额模式 → `mode:"unrestricted"` + `remaining` / `balance`（USD）（`gateway_handler.go:1839-1861`）
 
 ### 3.4 卡密兑换
 
@@ -173,8 +158,8 @@ quota(元，0=不限), quota_used(元), expires_at, last_used_at, …}`。**`quo
 
 | 方法 | 路径（apia） | 用途 | 来源 |
 | --- | --- | --- | --- |
-| GET | `/api/plans` | 套餐列表 | 客户端既有契约注释（`src/services/ours/api.ts` 文件头）；研究文档 §3.0 / §3.2（A1 保留） |
-| POST | `/api/pay-link` | 拿收款页链接（App 内打开） | 同上（A2 保留）；sub2api **未找到**等价能力 |
+| GET | `/api/plans` | 套餐列表 | 客户端既有契约注释（`ours 服务 API 模块` 文件头）；研究文档 §3.0 / §3.2（A1 保留） |
+| GET | `/api/pay-link` | 拿收款页链接（App 内打开） | 实测客户端方法为 GET（`ours 服务 API 模块`）；研究文档 §3.0 / §3.2（A2 保留）；sub2api **未找到**等价能力 |
 | GET | `/api/orders` | 订单/付款记录 | 同上 |
 | GET | `/api/card/trail` | 按卡号反查（可选保留） | 同上 |
 | POST | `/api/redeem`（**旧**） | ❌ 不再由客户端调用：卡密一律由用户在 sub2api 面板兑换（§7 第 4 条） | 研究文档 §3.2（A3 迁到 `POST /api/v1/redeem`） |
@@ -187,6 +172,7 @@ quota(元，0=不限), quota_used(元), expires_at, last_used_at, …}`。**`quo
 | 方法 | 路径 | 鉴权 | 来源 |
 | --- | --- | --- | --- |
 | POST | `/v1/chat/completions`（及各家兼容路径 `/v1/messages`、`/v1/responses`、`/v1/embeddings`…） | sk- Key | `routes/gateway.go:192-249` |
+| PUT | `/api/v1/attachments/cas/:sha256` | JWT | 多模态附件 CAS 二进制预上传（配合 `cas://sha256/<sha256>` 复用） |
 
 网关 group 挂了 `clientRequestID` 中间件（`routes/gateway.go:180-185`）→ 重试请**复用同一 id**（§5）。
 
@@ -232,9 +218,9 @@ quota(元，0=不限), quota_used(元), expires_at, last_used_at, …}`。**`quo
 | `API_KEY_REQUIRED` | 401 | `consumeErrKeyMissing` | 未填 Key |
 | `API_KEY_DISABLED` | 403 | `consumeErrKeyInvalid` | 新语义：Key 被停用 |
 | `API_KEY_EXPIRED` | 403 | `consumeErrKeyExpired` | 新语义 |
-| `API_KEY_QUOTA_EXHAUSTED` | 403 | `consumeErrKeyQuotaExhausted` | 新语义：本 Key 额度用完 |
+| `API_KEY_QUOTA_EXHAUSTED` | 403 | `consumeErrKeyQuotaExhausted` | 新语义：USD 额度用完 |
 | `API_KEY_AUTH_OVERLOADED` | 429 | `consumeErrRateLimited` | Key 爆破保护 |
-| `INSUFFICIENT_BALANCE` | 402/403 | `consumeErrInsufficientBalance` | 新语义：账户余额不足（元） |
+| `INSUFFICIENT_BALANCE` | 402/403 | `consumeErrInsufficientBalance` | 新语义：账户余额不足（USD） |
 | `GROUP_NOT_ALLOWED` | 403 | `consumeErrGroupNotAllowed` | 新语义：分组不匹配 |
 | `RATE_LIMITED` / `INVALID_AUTH_RATE_LIMITED` | 429（带 `Retry-After`） | `consumeErrRateLimited` | 只认 `Retry-After` 秒数 |
 | `reason:"REDEEM_CODE_NOT_FOUND"` | 404 | `consumeErrCardNotFound` | 与「过期」不同码 |
@@ -266,6 +252,16 @@ quota(元，0=不限), quota_used(元), expires_at, last_used_at, …}`。**`quo
 | `POST …/email/send-code`、`/auth/send-verify-code` | 靠服务端频控；429 按 `Retry-After` 倒计时，**不自行另算间隔** | `middleware/panel_rate_limit.go:188-189` |
 | 支付 `POST /api/pay-link` | **不自动重试**（会生成新单），失败让用户手动点 | apia 侧行为 |
 | 全部 `/v1/*` 模型调用 | 可重试，但**复用同一 `client_request_id`** | `routes/gateway.go:180-185` |
+
+### 5.1 App Responses 续接兼容
+
+正式内置渠道默认随每轮发送完整对话上下文。这会增加长会话的请求体积，适用于尚未确认支持保存及续接响应的模型。部署方验证指定模型可在正式网关执行 `store` 和 `previous_response_id` 后，可在构建时通过 `EXPO_PUBLIC_BUILTIN_RESPONSES_CONTINUATION_MODELS` 填入逗号分隔的精确模型 ID。此名单仅对可信的内置 Responses 路由生效，默认为空。隔离测试网关使用自己的开关。
+
+正式计费路径每次逻辑发送最多发出一次模型 POST。结构化 `404` 和 `error.code=previous_response_not_found` 会结束本轮并清除失效续接点。用户可以在看到可能产生新费用的提示后手动重试，重试使用完整上下文。超时或断流时，本轮结果和费用尚未确认。普通 `400` 继续显示终态错误。隔离且不计费的 SDK 夹具仍可验证一次自动全量回退。 [#325](https://github.com/felix4396/jingluo/issues/325) · [#330](https://github.com/felix4396/jingluo/issues/330) · [#311](https://github.com/felix4396/jingluo/issues/311)
+
+### 5.2 模型菜单倍率（网关待接入）
+
+模型目录可在现有模型条目（例如 `GET /v1/models` 响应的 `data[]`）中提供 `{"id":"<模型 ID>","billing_multiplier":1.5}`。`billing_multiplier` 是可选的有限非负 JSON 数字，表示服务端确认可对当前调用方展示的模型倍率。客户端按模型 ID 显示 `×1.5`，不会从输入/输出价格、历史用量或分组费率推断。缺失、无效或同一列表包含重复 ID 时，对应项省略倍率。正式内置渠道目前仍只有配置中锁定的模型，现有客户端契约未提供该模型的倍率。[#327](https://github.com/felix4396/jingluo/issues/327)
 
 **统一超时**：只读 10s；写 15s/20s；兑换 30s（取值只从 `config/endpoints.json` 的
 `consume.timeoutMs` 读，见 §6.1）。**禁止**无限重试、禁止在弹窗里自动轮询写接口。
@@ -303,13 +299,13 @@ quota(元，0=不限), quota_used(元), expires_at, last_used_at, …}`。**`quo
 
 | 层 | 注入点 | 说明 |
 | --- | --- | --- |
-| Web/TS | `__ENDPOINTS__.consume.baseUrl` 等 | 构建期由 `scripts/build.mjs`（rspack 配置）从 `config/endpoints.json` 替换 |
+| Web/TS | `__ENDPOINTS__.consume.baseUrl` 等 | 构建期由 `老壳构建脚本`（rspack 配置）从 `config/endpoints.json` 替换 |
 | 原生 Java | `BuildConfig.CONSUME_BASE` / `BuildConfig.PAY_BASE` | `android/app/build.gradle` 读同一份 JSON 生成 `buildConfigField`（**必须显式 `buildFeatures { buildConfig true }`**，AGP 8 默认关闭） |
 | 打包覆盖 | `-PconsumeBase=…` | 临时覆盖，仅用于内测/灰度（步骤见 `docs/RELEASE-MANUAL.md` 换 host 小节） |
 
 ### 6.3 构建期校验（fail-fast，不许留到运行时）
 
-`scripts/build.mjs` 与 `android/app/build.gradle` 都必须在**打包前**校验：
+`老壳构建脚本` 与 `android/app/build.gradle` 都必须在**打包前**校验：
 
 1. 每个 base 必须 **https**（明文 http 直接中止构建）。
 2. base 不得命中**废弃域黑名单**：`140.210.13.146`、`:60013`、旧池域任何地址。
@@ -318,29 +314,23 @@ quota(元，0=不限), quota_used(元), expires_at, last_used_at, …}`。**`quo
 
 ### 6.4 运行时要求
 
-1. **原生走 `CapacitorHttp`，Web 直连浏览器 `fetch`**：部署样例（`config.example.yaml` 的 `cors` 段）
-   `allowed_origins` 若是**空数组**，中间件会**拒绝所有跨域请求**
-   （`middleware/cors.go:31-35` 会打 "CORS allowed_origins not configured" 警告）。
-   **实测（2026-11-23）生产网关不是空数组，而是 `allowed_origins: ["*"]` + `allow_credentials: false`**：
-   预检 `OPTIONS /api/v1/payment/orders/my` → 204 + `Access-Control-Allow-Origin: *`（放行 `Authorization`），
-   `GET /api/v1/pay-link` → 200 带 `*`，无 token 的 `GET /api/v1/payment/orders/my` → 401 **仍带** `*`；
-   也就是说浏览器侧 `fetch` 可达。**但 `*` 不带凭据**：身份**只能**走 `Authorization` 头，绝不进 query
-   （实现见 `src/services/consume/http.ts` 文件头）。
+1. **必须走原生 `CapacitorHttp`**：sub2api 的 `cors.allowed_origins` 默认空数组（部署样例
+   `config.example.yaml` 的 `cors` 段），空数组时中间件**拒绝所有跨域请求**
+   （`middleware/cors.go:31-35` 会打 "CORS allowed_origins not configured" 警告）。WebView 裸 `fetch()` 必然失败。
 2. 超时按 §6.1 的 `timeoutMs` 读，**不许在各调用点硬编码毫秒数**。
 3. **base 只从配置读**：`src/**` 出现任何后端地址字面量 → 门禁红。
 4. `check:ip`（`scripts/check-hardcoded-ip.mjs`）的扫描范围扩展到 `config/endpoints.json` 的 `consume` / `pay`。
 5. **待维护者提供**：sub2api 真实 host + CORS 是否放行 Capacitor origin（`capacitor://localhost` / `https://localhost`）。
    在拿到这两条之前，任何「已经接通」的结论都不成立。
 
-### 6.5 门禁 `check:consume-api` 覆盖项（#484 交付物 2，尚未落地）
+### 6.5 门禁 `check:consume-api` 覆盖项（#484 交付物 2，已落地于 `scripts/check-consume-api.mjs`）
 
-- `src/**` 无 base 字面量（`https?://` + 已知后端域名 / 旧 IP）。
-- `config/endpoints.json` 的 `consume` / `pay` 字段齐全且为 https。
-- 白名单外路径零出现（以本文 §3 为唯一名单来源）。
-- 负向对照：往 `src` 塞一条 `https://apia.ecsafe.cn` → 必须 exit 1。
+- 消费/支付新包与 `apps/mobile` 无 base 字面量（`https?://` + 已知后端域名 / 旧 IP）。
+- `config/endpoints.json` 的 `consume` / `pay` 字段齐全、不同域且为 https。
+- §3.7 禁止/幻觉路径与 `?key=` 查询串零出现（以本文 §3 为唯一名单来源；完整路径白名单收紧记入后续 follow-up）。
+- 负向对照：往扫描目录塞一条 `https://apia.ecsafe.cn` 或 `/api/v1/orders` → 必须 exit 1（见 `consume-api 门禁自检用例（已删）`）。
 
-**注意**：本文（约束）先于门禁（执行）落地；门禁未上线期间，「白名单」靠 review 守，
-所以 review 时**必须**逐条对照 §3 的「来源」列，不接受「sub2api 应该有这个接口」这类理由。
+**注意**：在 Phase 4 清理完 `apps/mobile` 存量 3 处违规前，`check:consume-api` 先以 `--report` 预检方式运行、暂不接阻断 CI；清理完毕后立即接入 CI 阻断档。
 
 ---
 
@@ -373,4 +363,4 @@ quota(元，0=不限), quota_used(元), expires_at, last_used_at, …}`。**`quo
 5. **文档与代码不一致时，PR 必须一起改**：不允许「代码先上，文档下一单补」。
 
 关联文档：`config/README.md`（`consume` / `pay` 字段与消费方）、`docs/RELEASE-MANUAL.md`（换 host 步骤）、
-`docs/server-migration.md`（旧地址切换的既有教训）、`docs/baseurl-config-research.md`（base 配置化背景）。
+`docs/server-migration.md`（旧地址切换的既有教训）。

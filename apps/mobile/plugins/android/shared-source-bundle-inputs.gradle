@@ -1,0 +1,27 @@
+// 将仓库根 src/、packages/、package.json 与 config/endpoints.json 纳入 BundleHermesCTask 输入指纹，
+// 避免改共享层后 Gradle 误判 UP-TO-DATE（由 withSharedSourceBundleInputs.ts 与 patch-android-bundle-inputs.mjs 注入）。
+def jingluoMobileDir = rootDir.getAbsoluteFile().getParentFile()
+def jingluoRepoRoot = jingluoMobileDir.getParentFile().getParentFile()
+
+def jingluoSharedSourceTrees = ["src", "packages"].collect { relativePath ->
+  project.fileTree(new File(jingluoRepoRoot, relativePath)) { tree ->
+    tree.include "**/*.ts", "**/*.tsx", "**/*.js", "**/*.jsx", "**/*.json"
+    tree.exclude "**/node_modules/**", "**/build/**", "**/dist/**", "**/.turbo/**"
+    tree.exclude "**/__tests__/**", "**/*.test.ts", "**/*.test.tsx", "**/*.spec.ts", "**/*.spec.tsx"
+  }
+}
+
+def jingluoSharedSingleFiles = [
+  new File(jingluoRepoRoot, "package.json"),
+  new File(jingluoRepoRoot, "config/endpoints.json"),
+]
+
+tasks.matching { it.name ==~ /createBundle\w*JsAndAssets/ }.configureEach { jingluoBundleTask ->
+  jingluoBundleTask.inputs.files(jingluoSharedSourceTrees)
+  jingluoBundleTask.inputs.files(jingluoSharedSingleFiles)
+  jingluoBundleTask.logger.info(
+    "[jingluo] ${jingluoBundleTask.path} 追加共享源码输入: " +
+      jingluoSharedSourceTrees.collect { it.dir }.join(", ") +
+      " (+ package.json, config/endpoints.json)"
+  )
+}

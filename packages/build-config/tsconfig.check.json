@@ -1,0 +1,14 @@
+{
+  // 本包导出的 tsconfig 预设**自己**也要被验证一遍（Issue #19 验收项 1 / 4）。
+  //
+  // 这里不是「包的编译配置」（本包没有源码），而是 `pnpm typecheck` 的靶子：
+  //   tsc -p tsconfig.check.json --noEmit
+  // 它 extends 本包**导出面里那一个**预设（`./tsconfig/package.json` → `./base.json`），
+  // 所以 `tsc` 退出码 0 就等于「两个预设文件都能被解析、继承链能落地、compilerOptions 合法」。
+  // 预设写坏了（拼错开关名、extends 断链、JSONC 语法错），这条命令立刻红。
+  //
+  // 不覆盖 `compilerOptions` 里任何一项：要验的就是预设的**原样内容**；
+  // 只补 `include` —— 预设刻意不带 include（见 tsconfig/base.json 的头注释）。
+  "extends": "./tsconfig/package.json",
+  "include": ["verify/minimal.ts"]
+}

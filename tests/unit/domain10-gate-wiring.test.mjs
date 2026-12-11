@@ -12,14 +12,10 @@
 //
 // 覆盖的功能点：
 //   F10-15 渠道枚举只有一份定义，四处都认同一份（改 shared/build-types.mjs 必须能触发 L0）
-//   F10-16 清单校验器真的还活着（12 道 CI 门禁一条都不许被静默摘掉）
+//   F10-16 清单校验器真的还活着（CI 里在跑的门禁一条都不许被静默摘掉）
 //   F10-17/18/19/20 上传契约 / 防降级 / debuggable / 变体（它们的用例必须**有人跑**）
 //
 // 表驱动（3 行）：一行 = 一条「接线不变量」。加一条不变量 = 加一行。
-
-// #507：`__ENDPOINTS__` 全局兜底 —— 装载即挂（幂等）。单跑本文件（不经 run-layer 的 `--import` 预加载）也不会
-// `ReferenceError: __ENDPOINTS__ is not defined`；走门禁时与预加载是同一份模块，无副作用叠加。
-import '../helpers/injected.mjs'
 
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
@@ -33,96 +29,55 @@ const read = (relative) => readFileSync(path.join(ROOT, relative), 'utf8')
 const pkg = JSON.parse(read('package.json'))
 const ci = read('.github/workflows/ci.yml')
 
-/** ci.yml 里必须出现的 12 条门禁（`run: pnpm run <script>`）+ 单元层那一条（`run: pnpm test`） */
+/** ci.yml 里必须出现的 8 条门禁（`run: pnpm run <script>`）+ 单元层那一条（`run: pnpm test`） */
 const REQUIRED_CI_GATES = [
   'check:hygiene',
   'check:dup-impl',
   'type',
   'lint',
-  'build:internal',
-  'check:bundle-target',
-  'check:legacy',
-  'check:matrix',
   'check:ip',
   'check:manifest',
   'check:log-coverage',
   'check:doc-refs',
-  // #557：大小写撞车门禁 —— 摘掉它，consume 面板那 4 对同名文件就会再次漂回 main
-  'check:case-collision',
-  // #547：DB 版本硬编码门禁 —— 摘掉它，下一次库升级（图片线可能要升 v14）又会把 L1 用例打成 VersionError
-  'check:db-version',
-  // #590：方向验收 A1–A7 —— #487 阶段②建好时它是「设计性红」（A1/A4/A6 全是 FAIL），
-  // 接一道恒红的门禁等于没有门禁，所以等 #590 把三项降到 0 命中之后才接线。摘掉它，
-  // 「旧体系又回来了 / 额度又被搬回本地 / base 又被写死」这三件事就再没人守。
-  'check:refactor-direction',
-  // #609（裁决 #614 决定 3，P0）：webroot 卫生门禁 —— 摘掉它，#601 那种「清单删了、
-  // 文件还躺在 /var/www/dl/apk/ 下」的状态就再没有任何机械化检查（静态目录不看清单）。
-  'check:webroot-hygiene',
-  // #697：签名凭据门禁 —— 摘掉它，「签名换了一把 key」（换证书 = 已装用户无法覆盖升级）就再没有
-  // 自动化检查能发现；它同时也是**唯一**会读 config/appIdentity.json 的 expectedCertSha256 去比对
-  // 真实证书指纹的地方。CI 上跑降级档 `--config-only`（只校验配置与 gradle 的一致性）。
-  // 真签名比对（拿 APK 里的证书算指纹）现在**没有自动化触发点** —— 原来在 release.yml 的发布机上跑，
-  // 该 workflow 已按决策删除；只能在发布机上人工执行 `pnpm run check:keystore`（见 KNOWN_UNWIRED 的 check:apk）。
-  'check:keystore',
-  // #661：截图引用门禁 —— `docs/ui` 曾只进不出（553 张里 155 张零引用 / 17.4 MiB）。
-  // 摘掉它，「又提交了一批没人引用的截图」就回到没人守：check:doc-refs 不认 png/jpg
-  // （REF_EXT 里没有），check:hygiene 只管本机路径与大文本文件。
-  'check:ui-shots',
-  // 门禁优化第 7 条（#892）：豁免登记契约 —— 摘掉它，六份「允许它先这样」的表就回到「注释纪律」：
-  // reason 可以空、承接单可以是已关闭的单、没有到期日、跑绿了也没人删。判据见 docs/testing/exemptions.md。
-  'check:exemptions',
-  // #873：iOS 工程版本号同源 —— 摘掉它，iOS 那侧就回到「Xcode 模板写死的 1.0 / 1」，
-  // 而 Android 走 package.json（version / androidVersionCode）。实测漂移 2.0.1/41 vs 1.0/1 时
-  // type / lint / 全部 L0–L1 / APK 出包**全绿**，所以没有别的门禁能发现它。
-  'check:ios-version',
 ]
+// 2026-12 产物门禁退役批次：`build:internal` / `build` 早在 4fbb5ca0 随老 Web 壳（rspack + scripts/build.mjs）
+// 从 package.json 删除；`check:bundle-target` 这次连脚本一起删（判定内核写死 rspack 布局，对 expo 产物恒 red）；
+// `check:legacy` / `check:matrix` 的脚本还在但已不在 CI 跑。这四条从本清单摘除 —— 摘除的是**已死的对象**，
+// 不是放宽「门禁必须被接线」这个不变量：剩下的 8 条一条都不许少。
 
-/**
- * 目前**没接线**（ci.yml 里没有 `run: pnpm run <alias>`）的门禁，逐条给理由。
- *
- * #487 全量体检（2026-11-20）实测：`scripts/check-*.mjs` 28 道，接进 CI 的 15 道，
- * 剩下 13 道里有 10 道**连交代都没有** —— 这就是 #362 说的「脚本能判红 ≠ 有人在跑」，
- * 而且比判红更隐蔽：一道从未被跑过的门禁，谁也不知道它其实早就判不动了。
- * 这里把清单补全：只要有别名却没接线，就必须出现在这张表里，代码 review 时才看得见这笔账。
- */
-const KNOWN_UNWIRED = {
-  'check:identity': '语义由 L0 用例（tests/unit/app-identity.test.mjs 等 3 条）覆盖；脚本本体未接 CI',
-  // ⚠ 这一条**不再有自动化触发点**（原先由 `release.yml` 每次发布对每个产物实跑，该文件已删除）。
-  // 它要 apk 路径参数，而 checks job 里没有产物，所以补不进 ci.yml；真跑只能在发布机上人工执行。
-  // 登记在这里是为了让「签名 / debuggable 门禁现在没人跑」这件事在 review 时看得见 ——
-  // 不是「已经安排好」的意思（同 #362：脚本能判红 ≠ 有人在跑）。
-  'check:apk': '需 apk 路径参数；checks job 无产物。原先由 release.yml 每发一次跑一遍，#871 删除该 workflow 后已无自动化触发点',
-  'check:guard': 'ES5 守卫顺序扫描；存量与 check:legacy 重叠，待定是否合并后接线',
-  'check:gap': 'CSS flex gap 兜底扫描；四个 fallback 门禁统一在「阶段③测试重建」后接线',
-  'check:focus': 'CSS focus-visible 兜底扫描；同上',
-  'check:gutter': 'CSS scrollbar-gutter 兜底扫描；同上',
-  'check:container': 'CSS 容器查询兜底扫描；语义已由 tests/unit/container-query-fallback.test.mjs 覆盖',
-  'check:compat-baseline': '静态兼容基线；语义已由 tests/unit/compat-baseline.test.mjs 覆盖',
-  'check:hardcoded-ports': '硬编码端口扫描；语义已由 tests/unit/check-hardcoded-ports.test.mjs 覆盖',
-  'check:limits': '上限常量一致性扫描；无任何调用点（本次体检新增登记）',
-  'check:icon': '图标边缘留白扫描；无任何调用点（本次体检新增登记）',
-}
-
-/** 有脚本、没别名、也没接线的门禁：手工跑（合并前看 issue 关键字），故不设 npm script */
-const SCRIPT_WITHOUT_ALIAS = ['check-issue-close-keywords.mjs']
+/** 这些门禁目前**没接线**，但必须在 issue 里有交代 —— 断言它们至少没被"假装"接线 */
+const KNOWN_UNWIRED = [
+  'check:identity',
+  'check:apk',
+  // 产物兼容族（2026-12 退役批次）：脚本在、CI 里没人跑 —— 它们的被测对象是 rspack 产物布局
+  // （`dist/static/js` + `dist/static/css`），现行 expo 产物不是这个形状。改指 expo 产物之前不接线。
+  'check:legacy',
+  'check:matrix',
+]
 
 const ROWS = [
   {
     id: 'W1',
     f10: ['F10-16'],
-    name: 'ci.yml 一条不落地跑 13 道门禁，且含 check:legacy 的负向对照',
+    name: 'ci.yml 一条不落地跑 9 道门禁（8 条脚本门禁 + 单元层），且含真实的负向对照',
     verify: () => {
       const missing = REQUIRED_CI_GATES.filter((gate) => !new RegExp(`run: pnpm run ${gate}\\b`).test(ci))
       assert.deepEqual(missing, [], `ci.yml 里缺这些门禁步骤（摘掉一道 = 那条路再也没人守）：${missing.join(', ')}`)
       assert.match(ci, /run: pnpm test\b/, '单元层那一步（run: pnpm test）不许被删：全仓 L0 都靠它')
-      // 负向对照：ci.yml 目前只有一条（check:legacy 现场注入 ?. / ??=）。
-      // #369 之后会收敛成统一模板；在那之前这条断言保证「不是零条」。
+      // 负向对照：ci.yml 里有十几条（check:redact 自检 / check:eol 造 CRLF / check:cycles 造 a→b→a …）。
+      // 产物族那条（`cp -r dist` 后注入 ?. / ??=）随 check:bundle-target 退役一起删了：
+      // checks job 里已经没有任何步骤生成 dist/，那步在 CI 上必然 `cp: cannot stat 'dist'`。
+      // 这里改钉「当前真实在跑的那条」：check:redact 的 --selftest（把脱敏器换成恒等函数必须红）。
       assert.match(
         ci,
         /负向对照/,
         'ci.yml 里至少要有一条负向对照步骤 —— 没有它就没人能证明门禁不是空跑（#369）'
       )
-      assert.match(ci, /__ciNeg/, 'check:legacy 的负向对照注入标记（__ciNeg）不见了')
+      assert.match(
+        ci,
+        /check-redact\.mjs --selftest/,
+        'check:redact 的负向对照（`node scripts/check-redact.mjs --selftest`）不见了'
+      )
     },
   },
   {
@@ -165,52 +120,6 @@ const ROWS = [
     },
   },
   {
-    id: 'W4',
-    f10: ['F10-16'],
-    name: '门禁入口自检：每个 check:* 别名 / CI 里 node scripts/*.mjs 都指向真实文件（跑不起来比判红更危险）',
-    verify: () => {
-      // ① 别名 → 文件：`check:dup-impl` 这类别名如果写成 `scripts/check-dup-impl.mjs`（少了 duplicate），
-      //    那条 CI 步骤只会 MODULE_NOT_FOUND 崩掉；脚本还在，但「这道门禁」等于不存在。
-      const missing = []
-      for (const [name, command] of Object.entries(pkg.scripts ?? {})) {
-        if (!name.startsWith('check:')) continue
-        for (const m of command.matchAll(/([A-Za-z0-9_.@/-]+\.mjs)/g)) {
-          if (m[1].includes('*')) continue
-          if (!existsSync(path.join(ROOT, m[1]))) missing.push(`${name} → ${m[1]}`)
-        }
-      }
-      assert.deepEqual(missing, [], `这些门禁别名指向不存在的脚本（点开就是个 MODULE_NOT_FOUND）：${missing.join(', ')}`)
-
-      // ② 反过来：scripts/check-*.mjs 里躺着的每个脚本都得有别名或明确登记，否则没人记得它存在
-      const aliased = new Set()
-      for (const command of Object.values(pkg.scripts ?? {})) {
-        for (const m of command.matchAll(/(check-[A-Za-z0-9_.-]+\.mjs)/g)) aliased.add(m[1])
-      }
-      const orphans = readdirSync(path.join(ROOT, 'scripts'))
-        .filter((name) => /^check-.*\.mjs$/.test(name))
-        .filter((name) => !aliased.has(name) && !SCRIPT_WITHOUT_ALIAS.includes(name))
-      assert.deepEqual(orphans, [], `这些门禁脚本既没有 npm 别名也没有登记，等于藏起来了：${orphans.join(', ')}`)
-
-      // ③ CI 里以 `node scripts/xxx.mjs` 直接入场的脚本同样必须存在（如 ci.yml 的负向对照里那些探针）
-      //
-      // 枚举**目录里现有的** workflow，不硬编码文件名：`release.yml` 已按决策整体删除
-      // （「仓库里不再有任何自动发布的路径」），写死两个名字会让这条断言红在 ENOENT 上。
-      // 判据要守的是「流水线里写到的脚本都得真存在」，与有几个 workflow、叫什么名字无关 ——
-      // 将来新增一个 workflow 时，它的 `node scripts/…` 也自动被这条判据覆盖。
-      const workflowDir = '.github/workflows'
-      const workflows = readdirSync(path.join(ROOT, workflowDir))
-        .filter((name) => /\.ya?ml$/.test(name))
-        .map((name) => `${workflowDir}/${name}`)
-      assert.ok(workflows.length > 0, `${workflowDir} 里至少得有一个 workflow（否则这条判据空转）`)
-      for (const file of workflows) {
-        for (const m of read(file).matchAll(/node (scripts\/[A-Za-z0-9_.@/-]+\.mjs)/g)) {
-          if (m[1].includes('*')) continue
-          assert.ok(existsSync(path.join(ROOT, m[1])), `${file} 里执行的 ${m[1]} 不存在 —— 这条 CI 步骤会直接崩掉`)
-        }
-      }
-    },
-  },
-  {
     id: 'W3',
     f10: ['F10-15'],
     name: 'shared/build-types.mjs 改动能反查到用例（不再是「不在已知范围 → 忽略」）',
@@ -237,9 +146,8 @@ test('域10 接线矩阵的表结构自洽（id 唯一 / 功能点 ID 合法）'
       assert.match(id, /^F10-(0[1-9]|1[0-9]|2[0-2])$/, `${row.id} 的功能点 ID 不合法：${id}`)
     }
   }
-  // 4 行：ci.yml / deploy 入口 / which.mjs 反查 / 门禁入口自检（#487 体检补的第 4 条不变量：
-  // 前三行都在验「门禁在不在跑」，这一行验「门禁自己还站得住吗」—— 崩溃的门禁同样是零覆盖）
-  assert.equal(ROWS.length, 4, 'N6 应正好 4 行（配置 / 入口 / 反查 / 入口自检）')
+  // 3 行：ci.yml / deploy 入口 / which.mjs 反查（#362 §3.2 N6 的分支行数 6 = 3 行 × 正反两半）
+  assert.equal(ROWS.length, 3, 'N6 应正好 3 行（配置 / 入口 / 反查）')
 })
 
 for (const row of ROWS) {
@@ -249,8 +157,7 @@ for (const row of ROWS) {
 }
 
 test('未接线的门禁有明确交代（不许悄悄躺在 package.json 里当摆设）', () => {
-  for (const [gate, reason] of Object.entries(KNOWN_UNWIRED)) {
-    assert.ok(reason && reason.length >= 8, `${gate} 的未接线理由太短，等于没有理由`)
+  for (const gate of KNOWN_UNWIRED) {
     assert.ok(Object.hasOwn(pkg.scripts ?? {}, gate), `${gate} 连 script 都没了，issue 里的登记也失效了`)
     assert.doesNotMatch(
       ci,

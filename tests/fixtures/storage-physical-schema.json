@@ -1,0 +1,1582 @@
+{
+  "sqliteMaster": [
+    {
+      "type": "index",
+      "name": "idx_attachment_meta_server",
+      "tbl_name": "attachment_meta",
+      "sql": "CREATE INDEX idx_attachment_meta_server ON attachment_meta(server_id)"
+    },
+    {
+      "type": "index",
+      "name": "idx_billing_idempotency_account_kind",
+      "tbl_name": "billing_idempotency",
+      "sql": "CREATE INDEX idx_billing_idempotency_account_kind ON billing_idempotency(account_id, kind)"
+    },
+    {
+      "type": "index",
+      "name": "idx_file_objects_migration_conflicts_attachment",
+      "tbl_name": "file_objects_migration_conflicts",
+      "sql": "CREATE INDEX idx_file_objects_migration_conflicts_attachment ON file_objects_migration_conflicts(attachment_id)"
+    },
+    {
+      "type": "index",
+      "name": "idx_file_objects_storage_path",
+      "tbl_name": "file_objects",
+      "sql": "CREATE INDEX idx_file_objects_storage_path ON file_objects(storage_path)"
+    },
+    {
+      "type": "index",
+      "name": "idx_import_jobs_phase",
+      "tbl_name": "import_jobs",
+      "sql": "CREATE INDEX idx_import_jobs_phase ON import_jobs(phase)"
+    },
+    {
+      "type": "index",
+      "name": "idx_message_attachments_attachment",
+      "tbl_name": "message_attachments",
+      "sql": "CREATE INDEX idx_message_attachments_attachment ON message_attachments(attachment_id)"
+    },
+    {
+      "type": "index",
+      "name": "idx_message_attachments_session",
+      "tbl_name": "message_attachments",
+      "sql": "CREATE INDEX idx_message_attachments_session ON message_attachments(session_id)"
+    },
+    {
+      "type": "index",
+      "name": "idx_messages_parent",
+      "tbl_name": "messages",
+      "sql": "CREATE INDEX idx_messages_parent ON messages(parent_key)"
+    },
+    {
+      "type": "index",
+      "name": "idx_messages_role_status",
+      "tbl_name": "messages",
+      "sql": "CREATE INDEX idx_messages_role_status ON messages(role, status, session_id)"
+    },
+    {
+      "type": "index",
+      "name": "idx_messages_session",
+      "tbl_name": "messages",
+      "sql": "CREATE INDEX idx_messages_session ON messages(session_id, ordinal)"
+    },
+    {
+      "type": "index",
+      "name": "idx_migration_journal_phase",
+      "tbl_name": "migration_journal",
+      "sql": "CREATE INDEX idx_migration_journal_phase ON migration_journal(phase)"
+    },
+    {
+      "type": "index",
+      "name": "idx_session_compactions_branch",
+      "tbl_name": "session_compactions",
+      "sql": "CREATE INDEX idx_session_compactions_branch ON session_compactions(branch_path_hash)"
+    },
+    {
+      "type": "index",
+      "name": "idx_session_compactions_scope",
+      "tbl_name": "session_compactions",
+      "sql": "CREATE INDEX idx_session_compactions_scope ON session_compactions(scope_id)"
+    },
+    {
+      "type": "index",
+      "name": "idx_session_compactions_session",
+      "tbl_name": "session_compactions",
+      "sql": "CREATE INDEX idx_session_compactions_session ON session_compactions(scope_id, session_id)"
+    },
+    {
+      "type": "index",
+      "name": "idx_session_compactions_session_only",
+      "tbl_name": "session_compactions",
+      "sql": "CREATE INDEX idx_session_compactions_session_only ON session_compactions(session_id)"
+    },
+    {
+      "type": "index",
+      "name": "idx_sessions_branch_of_session_id",
+      "tbl_name": "sessions",
+      "sql": "CREATE INDEX idx_sessions_branch_of_session_id ON sessions(branch_of_session_id)"
+    },
+    {
+      "type": "index",
+      "name": "idx_sessions_updated_at",
+      "tbl_name": "sessions",
+      "sql": "CREATE INDEX idx_sessions_updated_at ON sessions(updated_at DESC)"
+    },
+    {
+      "type": "table",
+      "name": "app_assets",
+      "tbl_name": "app_assets",
+      "sql": "CREATE TABLE app_assets (\n    key TEXT NOT NULL PRIMARY KEY CHECK (length(key) > 0),\n    bytes BLOB NOT NULL,\n    mime_type TEXT NOT NULL,\n    updated_at INTEGER NOT NULL CHECK (updated_at >= 0),\n    schema_version INTEGER NOT NULL CHECK (schema_version >= 1)\n  )"
+    },
+    {
+      "type": "table",
+      "name": "attachment_meta",
+      "tbl_name": "attachment_meta",
+      "sql": "CREATE TABLE attachment_meta (\n    id TEXT NOT NULL PRIMARY KEY CHECK (length(id) > 0),\n    name TEXT NOT NULL,\n    size INTEGER NOT NULL CHECK (size >= 0),\n    is_image INTEGER NOT NULL CHECK (is_image IN (0, 1)),\n    mime_type TEXT NOT NULL,\n    server_id TEXT NULL,\n    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),\n    payload TEXT NOT NULL\n  )"
+    },
+    {
+      "type": "table",
+      "name": "attachment_texts",
+      "tbl_name": "attachment_texts",
+      "sql": "CREATE TABLE attachment_texts (\n    attachment_id TEXT NOT NULL REFERENCES attachment_meta(id) ON DELETE CASCADE,\n    parser_version TEXT NOT NULL CHECK (length(parser_version) > 0),\n    status TEXT NOT NULL CHECK (status IN ('ok', 'failed', 'skipped')),\n    char_count INTEGER NOT NULL CHECK (char_count >= 0),\n    content TEXT NULL,\n    updated_at INTEGER NOT NULL CHECK (updated_at >= 0),\n    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),\n    PRIMARY KEY (attachment_id, parser_version),\n    CHECK (status <> 'ok' OR content IS NOT NULL)\n  )"
+    },
+    {
+      "type": "table",
+      "name": "billing_idempotency",
+      "tbl_name": "billing_idempotency",
+      "sql": "CREATE TABLE billing_idempotency (\n    account_id TEXT NOT NULL CHECK (length(account_id) > 0),\n    idem_key TEXT NOT NULL CHECK (length(idem_key) > 0),\n    kind TEXT NOT NULL CHECK (kind IN ('create_order', 'pay_link', 'callback', 'redeem_local', 'compensation')),\n    status TEXT NOT NULL CHECK (status IN ('pending', 'settled', 'failed')),\n    payload TEXT NOT NULL,\n    created_at INTEGER NOT NULL CHECK (created_at >= 0),\n    updated_at INTEGER NOT NULL CHECK (updated_at >= 0),\n    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),\n    PRIMARY KEY (account_id, idem_key)\n  )"
+    },
+    {
+      "type": "table",
+      "name": "drafts",
+      "tbl_name": "drafts",
+      "sql": "CREATE TABLE drafts (\n    draft_key TEXT NOT NULL PRIMARY KEY,\n    session_id TEXT NULL REFERENCES sessions(id) ON DELETE CASCADE,\n    text TEXT NOT NULL,\n    attachments TEXT NOT NULL,\n    updated_at INTEGER NOT NULL CHECK (updated_at >= 0),\n    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),\n    CHECK (draft_key = '' OR session_id IS NOT NULL)\n  )"
+    },
+    {
+      "type": "table",
+      "name": "file_objects",
+      "tbl_name": "file_objects",
+      "sql": "CREATE TABLE file_objects (\n    attachment_id TEXT NOT NULL PRIMARY KEY REFERENCES attachment_meta(id) ON DELETE CASCADE,\n    sha256 TEXT NOT NULL CHECK (length(sha256) = 64),\n    byte_length INTEGER NOT NULL CHECK (byte_length >= 0),\n    mime_type TEXT NOT NULL,\n    -- 兼容窗口：Phase 7 清理。窗口期内老行只有这一份副本；新行写 0 字节占位。\n    -- 不能改列定义（NOT NULL 无法就地放宽，重建表又违反窗口期约定），读路径永不读它。\n    bytes BLOB NOT NULL,\n    storage_path TEXT NULL,\n    created_at INTEGER NOT NULL CHECK (created_at >= 0)\n  )"
+    },
+    {
+      "type": "table",
+      "name": "file_objects_migration_conflicts",
+      "tbl_name": "file_objects_migration_conflicts",
+      "sql": "CREATE TABLE file_objects_migration_conflicts (\n    attempt_id TEXT NOT NULL CHECK (length(attempt_id) > 0),\n    attachment_id TEXT NOT NULL CHECK (length(attachment_id) > 0),\n    kind TEXT NOT NULL CHECK (kind IN ('digest-mismatch', 'length-mismatch', 'reconcile-mismatch')),\n    recorded_sha256 TEXT NOT NULL,\n    actual_sha256 TEXT NOT NULL,\n    recorded_byte_length INTEGER NOT NULL CHECK (recorded_byte_length >= 0),\n    actual_byte_length INTEGER NOT NULL CHECK (actual_byte_length >= 0),\n    resolution TEXT NOT NULL CHECK (resolution IN ('adopted-original', 'halted')),\n    detected_at INTEGER NOT NULL CHECK (detected_at >= 0),\n    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),\n    PRIMARY KEY (attempt_id, attachment_id, kind)\n  )"
+    },
+    {
+      "type": "table",
+      "name": "import_jobs",
+      "tbl_name": "import_jobs",
+      "sql": "CREATE TABLE import_jobs (\n    id TEXT NOT NULL PRIMARY KEY CHECK (length(id) > 0),\n    source_fingerprint TEXT NOT NULL CHECK (length(source_fingerprint) > 0),\n    phase TEXT NOT NULL CHECK (phase IN ('staging', 'verifying', 'committed', 'failed')),\n    session_count INTEGER NOT NULL CHECK (session_count >= 0),\n    file_count INTEGER NOT NULL CHECK (file_count >= 0),\n    checksum TEXT NOT NULL CHECK (length(checksum) > 0),\n    last_completed_step TEXT NULL,\n    updated_at INTEGER NOT NULL CHECK (updated_at >= 0),\n    schema_version INTEGER NOT NULL CHECK (schema_version >= 1)\n  )"
+    },
+    {
+      "type": "table",
+      "name": "message_attachment_versions",
+      "tbl_name": "message_attachment_versions",
+      "sql": "CREATE TABLE message_attachment_versions (\n    message_key TEXT NOT NULL REFERENCES messages(message_key) ON DELETE CASCADE,\n    ordinal INTEGER NOT NULL CHECK (ordinal >= 0),\n    parser_version TEXT NOT NULL CHECK (length(parser_version) > 0),\n    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),\n    PRIMARY KEY (message_key, ordinal)\n  )"
+    },
+    {
+      "type": "table",
+      "name": "message_attachments",
+      "tbl_name": "message_attachments",
+      "sql": "CREATE TABLE message_attachments (\n    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,\n    message_key TEXT NOT NULL REFERENCES messages(message_key) ON DELETE CASCADE,\n    ordinal INTEGER NOT NULL CHECK (ordinal >= 0),\n    attachment_id TEXT NOT NULL REFERENCES attachment_meta(id) ON DELETE RESTRICT,\n    PRIMARY KEY (message_key, ordinal)\n  )"
+    },
+    {
+      "type": "table",
+      "name": "message_blocks",
+      "tbl_name": "message_blocks",
+      "sql": "CREATE TABLE message_blocks (\n    message_key TEXT NOT NULL REFERENCES messages(message_key) ON DELETE CASCADE,\n    ordinal INTEGER NOT NULL CHECK (ordinal >= 0),\n    kind TEXT NOT NULL CHECK (length(kind) > 0),\n    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),\n    payload TEXT NOT NULL,\n    PRIMARY KEY (message_key, ordinal)\n  )"
+    },
+    {
+      "type": "table",
+      "name": "messages",
+      "tbl_name": "messages",
+      "sql": "CREATE TABLE messages (\n    message_key TEXT NOT NULL PRIMARY KEY CHECK (length(message_key) > 0),\n    id TEXT NOT NULL CHECK (length(id) > 0),\n    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,\n    ordinal INTEGER NOT NULL CHECK (ordinal >= 0),\n    role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),\n    parent_key TEXT NULL REFERENCES messages(message_key) ON DELETE SET NULL DEFERRABLE INITIALLY DEFERRED,\n    selected_child_id TEXT NULL,\n    created_at INTEGER NOT NULL CHECK (created_at >= 0),\n    content TEXT NULL,\n    status TEXT NULL,\n    blocks_count INTEGER NOT NULL CHECK (blocks_count >= 0),\n    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),\n    payload TEXT NOT NULL,\n    UNIQUE (session_id, id),\n    UNIQUE (session_id, ordinal),\n    CHECK (role <> 'user' OR content IS NOT NULL),\n    CHECK (role <> 'assistant' OR status IS NOT NULL)\n  )"
+    },
+    {
+      "type": "table",
+      "name": "migration_journal",
+      "tbl_name": "migration_journal",
+      "sql": "CREATE TABLE migration_journal (\n    attempt_id TEXT NOT NULL PRIMARY KEY CHECK (length(attempt_id) > 0),\n    from_version INTEGER NOT NULL CHECK (from_version >= 0),\n    to_version INTEGER NOT NULL CHECK (to_version >= 0),\n    phase TEXT NOT NULL CHECK (phase IN ('running', 'committed', 'failed')),\n    outcome TEXT NOT NULL CHECK (outcome IN ('running', 'succeeded', 'failed')),\n    failure TEXT NULL,\n    last_completed_step TEXT NULL,\n    started_at INTEGER NOT NULL CHECK (started_at >= 0),\n    updated_at INTEGER NOT NULL CHECK (updated_at >= 0),\n    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),\n    CHECK (to_version >= from_version),\n    CHECK (phase <> 'failed' OR failure IS NOT NULL)\n  )"
+    },
+    {
+      "type": "table",
+      "name": "orders_cache",
+      "tbl_name": "orders_cache",
+      "sql": "CREATE TABLE orders_cache (\n    account_id TEXT NOT NULL CHECK (length(account_id) > 0),\n    order_id TEXT NOT NULL CHECK (length(order_id) > 0),\n    payload TEXT NOT NULL,\n    fetched_at INTEGER NOT NULL CHECK (fetched_at >= 0),\n    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),\n    PRIMARY KEY (account_id, order_id)\n  )"
+    },
+    {
+      "type": "table",
+      "name": "schema_tables",
+      "tbl_name": "schema_tables",
+      "sql": "CREATE TABLE schema_tables (\n    table_name TEXT NOT NULL PRIMARY KEY,\n    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),\n    updated_at INTEGER NOT NULL CHECK (updated_at >= 0)\n  )"
+    },
+    {
+      "type": "table",
+      "name": "session_compactions",
+      "tbl_name": "session_compactions",
+      "sql": "CREATE TABLE session_compactions (\n    scope_id TEXT NOT NULL CHECK (length(scope_id) > 0),\n    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,\n    epoch_id TEXT NOT NULL CHECK (length(epoch_id) > 0),\n    branch_path_hash TEXT NOT NULL CHECK (length(branch_path_hash) > 0),\n    covered_turn_ids TEXT NOT NULL,\n    start_message_id TEXT NOT NULL,\n    end_message_id TEXT NOT NULL,\n    level INTEGER NOT NULL CHECK (level IN (1, 2)),\n    algorithm_version TEXT NOT NULL CHECK (length(algorithm_version) > 0),\n    summary TEXT NOT NULL,\n    rendered_block TEXT NOT NULL,\n    source_tokens_est INTEGER NOT NULL CHECK (source_tokens_est >= 0),\n    compressed_tokens_est INTEGER NOT NULL CHECK (compressed_tokens_est >= 0),\n    status TEXT NOT NULL CHECK (status IN ('ready', 'superseded', 'invalidated')),\n    created_at INTEGER NOT NULL CHECK (created_at >= 0),\n    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),\n    PRIMARY KEY (scope_id, session_id, epoch_id)\n  )"
+    },
+    {
+      "type": "table",
+      "name": "session_groups",
+      "tbl_name": "session_groups",
+      "sql": "CREATE TABLE session_groups (\n    id TEXT NOT NULL PRIMARY KEY CHECK (length(id) > 0),\n    title TEXT NOT NULL,\n    sort_order INTEGER NOT NULL DEFAULT 0 CHECK (sort_order >= 0),\n    created_at INTEGER NOT NULL CHECK (created_at >= 0),\n    updated_at INTEGER NOT NULL CHECK (updated_at >= 0),\n    schema_version INTEGER NOT NULL CHECK (schema_version >= 1)\n  )"
+    },
+    {
+      "type": "table",
+      "name": "session_memory",
+      "tbl_name": "session_memory",
+      "sql": "CREATE TABLE session_memory (\n    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,\n    memory_key TEXT NOT NULL CHECK (length(memory_key) > 0),\n    content TEXT NOT NULL,\n    derived_summary TEXT NULL,\n    vector BLOB NULL,\n    updated_at INTEGER NOT NULL CHECK (updated_at >= 0),\n    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),\n    PRIMARY KEY (session_id, memory_key)\n  )"
+    },
+    {
+      "type": "table",
+      "name": "sessions",
+      "tbl_name": "sessions",
+      "sql": "CREATE TABLE sessions (\n    id TEXT NOT NULL PRIMARY KEY CHECK (length(id) > 0),\n    title TEXT NOT NULL,\n    created_at INTEGER NOT NULL CHECK (created_at >= 0),\n    updated_at INTEGER NOT NULL CHECK (updated_at >= 0),\n    pinned_at INTEGER NULL CHECK (pinned_at IS NULL OR pinned_at >= 0),\n    root_message_id TEXT NULL,\n    branch_of_session_id TEXT NULL,\n    branch_of_message_id TEXT NULL,\n    message_count INTEGER NOT NULL CHECK (message_count >= 0),\n    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),\n    payload TEXT NOT NULL\n  )"
+    },
+    {
+      "type": "table",
+      "name": "settings",
+      "tbl_name": "settings",
+      "sql": "CREATE TABLE settings (\n    key TEXT NOT NULL PRIMARY KEY CHECK (length(key) > 0),\n    value TEXT NOT NULL,\n    is_default INTEGER NOT NULL CHECK (is_default IN (0, 1)),\n    updated_at INTEGER NOT NULL CHECK (updated_at >= 0),\n    schema_version INTEGER NOT NULL CHECK (schema_version >= 1)\n  )"
+    },
+    {
+      "type": "table",
+      "name": "wallet_cache",
+      "tbl_name": "wallet_cache",
+      "sql": "CREATE TABLE wallet_cache (\n    account_id TEXT NOT NULL PRIMARY KEY CHECK (length(account_id) > 0),\n    payload TEXT NOT NULL,\n    fetched_at INTEGER NOT NULL CHECK (fetched_at >= 0),\n    schema_version INTEGER NOT NULL CHECK (schema_version >= 1)\n  )"
+    }
+  ],
+  "tableInfo": {
+    "app_assets": [
+      [
+        0,
+        "key",
+        "TEXT",
+        1,
+        null,
+        1
+      ],
+      [
+        1,
+        "bytes",
+        "BLOB",
+        1,
+        null,
+        0
+      ],
+      [
+        2,
+        "mime_type",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        3,
+        "updated_at",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        4,
+        "schema_version",
+        "INTEGER",
+        1,
+        null,
+        0
+      ]
+    ],
+    "attachment_meta": [
+      [
+        0,
+        "id",
+        "TEXT",
+        1,
+        null,
+        1
+      ],
+      [
+        1,
+        "name",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        2,
+        "size",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        3,
+        "is_image",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        4,
+        "mime_type",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        5,
+        "server_id",
+        "TEXT",
+        0,
+        null,
+        0
+      ],
+      [
+        6,
+        "schema_version",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        7,
+        "payload",
+        "TEXT",
+        1,
+        null,
+        0
+      ]
+    ],
+    "attachment_texts": [
+      [
+        0,
+        "attachment_id",
+        "TEXT",
+        1,
+        null,
+        1
+      ],
+      [
+        1,
+        "parser_version",
+        "TEXT",
+        1,
+        null,
+        2
+      ],
+      [
+        2,
+        "status",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        3,
+        "char_count",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        4,
+        "content",
+        "TEXT",
+        0,
+        null,
+        0
+      ],
+      [
+        5,
+        "updated_at",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        6,
+        "schema_version",
+        "INTEGER",
+        1,
+        null,
+        0
+      ]
+    ],
+    "billing_idempotency": [
+      [
+        0,
+        "account_id",
+        "TEXT",
+        1,
+        null,
+        1
+      ],
+      [
+        1,
+        "idem_key",
+        "TEXT",
+        1,
+        null,
+        2
+      ],
+      [
+        2,
+        "kind",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        3,
+        "status",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        4,
+        "payload",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        5,
+        "created_at",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        6,
+        "updated_at",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        7,
+        "schema_version",
+        "INTEGER",
+        1,
+        null,
+        0
+      ]
+    ],
+    "drafts": [
+      [
+        0,
+        "draft_key",
+        "TEXT",
+        1,
+        null,
+        1
+      ],
+      [
+        1,
+        "session_id",
+        "TEXT",
+        0,
+        null,
+        0
+      ],
+      [
+        2,
+        "text",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        3,
+        "attachments",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        4,
+        "updated_at",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        5,
+        "schema_version",
+        "INTEGER",
+        1,
+        null,
+        0
+      ]
+    ],
+    "file_objects": [
+      [
+        0,
+        "attachment_id",
+        "TEXT",
+        1,
+        null,
+        1
+      ],
+      [
+        1,
+        "sha256",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        2,
+        "byte_length",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        3,
+        "mime_type",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        4,
+        "bytes",
+        "BLOB",
+        1,
+        null,
+        0
+      ],
+      [
+        5,
+        "storage_path",
+        "TEXT",
+        0,
+        null,
+        0
+      ],
+      [
+        6,
+        "created_at",
+        "INTEGER",
+        1,
+        null,
+        0
+      ]
+    ],
+    "file_objects_migration_conflicts": [
+      [
+        0,
+        "attempt_id",
+        "TEXT",
+        1,
+        null,
+        1
+      ],
+      [
+        1,
+        "attachment_id",
+        "TEXT",
+        1,
+        null,
+        2
+      ],
+      [
+        2,
+        "kind",
+        "TEXT",
+        1,
+        null,
+        3
+      ],
+      [
+        3,
+        "recorded_sha256",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        4,
+        "actual_sha256",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        5,
+        "recorded_byte_length",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        6,
+        "actual_byte_length",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        7,
+        "resolution",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        8,
+        "detected_at",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        9,
+        "schema_version",
+        "INTEGER",
+        1,
+        null,
+        0
+      ]
+    ],
+    "import_jobs": [
+      [
+        0,
+        "id",
+        "TEXT",
+        1,
+        null,
+        1
+      ],
+      [
+        1,
+        "source_fingerprint",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        2,
+        "phase",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        3,
+        "session_count",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        4,
+        "file_count",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        5,
+        "checksum",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        6,
+        "last_completed_step",
+        "TEXT",
+        0,
+        null,
+        0
+      ],
+      [
+        7,
+        "updated_at",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        8,
+        "schema_version",
+        "INTEGER",
+        1,
+        null,
+        0
+      ]
+    ],
+    "message_attachment_versions": [
+      [
+        0,
+        "message_key",
+        "TEXT",
+        1,
+        null,
+        1
+      ],
+      [
+        1,
+        "ordinal",
+        "INTEGER",
+        1,
+        null,
+        2
+      ],
+      [
+        2,
+        "parser_version",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        3,
+        "schema_version",
+        "INTEGER",
+        1,
+        null,
+        0
+      ]
+    ],
+    "message_attachments": [
+      [
+        0,
+        "session_id",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        1,
+        "message_key",
+        "TEXT",
+        1,
+        null,
+        1
+      ],
+      [
+        2,
+        "ordinal",
+        "INTEGER",
+        1,
+        null,
+        2
+      ],
+      [
+        3,
+        "attachment_id",
+        "TEXT",
+        1,
+        null,
+        0
+      ]
+    ],
+    "message_blocks": [
+      [
+        0,
+        "message_key",
+        "TEXT",
+        1,
+        null,
+        1
+      ],
+      [
+        1,
+        "ordinal",
+        "INTEGER",
+        1,
+        null,
+        2
+      ],
+      [
+        2,
+        "kind",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        3,
+        "schema_version",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        4,
+        "payload",
+        "TEXT",
+        1,
+        null,
+        0
+      ]
+    ],
+    "messages": [
+      [
+        0,
+        "message_key",
+        "TEXT",
+        1,
+        null,
+        1
+      ],
+      [
+        1,
+        "id",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        2,
+        "session_id",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        3,
+        "ordinal",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        4,
+        "role",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        5,
+        "parent_key",
+        "TEXT",
+        0,
+        null,
+        0
+      ],
+      [
+        6,
+        "selected_child_id",
+        "TEXT",
+        0,
+        null,
+        0
+      ],
+      [
+        7,
+        "created_at",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        8,
+        "content",
+        "TEXT",
+        0,
+        null,
+        0
+      ],
+      [
+        9,
+        "status",
+        "TEXT",
+        0,
+        null,
+        0
+      ],
+      [
+        10,
+        "blocks_count",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        11,
+        "schema_version",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        12,
+        "payload",
+        "TEXT",
+        1,
+        null,
+        0
+      ]
+    ],
+    "migration_journal": [
+      [
+        0,
+        "attempt_id",
+        "TEXT",
+        1,
+        null,
+        1
+      ],
+      [
+        1,
+        "from_version",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        2,
+        "to_version",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        3,
+        "phase",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        4,
+        "outcome",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        5,
+        "failure",
+        "TEXT",
+        0,
+        null,
+        0
+      ],
+      [
+        6,
+        "last_completed_step",
+        "TEXT",
+        0,
+        null,
+        0
+      ],
+      [
+        7,
+        "started_at",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        8,
+        "updated_at",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        9,
+        "schema_version",
+        "INTEGER",
+        1,
+        null,
+        0
+      ]
+    ],
+    "orders_cache": [
+      [
+        0,
+        "account_id",
+        "TEXT",
+        1,
+        null,
+        1
+      ],
+      [
+        1,
+        "order_id",
+        "TEXT",
+        1,
+        null,
+        2
+      ],
+      [
+        2,
+        "payload",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        3,
+        "fetched_at",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        4,
+        "schema_version",
+        "INTEGER",
+        1,
+        null,
+        0
+      ]
+    ],
+    "schema_tables": [
+      [
+        0,
+        "table_name",
+        "TEXT",
+        1,
+        null,
+        1
+      ],
+      [
+        1,
+        "schema_version",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        2,
+        "updated_at",
+        "INTEGER",
+        1,
+        null,
+        0
+      ]
+    ],
+    "session_compactions": [
+      [
+        0,
+        "scope_id",
+        "TEXT",
+        1,
+        null,
+        1
+      ],
+      [
+        1,
+        "session_id",
+        "TEXT",
+        1,
+        null,
+        2
+      ],
+      [
+        2,
+        "epoch_id",
+        "TEXT",
+        1,
+        null,
+        3
+      ],
+      [
+        3,
+        "branch_path_hash",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        4,
+        "covered_turn_ids",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        5,
+        "start_message_id",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        6,
+        "end_message_id",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        7,
+        "level",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        8,
+        "algorithm_version",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        9,
+        "summary",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        10,
+        "rendered_block",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        11,
+        "source_tokens_est",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        12,
+        "compressed_tokens_est",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        13,
+        "status",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        14,
+        "created_at",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        15,
+        "schema_version",
+        "INTEGER",
+        1,
+        null,
+        0
+      ]
+    ],
+    "session_groups": [
+      [
+        0,
+        "id",
+        "TEXT",
+        1,
+        null,
+        1
+      ],
+      [
+        1,
+        "title",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        2,
+        "sort_order",
+        "INTEGER",
+        1,
+        "0",
+        0
+      ],
+      [
+        3,
+        "created_at",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        4,
+        "updated_at",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        5,
+        "schema_version",
+        "INTEGER",
+        1,
+        null,
+        0
+      ]
+    ],
+    "session_memory": [
+      [
+        0,
+        "session_id",
+        "TEXT",
+        1,
+        null,
+        1
+      ],
+      [
+        1,
+        "memory_key",
+        "TEXT",
+        1,
+        null,
+        2
+      ],
+      [
+        2,
+        "content",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        3,
+        "derived_summary",
+        "TEXT",
+        0,
+        null,
+        0
+      ],
+      [
+        4,
+        "vector",
+        "BLOB",
+        0,
+        null,
+        0
+      ],
+      [
+        5,
+        "updated_at",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        6,
+        "schema_version",
+        "INTEGER",
+        1,
+        null,
+        0
+      ]
+    ],
+    "sessions": [
+      [
+        0,
+        "id",
+        "TEXT",
+        1,
+        null,
+        1
+      ],
+      [
+        1,
+        "title",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        2,
+        "created_at",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        3,
+        "updated_at",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        4,
+        "pinned_at",
+        "INTEGER",
+        0,
+        null,
+        0
+      ],
+      [
+        5,
+        "root_message_id",
+        "TEXT",
+        0,
+        null,
+        0
+      ],
+      [
+        6,
+        "branch_of_session_id",
+        "TEXT",
+        0,
+        null,
+        0
+      ],
+      [
+        7,
+        "branch_of_message_id",
+        "TEXT",
+        0,
+        null,
+        0
+      ],
+      [
+        8,
+        "message_count",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        9,
+        "schema_version",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        10,
+        "payload",
+        "TEXT",
+        1,
+        null,
+        0
+      ]
+    ],
+    "settings": [
+      [
+        0,
+        "key",
+        "TEXT",
+        1,
+        null,
+        1
+      ],
+      [
+        1,
+        "value",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        2,
+        "is_default",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        3,
+        "updated_at",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        4,
+        "schema_version",
+        "INTEGER",
+        1,
+        null,
+        0
+      ]
+    ],
+    "wallet_cache": [
+      [
+        0,
+        "account_id",
+        "TEXT",
+        1,
+        null,
+        1
+      ],
+      [
+        1,
+        "payload",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        2,
+        "fetched_at",
+        "INTEGER",
+        1,
+        null,
+        0
+      ],
+      [
+        3,
+        "schema_version",
+        "INTEGER",
+        1,
+        null,
+        0
+      ]
+    ]
+  },
+  "schemaTables": [
+    {
+      "table_name": "app_assets",
+      "schema_version": 1
+    },
+    {
+      "table_name": "attachment_meta",
+      "schema_version": 1
+    },
+    {
+      "table_name": "attachment_texts",
+      "schema_version": 1
+    },
+    {
+      "table_name": "billing_idempotency",
+      "schema_version": 1
+    },
+    {
+      "table_name": "drafts",
+      "schema_version": 1
+    },
+    {
+      "table_name": "file_objects",
+      "schema_version": 2
+    },
+    {
+      "table_name": "file_objects_migration_conflicts",
+      "schema_version": 1
+    },
+    {
+      "table_name": "import_jobs",
+      "schema_version": 1
+    },
+    {
+      "table_name": "message_attachment_versions",
+      "schema_version": 1
+    },
+    {
+      "table_name": "message_attachments",
+      "schema_version": 1
+    },
+    {
+      "table_name": "message_blocks",
+      "schema_version": 1
+    },
+    {
+      "table_name": "messages",
+      "schema_version": 1
+    },
+    {
+      "table_name": "migration_journal",
+      "schema_version": 1
+    },
+    {
+      "table_name": "orders_cache",
+      "schema_version": 1
+    },
+    {
+      "table_name": "session_compactions",
+      "schema_version": 1
+    },
+    {
+      "table_name": "session_groups",
+      "schema_version": 1
+    },
+    {
+      "table_name": "session_memory",
+      "schema_version": 1
+    },
+    {
+      "table_name": "sessions",
+      "schema_version": 1
+    },
+    {
+      "table_name": "settings",
+      "schema_version": 1
+    },
+    {
+      "table_name": "wallet_cache",
+      "schema_version": 1
+    }
+  ]
+}

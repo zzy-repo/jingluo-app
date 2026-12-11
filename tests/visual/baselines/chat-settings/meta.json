@@ -1,0 +1,189 @@
+{
+  "case": "chat-settings",
+  "title": "聊天设置 sheet（底部抽屉）",
+  "priority": "P0",
+  "generatedAt": "2026-11-30T04:12:27.829Z",
+  "gitCommit": "d304f04",
+  "gitCommitFull": "d304f041be978b82e6608c5a517d5d8dfa015b44",
+  "gitDirty": true,
+  "command": "node scripts/visual-regression.mjs --update-baseline --i-have-reviewed",
+  "appUrl": "http://127.0.0.1:8095",
+  "dpr": 1,
+  "viewportHeight": 760,
+  "pixelChannelTolerance": 8,
+  "pixelDiffLimit": 0.001,
+  "expect": {
+    "route": "/",
+    "sheetTitle": "聊天设置",
+    "scopeNote": "设置仅对当前聊天生效",
+    "panelRadius": 20,
+    "panelHeight": 248,
+    "scrimColor": "rgba(0, 0, 0, 0.36)",
+    "chatVisiblePaint": "rgb(255, 255, 255)",
+    "rowInset": 12,
+    "rowHeightTop": 70,
+    "rowHeightBottom": 71,
+    "dismissTestIds": [
+      "w8.common.modalConfirm",
+      "w8.common.modalCancel"
+    ]
+  },
+  "measured": {
+    "360": {
+      "pathname": "/",
+      "viewport": {
+        "width": 360,
+        "height": 760
+      },
+      "sheet": {
+        "x": 0,
+        "y": 0,
+        "width": 360,
+        "height": 760
+      },
+      "panel": {
+        "rect": {
+          "x": 0,
+          "y": 512,
+          "width": 360,
+          "height": 248
+        },
+        "radius": "20px",
+        "bg": "rgb(255, 255, 255)"
+      },
+      "scrim": {
+        "bg": "rgba(0, 0, 0, 0.36)",
+        "alpha": 0.36,
+        "rect": {
+          "x": 0,
+          "y": 0,
+          "width": 360,
+          "height": 760
+        },
+        "testid": "DIV"
+      },
+      "abovePaint": "rgb(255, 255, 255)",
+      "chatScreen": {
+        "x": 0,
+        "y": 60,
+        "width": 360,
+        "height": 700
+      },
+      "chatScreenBg": "rgb(255, 255, 255)",
+      "title": {
+        "text": "聊天设置",
+        "testid": null,
+        "rect": {
+          "x": 20,
+          "y": 535,
+          "width": 68,
+          "height": 24
+        }
+      },
+      "scopeNote": {
+        "x": 42,
+        "y": 726,
+        "width": 120,
+        "height": 18
+      },
+      "rows": [
+        {
+          "id": "w8.chat.settingsPromptRow",
+          "rect": {
+            "x": 12,
+            "y": 573,
+            "width": 336,
+            "height": 70
+          }
+        },
+        {
+          "id": "w8.chat.settingsBackgroundRow",
+          "rect": {
+            "x": 12,
+            "y": 643,
+            "width": 336,
+            "height": 71
+          }
+        }
+      ]
+    },
+    "390": {
+      "pathname": "/",
+      "viewport": {
+        "width": 390,
+        "height": 760
+      },
+      "sheet": {
+        "x": 0,
+        "y": 0,
+        "width": 390,
+        "height": 760
+      },
+      "panel": {
+        "rect": {
+          "x": 0,
+          "y": 512,
+          "width": 390,
+          "height": 248
+        },
+        "radius": "20px",
+        "bg": "rgb(255, 255, 255)"
+      },
+      "scrim": {
+        "bg": "rgba(0, 0, 0, 0.36)",
+        "alpha": 0.36,
+        "rect": {
+          "x": 0,
+          "y": 0,
+          "width": 390,
+          "height": 760
+        },
+        "testid": "DIV"
+      },
+      "abovePaint": "rgb(255, 255, 255)",
+      "chatScreen": {
+        "x": 0,
+        "y": 60,
+        "width": 390,
+        "height": 700
+      },
+      "chatScreenBg": "rgb(255, 255, 255)",
+      "title": {
+        "text": "聊天设置",
+        "testid": null,
+        "rect": {
+          "x": 20,
+          "y": 535,
+          "width": 68,
+          "height": 24
+        }
+      },
+      "scopeNote": {
+        "x": 42,
+        "y": 726,
+        "width": 120,
+        "height": 18
+      },
+      "rows": [
+        {
+          "id": "w8.chat.settingsPromptRow",
+          "rect": {
+            "x": 12,
+            "y": 573,
+            "width": 366,
+            "height": 70
+          }
+        },
+        {
+          "id": "w8.chat.settingsBackgroundRow",
+          "rect": {
+            "x": 12,
+            "y": 643,
+            "width": 366,
+            "height": 71
+          }
+        }
+      ]
+    }
+  }
+}

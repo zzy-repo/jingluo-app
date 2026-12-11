@@ -15,26 +15,12 @@
 //   B 宿主接管形态（CapacitorHttp 已经把 fetch 换掉）：采集层不许再套一层 ——
 //     不接管、不入库 net_*、不留带错标记的记录，只留一条可诊断的降级信号。
 //   C 兜底：既不是原生、也没有 Capacitor 痕迹的第三方包装，同样不许当成原生。
-// #507：`__ENDPOINTS__` 全局兜底 —— 装载即挂（幂等）。单跑本文件（不经 run-layer 的 `--import` 预加载）也不会
-// `ReferenceError: __ENDPOINTS__ is not defined`；走门禁时与预加载是同一份模块，无副作用叠加。
-import '../helpers/injected.mjs'
-
+import { installTsResolve } from '../helpers/dom-env.mjs'
 import assert from 'node:assert/strict'
-import { registerHooks } from 'node:module'
 import { test } from 'node:test'
 
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    try {
-      return nextResolve(specifier, context)
-    } catch (error) {
-      if (specifier.startsWith('.') && specifier.endsWith('.js')) {
-        return nextResolve(`${specifier.slice(0, -3)}.ts`, context)
-      }
-      throw error
-    }
-  },
-})
+// 本文件只需要「`.js` 说明符 → `.ts` 源码」这一条（外加 `@jingluo/*` workspace 解析），没有模块桩
+installTsResolve()
 
 const define = (name, value) =>
   Object.defineProperty(globalThis, name, { value, writable: true, configurable: true })

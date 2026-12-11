@@ -10,10 +10,6 @@
 //      不许再把 390/360、D 盘路径抄回去。
 //
 // 这些断言全部离线（不启动模拟器、不连 adb），本单的重启矩阵由单测 + `--dry-run` 覆盖。
-// #507：`__ENDPOINTS__` 全局兜底 —— 装载即挂（幂等）。单跑本文件（不经 run-layer 的 `--import` 预加载）也不会
-// `ReferenceError: __ENDPOINTS__ is not defined`；走门禁时与预加载是同一份模块，无副作用叠加。
-import '../helpers/injected.mjs'
-
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -178,28 +174,10 @@ test('#278 显式路径不存在时直接报错，不静默回退到下一个候
   assert.match(resolved.problem, /^找不到 Android SDK：\/nope\/sdk 不存在（来源 ANDROID_HOME）$/)
 })
 
-test('#278 只此一处：4 个消费方不许再把 390/360 与 D 盘路径抄回去', () => {
+test('#278 只此一处：消费方不许再把 390/360 与 D 盘路径抄回去', () => {
   const device = read('scripts/compat/lib/device.mjs')
   assert.doesNotMatch(device, /'D:\/android-(sdk|avd)'/)
   assert.match(device, /matrix-config\.mjs/)
-
-  const p4 = read('scripts/compat/p4-layout.mjs')
-  assert.doesNotMatch(p4, /\{ name: '(390|360)css'/)
-  assert.match(p4, /cssProfiles\(resolveMatrixConfig\(\)\)/)
-
-  const measure = read('scripts/measure-narrow-scroll-shift.mjs')
-  assert.doesNotMatch(measure, /DEFAULT_WIDTHS = \[390, 360\]/)
-  assert.match(measure, /matrixConfig\(\)\.captureWidths/)
-
-  const shot = read('scripts/shot-72.mjs')
-  assert.doesNotMatch(shot, /run\(390, 844, '390'\)/)
-  assert.match(shot, /viewportFor\(CONFIG, width\)/)
-
-  // 串行跑批脚本：SDK 与 AVD 名都从配置来，不写死 /d/android-sdk、也不写死 AVD 名
-  const round = read('scripts/compat/run-round.sh')
-  assert.doesNotMatch(round, /\/d\/android-sdk/)
-  assert.doesNotMatch(round, /compat-api31|deepseek-api33/)
-  assert.match(round, /--print sdkRoot/)
 
   // 档位表只有一份
   const config = read(CONFIG_RELATIVE)

@@ -169,22 +169,6 @@ node tests/run-layer.mjs integration --case quota-exhausted.test.mjs   # --case 
 > `GITHUB_STEP_SUMMARY`。登记簿在 CI 里是 ephemeral 的（跑完即弃），PR 上能查的是 job summary 与
 > `l1-report-*.json` 这两个留痕出口。
 
-### 6.1 例外：INFRA（runner 自己崩了，#611）
-
-`node --test` 父进程反序列化子进程 IPC 消息失败（`Unable to deserialize cloned data…` +
-`failureType: 'uncaughtException'` + stack 在 `node:internal/test_runner`，三条同时命中）时，
-**那不是用例失败**：判定为 `INFRA`，该文件**单独重跑一次**，然后
-
-| 结局 | 输出 | 含义 |
-| --- | --- | --- |
-| 重跑通过 | `<< PASS(INFRA-RETRIED) <文件>` | 绿，但**不进** flaky 登记簿；summary 里单独列出（绿在重跑上，要留痕） |
-| 重跑仍同一签名 | `<< FAIL(INFRA) <文件>` + `INFRA-FAIL` 段 | **CI 照样红**（裁决 #614），结论写「不是用例失败，属 runner IPC 崩」+ 指向 #611 |
-| 重跑变成断言红 | `<< FAIL <文件>` | 按真红处理（INFRA 不许把真红洗成基础设施问题） |
-
-判据与处置：`tests/helpers/merge-verdict.mjs`（`classifyInfraIpc` / `withInfraRetry`）；签名登记在
-`tests/flaky-registry.json` 的 `infraSignatures`（**按签名登记，不放行任何文件**）；负向对照见
-`tests/unit/runner-infra-classify-611.test.mjs` 与 `docs/TESTING-POLICY.md` §11.9。
-
 ## 7. 当前基线（2026-11-20，origin/main@1114607 / 1.4.0-beta.10 线）
 
 - 45 个集成文件：**44 条期望通过 + 1 条 known-red**（`tests/integration-baseline.json` 登记 39 条，
@@ -211,7 +195,7 @@ Total 45: PASS 44, FAIL 1, SKIP(env) 0, NODE-SKIP 0; elapsed 1063887ms
 ## 8. 排查顺序（红了一个文件时）
 
 1. 看 runner 打印的 `↳` 原因：`SKIP(env)` 说明是环境，先按提示准备产物/端口，别改代码。
-2. 真 `FAIL`：先确认 `dist`/`dist-standard` 是**这次**构建的（`cat dist-standard/build-info.json` 看 `builtAt`）。
+2. 真 `FAIL`：先用 `node scripts/export-web.mjs dist-standard` 导出当前 Expo Web；内测包用 `INTERNAL_BUILD=1 node scripts/export-web.mjs dist`。脚本仅在导出成功后在输出目录生成构建身份 JSON（文件名 build-info.json），记录实际检出 commit、dirty、builtAt、variant 与入口 SHA-256。保留的 cache/flaky 差异会如实标记 dirty；这不是上游源码 SHA，也不代表性能或设备验收通过。全量入口仍须 `node scripts/test-full.mjs --no-build`（旧默认 build.mjs 已退役）。
 3. 对着该文件头的注释看断言意图；断言与产品现状不一致 → 属于「契约过期」，改断言或改 fixture，
    **不要**为了绿改产品逻辑。
 4. 怀疑产品缺陷 → 保留失败、开 Issue，并在 `integration-baseline.json` 里登记 `known-red` + 原因。

@@ -1,9 +1,14 @@
+import { parseBillingReceipt, type BillingReceipt } from './sse.js'
 import type {
   ContentBlockDelta,
   MessageStreamEvent,
   OutputBlockStart,
   TextCitation,
 } from './types.js'
+
+export type ParsedMessageStreamEvent = MessageStreamEvent & {
+  billing_receipt?: BillingReceipt
+}
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -172,10 +177,11 @@ const isUsage = (value: unknown) =>
   )
 
 /** 未识别或无法安全消费的事件静默丢弃，不影响后续有效内容与正常结束。 */
-export const readMessageEvent = (value: unknown): MessageStreamEvent | null => {
+export const readMessageEvent = (value: unknown): ParsedMessageStreamEvent | null => {
   if (!isRecord(value)) {
     return null
   }
+  const billingReceipt = parseBillingReceipt(value.billing_receipt ?? value.receipt ?? value.br)
   switch (value.type) {
     case 'message_start':
       if (!isRecord(value.message)) {
@@ -187,7 +193,7 @@ export const readMessageEvent = (value: unknown): MessageStreamEvent | null => {
           ...value.message,
           usage: isUsage(value.message.usage) ? value.message.usage : undefined,
         },
-      } as MessageStreamEvent
+      } as ParsedMessageStreamEvent
     case 'content_block_start': {
       const block = readBlock(value.content_block)
       return isIndex(value.index) && block
@@ -221,11 +227,14 @@ export const readMessageEvent = (value: unknown): MessageStreamEvent | null => {
           title: isOptionalString(value.delta.title) ? value.delta.title : undefined,
         },
         usage: isUsage(value.usage) ? value.usage : undefined,
-      } as MessageStreamEvent
+        ...(billingReceipt === undefined ? {} : { billing_receipt: billingReceipt }),
+      } as ParsedMessageStreamEvent
     case 'message_stop':
-      break
+      return billingReceipt === undefined
+        ? (value as ParsedMessageStreamEvent)
+        : ({ ...value, billing_receipt: billingReceipt } as ParsedMessageStreamEvent)
     default:
       return null
   }
-  return value as MessageStreamEvent
+  return value as ParsedMessageStreamEvent
 }

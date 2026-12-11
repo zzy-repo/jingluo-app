@@ -14,10 +14,12 @@
  *   3 派生点（**源码级**）：`rspack.config.ts` / probe / matrix-scan / build-fixtures 里不许再出现
  *     `chrome >= 数字`、`chromium数字:`、`BASELINE_*=数字`、档位数字数组这类**写死的副本**。
  *     夹具写死 83 是最坏的一种：门禁还绿，但它量的不是线上那份产物；
- *   4 外部对齐：`android/variables.gradle` 的 minSdkVersion === `minAndroidSdk`（只读比对，不改 android/**）。
+ *   4 传入 --apk <Expo Release APK> 时，从成品读取最低 SDK、目标 SDK 和 ABI。
+ *     无成品时仅执行源码检查，Android 状态明确标为 not-measured。
  *
- * 退出码：0 合格 / 1 有不一致 / 2 环境不具备（唯一来源读不到）。
+ * 退出码：0 已执行项合格 / 1 有不一致 / 2 参数或检查环境不可用。
  */
+import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -37,10 +39,8 @@ export const relative = (file) => path.relative(ROOT, file).split(path.sep).join
 
 /** 由唯一来源派生的文件：这些文件里**不许**出现写死的下限数字 */
 export const DERIVED_FILES = [
-  'rspack.config.ts',
   'scripts/compat/probe.mjs',
   'scripts/compat/matrix-scan.mjs',
-  'scripts/fixtures/legacy-api-gate/build-fixtures.mjs',
   'scripts/lib/apiAssumptionAudit.mjs',
   'scripts/lib/cssAssumptionAudit.mjs',
 ]
@@ -117,7 +117,32 @@ const importModule = (relativePath) => import(pathToFileURL(path.join(ROOT, rela
  * 跑全套检查。返回 { problems, notes, summary }；`problems` 为空 = 合格。
  * 全部判定都在这里做，CLI 只负责打印与退出码 —— 测试直接调它，测的就是门禁本体。
  */
-export const checkCompatBaseline = async () => {
+export const parseApkCompatibility = (badging, readManifest = () => '') => {
+  let manifest
+  const sdk = (key, badgingKeys) => {
+    const field = new RegExp(`^(?:${badgingKeys}):([^\\r\\n]*)`, 'm').exec(badging)
+    let raw = field?.[1].match(/^'([0-9]+)'$/)?.[1]
+    if (!field) {
+      manifest ??= readManifest()
+      raw = new RegExp(`^[ \\t]+A: (?:http://schemas\\.android\\.com/apk/res/android:|android:)${key}\\(0x[0-9a-f]+\\)=(0x[0-9a-f]+|[0-9]+)\\r?$`, 'mi').exec(manifest)?.[1]
+    }
+    const value = Number(raw)
+    if (!Number.isSafeInteger(value) || value < 1) throw new Error(`APK 缺少有效的 ${key}`)
+    return value
+  }
+  const nativeCode = /^native-code:\s*([^\r\n]+)/m.exec(badging)?.[1] ?? ''
+  const abis = [...new Set(Array.from(nativeCode.matchAll(/'([^']+)'/g), (match) => match[1]))].sort()
+  if (!abis.length) throw new Error('APK 缺少 native-code ABI 元数据')
+  return {
+    packageName: /^package: name='([^']+)'/m.exec(badging)?.[1] ?? null,
+    debuggable: /^application-debuggable\s*$/m.test(badging),
+    minSdk: sdk('minSdkVersion', 'minSdkVersion|sdkVersion'),
+    targetSdk: sdk('targetSdkVersion', 'targetSdkVersion'),
+    abis,
+  }
+}
+
+export const checkCompatBaseline = async ({ apk, aapt2 = process.env.JINGLUO_AAPT2 || 'aapt2' } = {}) => {
   const problems = []
   const notes = []
 
@@ -222,27 +247,23 @@ export const checkCompatBaseline = async () => {
   }
   if (!problems.length) notes.push(`派生点 ${scanned} 个文件里没有写死的下限副本`)
 
-  // 4 与 android/variables.gradle 对齐（只读）
-  try {
-    const gradle = readFileSync(path.join(ROOT, 'android', 'variables.gradle'), 'utf8')
-    const match = /minSdkVersion\s*=\s*(\d+)/.exec(gradle)
-    if (!match) {
-      problems.push({ file: 'android/variables.gradle', line: 0, message: '找不到 minSdkVersion' })
-    } else if (Number(match[1]) !== config.minAndroidSdk) {
-      problems.push({
-        file: 'android/variables.gradle',
-        line: 0,
-        message: `minSdkVersion = ${match[1]}，但唯一的 config/compat.json:minAndroidSdk = ${config.minAndroidSdk}`,
-      })
-    } else {
-      notes.push(`android/variables.gradle: minSdkVersion = ${match[1]}（等于 minAndroidSdk）`)
-    }
-  } catch (error) {
-    problems.push({
-      file: 'android/variables.gradle',
-      line: 0,
-      message: `读不到：${error instanceof Error ? error.message : String(error)}`,
+  let android = { status: 'not-measured' }
+  if (apk) {
+    const apkPath = path.resolve(apk)
+    const dump = (...args) => execFileSync(aapt2, ['dump', ...args], {
+      encoding: 'utf8', timeout: 30_000, windowsHide: true,
     })
+    const metadata = parseApkCompatibility(dump('badging', apkPath),
+      () => dump('xmltree', apkPath, '--file', 'AndroidManifest.xml'))
+    const { applicationId } = JSON.parse(readFileSync(path.join(ROOT, 'config/appIdentity.json'), 'utf8'))
+    const report = (message) => problems.push({ file: apk, line: 0, message })
+    const before = problems.length
+    if (metadata.packageName !== applicationId || metadata.debuggable) report('需要使用正式包名且不可调试的 Expo Release APK')
+    if (metadata.minSdk !== config.minAndroidSdk) report(`APK minSdk = ${metadata.minSdk}，配置 minAndroidSdk = ${config.minAndroidSdk}`)
+    if (metadata.targetSdk < metadata.minSdk) report(`APK targetSdk = ${metadata.targetSdk} 低于 minSdk = ${metadata.minSdk}`)
+    if (metadata.abis.join(',') !== 'arm64-v8a') report(`正式 APK ABI 应为 arm64-v8a，实际为 ${metadata.abis.join(', ')}`)
+    android = { status: problems.length === before ? 'pass' : 'fail', ...metadata }
+    if (android.status === 'pass') notes.push(`APK minSdk=${metadata.minSdk}，targetSdk=${metadata.targetSdk}，ABI=${metadata.abis.join(', ')}`)
   }
 
   return {
@@ -254,18 +275,27 @@ export const checkCompatBaseline = async () => {
       minAndroidSdk: config.minAndroidSdk,
       packageFloors: chromeFloorsOf(pkg.browserslist),
       derivedFiles: DERIVED_FILES.length,
+      android,
     },
   }
 }
 
 const main = async () => {
-  const json = process.argv.includes('--json')
-  const { problems, notes, summary } = await checkCompatBaseline()
+  const args = process.argv.slice(2)
+  const json = args.includes('--json')
+  const options = args.filter((arg) => arg !== '--json')
+  if (options.length && (options.length !== 2 || options[0] !== '--apk' || !options[1] || options[1].startsWith('--'))) {
+    throw new Error('用法：node scripts/check-compat-baseline.mjs [--json] [--apk <Expo Release APK>]')
+  }
+  const { problems, notes, summary } = await checkCompatBaseline({ apk: options[1] })
   if (json) {
     console.log(JSON.stringify({ ok: problems.length === 0, summary, problems, notes }, null, 2))
   } else {
     console.log('兼容下限单一来源检查（config/compat.json）')
     for (const note of notes) console.log(`  ✓ ${note}`)
+    if (summary?.android.status === 'not-measured') {
+      console.log('  — Android 未测：传入 --apk <Expo Release APK>，并将 aapt2 加入 PATH 或设置 JINGLUO_AAPT2')
+    }
     for (const problem of problems) {
       console.log(`  ✗ ${problem.file}${problem.line ? `:${problem.line}` : ''} ${problem.message}`)
     }

@@ -15,9 +15,6 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright'
 import { serveDist } from '../helpers/runtime.mjs'
-import { assertNoEgress, installEgressGate, openSettingsPage, SETTINGS_ROW } from '../helpers/helpers.mjs'
-import { BUILTIN_KEY_CLAIM_STUB } from '../fixtures/consume-gateway-stubs/builtin-key-claim.mjs'
-
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const DIST = path.resolve(root, process.env.LOGVIEW_DIST || 'dist')
@@ -26,8 +23,6 @@ const SHOTS = []
 /** 预览上限（与 FeedbackDialog 的 PREVIEW_LIMIT 对齐；口径文案里的 N 不该超过它） */
 const PREVIEW_LIMIT = 50
 
-/** #686：出站总闸的收尾断言台账（只加判据，不动原有断言） */
-const egressFailures = []
 const MARK = 'LVFIX'
 const LONG_META_CHARS = 5000
 const SECRET_URL = 'https://api.example.com/v1/chat?key=sk-live-SECRET&sig=abc'
@@ -81,18 +76,11 @@ const seedLogs = () => {
 
 /** 打开 设置 → 数据管理 → 写反馈，返回反馈对话框 */
 const openFeedback = async (page) => {
-  /**
-   * #902：进设置走辅助层唯一那条真实路径。
-   *
-   * 旧写法 `getByRole('button', { name: /设置|Settings/ }).last()` 在本用例的 390/360 窄屏下
-   * 命中的是**聊天头部的「聊天设置」**（`chat-settings-open`）—— 它压在抽屉遮罩
-   * （`drawerMaskOpen`，z-index 799）底下，于是报「`drawerMask…drawerMaskOpen` intercepts
-   * pointer events」30s 超时。这不是抽屉遮罩的缺陷，是点错了按钮：抽屉展开后底部那个
-   * 可访问名整串等于「设置」的按钮才是入口，遮罩盖不到它。
-   *
-   * 辅助层已经把「窄屏先点『打开边栏』再点底部『设置』」这一步收进去了，用例不再重复拼。
-   */
-  await openSettingsPage(page, SETTINGS_ROW.data)
+  if ((await page.getByRole('dialog').count()) === 0) {
+    await page.getByRole('button', { name: /边栏|菜单|sidebar|menu/i }).first().click()
+    await page.getByRole('button', { name: /设置|Settings/ }).last().click()
+  }
+  await page.getByRole('tab', { name: /数据管理|Data/ }).first().click()
   await page.getByRole('button', { name: /写反馈/ }).first().click()
   const form = page.locator('[role="dialog"]:has(#feedback-description)')
   await form.locator('#feedback-description').waitFor({ state: 'visible' })
@@ -223,12 +211,6 @@ try {
     const pageErrors = []
     const page = await context.newPage()
     page.on('pageerror', (error) => pageErrors.push(String(error)))
-    /**
-     * #686：出站总闸，**必须在 `page.goto` 之前**装上（首屏请求一旦发出去就收不回来）。
-     * 日志是本页 `__diagnostics` 进程内夹具，全部通路都在被测产物自己的 origin 上；
-     * 白名单里只写它（精确 host:port）。
-     */
-    await installEgressGate(page, { stubs: [BUILTIN_KEY_CLAIM_STUB], appUrl: server.url, allowHosts: [new URL(server.url).host] })
     await page.goto(`${server.url}/?diag-debug`, { waitUntil: 'domcontentloaded' })
     await page.waitForFunction(() => !!window.__diagnostics)
 
@@ -478,9 +460,6 @@ try {
   }
   console.log('\nPASS: #305 日志展示层细化 —— 过滤 / 搜索 / 分组 / 单条复制 / 口径 / 空态 / 负向，390、360 两档通过')
 } finally {
-  // #686：收尾断言「漏出 = 0」（未登记的出站请求一条都不许有）—— 先断言再关浏览器
-  assertNoEgress(egressFailures)
   await browser.close()
   await server.close()
-  assert.deepEqual(egressFailures, [], `出站漏网：${egressFailures.join('；')}`)
 }

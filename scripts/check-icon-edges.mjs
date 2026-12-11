@@ -16,11 +16,8 @@ import { join, dirname, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
-const RES = join(ROOT, 'android', 'app', 'src', 'main', 'res');
+const RES = join(ROOT, 'apps', 'mobile', 'android', 'app', 'src', 'main', 'res');
 const DOCS_ICON = join(ROOT, 'docs', 'ui', 'app-icon', 'icon-512.png');
-// #873：iOS 侧同一张 AppIcon（`cap add ios` 默认给的是 Capacitor 模板图，
-// 换成品牌图后必须过同一条白边判据 —— 否则「Android 换对了、iOS 还是贴边/模板图」没人看得见）。
-const IOS_ICON = join(ROOT, 'ios', 'App', 'App', 'Assets.xcassets', 'AppIcon.appiconset', 'AppIcon-512@2x.png');
 const EDGE = 2;
 
 function decodePng(buf) {
@@ -128,15 +125,16 @@ function countEdges(png) {
 
 function targets() {
   const list = [];
-  for (const ent of readdirSync(RES, { withFileTypes: true })) {
-    if (!ent.isDirectory() || !ent.name.startsWith('mipmap-') || ent.name === 'mipmap-anydpi-v26') continue;
-    for (const f of readdirSync(join(RES, ent.name))) {
-      if (f.endsWith('.png')) list.push(join(RES, ent.name, f));
+  if (existsSync(RES)) {
+    for (const ent of readdirSync(RES, { withFileTypes: true })) {
+      if (!ent.isDirectory() || !ent.name.startsWith('mipmap-') || ent.name === 'mipmap-anydpi-v26') continue;
+      for (const f of readdirSync(join(RES, ent.name))) {
+        if (f.endsWith('.png')) list.push(join(RES, ent.name, f));
+      }
     }
   }
   list.sort();
   if (existsSync(DOCS_ICON)) list.push(DOCS_ICON);
-  if (existsSync(IOS_ICON)) list.push(IOS_ICON);
   return list;
 }
 

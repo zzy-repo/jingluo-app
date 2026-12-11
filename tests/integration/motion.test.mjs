@@ -26,8 +26,6 @@ import path from 'node:path'
 import { chromium } from 'playwright'
 import { serveDir, verifyAppUrl, verifyDist } from '../helpers/env.mjs'
 import { OURS_MODEL, routeOurs } from '../fixtures/domain03-04/ours-upstream.mjs'
-// #596：内测构建默认渠道是 ours，Key 只能由服务端下发 —— 种子数据带「下发标记」
-import { seedClaimedApiKey } from '../helpers/ours-claim.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(HERE, '../..')
@@ -75,8 +73,7 @@ const EXTRA_ANIMATED_PROPS = new Map([
  *
  * 现在的口径：**消息流目录里只允许「白名单里点名的文件」改动，且改动里不许出现动效属性**
  * （transition / animation / transform / @keyframes）。逻辑与动效一律仍然零容忍；
- * 结构改动只有「纯 CSS 做不到」时才登记（目前有 #347 / #353 的折叠区、#480 / #527 的文档附件接线、
- * #551 / #552 的图片通路接线三批）。
+ * 结构改动只有「纯 CSS 做不到」时才登记（目前只有 #347 / #353 的折叠区那一处）。
  *
  * src/components/messages/AssistantMessage.module.css
  *   #346：错误提示条里「改 Key / 去充值 / 复制诊断信息」的命中区从 22px 补到 44×44
@@ -85,10 +82,6 @@ const EXTRA_ANIMATED_PROPS = new Map([
  *   改动里没有一条动效声明（下面会逐条扫 diff 确认）。
  */
 const MESSAGE_FLOW_ALLOWLIST = new Map([
-  [
-    'src/components/messages/UserMessage.module.css',
-    '#379 发送时被跳过的「本机不可用」附件要在**消息里**留一条持久提示（不是 toast）：提示条的文字排法（右对齐、12px、最大宽度）只能写在这个文件的 `.unavailable` 里，样式归属是这个组件的 CSS Module。改动是静态文本的排布与配色，不含任何动效属性声明。',
-  ],
   [
     'src/components/messages/AssistantMessage.module.css',
     '#346 错误提示条动作按钮命中区 22px → 44×44，纯样式（min-height/min-width/inline-flex/touch-action），无动效改动；#347 / #353 折叠区「查看上游原文」的排版同样只有 margin / border / max-height，无动效',
@@ -99,64 +92,11 @@ const MESSAGE_FLOW_ALLOWLIST = new Map([
   ],
   [
     'src/components/messages/MessageList.tsx',
-    '#386 输入框上方「回到底部」按钮：只有滚动层的**主人**才知道「离底部多远」与「离开期间内容有没有长高」（scroll 监听 + 内容 ResizeObserver 都在这个文件里），不在这里量就得在外面另建一套 DOM 探测，反而更容易错。改动是纯逻辑（多一个 state + scrollTo 调用），没有一条动效声明 —— 按钮的淡入在 `src/components/session/ScrollToBottomButton.module.css`（消息流目录之外）。\n  #610：虚拟列表的行高实测回填后要把阅读位置钉住 —— 锚点只能在持有 scrollRef / 行几何的这里取（算法本身在 src/utils/scrollAnchor.ts，可单测），改动是纯逻辑（一次 layout effect 里读行位置、补 scrollTop），没有一条动效声明。',
-  ],
-  [
-    'src/components/messages/MessageList.module.css',
-    '#610 滚动容器要关掉浏览器的 scroll anchoring（`overflow-anchor: none`，只在 .container / 窄屏 .scroll 两处各一行）：虚拟列表的上下占位会随实测行高变化，原生锚定会跟着自己改 scrollTop（实测一次跳 900+ px）。这是滚动定位属性，与动效无关：改动里没有 transition / animation / transform / @keyframes。',
+    '#386 输入框上方「回到底部」按钮：只有滚动层的**主人**才知道「离底部多远」与「离开期间内容有没有长高」（scroll 监听 + 内容 ResizeObserver 都在这个文件里），不在这里量就得在外面另建一套 DOM 探测，反而更容易错。改动是纯逻辑（多一个 state + scrollTo 调用），没有一条动效声明 —— 按钮的淡入在 `src/components/session/ScrollToBottomButton.module.css`（消息流目录之外）',
   ],
   [
     'src/components/messages/scrollContext.ts',
     '#386 需要把「是否离开底部 / 离开后有没有新内容 / 点击滚到底」送到输入区里的按钮（按钮在 footer 子树，也就是输入区），新增一个 context，只有类型与 createContext，无动效',
-  ],
-  /**
-   * #480 / #527（文档附件）：附件卡片必须跟着**消息**走 —— 用户消息里要渲染
-   * 「卡片 + 解析状态 + 警告」，这是纯 CSS 做不到的结构改动；卡片本体与样式在
-   * `src/components/files/`、`src/components/attachments/`（消息流目录之外），
-   * 消息流这边只多一处渲染与接线。下面四条的改动里都没有 transition / animation / transform
-   * （[8] 会逐条扫新增行确认）。
-   */
-  [
-    'src/components/messages/UserMessage.tsx',
-    '#480 / #527 用户消息要带上文档附件卡片（元信息 + 五态 + 警告/失败原因 + 详情抽屉）：`files` 与图片附件共用同一字段、靠 `att-` 前缀分流，渲染点只能在这个文件里；改动只是把 `att-` 的 id 交给 `<AttachmentCard variant="message">`（样式与动效全在 src/components/files/FileCard.module.css 与 src/components/attachments/Attachments.module.css，消息流目录之外），本身没有任何动效声明。\n  #379：「这条消息有几个附件在本机不可用、已按纯文字发送」是**这条消息自己的事实**（`UserMessage.unavailable`），渲染点只能在渲染 user 消息的这里；多出来的只是一个 `role="note"` 的静态文本节点，样式在 UserMessage.module.css，不含任何动效属性声明。\n  #610：编辑态的回车语义与聚焦都只能写在渲染 textarea 的这一处 —— 回车只换行且事件不外泄（fail-safe 的 keydown 处理）、聚焦改成 `focus({ preventScroll: true })`（原生 scroll-into-view 会把长会话甩走）。都是键盘/焦点逻辑，没有一条动效声明。',
-  ],
-  [
-    'src/components/chatInput/ChatInput.tsx',
-    '#480 / #527 文档附件的入口与「解析中」卡片都住在输入区：工具栏挂 AttachmentPicker、DraftAttachments 旁边渲染文档卡片、拖拽/粘贴按扩展名分流（文档走 manager，其余仍走原来的上传链路）、ready 的附件在发送前同步进 drafts.documents、切渠道后按键发送前的那道闸。只有输入区知道 textarea / file picker / 草稿的关系，搬不出去；全是接线逻辑，没有一条动效声明',
-  ],
-  [
-    'src/components/chatInput/ChatInput.module.css',
-    '#527 文档附件卡片与图片缩略图共用同一条横向列表，需要一层 `.docAttachments` 的间距（padding / cursor）与 `.unavailableEntry` 的禁用态外观；纯样式，无 transition / animation / transform',
-  ],
-  [
-    'src/components/chatInput/ChatInput.module.css.d.ts',
-    'CSS Module 的手写类型声明（本仓 *.css.d.ts 由人跟着对应模块同步），本次只多了对应的键（docAttachments 等）；无逻辑、无动效',
-  ],
-  /**
-   * #551 / #552（三渠道图片通路）：图片缩略图与草稿卡片都在**消息流目录**里（`MessageFile` 是
-   * 消息里那张图的渲染点、`DraftAttachments` 是输入区那排草稿卡片），而「这张图发出去是什么
-   * 格式、多少字节」只有拿到编码产物的地方才知道。改动全是取值 + 一处 `<span>` 与几条静态样式，
-   * 下面五条的改动里没有 transition / animation / transform / @keyframes（[8] 会逐条扫新增行确认）。
-   */
-  [
-    'src/components/messages/MessageFile.tsx',
-    '#552 走 base64 内联的图要在正常态标出「真正发出去的格式与体积」（例 WEBP · 218 KB）：渲染点只能在这个文件里。改动只是同步查一次 `imagePartOf()` 缓存 + 多一个 `<span className={styles.meta}>`，无动效声明\n  #818：正常态的 `<a target="_blank">`（点开直接开原件）换成 `<button>` + 应用内预览 `ImagePreview`（组件与样式都在 `src/components/base/`，消息流目录之外）——「点哪里打开这张图」只能写在渲染这张图的地方；改动里没有一条 transition / animation / transform。',
-  ],
-  [
-    'src/components/messages/MessageFile.module.css',
-    '#552 上面那个标签的样式（`.meta`：绝对定位贴在底部渐变上、复用既有 `--message-file-reason-display` 收起规则）；纯静态样式，无 transition / animation / transform\n  #818：气泡图片的默认尺寸从写死的 `120px` 改成 `min(120px, 27vw)`（随屏宽自适应），纯声明改动，仍无过渡 / 动画。',
-  ],
-  [
-    'src/components/messages/MessageFile.module.css.d.ts',
-    'CSS Module 的手写类型声明跟着 `MessageFile.module.css` 同步，本次只多了 `reason` / `meta` 两个键；无逻辑、无动效',
-  ],
-  [
-    'src/components/chatInput/DraftAttachments.tsx',
-    '#551 / #552 草稿卡片的 `inline`（base64 渠道图片已就绪）在卡片眼里等同 `done`，并按同一口径标出「发出去的格式与体积」：状态映射与标签都只能写在卡片里。无动效声明',
-  ],
-  [
-    'src/components/chatInput/DragMask.tsx',
-    '#562 把附件服务拆成 `services/attachments/` 目录后，这里只改了一行 import 路径（`MAX_COUNT` / `MAX_SIZE_MB` 的来处）；零逻辑、零样式、零动效',
   ],
 ])
 
@@ -362,7 +302,7 @@ const staticChecks = () => {
 
   let changed = []
   try {
-    changed = gitDiff(['--name-only', BASE_COMMIT, '--', ...FLOW_DIRS])
+    changed = gitDiff(['--name-only', '--diff-filter=d', BASE_COMMIT, '--', ...FLOW_DIRS])
       .split('\n')
       .map((line) => line.trim())
       .filter(Boolean)
@@ -454,23 +394,20 @@ const launch = async (reducedMotion, viewport = mobileViewport) => {
   await routeOurs(page, { reply: REPLY })
   await page.goto(APP_URL, { waitUntil: 'domcontentloaded' })
   await page.evaluate(() => window.localStorage.clear())
-  // #596：ours 的 Key 只能由服务端下发 —— 种「已领取」形态（Key + 下发标记），
-  // 否则启动弹设置、发送被拦，动效断言测的就不是动效了
-  await seedClaimedApiKey(page, KEY)
   await page.reload({ waitUntil: 'domcontentloaded' })
   await page.waitForTimeout(1000)
   return { browser, page, errors }
 }
 
-/**
- * 首次打开若弹了设置就关掉，回到干净的空会话页。
- *
- * #596：内测构建默认渠道是 ours，Key 行已经没有输入框（Key 只能由服务端下发，见 `openApp`
- * 里的种子），所以这里不再「填 Key + 确定」，只负责把可能弹出的设置关掉。
- */
+/** 首次打开会自动弹设置；填 API Key 并关掉，回到干净的空会话页 */
 const prepare = async (page) => {
   const dialog = page.getByRole('dialog').first()
   if ((await dialog.count()) > 0) {
+    await page.getByRole('tab', { name: /数据管理|Data/ }).first().click()
+    await page.waitForTimeout(250)
+    await page.locator('input[type="password"]').first().fill(KEY)
+    await page.getByRole('button', { name: /^确定$|^Confirm$/ }).first().click()
+    await page.waitForTimeout(800)
     await dialog.getByRole('button', { name: /^关闭$|^Close$/ }).first().click()
     await page.waitForTimeout(600)
   }

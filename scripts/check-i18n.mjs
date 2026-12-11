@@ -23,6 +23,13 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+const VENDORED_DIR_PREFIXES = [
+  'apps/mobile/src/presentation/chat/whalefall/controlled-html/vendor',
+  'apps/mobile/src/presentation/chat/whalefall/math-mermaid/offline-katex',
+  'apps/mobile/src/presentation/chat/whalefall/math-mermaid/offline-mathjax',
+  'apps/mobile/src/presentation/chat/whalefall/math-mermaid/offline-mermaid',
+]
+
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const ZH_FILE = 'src/i18n/zh.ts'
 const EN_FILE = 'src/i18n/en.ts'
@@ -44,49 +51,46 @@ const ORPHAN_BASELINE = new Set([
   'compatBootRuntimeError',
   'compatBootTimeout',
   'compatBootTitle',
-  'compatBootVersion',
-  'compatBootVersionUnknown',
   'completionServerBusyToast',
-  // #771 顺带核对（2026-11-21）：`2fadf81`（#776「账户与消费」tab 合入）起就用不到的两条账户入口词条
-  // `accountConsumeSkipLoginFillKey`（「暂不登录，直接填 API Key」）与 `accountConsumeEmailUnbound`（「未绑定」）。
-  // 当天由 `fix/main-existing-reds` 按本脚本的规矩结清：src/ 与 tests/ 全库 grep 0 引用 → 删 zh/en 两条文案，
-  // 并从这里移除（登记簿只能减）。基线 29 → 27。
   'historyImportUrlRestarted',
   'historyImportUrlResumed',
   'settingsLocation',
   'settingsLocationCity',
   'settingsLocationProvince',
   'settingsLocationRegion',
-  // W1-B 后半（#487）：额度改为读 sub2api（`consumeBalance`，单位元：1 元 = 1 额度，无 USD），设置页那一格不再用积分口径的
-  // 显示模板；但 tests/unit（format-points-i18n / ours-api）仍断言它的文案，所以先把 key 留着、
-  // 在基线里登记为「已不引用」。随旧额度链一起清理（W1-C 重写额度 UI / W1-D 删旧账本）。
-  'oursQuotaValue',
   // 重构中，UI 落地后移除（#487 铺路）：登录注册 / 账户与消费 / 卡密兑换 / 邀请 / 邮箱绑定
   // 四条链路的词条骨架。这批 key 的引用方由 #487 的 UI 线接入，接入一个就从这里删一个（基线只许减）。
   // `inviteCode` 不在此列：它已经是既有代码里的字段名（src/services/invite/**），R4 视为已引用。
-  // `consumeBalance` 已由 W1-B 后半接入设置页额度格（旧 `OursServicesDialog` 里的
-  // `t('consumeBalance', …)`；该弹层已于 #562 退役，现在由「账户与消费 → 我的额度」面板使用），
-  // 金额口径由 W1-A 的 `utils/money.ts` 负责（1 元 = 1 额度，无 USD），故从基线删掉。
+  'consumeBalance',
   'consumeBalanceApprox',
+  'consumeCopyKey',
+  'consumeCreateKey',
+  'consumeDeleteConfirm',
+  'consumeDeleteKey',
+  'consumeKeyCopied',
   'consumeKeyExpiresAt',
-  'consumeRedeemBusy',
+  'consumeKeyList',
+  'consumeKeyName',
+  'consumeKeyStatus',
+  'consumeKeyStatusInactive',
+  'consumeKeyStatusActive',
   'consumeRedeemCodeInvalid',
   'consumeRedeemCodeUsed',
-  'consumeRedeemConfirming',
-  'consumeRedeemFailed',
-  'consumeRedeemPlaceholder',
-  'consumeRedeemSuccess',
-  'consumeRedeemTitle',
+  'consumeUsage',
   'consumeUsageMonth',
   'consumeUsageToday',
+  'emailBindCodeSent',
   'emailBindFailed',
-  'inviteCodeInvalid',
+  'emailBindSuccess',
+  'emailBindUnbindSuccess',
   'inviteDisabled',
+  'sub2authCodeInvalid',
+  'sub2authCodeSent',
   'sub2authConfirmPassword',
-  'sub2authCredentialInvalid',
+  'sub2authEmailInvalid',
   'sub2authForgotPassword',
-  'sub2authLogin',
   'sub2authLoginFailed',
+  'sub2authLogout',
   'sub2authNetworkError',
   'sub2authPassword',
   'sub2authRegister',
@@ -94,7 +98,58 @@ const ORPHAN_BASELINE = new Set([
   'sub2authSendCode',
   'sub2authSwitchAccount',
   'sub2authTwoFactorHint',
+  // ── W14 片段（src/i18n/fragments/*.ts，经 zh.ts/en.ts 顶层 `...xxxZh` 展开并入）里「已定义、UI 还没接」的存量 key。
+  // 登记原因（#182）：解析器以前遇到 `...` 就中断，片段 key 从未受 R4 约束，这 37 个在纳入检查的那一刻
+  // 才暴露为孤立。它们是 W14-02/03/04/05 并行工作包预置的文案骨架，引用方由各自 UI 线接入。
+  // 过期判据：接入一个，R4 就会提示「基线可减」，必须从这里删掉；基线只许减不许增。
+  // 没有接入计划的 key 应该直接从片段里删（而不是继续挂在这里）。
+  'auth.field.autofillEmail',
+  'auth.field.autofillCurrentPassword',
+  'auth.field.autofillNewPassword',
+  'auth.field.autofillOneTimeCode',
+  'auth.validation.fixBeforeSubmit',
+  'auth.login.title',
+  'auth.login.submitting',
+  'auth.login.toRegister',
+  'auth.login.noEntryWired',
+  'auth.register.title',
+  'auth.register.submitting',
+  'auth.register.codeSentHint',
+  'auth.profile.balanceValue',
+  'auth.switch.title',
+  'auth.switch.clearedCache',
+  'models.back',
+  'models.managedKeyIssuedBy',
+  'models.managedKeySignedOutHint',
+  'models.managedKeyRealignAction',
+  'models.probeUnwired',
+  'models.modelsAvailable',
+  'wallet.orderList',
+  'wallet.orderAmount',
+  'wallet.orderStatus',
+  'wallet.orderTime',
+  'chat.code.toolbar.copied',
+  'chat.attachment.unavailable',
+  'settings.badge.wiredHint',
+  'settings.badge.unsupportedHint',
+  'settings.action.resetPreferences',
+  'settings.storage.title',
+  'settings.storage.migration.detail',
+  'protection.archive.import.ok',
 ])
+
+/**
+ * 「本地补充文案表」：页面自己的 `t()` 先查这张表、查不到才走全局 i18n（如钱包页 `useWalletT()`），
+ * 所以 `t('wallet.balanceUnwired')` 引用的 key 不在 zh.ts 里、却是合法的。
+ * 这里把它们当成**已知 key 的另一个来源**（R3 不再误报），同时对它们自己做 zh/en 齐平与占位符对齐
+ * （不能因为「不在全局表里」就脱离 R1/R2）。新增这类表必须在此登记，不是「凡是 wallet.* 都放行」。
+ */
+const LOCAL_COPY_TABLES = [
+  // 「旧版鲸落备份导入」的文案表（导入提速工作包）：与原 walletCopy 同一条理由 ——
+  // `apps/mobile/**` 相对 import `src/i18n/**` 会新增 `MONO-CROSS-PKG-REL` 边（该基线只许降），
+  // 所以文案就近放在表现层边界内，这里登记后照受 R1 齐平 / R2 占位符对齐约束。
+  { file: 'apps/mobile/src/presentation/settings/legacyImportCopy.ts', zh: 'ZH', en: 'EN' },
+]
 
 const failures = []
 const notes = []
@@ -103,23 +158,54 @@ const fail = (rule, message) => failures.push(`[${rule}] ${message}`)
 
 // ------------------------------------------------------------------ 解析
 /**
- * 从 `export const <name> = { ... }` 里解析「顶层 key → 字符串值」。
- * 支持单/双引号与跨行字符串；值不是字符串字面量时记为 null（交给 R5 报）。
+ * 从 `export const <name>[: 类型] = [Object.freeze(]{ ... }` 里解析「顶层 key → 字符串值」。
  *
- * @returns {{ table: Map<string, string | null>, duplicated: string[], broken: string[] }}
+ * 认的条目形态（issue #182）：
+ *   · `key: '文案'` / `"key": '文案'` / `'a.b.c': '文案'`（单/双引号、跨行字符串、`'a' + 'b'` 拼接）
+ *   · `...ident` 顶层展开：`ident` 必须是本文件 `import { X as ident } from './fragments/y.js'`
+ *     引进来的片段，片段文件里 `export const X = {…}`（或 `Object.freeze({…})`）的 key 并入同一张表。
+ *     解析不出来（ident 不是 import / 文件不存在 / 片段里找不到该导出）一律记为解析失败，不静默跳过 ——
+ *     以前遇到 `...` 就 break，于是门禁恒红，而且片段里的 key 根本不受 R1–R5 约束。
+ * 值不是字符串字面量时记为解析失败（交给门禁报）。
+ *
+ * @returns {{ table: Map<string, string | null>, origin: Map<string, string>, duplicated: string[], broken: string[], spreads: string[] }}
  */
-const parseTable = (relFile, name) => {
-  const source = fs.readFileSync(path.join(ROOT, relFile), 'utf8')
-  const marker = `export const ${name} = {`
-  const start = source.indexOf(marker)
-  if (start < 0) {
-    throw new Error(`${relFile}：找不到 \`${marker}\``)
+const parseTable = (relFile, name, seen = new Set()) => {
+  let source
+  try {
+    source = fs.readFileSync(path.join(ROOT, relFile), 'utf8')
+  } catch {
+    return {
+      table: new Map(),
+      origin: new Map(),
+      duplicated: [],
+      broken: [`${relFile}：文件读不出来（被移走/改名了？门禁登记的 i18n 来源必须存在）`],
+      spreads: [],
+    }
   }
   const table = new Map()
+  /** key → 定义它的文件（主表 / 片段），报错点名用 */
+  const origin = new Map()
   const duplicated = []
   const broken = []
+  const spreads = []
+  const result = { table, origin, duplicated, broken, spreads }
+  // 同一导出被多处展开会递归，防环
+  const guard = `${relFile}#${name}`
+  if (seen.has(guard)) {
+    broken.push(`${relFile}：\`${name}\` 的展开成环`)
+    return result
+  }
+  const nextSeen = new Set(seen).add(guard)
+  const marker = new RegExp(
+    `(?:export\\s+)?const ${name.replace(/[$]/g, '\\$&')}\\s*(?::[^=]*?)?=\\s*(?:Object\\.freeze\\(\\s*)?\\{`
+  ).exec(source)
+  if (marker === null) {
+    broken.push(`${relFile}：找不到 \`export const ${name} = {\`（含 Object.freeze({ 形态）`)
+    return result
+  }
   const isSpace = (char) => char === ' ' || char === '\n' || char === '\r' || char === '\t'
-  let index = start + marker.length
+  let index = marker.index + marker[0].length
   const skipTrivia = () => {
     for (;;) {
       while (index < source.length && (isSpace(source[index]) || source[index] === ',')) {
@@ -139,40 +225,11 @@ const parseTable = (relFile, name) => {
       return
     }
   }
-  while (index < source.length) {
-    skipTrivia()
-    if (source[index] === '}') {
-      break
-    }
-    const keyMatch = /^[A-Za-z_$][\w$]*/.exec(source.slice(index))
-    if (keyMatch === null) {
-      broken.push(`${relFile}：偏移 ${index} 处读不出 key（不是「key: '文案'」的形态）`)
-      break
-    }
-    const key = keyMatch[0]
-    index += key.length
-    while (index < source.length && isSpace(source[index])) {
-      index += 1
-    }
-    if (source[index] !== ':') {
-      broken.push(`${relFile}：key \`${key}\` 后面不是冒号`)
-      break
-    }
-    index += 1
-    while (index < source.length && isSpace(source[index])) {
-      index += 1
-    }
+  /** 读一个字符串字面量（index 指向引号）；失败返回 null */
+  const readString = () => {
     const quote = source[index]
-    if (quote !== "'" && quote !== '"') {
-      // 不是字符串字面量：值为 null，R5 会报「不是非空字符串」
-      table.set(key, null)
-      // 跳过这个值，直到行尾逗号 / 下一个顶层 key；这类写法在本仓不存在，保守起见直接停
-      broken.push(`${relFile}：key \`${key}\` 的值不是字符串字面量`)
-      break
-    }
     index += 1
     let value = ''
-    let closed = false
     while (index < source.length) {
       const char = source[index]
       if (char === '\\') {
@@ -183,26 +240,174 @@ const parseTable = (relFile, name) => {
       }
       if (char === quote) {
         index += 1
-        closed = true
-        break
+        return value
       }
       value += char
       index += 1
     }
-    if (!closed) {
+    return null
+  }
+  const skipSpaces = () => {
+    while (index < source.length && isSpace(source[index])) {
+      index += 1
+    }
+  }
+  while (index < source.length) {
+    skipTrivia()
+    if (source[index] === '}') {
+      break
+    }
+    // ---- 顶层展开 `...ident`
+    if (source.startsWith('...', index)) {
+      const spread = /^\.\.\.\s*([A-Za-z_$][\w$]*)/.exec(source.slice(index))
+      if (spread === null) {
+        broken.push(`${relFile}：偏移 ${index} 处是 \`...\` 但后面不是标识符（只认 \`...ident\` 顶层展开）`)
+        break
+      }
+      index += spread[0].length
+      const ident = spread[1]
+      spreads.push(ident)
+      const imported = new RegExp(
+        `import\\s*\\{([^}]*)\\}\\s*from\\s*['"]([^'"]+)['"]`,
+        'g'
+      )
+      let target = null
+      for (const match of source.matchAll(imported)) {
+        for (const part of match[1].split(',')) {
+          const alias = /^\s*([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?\s*$/.exec(part)
+          if (alias !== null && (alias[2] ?? alias[1]) === ident) {
+            target = { exported: alias[1], from: match[2] }
+          }
+        }
+      }
+      if (target === null || !target.from.startsWith('.')) {
+        broken.push(`${relFile}：\`...${ident}\` 不是从相对路径 import 进来的片段，读不出它的 key`)
+        break
+      }
+      const fragmentFile = path
+        .relative(ROOT, path.resolve(path.dirname(path.join(ROOT, relFile)), target.from))
+        .split(path.sep)
+        .join('/')
+        .replace(/\.js$/, '.ts')
+      if (!fs.existsSync(path.join(ROOT, fragmentFile))) {
+        broken.push(`${relFile}：\`...${ident}\` 指向的片段文件 ${fragmentFile} 不存在`)
+        break
+      }
+      const fragment = parseTable(fragmentFile, target.exported, nextSeen)
+      broken.push(...fragment.broken)
+      if (fragment.table.size === 0 && fragment.broken.length === 0) {
+        broken.push(`${fragmentFile}：\`${target.exported}\` 解析出 0 个 key（展开了一个空片段，门禁不该静默放过）`)
+      }
+      for (const [key, value] of fragment.table) {
+        if (table.has(key)) {
+          duplicated.push(key)
+        }
+        table.set(key, value)
+        origin.set(key, fragmentFile)
+      }
+      duplicated.push(...fragment.duplicated)
+      continue
+    }
+    // ---- 普通条目：key 可以是标识符，也可以是带引号的字符串
+    let key
+    if (source[index] === "'" || source[index] === '"') {
+      key = readString()
+      if (key === null) {
+        broken.push(`${relFile}：偏移 ${index} 处的带引号 key 没有闭合`)
+        break
+      }
+    } else {
+      const keyMatch = /^[A-Za-z_$][\w$]*/.exec(source.slice(index))
+      if (keyMatch === null) {
+        broken.push(`${relFile}：偏移 ${index} 处读不出 key（不是「key: '文案'」或「...片段」的形态）`)
+        break
+      }
+      key = keyMatch[0]
+      index += key.length
+    }
+    skipSpaces()
+    if (source[index] !== ':') {
+      broken.push(`${relFile}：key \`${key}\` 后面不是冒号`)
+      break
+    }
+    index += 1
+    skipSpaces()
+    const quote = source[index]
+    if (quote !== "'" && quote !== '"') {
+      // 不是字符串字面量：值为 null，R5 会报「不是非空字符串」
+      table.set(key, null)
+      // 跳过这个值，直到行尾逗号 / 下一个顶层 key；这类写法在本仓不存在，保守起见直接停
+      broken.push(`${relFile}：key \`${key}\` 的值不是字符串字面量`)
+      break
+    }
+    let value = readString()
+    if (value === null) {
       broken.push(`${relFile}：key \`${key}\` 的字符串没有闭合`)
+      break
+    }
+    // `'a' + 'b'` 拼接（片段里为了换行好看会这么写）
+    for (;;) {
+      const save = index
+      skipTrivia()
+      // skipTrivia 会吞逗号：只有紧跟 `+` 才算拼接，否则回退
+      if (source[save] === ',' || source[index] !== '+') {
+        index = save
+        break
+      }
+      index += 1
+      skipSpaces()
+      if (source[index] !== "'" && source[index] !== '"') {
+        broken.push(`${relFile}：key \`${key}\` 的值是「字符串 + 非字符串字面量」，读不出`)
+        value = null
+        break
+      }
+      const more = readString()
+      if (more === null) {
+        broken.push(`${relFile}：key \`${key}\` 拼接的字符串没有闭合`)
+        value = null
+        break
+      }
+      value += more
+    }
+    if (value === null) {
       break
     }
     if (table.has(key)) {
       duplicated.push(key)
     }
     table.set(key, value)
+    origin.set(key, relFile)
   }
-  return { table, duplicated, broken }
+  return result
 }
 
 const zh = parseTable(ZH_FILE, 'zh')
 const en = parseTable(EN_FILE, 'en')
+
+/** 本地补充文案表的 key → 值（zh/en 各一张） */
+const localKeys = new Set()
+const localParsed = LOCAL_COPY_TABLES.map((entry) => ({
+  entry,
+  zh: parseTable(entry.file, entry.zh),
+  en: parseTable(entry.file, entry.en),
+}))
+for (const { entry, zh: localZh, en: localEn } of localParsed) {
+  for (const message of [...localZh.broken, ...localEn.broken]) {
+    fail('解析', message)
+  }
+  for (const key of localZh.table.keys()) {
+    localKeys.add(key)
+    if (!localEn.table.has(key)) {
+      fail('R1', `${entry.file} 的本地文案 \`${key}\` 只在 ${entry.zh} 里，${entry.en} 缺`)
+    }
+  }
+  for (const key of localEn.table.keys()) {
+    localKeys.add(key)
+    if (!localZh.table.has(key)) {
+      fail('R1', `${entry.file} 的本地文案 \`${key}\` 只在 ${entry.en} 里，${entry.zh} 缺`)
+    }
+  }
+}
 
 for (const message of [...zh.broken, ...en.broken]) {
   fail('解析', message)
@@ -250,11 +455,15 @@ for (const [key, zhValue] of zh.table) {
 
 // ------------------------------------------------------------------ R3/R4 代码引用
 const walk = (dir) => {
+  if (!fs.existsSync(dir)) {
+    return []
+  }
   const out = []
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name)
     if (entry.isDirectory()) {
-      if (full === I18N_DIR) {
+      const rel = path.relative(ROOT, full).split(path.sep).join('/')
+      if (full === I18N_DIR || VENDORED_DIR_PREFIXES.some((prefix) => rel === prefix || rel.startsWith(`${prefix}/`))) {
         continue
       }
       out.push(...walk(full))
@@ -267,7 +476,18 @@ const walk = (dir) => {
   return out
 }
 
-const codeFiles = walk(path.join(ROOT, 'src'))
+// 引用面不止 `src/**`：迁移之后一多半设置界面在 `apps/mobile/src/**`，
+// 设计系统组件在 `packages/ui-native/src/**`，它们同样按 `t('key')` 取文案。
+// 只扫 `src/**` 会把「已经接上界面」的新 key 判成孤立 key。
+const codeFiles = [
+  ...walk(path.join(ROOT, 'src')),
+  ...walk(path.join(ROOT, 'apps/mobile/src')),
+  // 路由层（expo-router 的 app/）同样渲染文案：`_layout.tsx` 的启动提示就在这里取词
+  ...walk(path.join(ROOT, 'apps/mobile/app')),
+  ...walk(path.join(ROOT, 'packages/ui-native/src')),
+  ...walk(path.join(ROOT, 'packages/account/src')),
+  ...walk(path.join(ROOT, 'packages/billing/src')),
+]
 const toRel = (full) => path.relative(ROOT, full).split(path.sep).join('/')
 
 /** 从 `(` 开始按括号配平取出实参文本（字符串 / 模板里的括号不计数） */
@@ -309,7 +529,17 @@ const lineOf = (source, index) => {
   return line
 }
 
-const CALL = /(^|[^\w$.])(t|translate)\s*\(/g
+// 为什么这样写（2026-12 修补 R3 漏报）：
+// `t` 经 props 往下传的组件很常见，调用点写成 `props.t('key')`（如 QuotaPanel.tsx）。
+// 原正则 `(^|[^\w$.])(t|translate)\s*\(` 把 `.` 排除在边界字符类外 —— 这是有意的，
+// 为的是不误吃 `foo.t(` / `i18n.t(` / `moment.t(` 这类别的对象的同名方法；
+// 但 `props.t(` 与 `foo.t(` 形式相同，于是 props 下传的调用点一个都匹配不到，
+// 这类漏翻永远不会被 R3 发现（检查工具自己的漏报，比报错更严重）。
+// 改法：`.` 仍留在边界类外（不放宽对任意 `x.t(` 的匹配），另加一条零宽后视断言，
+// 只在接收者正好是 `prop.` / `props.` 时才从句中点放行；后视不消耗字符，
+// 所以下面用 `call.index + call[0].length - 1` 求 `(` 位置的算法不受影响。
+// `\b` 保证 `someprops.t(` 之类的后缀词不被误认。
+const CALL = /(^|[^\w$.]|(?<=\bprops?\.))(t|translate)\s*\(/g
 /** `x === 'done'` 这类状态字面量不是 key：比较运算符两侧的字面量一律不算引用 */
 const COMPARISON_BEFORE = /(?:===|!==|==|!=)\s*$/
 const COMPARISON_AFTER = /^\s*(?:===|!==|==|!=)/
@@ -335,7 +565,7 @@ for (const full of codeFiles) {
         continue
       }
       referencedKeys.add(value)
-      if (!zh.table.has(value) && /^[A-Za-z_$][\w$]*$/.test(value)) {
+      if (!zh.table.has(value) && !localKeys.has(value) && /^[A-Za-z_$][\w$]*(?:\.[\w$]+)*$/.test(value)) {
         fail('R3', `${toRel(full)}:${lineOf(source, at)} 引用了不存在的 key \`${value}\``)
       }
     }
@@ -348,7 +578,7 @@ const quotedLiterals = new Set()
 const propertyNames = new Set()
 for (const full of codeFiles) {
   const source = fs.readFileSync(full, 'utf8')
-  for (const match of source.matchAll(/(['"`])([A-Za-z_$][\w$]*)\1/g)) {
+  for (const match of source.matchAll(/(['"`])([A-Za-z_$][\w$]*(?:\.[\w$]+)*)\1/g)) {
     quotedLiterals.add(match[2])
   }
   for (const match of source.matchAll(/\.([A-Za-z_$][\w$]*)\b/g)) {

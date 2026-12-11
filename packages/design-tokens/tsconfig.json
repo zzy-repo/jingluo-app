@@ -1,0 +1,25 @@
+{
+  // 本包继承 Monorepo 公共预设（Issue #19 第 2/5 项）：产物形态与 strict 开关统一在
+  // packages/build-config/tsconfig/package.json → base.json 里定义，这里只做两件包内的事：
+  //
+  //   1. 换 include：根 `tsconfig.json` 的 include 只有 ["src", "rspack.config.ts"]（Web 树口径），
+  //      不含 packages/ —— 不写这条，`tsc -p` 对这个包一行都不检查。
+  //   2. 收紧 lib/types：`lib: ["ESNext"]` + `types: []` 是**故意的**。本包必须平台无关，
+  //      把 DOM 类型从编译单元里摘掉之后，谁误用 `document` / `window` / `localStorage`，
+  //      会在 `tsc` 这一步就报 "Cannot find name"，而不是等 RN 运行时才炸。
+  //      （收紧写在包内、不写进公共预设：base 的口径是「与根一致」，「零 DOM」是本包的选择。）
+  //
+  // 注意 extends 的写法：Issue #19 起用**包名**，不再走相对路径 —— 依赖已在 devDependencies
+  // 里声明成 `"@jingluo/build-config": "workspace:*"`，`pnpm install` 建出的
+  // `packages/design-tokens/node_modules/@jingluo/build-config` 符号链接让 `tsc` 从包的
+  // `exports` 解析 `./tsconfig/package.json`。
+  "extends": "@jingluo/build-config/tsconfig/package.json",
+  "compilerOptions": {
+    "lib": ["ESNext"],
+    "types": []
+  },
+  "include": ["./**/*.ts"],
+  // 测试文件跑在 node 里（`node --test`，靠类型剥离执行），只对 `src` 口径做类型检查：
+  // 它要 `node:test` / `node:fs` 的类型，而本包的 `types: []` 正是刻意不给的。
+  "exclude": ["./**/*.test.ts"]
+}

@@ -1,0 +1,147 @@
+{
+  "_note": "用户本地数据兼容性金样：由搬迁前的 src/infrastructure/storage 现状生成（特征化测试，不是设计稿）。任何一项变化都意味着旧用户的本地库可能读不了，必须人工确认后才能改本文件。",
+  "sqlite": {
+    "databaseFile": "jingluo-main.db",
+    "webSnapshotKey": "jingluo-main.db.snapshot.json",
+    "tableSchemas": [
+      {
+        "table": "session_groups",
+        "version": 1
+      },
+      {
+        "table": "sessions",
+        "version": 1
+      },
+      {
+        "table": "messages",
+        "version": 1
+      },
+      {
+        "table": "message_blocks",
+        "version": 1
+      },
+      {
+        "table": "message_attachments",
+        "version": 1
+      },
+      {
+        "table": "message_attachment_versions",
+        "version": 1
+      },
+      {
+        "table": "attachment_meta",
+        "version": 1
+      },
+      {
+        "table": "file_objects",
+        "version": 2
+      },
+      {
+        "table": "attachment_texts",
+        "version": 1
+      },
+      {
+        "table": "drafts",
+        "version": 1
+      },
+      {
+        "table": "settings",
+        "version": 1
+      },
+      {
+        "table": "session_memory",
+        "version": 1
+      },
+      {
+        "table": "session_compactions",
+        "version": 1
+      },
+      {
+        "table": "app_assets",
+        "version": 1
+      },
+      {
+        "table": "import_jobs",
+        "version": 1
+      },
+      {
+        "table": "migration_journal",
+        "version": 1
+      },
+      {
+        "table": "file_objects_migration_conflicts",
+        "version": 1
+      },
+      {
+        "table": "orders_cache",
+        "version": 1
+      },
+      {
+        "table": "wallet_cache",
+        "version": 1
+      },
+      {
+        "table": "billing_idempotency",
+        "version": 1
+      }
+    ],
+    "ddlStatementCount": 35,
+    "ddlSha256": "e76ac62364a791021f7c257b25daf340dc5b593641100ca8f114dbd217aabff8",
+    "ddl": [
+      "PRAGMA foreign_keys = ON",
+      "CREATE TABLE IF NOT EXISTS schema_tables (\n    table_name TEXT NOT NULL PRIMARY KEY,\n    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),\n    updated_at INTEGER NOT NULL CHECK (updated_at >= 0)\n  )",
+      "CREATE TABLE IF NOT EXISTS session_groups (\n    id TEXT NOT NULL PRIMARY KEY CHECK (length(id) > 0),\n    title TEXT NOT NULL,\n    sort_order INTEGER NOT NULL DEFAULT 0 CHECK (sort_order >= 0),\n    created_at INTEGER NOT NULL CHECK (created_at >= 0),\n    updated_at INTEGER NOT NULL CHECK (updated_at >= 0),\n    schema_version INTEGER NOT NULL CHECK (schema_version >= 1)\n  )",
+      "CREATE TABLE IF NOT EXISTS sessions (\n    id TEXT NOT NULL PRIMARY KEY CHECK (length(id) > 0),\n    title TEXT NOT NULL,\n    created_at INTEGER NOT NULL CHECK (created_at >= 0),\n    updated_at INTEGER NOT NULL CHECK (updated_at >= 0),\n    pinned_at INTEGER NULL CHECK (pinned_at IS NULL OR pinned_at >= 0),\n    root_message_id TEXT NULL,\n    branch_of_session_id TEXT NULL,\n    branch_of_message_id TEXT NULL,\n    message_count INTEGER NOT NULL CHECK (message_count >= 0),\n    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),\n    payload TEXT NOT NULL\n  )",
+      "CREATE TABLE IF NOT EXISTS messages (\n    message_key TEXT NOT NULL PRIMARY KEY CHECK (length(message_key) > 0),\n    id TEXT NOT NULL CHECK (length(id) > 0),\n    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,\n    ordinal INTEGER NOT NULL CHECK (ordinal >= 0),\n    role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),\n    parent_key TEXT NULL REFERENCES messages(message_key) ON DELETE SET NULL DEFERRABLE INITIALLY DEFERRED,\n    selected_child_id TEXT NULL,\n    created_at INTEGER NOT NULL CHECK (created_at >= 0),\n    content TEXT NULL,\n    status TEXT NULL,\n    blocks_count INTEGER NOT NULL CHECK (blocks_count >= 0),\n    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),\n    payload TEXT NOT NULL,\n    UNIQUE (session_id, id),\n    UNIQUE (session_id, ordinal),\n    CHECK (role <> 'user' OR content IS NOT NULL),\n    CHECK (role <> 'assistant' OR status IS NOT NULL)\n  )",
+      "CREATE TABLE IF NOT EXISTS message_blocks (\n    message_key TEXT NOT NULL REFERENCES messages(message_key) ON DELETE CASCADE,\n    ordinal INTEGER NOT NULL CHECK (ordinal >= 0),\n    kind TEXT NOT NULL CHECK (length(kind) > 0),\n    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),\n    payload TEXT NOT NULL,\n    PRIMARY KEY (message_key, ordinal)\n  )",
+      "CREATE TABLE IF NOT EXISTS message_attachments (\n    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,\n    message_key TEXT NOT NULL REFERENCES messages(message_key) ON DELETE CASCADE,\n    ordinal INTEGER NOT NULL CHECK (ordinal >= 0),\n    attachment_id TEXT NOT NULL REFERENCES attachment_meta(id) ON DELETE RESTRICT,\n    PRIMARY KEY (message_key, ordinal)\n  )",
+      "CREATE TABLE IF NOT EXISTS message_attachment_versions (\n    message_key TEXT NOT NULL REFERENCES messages(message_key) ON DELETE CASCADE,\n    ordinal INTEGER NOT NULL CHECK (ordinal >= 0),\n    parser_version TEXT NOT NULL CHECK (length(parser_version) > 0),\n    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),\n    PRIMARY KEY (message_key, ordinal)\n  )",
+      "CREATE TABLE IF NOT EXISTS attachment_meta (\n    id TEXT NOT NULL PRIMARY KEY CHECK (length(id) > 0),\n    name TEXT NOT NULL,\n    size INTEGER NOT NULL CHECK (size >= 0),\n    is_image INTEGER NOT NULL CHECK (is_image IN (0, 1)),\n    mime_type TEXT NOT NULL,\n    server_id TEXT NULL,\n    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),\n    payload TEXT NOT NULL\n  )",
+      "CREATE TABLE IF NOT EXISTS file_objects (\n    attachment_id TEXT NOT NULL PRIMARY KEY REFERENCES attachment_meta(id) ON DELETE CASCADE,\n    sha256 TEXT NOT NULL CHECK (length(sha256) = 64),\n    byte_length INTEGER NOT NULL CHECK (byte_length >= 0),\n    mime_type TEXT NOT NULL,\n    -- 兼容窗口：Phase 7 清理。窗口期内老行只有这一份副本；新行写 0 字节占位。\n    -- 不能改列定义（NOT NULL 无法就地放宽，重建表又违反窗口期约定），读路径永不读它。\n    bytes BLOB NOT NULL,\n    storage_path TEXT NULL,\n    created_at INTEGER NOT NULL CHECK (created_at >= 0)\n  )",
+      "CREATE TABLE IF NOT EXISTS attachment_texts (\n    attachment_id TEXT NOT NULL REFERENCES attachment_meta(id) ON DELETE CASCADE,\n    parser_version TEXT NOT NULL CHECK (length(parser_version) > 0),\n    status TEXT NOT NULL CHECK (status IN ('ok', 'failed', 'skipped')),\n    char_count INTEGER NOT NULL CHECK (char_count >= 0),\n    content TEXT NULL,\n    updated_at INTEGER NOT NULL CHECK (updated_at >= 0),\n    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),\n    PRIMARY KEY (attachment_id, parser_version),\n    CHECK (status <> 'ok' OR content IS NOT NULL)\n  )",
+      "CREATE TABLE IF NOT EXISTS drafts (\n    draft_key TEXT NOT NULL PRIMARY KEY,\n    session_id TEXT NULL REFERENCES sessions(id) ON DELETE CASCADE,\n    text TEXT NOT NULL,\n    attachments TEXT NOT NULL,\n    updated_at INTEGER NOT NULL CHECK (updated_at >= 0),\n    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),\n    CHECK (draft_key = '' OR session_id IS NOT NULL)\n  )",
+      "CREATE TABLE IF NOT EXISTS settings (\n    key TEXT NOT NULL PRIMARY KEY CHECK (length(key) > 0),\n    value TEXT NOT NULL,\n    is_default INTEGER NOT NULL CHECK (is_default IN (0, 1)),\n    updated_at INTEGER NOT NULL CHECK (updated_at >= 0),\n    schema_version INTEGER NOT NULL CHECK (schema_version >= 1)\n  )",
+      "CREATE TABLE IF NOT EXISTS session_memory (\n    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,\n    memory_key TEXT NOT NULL CHECK (length(memory_key) > 0),\n    content TEXT NOT NULL,\n    derived_summary TEXT NULL,\n    vector BLOB NULL,\n    updated_at INTEGER NOT NULL CHECK (updated_at >= 0),\n    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),\n    PRIMARY KEY (session_id, memory_key)\n  )",
+      "CREATE TABLE IF NOT EXISTS session_compactions (\n    scope_id TEXT NOT NULL CHECK (length(scope_id) > 0),\n    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,\n    epoch_id TEXT NOT NULL CHECK (length(epoch_id) > 0),\n    branch_path_hash TEXT NOT NULL CHECK (length(branch_path_hash) > 0),\n    covered_turn_ids TEXT NOT NULL,\n    start_message_id TEXT NOT NULL,\n    end_message_id TEXT NOT NULL,\n    level INTEGER NOT NULL CHECK (level IN (1, 2)),\n    algorithm_version TEXT NOT NULL CHECK (length(algorithm_version) > 0),\n    summary TEXT NOT NULL,\n    rendered_block TEXT NOT NULL,\n    source_tokens_est INTEGER NOT NULL CHECK (source_tokens_est >= 0),\n    compressed_tokens_est INTEGER NOT NULL CHECK (compressed_tokens_est >= 0),\n    status TEXT NOT NULL CHECK (status IN ('ready', 'superseded', 'invalidated')),\n    created_at INTEGER NOT NULL CHECK (created_at >= 0),\n    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),\n    PRIMARY KEY (scope_id, session_id, epoch_id)\n  )",
+      "CREATE TABLE IF NOT EXISTS app_assets (\n    key TEXT NOT NULL PRIMARY KEY CHECK (length(key) > 0),\n    bytes BLOB NOT NULL,\n    mime_type TEXT NOT NULL,\n    updated_at INTEGER NOT NULL CHECK (updated_at >= 0),\n    schema_version INTEGER NOT NULL CHECK (schema_version >= 1)\n  )",
+      "CREATE TABLE IF NOT EXISTS import_jobs (\n    id TEXT NOT NULL PRIMARY KEY CHECK (length(id) > 0),\n    source_fingerprint TEXT NOT NULL CHECK (length(source_fingerprint) > 0),\n    phase TEXT NOT NULL CHECK (phase IN ('staging', 'verifying', 'committed', 'failed')),\n    session_count INTEGER NOT NULL CHECK (session_count >= 0),\n    file_count INTEGER NOT NULL CHECK (file_count >= 0),\n    checksum TEXT NOT NULL CHECK (length(checksum) > 0),\n    last_completed_step TEXT NULL,\n    updated_at INTEGER NOT NULL CHECK (updated_at >= 0),\n    schema_version INTEGER NOT NULL CHECK (schema_version >= 1)\n  )",
+      "CREATE TABLE IF NOT EXISTS migration_journal (\n    attempt_id TEXT NOT NULL PRIMARY KEY CHECK (length(attempt_id) > 0),\n    from_version INTEGER NOT NULL CHECK (from_version >= 0),\n    to_version INTEGER NOT NULL CHECK (to_version >= 0),\n    phase TEXT NOT NULL CHECK (phase IN ('running', 'committed', 'failed')),\n    outcome TEXT NOT NULL CHECK (outcome IN ('running', 'succeeded', 'failed')),\n    failure TEXT NULL,\n    last_completed_step TEXT NULL,\n    started_at INTEGER NOT NULL CHECK (started_at >= 0),\n    updated_at INTEGER NOT NULL CHECK (updated_at >= 0),\n    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),\n    CHECK (to_version >= from_version),\n    CHECK (phase <> 'failed' OR failure IS NOT NULL)\n  )",
+      "CREATE TABLE IF NOT EXISTS file_objects_migration_conflicts (\n    attempt_id TEXT NOT NULL CHECK (length(attempt_id) > 0),\n    attachment_id TEXT NOT NULL CHECK (length(attachment_id) > 0),\n    kind TEXT NOT NULL CHECK (kind IN ('digest-mismatch', 'length-mismatch', 'reconcile-mismatch')),\n    recorded_sha256 TEXT NOT NULL,\n    actual_sha256 TEXT NOT NULL,\n    recorded_byte_length INTEGER NOT NULL CHECK (recorded_byte_length >= 0),\n    actual_byte_length INTEGER NOT NULL CHECK (actual_byte_length >= 0),\n    resolution TEXT NOT NULL CHECK (resolution IN ('adopted-original', 'halted')),\n    detected_at INTEGER NOT NULL CHECK (detected_at >= 0),\n    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),\n    PRIMARY KEY (attempt_id, attachment_id, kind)\n  )",
+      "CREATE TABLE IF NOT EXISTS orders_cache (\n    account_id TEXT NOT NULL CHECK (length(account_id) > 0),\n    order_id TEXT NOT NULL CHECK (length(order_id) > 0),\n    payload TEXT NOT NULL,\n    fetched_at INTEGER NOT NULL CHECK (fetched_at >= 0),\n    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),\n    PRIMARY KEY (account_id, order_id)\n  )",
+      "CREATE TABLE IF NOT EXISTS wallet_cache (\n    account_id TEXT NOT NULL PRIMARY KEY CHECK (length(account_id) > 0),\n    payload TEXT NOT NULL,\n    fetched_at INTEGER NOT NULL CHECK (fetched_at >= 0),\n    schema_version INTEGER NOT NULL CHECK (schema_version >= 1)\n  )",
+      "CREATE TABLE IF NOT EXISTS billing_idempotency (\n    account_id TEXT NOT NULL CHECK (length(account_id) > 0),\n    idem_key TEXT NOT NULL CHECK (length(idem_key) > 0),\n    kind TEXT NOT NULL CHECK (kind IN ('create_order', 'pay_link', 'callback', 'redeem_local', 'compensation')),\n    status TEXT NOT NULL CHECK (status IN ('pending', 'settled', 'failed')),\n    payload TEXT NOT NULL,\n    created_at INTEGER NOT NULL CHECK (created_at >= 0),\n    updated_at INTEGER NOT NULL CHECK (updated_at >= 0),\n    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),\n    PRIMARY KEY (account_id, idem_key)\n  )",
+      "CREATE INDEX IF NOT EXISTS idx_sessions_updated_at ON sessions(updated_at DESC)",
+      "CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, ordinal)",
+      "CREATE INDEX IF NOT EXISTS idx_messages_parent ON messages(parent_key)",
+      "CREATE INDEX IF NOT EXISTS idx_messages_role_status ON messages(role, status, session_id)",
+      "CREATE INDEX IF NOT EXISTS idx_message_attachments_session ON message_attachments(session_id)",
+      "CREATE INDEX IF NOT EXISTS idx_message_attachments_attachment ON message_attachments(attachment_id)",
+      "CREATE INDEX IF NOT EXISTS idx_attachment_meta_server ON attachment_meta(server_id)",
+      "CREATE INDEX IF NOT EXISTS idx_import_jobs_phase ON import_jobs(phase)",
+      "CREATE INDEX IF NOT EXISTS idx_migration_journal_phase ON migration_journal(phase)",
+      "CREATE INDEX IF NOT EXISTS idx_billing_idempotency_account_kind ON billing_idempotency(account_id, kind)",
+      "CREATE INDEX IF NOT EXISTS idx_file_objects_migration_conflicts_attachment ON file_objects_migration_conflicts(attachment_id)",
+      "CREATE INDEX IF NOT EXISTS idx_session_compactions_scope ON session_compactions(scope_id)",
+      "CREATE INDEX IF NOT EXISTS idx_session_compactions_session ON session_compactions(scope_id, session_id)",
+      "CREATE INDEX IF NOT EXISTS idx_session_compactions_session_only ON session_compactions(session_id)",
+      "CREATE INDEX IF NOT EXISTS idx_session_compactions_branch ON session_compactions(branch_path_hash)"
+    ],
+    "sessionBranchColumns": {
+      "sessionId": "branch_of_session_id",
+      "messageId": "branch_of_message_id"
+    },
+    "sessionBranchIndex": "idx_sessions_branch_of_session_id",
+    "fileObjectsStoragePathColumn": "storage_path",
+    "postMigrationIndexes": [
+      "CREATE INDEX IF NOT EXISTS idx_sessions_branch_of_session_id ON sessions(branch_of_session_id)",
+      "CREATE INDEX IF NOT EXISTS idx_file_objects_storage_path ON file_objects(storage_path)"
+    ]
+  },
+  "legacyIdb": {
+    "name": "chat-demo",
+    "version": 15,
+    "compactionDb": "jingluo-compaction",
+    "compactionVersion": 1
+  },
+  "_amendment": "2026-12-03（用户授权，老库升级修复）：idx_sessions_branch_of_session_id / idx_file_objects_storage_path 两条索引的语句文本不变，但从 ddl 数组挪到 postMigrationIndexes（建在加列迁移才补的列上，必须晚于加列迁移执行）。表/列/索引名、各表 schema_version、库文件名、快照键、IDB 版本均未改。ddlStatementCount 37→35，ddlSha256 随之重算。"
+}

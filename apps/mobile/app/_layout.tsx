@@ -1,0 +1,754 @@
+/**
+ * Expo Router root layout: single mount point for startup four-state gating
+ * (`ready` / `blocked` / `version-too-new` / `recovering`) and platform host assembly.
+ */
+import { Slot, Stack, useGlobalSearchParams, usePathname, useRouter } from 'expo-router'
+import type { ReactNode } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useReducedMotion } from 'react-native-reanimated'
+import Constants from 'expo-constants'
+import { AppState, Appearance, BackHandler, Image, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native'
+
+import endpointsConfig from '../../../config/endpoints.json'
+import { readDualSdkLab, requireDualSdkLabUrl, restrictDualSdkLabNetwork } from '../src/shell/adapters/dualSdkLab.js'
+import { resolveSecureConsumeBaseUrl } from '../src/shell/consumeBase.js'
+import type { BackNavigationPort } from '../src/infrastructure/platform/backNavigationPort.js'
+import { createWebBackNavigationPort } from '../src/infrastructure/platform/backNavigationPortWeb.js'
+import { createNativeBackNavigationPort } from '../src/infrastructure/platform/native/backNavigationNative.js'
+import type { ClipboardAudioPort } from '../src/infrastructure/platform/clipboardAudioPort.js'
+import { createWebCheckoutPort } from '../src/infrastructure/platform/checkoutPortWeb.js'
+import { createWebClipboardAudioPort } from '../src/infrastructure/platform/clipboardAudioPortWeb.js'
+import type { DeviceIdentityPort } from '../src/infrastructure/platform/deviceIdentityPort.js'
+import { createWebDeviceIdentityPort } from '../src/infrastructure/platform/deviceIdentityPortWeb.js'
+import { createNativeFilePort } from '@jingluo/infrastructure/filesystem/native'
+import { createNativeExportCacheIo } from '../src/presentation/data-protection/exportCacheNativeIo.js'
+import { createNativeNetworkPort } from '../src/infrastructure/platform/native/netSseNative.js'
+import { createNativeSecureStore } from '../src/infrastructure/platform/native/secureStoreNative.js'
+import { registerNativeCryptoHost } from '../src/infrastructure/platform/native/nativeCryptoHostRegistry.js'
+import { registerNativeAttachmentHost, setAttachmentSdkEnabled } from '../src/shell/adapters/attachmentSdkToggle.js'
+import { createExpoSqliteDriver, getExpoSqliteDefaultDirectory } from '@jingluo/infrastructure/storage/sqlite/expoSqliteDriver'
+import { createPersistentSqliteDriver } from '@jingluo/infrastructure/storage/sqlite/persistentDriver'
+import { applySqliteSchema } from '@jingluo/infrastructure/storage/sqlite/dbSchema'
+import { createIdbByteStore } from '../../../src/services/platform/filePortIdb.js'
+import { createWebFilePort } from '../../../src/services/platform/filePortWeb.js'
+import { createWebSecureStore } from '../../../src/services/platform/secureStoreWeb.js'
+import { LazyMathWorkHostSlot } from '../src/presentation/chat/whalefall/LazyMathWorkHostSlot.js'
+import { BlurTargetView, FullscreenZoomHost, type BlurTargetRef } from '../src/presentation/chat/whalefall/FullscreenZoomModal.js'
+import { createWebSqliteSnapshot } from '../src/shell/adapters/webSqliteSnapshot.js'
+import { translateUntrusted } from '../../../src/i18n/index.js'
+import { readPersistedTombstones } from '../../../src/services/chat/protection/tombstoneStore.js'
+import { mayRenderMainUi, runStartupSequence, type BootState, type StartupSequenceResult } from '../src/bootstrap/index.js'
+import { createStartupChatHandoff, verifyStartupSessionReadiness, type StartupChatHandoff } from '../src/bootstrap/startupSequence.js'
+import { advanceStartupProgress, completeStartupProgress, initialStartupProgress, type StartupProgressReporter } from '../src/bootstrap/startupProgress.js'
+import { ChatScreenPortsProvider } from '../src/presentation/chat/chatScreenPortsContext.js'
+import { getCachedSession } from '../src/presentation/chat/chatSessionCache.js'
+import { BackNavigationProvider } from '../src/shell/backNavigationContext.js'
+import { useSettingsStore } from '../src/presentation/settings/settingsStore.js'
+import { createChatScreenPorts } from '../src/presentation/chat/chatScreenWiring.js'
+import { assembleFullMobileEnvironment, createAbsentLegacyIdbSlotPorts, createMobileObjectBinding, runWebLegacyBridgeAtBoot } from '../src/shell/adapters/productionAssembly.js'
+import type { FullMobileHostInput } from '../src/shell/adapters/productionAssembly.js'
+import { BootDatabaseRefusedError, createBootPorts, describeBootPortDecisions, readLegacyTombstonesForHost } from '../src/shell/adapters/bootPorts.js'
+import { createLegacyMigrationMarkerStore, LEGACY_MIGRATION_MARKER_KEY } from '../src/shell/adapters/legacyMigrationBridge.js'
+import { SHELL_DEVICE_SCOPE_ID } from '../src/shell/deletionTombstoneWiring.js'
+import { createLegacyIdbReadOnlyAccessFromNative } from '../src/shell/adapters/legacyIdbReadOnlyWiring.js'
+import { LegacyStageError } from '../src/shell/adapters/legacyStageError.js'
+import { auditOversizeLegacyStartup, prepareOversizeLegacyStartup } from '../src/shell/adapters/legacyIdbStartupAudit.js'
+import { createSqlSettingsStore } from '../src/shell/adapters/settingsDeps.js'
+import { createLegacyReadProbePort, withSealedOversizeProbe } from '../src/shell/adapters/legacyReadBootProbe.js'
+import { createLegacyBackupBootPort } from '../src/shell/adapters/legacyBackupBootPort.js'
+import { createNativeLegacyBackupRestore } from '../src/shell/adapters/legacyBackupRestoreNative.js'
+import { createLegacyReadSourcePort } from '../src/shell/adapters/legacyReadSourcePort.js'
+import { migrateLegacySourceToMainOnNative } from '../src/shell/adapters/migrationBridgeSqlite.js'
+import { commitVerifiedNativeMigrationReceipt } from '../src/shell/adapters/nativeMigrationReceipt.js'
+import { FRESH_INSTALL_MARKER_KEY, createFreshInstallMarkerStore, createUnavailableLegacyBackupPort, runFirstRunGatedBoot } from '../src/shell/firstRunChoice.js'
+import { StartupProgress } from '../src/presentation/rescue/StartupProgress.js'
+import { RescueFeedbackEntry } from '../src/presentation/rescue/RescueScreen.js'
+import { RESCUE_COPY, legacyMigrationIncompleteError } from '../src/presentation/rescue/rescueCopy.js'
+import { buildMeta, record } from '../src/shell/logging.js'
+import { createWebPlatformPorts, probeWebLegacyAbsence, stampWebBootstrapReceipt } from '../src/shell/adapters/webPlatformPorts.js'
+import { LEGACY_IDB_WEBVIEW_ORIGIN, createProductionPlatformPorts, loadJingluoNativeHandles, readApplicationId, readSigningCertSha256 } from '../src/shell/adapters/productionPorts.js'
+import type { ShellEnvironmentLoader, ShellResult, ShellState } from '../src/shell/bootController'
+import type { BootPhase } from '../src/shell/bootstrap'
+import type { MobilePlatform, PlatformPorts } from '../src/shell/composeRoot'
+import { createPortRegistry, describePortSlots } from '../src/shell/featureWiring'
+import { ForcedUpdateDialog } from '../src/shell/ForcedUpdateDialog'
+import { AppAlertHost, showAlert } from '../src/shell/appAlert.js'
+import { recentBugDiagnostics } from '../src/shell/recentBugDiagnostics.js'
+import { startupFeedbackDiagnostics } from '../src/shell/startupFeedbackDiagnostics.js'
+import {
+  canUseRecoveryWorkspaceFor, openSelectedWorkspace, prepareRecoveryWorkspaceSchema,
+  RECOVERY_WORKSPACE_CONTROL_PREFIX, RECOVERY_WORKSPACE_CREDENTIAL_PREFIX,
+  RECOVERY_WORKSPACE_DB, RECOVERY_WORKSPACE_DIRECTORY,
+} from '../src/shell/adapters/recoveryWorkspace.js'
+import { AppShareToastHost } from '../src/shell/appShare.js'
+import { MobileProviders, MOBILE_THEME, ShellRuntimeProvider } from '../src/shell/providers'
+import type { ShellRuntime } from '../src/shell/providers'
+import { useScreenInsets } from '../src/shell/screenInsets'
+import { resolveActiveChatSession } from '../src/shell/chatRouteSession.js'
+import { runStartupRecovery, registerChatRecoveryPort } from '../src/shell/startupRecovery'
+import type { StartupRecoveryReport } from '../src/shell/startupRecovery'
+import {
+  applyReplyFixture, createChatRecoveryPortFromContainer, createChatRecoveryPortFromEnvironment,
+  hydrateSettingsPersistenceFromContainer, restoreAccountSessionFromContainer,
+} from '../src/shell/rootLayoutWiring'
+import { useStartupUpdateGate } from '../src/shell/useStartupUpdateGate'
+import { NO_UPDATE_GATE } from '../src/shell/updateGateRuntime'
+
+const resolveMobilePlatform = (): MobilePlatform => (Platform.OS === 'ios' ? 'ios' : Platform.OS === 'web' ? 'web' : 'android')
+const webHostGlobal = globalThis as unknown as Record<string, unknown>
+
+let webBackNavigation: BackNavigationPort | null = null
+let nativeBackNavigation: BackNavigationPort | null = null
+let webDeviceIdentity: DeviceIdentityPort | null = null
+const webBackNavigationPort = (): BackNavigationPort => (webBackNavigation ??= createWebBackNavigationPort())
+const nativeBackNavigationPort = (): BackNavigationPort => (nativeBackNavigation ??= createNativeBackNavigationPort({ backHandler: BackHandler }))
+const webDeviceIdentityPort = (): DeviceIdentityPort => (webDeviceIdentity ??= createWebDeviceIdentityPort())
+const webClipboardAudioPort = (): ClipboardAudioPort => createWebClipboardAudioPort(webHostGlobal.isSecureContext === false ? { insecure: true } : {})
+
+const createWebHostPorts = async () => {
+  const idbFactory = (webHostGlobal.indexedDB ?? null) as Parameters<typeof createIdbByteStore>[0]['factory']
+  const driver = createPersistentSqliteDriver(createWebSqliteSnapshot(createIdbByteStore({ factory: idbFactory, dbName: 'chat-demo-sqlite' })))
+  const files = createWebFilePort({ store: createIdbByteStore({ factory: idbFactory }) })
+  const secureStore = createWebSecureStore({ storage: (webHostGlobal.localStorage ?? null) as Parameters<typeof createWebSecureStore>[0]['storage'] })
+  return { driver, network: createNativeNetworkPort(), secureStore, files, backNavigation: webBackNavigationPort() }
+}
+
+const resolveHostKind = (): 'web' | 'native' => {
+  const declared = webHostGlobal.__JINGLUO_HOST__
+  return declared === 'web' || declared === 'native' ? declared : Platform.OS === 'web' ? 'web' : 'native'
+}
+
+const createAppNetworkPort = (lab: ReturnType<typeof readDualSdkLab>) => {
+  if (lab === undefined) return createNativeNetworkPort()
+  return restrictDualSdkLabNetwork(createNativeNetworkPort({
+    fetch: async (url, init) => {
+      const fetcher = Platform.OS === 'web' ? globalThis.fetch : (await import('expo/fetch')).fetch
+      return fetcher(requireDualSdkLabUrl(lab.origin, url), { ...init, redirect: 'error' } as RequestInit)
+    },
+  }), lab.origin)
+}
+
+const resolveConsumeBaseUrl = (): string => {
+  const origin = (webHostGlobal.location as { origin?: unknown } | null | undefined)?.origin
+  return resolveSecureConsumeBaseUrl({
+    host: resolveHostKind() === 'web' ? 'web' : 'native',
+    configuredBaseUrl: endpointsConfig.consume.baseUrl,
+    webOrigin: typeof origin === 'string' ? origin : null,
+  })
+}
+
+const hostBackNavigationPort = (): BackNavigationPort => (resolveHostKind() === 'web' ? webBackNavigationPort() : nativeBackNavigationPort())
+const productionPortRegistry = createPortRegistry()
+const LEGACY_ABSENT_SOURCE_VERSION = 12
+const ANNOUNCEMENT_BASE_URLS = [endpointsConfig.download.primaryBase, endpointsConfig.download.fallbackBase]
+
+const assembleWebEnvironment = async (
+  onSessionLost: () => void, onDegraded: (key: string) => void,
+): Promise<Awaited<ReturnType<typeof assembleFullMobileEnvironment>>> => {
+  const lab = readDualSdkLab()
+  const { driver, network: defaultNetwork, secureStore, files } = await createWebHostPorts()
+  const network = lab === undefined ? defaultNetwork : createAppNetworkPort(lab)
+  setAttachmentSdkEnabled(lab?.attachment ?? true)
+  await applySqliteSchema(driver, { now: () => Date.now() })
+  let lookupOrder: ((orderId: string) => Promise<unknown>) | undefined
+  const adapters: PlatformPorts = {
+    ...createWebPlatformPorts({ clipboardAudio: webClipboardAudioPort(), deviceIdentity: webDeviceIdentityPort() }),
+    checkout: createWebCheckoutPort({
+      allowedHosts: endpointsConfig.pay.checkoutAllowedHosts,
+      openUrl: async (url) => { window.location.assign(url); return true },
+      lookupOrder: async (orderId) => { if (lookupOrder === undefined) throw new Error('checkout-order-lookup-unbound'); return lookupOrder(orderId) },
+    }),
+  }
+  const webLegacyProbe = await probeWebLegacyAbsence(webHostGlobal.indexedDB as Parameters<typeof probeWebLegacyAbsence>[0])
+  const webLegacyMigration = webLegacyProbe.evidence === 'name-present-unproven'
+    ? await runWebLegacyBridgeAtBoot({ driver, indexedDb: webHostGlobal.indexedDB as Parameters<typeof runWebLegacyBridgeAtBoot>[0]['indexedDb'] })
+    : undefined
+  if (webLegacyMigration !== undefined && (webLegacyMigration.status === 'refused' || webLegacyMigration.status === 'failed')) {
+    throw legacyMigrationIncompleteError(webLegacyMigration)
+  }
+  const webLegacySettled = webLegacyProbe.absent || webLegacyMigration?.status === 'migrated' || webLegacyMigration?.status === 'already-migrated'
+  const environment = await assembleFullMobileEnvironment({
+    platform: resolveMobilePlatform(), originalStorage: 'sqlite-blob',
+    ...(webLegacySettled ? { legacySource: createAbsentLegacyIdbSlotPorts(LEGACY_ABSENT_SOURCE_VERSION) } : {}),
+    driver, network, secureStore, files, adapters,
+    readTombstones: () => readLegacyTombstonesForHost(() => readPersistedTombstones()),
+    baseUrl: lab?.origin ?? resolveConsumeBaseUrl(),
+    ...(lab === undefined && typeof process.env.EXPO_PUBLIC_BUILTIN_RESPONSES_PROXY_ORIGIN === 'string' &&
+      process.env.EXPO_PUBLIC_BUILTIN_RESPONSES_PROXY_ORIGIN === resolveConsumeBaseUrl()
+      ? { builtinResponsesProxy: { origin: resolveConsumeBaseUrl(), upstream: endpointsConfig.consume.baseUrl } } : {}),
+    payBaseUrl: lab?.origin ?? resolveConsumeBaseUrl(),
+    bindCheckoutOrderLookup: (lookup) => { lookupOrder = lookup },
+    announcementBaseUrls: [endpointsConfig.download.primaryBase, endpointsConfig.download.fallbackBase],
+    translate: (key) => translateUntrusted(key), onSessionLost, onDegraded,
+  })
+  await stampWebBootstrapReceipt(webHostGlobal.indexedDB as Parameters<typeof stampWebBootstrapReceipt>[0], webLegacyProbe)
+  return environment
+}
+
+const recoveryWorkspaceControl = () => createNativeSecureStore({ prefix: RECOVERY_WORKSPACE_CONTROL_PREFIX })
+
+const createNativeWorkspaceCheckout = (appState: Parameters<typeof createProductionPlatformPorts>[0]['appState']) => {
+  let lookupOrder: ((orderId: string) => Promise<unknown>) | undefined
+  return {
+    adapters: createProductionPlatformPorts({
+      appState,
+      ...(Platform.OS === 'android' ? {
+        checkoutAllowedHosts: endpointsConfig.pay.checkoutAllowedHosts,
+        checkoutOrderLookup: async (orderId: string) => { if (lookupOrder === undefined) throw new Error('checkout-order-lookup-unbound'); return lookupOrder(orderId) },
+      } : {}),
+    }),
+    bindCheckoutOrderLookup: (lookup: (orderId: string) => Promise<unknown>) => { lookupOrder = lookup },
+  }
+}
+
+const assembleNativeRecoveryWorkspace = async (
+  onSessionLost: () => void, onDegraded: (key: string) => void,
+): Promise<Awaited<ReturnType<typeof assembleFullMobileEnvironment>>> => {
+  const nativeCryptoHost = (await import('../src/infrastructure/platform/native/quickCryptoNative.js')).createQuickCryptoHost()
+  const driver = await createExpoSqliteDriver({ databaseName: RECOVERY_WORKSPACE_DB })
+  try {
+    await prepareRecoveryWorkspaceSchema(driver)
+    const files = createNativeFilePort({ workspaceDirectory: RECOVERY_WORKSPACE_DIRECTORY })
+    const lab = readDualSdkLab()
+    return await assembleFullMobileEnvironment({
+      platform: resolveMobilePlatform(), registry: productionPortRegistry, driver, files, durableFiles: files,
+      secureStore: createNativeSecureStore({ prefix: RECOVERY_WORKSPACE_CREDENTIAL_PREFIX }), network: createAppNetworkPort(lab),
+      ...createNativeWorkspaceCheckout({ currentState: () => AppState.currentState, addListener: (e: 'change', l: (s: unknown) => void) => AppState.addEventListener(e, l) }),
+      backupCryptoHost: nativeCryptoHost, baseUrl: lab?.origin ?? resolveConsumeBaseUrl(), announcementBaseUrls: ANNOUNCEMENT_BASE_URLS,
+      translate: (key) => translateUntrusted(key), onSessionLost, onDegraded,
+      legacySource: createAbsentLegacyIdbSlotPorts(LEGACY_ABSENT_SOURCE_VERSION),
+    })
+  } catch (error) { await driver.close().catch(() => undefined); throw error }
+}
+
+const assembleNativeEnvironment = async (
+  onSessionLost: () => void, onDegraded: (key: string) => void,
+  reportProgress: StartupProgressReporter, expectSessions: (ids: readonly string[]) => void,
+): Promise<Awaited<ReturnType<typeof assembleFullMobileEnvironment>>> => {
+  const lab = readDualSdkLab()
+  const network = createAppNetworkPort(lab)
+  const secureStore = createNativeSecureStore()
+  const files = createNativeFilePort()
+  const kvOf = (key: string) => ({
+    read: () => secureStore.get(key), write: (value: string) => secureStore.set(key, value),
+    remove: () => secureStore.remove(key), now: () => Date.now(),
+  })
+  const legacyMigrationMarker = createLegacyMigrationMarkerStore(kvOf(LEGACY_MIGRATION_MARKER_KEY))
+  const freshInstallMarker = createFreshInstallMarkerStore(kvOf(FRESH_INSTALL_MARKER_KEY))
+
+  const nativeHandles = loadJingluoNativeHandles()
+  const publishStaged = Platform.OS === 'android' && process.env.EXPO_PUBLIC_LEGACY_STAGED_STARTUP_PUBLISH === '1'
+  const staged = Platform.OS === 'android' && (publishStaged || process.env.EXPO_PUBLIC_LEGACY_STAGED_STARTUP_AUDIT === '1')
+    ? nativeHandles.legacyIdb?.staged : undefined
+  let sealedSource: Awaited<ReturnType<typeof prepareOversizeLegacyStartup>> | undefined
+  let oversizedSource: Parameters<typeof auditOversizeLegacyStartup>[1] | undefined
+  const legacyByteProbe = createLegacyReadProbePort(createLegacyIdbReadOnlyAccessFromNative({
+    native: nativeHandles.legacyIdb ?? null,
+    expected: { packageName: readApplicationId(), signingCertSha256: readSigningCertSha256(), origins: [LEGACY_IDB_WEBVIEW_ORIGIN] },
+    exchange: null, webViewOrigin: LEGACY_IDB_WEBVIEW_ORIGIN,
+    ...(publishStaged ? { onIdentityEvidence: (identity, locations) => console.warn('[boot] staged legacy identity', { ...identity, locationStates: locations.map((l) => l.status) }) } : {}),
+    ...(staged ? { onOversize: (source: Parameters<typeof auditOversizeLegacyStartup>[1]) => { oversizedSource = source } } : {}),
+    timeout: { after: (ms, onTimeout) => { const h = setTimeout(onTimeout, ms); return { cancel: () => clearTimeout(h) } } },
+  }))
+
+  const databaseName = 'jingluo-main.db'
+  const directory = getExpoSqliteDefaultDirectory()
+  const backupRestore = createNativeLegacyBackupRestore({ directory, databaseName, native: nativeHandles, scopeId: SHELL_DEVICE_SCOPE_ID })
+  const legacyBackupPort = nativeHandles.legacyBackup === undefined
+    ? createUnavailableLegacyBackupPort('原生侧没有备份读取方法（legacyFilesDir / legacyBackupList / legacyBackupRead / legacyBackupSha256），本次无法确认手机里有没有旧版自动备份')
+    : createLegacyBackupBootPort(nativeHandles.legacyBackup, backupRestore)
+
+  const legacyReadProbe = publishStaged && staged ? withSealedOversizeProbe(legacyByteProbe, async () => {
+    if (!oversizedSource) return undefined
+    let stage = 'open-staging'
+    try {
+      if (sealedSource === undefined) {
+        reportProgress({ phase: 'staging' })
+        sealedSource = await prepareOversizeLegacyStartup(staged, oversizedSource, files, (phase) => {
+          stage = phase; if (phase === 'close-staging') reportProgress({ phase: 'sealing' })
+        }, reportProgress)
+      }
+    } catch (error) { console.warn('[boot] staged legacy preparation failed', { stage, code: error instanceof LegacyStageError ? error.code : undefined }); throw error }
+    return sealedSource
+  }) : legacyByteProbe
+
+  const bootPorts = createBootPorts({ files, legacyProbe: legacyReadProbe, legacyMigrationMarker, readTombstones: () => readLegacyTombstonesForHost(() => readPersistedTombstones()) })
+  for (const line of describeBootPortDecisions(bootPorts.decisions)) console.warn(`[boot] 端口 ${line}`)
+  const gate = await runFirstRunGatedBoot({
+    target: backupRestore.target, probe: legacyReadProbe, marker: legacyMigrationMarker,
+    freshInstall: freshInstallMarker, backup: legacyBackupPort, now: () => Date.now(),
+    io: {
+      open: (options) => createExpoSqliteDriver({ databaseName, ...(directory === undefined ? {} : { directory }), ...options }),
+      initSchema: async (driver) => { await applySqliteSchema(driver, { now: () => Date.now() }) },
+    },
+  })
+  const legacyOutcome = legacyReadProbe.outcome()
+  console.warn('[boot] legacy migration gate', {
+    decision: gate.kind === 'refused' ? gate.code : gate.path, outcome: legacyOutcome?.state ?? 'not-probed',
+    reason: legacyOutcome?.reason,
+    failureStage: legacyOutcome?.state === 'unknown' ? legacyOutcome.failureStage : undefined,
+    nativeBridgeCode: legacyOutcome?.state === 'unknown' ? legacyOutcome.nativeBridgeCode : undefined,
+    stagedPublishEnabled: publishStaged, stagedNativeAvailable: staged !== undefined,
+    stagedOversize: oversizedSource !== undefined, stagedSealed: sealedSource !== undefined,
+  })
+  if (gate.kind === 'refused') {
+    await sealedSource?.clean().catch(() => undefined)
+    if (!publishStaged && staged && oversizedSource) {
+      reportProgress({ phase: 'staging' })
+      try { await auditOversizeLegacyStartup(staged, oversizedSource, reportProgress) } catch { console.warn('[boot] staged legacy startup audit failed') }
+    }
+    throw BootDatabaseRefusedError.fromFirstRunGate(gate, legacyReadProbe.outcome())
+  }
+  const driver = gate.driver
+
+  let nativeBridge: FullMobileHostInput['nativeBridge']
+  if (gate.path === 'already-migrated') {
+    reportProgress({ phase: 'verifying' })
+    const marker = gate.preflight.marker?.marker
+    if (marker === undefined) throw new Error('native-bridge-marker-missing')
+    nativeBridge = { sourceVersion: marker.sourceVersion, markerAttemptId: marker.attemptId }
+  } else if (gate.path === 'legacy-data-found') {
+    const source = sealedSource?.source ?? (legacyOutcome?.state === 'found' ? createLegacyReadSourcePort(legacyOutcome.source) : undefined)
+    const settings = sealedSource?.settings ?? (legacyOutcome?.state === 'found' ? { readAll: async () => legacyOutcome.source.settings } : undefined)
+    if (!source || !settings) throw new Error('native-bridge-source-missing')
+    const objects = sealedSource && createMobileObjectBinding({ durableFiles: files }, { hash: sealedSource.checksum.sha256, now: Date.now, readScopeId: () => SHELL_DEVICE_SCOPE_ID })
+    if (sealedSource && !objects) throw new Error('native-staged-object-store-missing')
+    const activeSettings = createSqlSettingsStore(driver, Date.now)
+    reportProgress({ phase: 'migrating' })
+    const migration = await migrateLegacySourceToMainOnNative({
+      driver, source, settings, onTargetPhase: (phase) => reportProgress({ phase }),
+      ...(sealedSource && objects ? {
+        objects, stagedObjects: { ...objects, logicalPathOf: sealedSource.logicalPathOf }, checksum: sealedSource.checksum,
+        settingsTarget: { async writeSetting(key, value) {
+          const targetKey = key === 'chat-demo:theme-preference' ? 'settings.preference.theme' : key
+          if (await activeSettings.read(targetKey) == null) await activeSettings.write(targetKey, value)
+        } },
+      } : {}),
+      scopeId: SHELL_DEVICE_SCOPE_ID,
+    })
+    await sealedSource?.clean().catch(() => undefined)
+    if (migration.status === 'refused' || migration.status === 'failed') {
+      await driver.close().catch(() => undefined)
+      throw new BootDatabaseRefusedError({
+        code: `legacy-migration-${migration.status}`,
+        reason: `旧库迁移${migration.status === 'refused' ? '被拒绝' : '失败'}（${migration.code}）：${migration.message}。旧数据还在手机上，没有被删除。`,
+        preflight: gate.preflight, trace: gate.trace,
+      })
+    }
+    reportProgress({ phase: 'verifying' })
+    const migratedIds = migration.merge?.sessionDecisions.filter(({ kind }) => kind !== 'skip-tombstoned').map(({ targetId }) => targetId)
+    if (migratedIds !== undefined) expectSessions(migratedIds)
+    nativeBridge = await commitVerifiedNativeMigrationReceipt(driver, {
+      sourceVersion: sealedSource?.version ?? await source.version(),
+      ...(migration.status === 'migrated' && migration.attemptId !== undefined ? { markerAttemptId: migration.attemptId } : {}),
+    }, legacyMigrationMarker)
+    console.warn(`[boot] 旧库迁移：${migration.status}` + (migration.status === 'already-migrated' ? `（recovered=${String(migration.recovered)}，journalRepaired=${String(migration.journalRepaired)}）` : ''))
+  }
+
+  const adapterAppState = {
+    currentState: () => AppState.currentState,
+    addListener: (event: 'change', listener: (state: unknown) => void) => AppState.addEventListener(event, listener),
+  }
+  const checkoutWiring = createNativeWorkspaceCheckout(adapterAppState)
+  const nativeCryptoHost = (await import('../src/infrastructure/platform/native/quickCryptoNative.js')).createQuickCryptoHost()
+  registerNativeCryptoHost(nativeCryptoHost)
+  if (lab?.attachment !== false) {
+    const { requireOptionalNativeModule } = await import('expo-modules-core')
+    const { createSpecializedAttachmentHost } = await import('../src/shell/adapters/specializedAttachmentHost.js')
+    const module = requireOptionalNativeModule<import('../src/shell/adapters/specializedAttachmentHost.js').SpecializedAttachmentModule>('JingluoSpecializedAttachment')
+    registerNativeAttachmentHost(createSpecializedAttachmentHost(module) ?? null)
+  } else { registerNativeAttachmentHost(null) }
+  setAttachmentSdkEnabled(lab?.attachment ?? true)
+  return assembleFullMobileEnvironment({
+    platform: resolveMobilePlatform(), appState: AppState, registry: productionPortRegistry,
+    ...(gate.path === 'fresh-install-record' ? { legacySource: createAbsentLegacyIdbSlotPorts(LEGACY_ABSENT_SOURCE_VERSION) } : {}),
+    ...(nativeBridge === undefined ? {} : { nativeBridge }),
+    driver, network, secureStore, files, exportCache: createNativeExportCacheIo(), ...checkoutWiring,
+    backupCryptoHost: nativeCryptoHost, baseUrl: lab?.origin ?? resolveConsumeBaseUrl(),
+    announcementBaseUrls: [endpointsConfig.download.primaryBase, endpointsConfig.download.fallbackBase],
+    translate: (key) => translateUntrusted(key), onSessionLost, onDegraded,
+    compactionEndpoints: endpointsConfig.contextCompaction, ...bootPorts.hostInputs,
+  })
+}
+
+const createProductionHostLoader = (
+  onSessionLost: () => void, onDegraded: (key: string) => void, onRecoveryWorkspace: () => void,
+  reportProgress: StartupProgressReporter, expectSessions: (ids: readonly string[]) => void,
+): ShellEnvironmentLoader => async () => {
+  const host = resolveHostKind()
+  let isolated = false
+  const environment = host === 'web'
+    ? await assembleWebEnvironment(onSessionLost, onDegraded)
+    : Platform.OS === 'android'
+      ? await openSelectedWorkspace({
+          control: recoveryWorkspaceControl(),
+          primary: () => assembleNativeEnvironment(onSessionLost, onDegraded, reportProgress, expectSessions),
+          isolated: () => assembleNativeRecoveryWorkspace(onSessionLost, onDegraded),
+          onPrimaryFailure: (error) => {
+            if (!(error instanceof BootDatabaseRefusedError) || !canUseRecoveryWorkspaceFor(error.code)) return false
+            void startupFeedbackDiagnostics.record({
+              outcome: 'blocked', stage: 'assemble', failureCode: error.code, legacyProbe: error.rescueEvidence, retry: false,
+              buildVersion: Constants.nativeAppVersion, buildNumber: Constants.nativeBuildVersion,
+            })
+            return true
+          },
+        }).then((result) => { isolated = result.isolated; return result.value })
+      : await assembleNativeEnvironment(onSessionLost, onDegraded, reportProgress, expectSessions)
+  if (isolated) onRecoveryWorkspace()
+  registerChatRecoveryPort(createChatRecoveryPortFromEnvironment(environment))
+  await applyReplyFixture(environment)
+  return environment
+}
+
+const readInstallIdentity = (): string => {
+  const appVersion = typeof Constants.nativeAppVersion === 'string' ? Constants.nativeAppVersion : ''
+  const buildVersion = typeof Constants.nativeBuildVersion === 'string' ? Constants.nativeBuildVersion : ''
+  return appVersion === '' && buildVersion === '' ? '' : `${appVersion}·${buildVersion}`
+}
+
+export const toShellResult = (seq: StartupSequenceResult, phases: readonly BootPhase[]): ShellResult => {
+  const ready = mayRenderMainUi(seq.state)
+  const shellState: ShellState = ready ? 'ready' : seq.state.kind === 'blocked' ? 'unavailable' : 'recovery'
+  const failure = seq.state.kind === 'blocked'
+    ? { code: seq.state.code, message: seq.state.reason }
+    : seq.state.kind === 'recovering' && seq.state.failure !== null ? seq.state.failure
+      : seq.state.kind === 'version-too-new' ? { code: 'version-too-new', message: seq.state.reason } : null
+  try {
+    const gaps = seq.state.kind === 'blocked' ? seq.state.gaps : []
+    record('app_launch', seq.state.kind === 'ready' ? 'info' : 'error', 'app.boot.outcome', {
+      ...buildMeta({
+        flow: 'app',
+        stage: 'app.launch',
+        durationMs: seq.durationMs ?? 0,
+        status: seq.state.kind === 'ready' ? 'ok' : 'error',
+      }),
+      event: 'app.boot.outcome',
+      result: seq.state.kind,
+      count: gaps.length,
+      detail: `steps=${seq.steps.join(',')};legacyProbeSkipped=${String(seq.legacyProbeSkipped === true)};gaps=${gaps.map((g) => g.name).join('|')}`,
+    })
+  } catch {
+    // Boot outcome logging must never fail shell resolution.
+  }
+  return { state: shellState, bootstrap: seq.boot, container: seq.container, phases, failure }
+}
+
+export const resolveChatScreenPorts = (
+  seq: StartupSequenceResult | null,
+  options: { readonly readOnly: boolean; readonly sessionId: string | null; readonly startupChat?: StartupChatHandoff | null; readonly insets?: { readonly top: number; readonly bottom: number } },
+) => {
+  if (seq === null || options.readOnly || !mayRenderMainUi(seq.state) || seq.container === null) return null
+  const startup = options.startupChat?.requestedSessionId === options.sessionId ? options.startupChat : null
+  const cachedSession = startup === null ? getCachedSession(seq.container, options.sessionId) : undefined
+  const preloadedSession = startup
+    ? startup.preload
+    : cachedSession === undefined
+      ? undefined
+      : {
+          peek: () => cachedSession,
+          consume: () => undefined,
+          refreshOnBoot: true,
+        }
+  return createChatScreenPorts(seq.container, {
+    sessionId: startup ? startup.sessionId : options.sessionId,
+    ...(preloadedSession === undefined ? {} : { preloadedSession }),
+    ...(options.insets === undefined ? {} : { insets: options.insets }),
+  })
+}
+
+const VersionTooNewScreen = ({ onRetry }: { readonly onRetry: () => void }): ReactNode => (
+  <ScrollView contentContainerStyle={styles.container}>
+    <Text style={styles.title}>{RESCUE_COPY.versionTooNew.title}</Text>
+    <Text style={styles.body}>{RESCUE_COPY.versionTooNew.body}</Text>
+    <Text style={styles.hint}>{RESCUE_COPY.versionTooNew.hint}</Text>
+    <Text style={styles.hint}>{RESCUE_COPY.keepInstalled}</Text>
+    <Pressable style={styles.button} onPress={onRetry}><Text style={styles.buttonText}>{RESCUE_COPY.versionTooNew.retry}</Text></Pressable>
+    <Text style={styles.hint}>{RESCUE_COPY.retryHint}</Text>
+    <RescueFeedbackEntry outcome="version-too-new" errorCode="version-too-new" reason={RESCUE_COPY.versionTooNew.body} />
+  </ScrollView>
+)
+
+const readSessionIdParam = (raw: string | string[] | undefined): string | null => {
+  const trimmed = (typeof raw === 'string' ? raw : Array.isArray(raw) ? (raw[0] ?? '') : '').trim()
+  return trimmed === '' || trimmed === 'new' ? null : trimmed
+}
+
+const Shell = (): ReactNode => null
+
+const LoadingScreen = ({ snapshot, reducedMotion }: { readonly snapshot: typeof initialStartupProgress; readonly reducedMotion: boolean }): ReactNode => (
+  <View style={[styles.centered, styles.startupSurface]} testID="boot.loading">
+    <Image source={require('../assets/startup-whale.png')} style={styles.startupArtwork} resizeMode="contain" accessible={false} />
+    <StartupProgress snapshot={snapshot} reducedMotion={reducedMotion} />
+  </View>
+)
+
+const isDevPreviewPath = (pathname: string): boolean => __DEV__ && pathname.startsWith('/preview')
+
+export default function RootLayout(): ReactNode {
+  const pathname = usePathname()
+  return isDevPreviewPath(pathname) ? <Slot /> : <AppShellLayout />
+}
+
+function AppShellLayout(): ReactNode {
+  const router = useRouter()
+  const params = useGlobalSearchParams<{ sessionId?: string }>()
+  const pathname = usePathname()
+  const reducedMotion = useReducedMotion()
+  const routeSessionId = readSessionIdParam(params.sessionId)
+  const lastChatSessionId = useRef<string | null>(null)
+  const activeSessionId = resolveActiveChatSession(pathname, routeSessionId, lastChatSessionId.current)
+  const initialSession = useRef(activeSessionId)
+  useLayoutEffect(() => {
+    initialSession.current = activeSessionId
+    if (pathname === '/') lastChatSessionId.current = routeSessionId
+  }, [activeSessionId, pathname, routeSessionId])
+  const insets = useScreenInsets()
+  const fullscreenBlurTargetRef = useRef<BlurTargetRef | null>(null)
+  const [attempt, setAttempt] = useState(0)
+  const [sequenceResult, setSequenceResult] = useState<StartupSequenceResult | null>(null)
+  const [result, setResult] = useState<ShellResult | null>(null)
+  const [report, setReport] = useState<StartupRecoveryReport | null>(null)
+  const [startupChat, setStartupChat] = useState<StartupChatHandoff | null>(null)
+  useLayoutEffect(() => { if (startupChat && startupChat.requestedSessionId !== activeSessionId) setStartupChat(null) }, [activeSessionId, startupChat])
+  const [startupProgress, setStartupProgress] = useState(initialStartupProgress)
+  const [reauthPending, setReauthPending] = useState(false)
+  const reauthOrigin = useRef<'/' | '/wallet'>('/')
+  const currentPathname = useRef(pathname)
+  currentPathname.current = pathname
+  const reauthShowing = useRef(false)
+  const themePreference = useSettingsStore((store) => store.state.theme)
+  useEffect(() => {
+    try { Appearance.setColorScheme(themePreference === 'system' ? 'unspecified' : themePreference) } catch { /* unsupported */ }
+  }, [themePreference])
+  const updateCheck = useStartupUpdateGate()
+  const updateGate = updateCheck?.gate ?? NO_UPDATE_GATE
+  useEffect(() => { if (updateCheck !== null && !updateCheck.checked) recentBugDiagnostics.record('startupUpdateCheckFailed') }, [updateCheck])
+
+  useEffect(() => {
+    let alive = true
+    void runStartupRecovery().then((next) => { if (alive) setReport(next) })
+    const collectedPhases: BootPhase[] = []
+    const onPhase = (phase: BootPhase): void => { collectedPhases.push(phase) }
+    const preRegisteredSlots = describePortSlots().filter((slot) => slot.state === 'registered').map((slot) => slot.slot)
+    if (preRegisteredSlots.length > 0) console.warn(`[boot] 进程级默认注册表里已有槽位 ${preRegisteredSlots.join(' / ')}；生产装配不使用这张表。`)
+    const handleSessionLost = (): void => {
+      if (!alive) return
+      recentBugDiagnostics.record('accountSessionExpired')
+      if (!reauthShowing.current) {
+        reauthOrigin.current = currentPathname.current === '/wallet' ? '/wallet' : '/'
+        setReauthPending(true)
+      }
+    }
+    const handleDegraded = (key: string): void => { if (alive) recentBugDiagnostics.record(key) }
+    let acceptingProgress = true
+    const reportProgress: StartupProgressReporter = (status) => {
+      if (alive && acceptingProgress) setStartupProgress((previous) => advanceStartupProgress(previous, status))
+    }
+    let expectedSessions: readonly string[] = []
+    let usedIsolatedWorkspace = false
+    const loader = createProductionHostLoader(
+      handleSessionLost, handleDegraded, () => { usedIsolatedWorkspace = true }, reportProgress, (ids) => { expectedSessions = ids },
+    )
+    if (Platform.OS !== 'web') {
+      void Promise.resolve().then(() => startupFeedbackDiagnostics.attach(createNativeSecureStore({ prefix: 'jingluo.diagnostics' }))).catch(() => undefined)
+    }
+    let verifiedChat: StartupChatHandoff | null = null
+    const bootPromise = runStartupSequence({
+      load: loader, hooks: { onPhase },
+      verifyReady: async (container) => {
+        reportProgress({ phase: 'preparing' })
+        const routeAtProbe = initialSession.current
+        const startupSessionSample = container.ports.features.sessions.store.loadStartupSessionSample
+        let verified = await verifyStartupSessionReadiness(container.features.sessions, routeAtProbe, expectedSessions, startupSessionSample)
+        await hydrateSettingsPersistenceFromContainer(container).catch(() => undefined)
+        while (alive && verified.requestedSessionId !== initialSession.current) {
+          verified = await verifyStartupSessionReadiness(container.features.sessions, initialSession.current, expectedSessions, startupSessionSample)
+        }
+        verifiedChat = createStartupChatHandoff(verified)
+      },
+    }).then((seq) => ({ seq, shell: toShellResult(seq, collectedPhases) }))
+    void bootPromise.then(async ({ seq, shell }) => {
+      if (!alive) return
+      void startupFeedbackDiagnostics.record({
+        outcome: seq?.state.kind ?? (shell.state === 'ready' ? 'ready' : 'blocked'),
+        isolated: usedIsolatedWorkspace, retry: attempt > 0, stage: seq?.steps.at(-1), failureCode: shell.failure?.code,
+        legacyProbe: seq?.state.kind === 'blocked' ? seq.state.rescueEvidence : undefined,
+        buildVersion: Constants.nativeAppVersion, buildNumber: Constants.nativeBuildVersion,
+      })
+      try {
+        const bootTelemetry = (
+          shell.container?.ports as {
+            readonly telemetry?: {
+              readonly record?: (event: string, detail: Readonly<Record<string, unknown>>) => void
+            }
+          } | null | undefined
+        )?.telemetry
+        if (bootTelemetry?.record !== undefined) {
+          bootTelemetry.record('app.boot.outcome', {
+            state: seq.state.kind,
+            steps: seq.steps,
+            durationMs: seq.durationMs ?? 0,
+            legacyProbeSkipped: seq.legacyProbeSkipped === true,
+            gaps: seq.state.kind === 'blocked' ? seq.state.gaps : [],
+          })
+        } else {
+          record(
+            seq.state.kind === 'ready' ? 'state_snapshot' : 'error',
+            seq.state.kind === 'ready' ? 'info' : 'error',
+            'app.boot.outcome',
+            buildMeta({
+              flow: 'app',
+              stage: 'app.launch',
+              attempt: attempt + 1,
+              status: seq.state.kind === 'ready' ? 'ok' : 'error',
+              ...(seq.durationMs === undefined ? {} : { durationMs: seq.durationMs }),
+            }),
+          )
+        }
+      } catch {
+        // Telemetry failures must not block boot completion.
+      }
+      if (shell.container !== null && shell.state === 'ready') {
+        void restoreAccountSessionFromContainer(shell.container, readInstallIdentity()).then(
+          (outcome) => {
+            if (alive && outcome.status === 'expired') {
+              console.warn(`[auth] 会话恢复判定为失效（${outcome.reason}），已回落未登录并提示重新登录`)
+              handleSessionLost()
+            }
+          },
+          (error: unknown) => {
+            if (alive) recentBugDiagnostics.record('accountSessionRestoreFailed')
+            console.warn('[auth] 会话恢复流程异常（继续以未登录态启动）', error)
+          },
+        )
+      }
+      acceptingProgress = false
+      if (seq.state.kind === 'ready') { setStartupChat(verifiedChat); setStartupProgress(completeStartupProgress()) }
+      setSequenceResult(seq); setResult(shell)
+      const container = shell.container
+      if (container === null) return
+      registerChatRecoveryPort(createChatRecoveryPortFromContainer(container))
+      void runStartupRecovery().then((next) => { if (alive) setReport(next) })
+    })
+    return () => { alive = false }
+  }, [attempt])
+
+  const retry = useCallback(() => {
+    setSequenceResult(null); setResult(null); setStartupChat(null); setStartupProgress(initialStartupProgress)
+    setAttempt((value) => value + 1)
+  }, [])
+
+  const bootState: BootState | null = sequenceResult?.state ?? null
+  const gateReadOnly = sequenceResult?.readOnly?.readOnly === true
+  const isReady = result !== null && result.state === 'ready' && (bootState === null || mayRenderMainUi(bootState))
+
+  useEffect(() => {
+    if (!reauthPending || reauthShowing.current || !isReady || updateGate.forced) return
+    reauthShowing.current = true
+    setReauthPending(false)
+    if (pathname === '/login') { reauthShowing.current = false; return }
+    const loginHref = reauthOrigin.current === '/wallet' ? '/login?from=/wallet' : '/login?from=/'
+    void showAlert({
+      title: translateUntrusted('reauthPromptTitle'),
+      buttons: [
+        { key: 'later', text: translateUntrusted('cancel'), style: 'cancel' },
+        { key: 'login', text: translateUntrusted('reauthPromptAction') },
+      ],
+    }).then((action) => {
+      if (action === 'login' && !currentPathname.current.startsWith('/login')) router.push(loginHref)
+    }).finally(() => { reauthShowing.current = false })
+  }, [isReady, pathname, reauthPending, router, updateGate.forced])
+
+  const runtime: ShellRuntime = {
+    state: result === null ? 'loading' : result.state,
+    container: isReady ? result.container : null,
+    readOnly: gateReadOnly || updateGate.forced || (result !== null && result.state !== 'ready'),
+    startupRecovery: report,
+    updateGate,
+  }
+
+  const committedChatPorts = useRef<{ sequence: typeof sequenceResult; insets: typeof insets; sessionId: string | null; ports: ReturnType<typeof resolveChatScreenPorts> } | null>(null)
+  const chatPorts = useMemo(() => {
+    const previous = committedChatPorts.current
+    if (!runtime.readOnly && activeSessionId !== null && previous !== null &&
+        previous.sequence === sequenceResult && previous.insets === insets &&
+        (previous.sessionId === null || previous.sessionId === activeSessionId) &&
+        previous.ports?.sessionId === 'new' && previous.ports.currentSessionId?.() === activeSessionId) {
+      return previous.ports
+    }
+    return resolveChatScreenPorts(sequenceResult, { readOnly: runtime.readOnly, sessionId: activeSessionId, startupChat, insets })
+  }, [sequenceResult, runtime.readOnly, activeSessionId, startupChat, insets])
+  useLayoutEffect(() => { committedChatPorts.current = { sequence: sequenceResult, insets, sessionId: activeSessionId, ports: chatPorts } }, [sequenceResult, insets, activeSessionId, chatPorts])
+
+  if (result === null) return <MobileProviders><LoadingScreen snapshot={startupProgress} reducedMotion={reducedMotion} /></MobileProviders>
+
+  return (
+    <MobileProviders>
+      <BackNavigationProvider port={hostBackNavigationPort()}>
+      <ShellRuntimeProvider value={runtime}>
+        <Shell />
+        {/* Settled startup can use update/alert/share hosts; pending boot never mounts them. */}
+        <ForcedUpdateDialog />
+        {/*
+          跨端弹层宿主也挂在根部，理由同上一行：`showAlert` / `shareContent` 是**全模式**都要能用的
+          （只读安全模式下照样有「删除会话 / 退出登录」这类确认），所以不能挂在 `isReady` 或
+          `readOnlyMode` 的分支里。DOM 宿主上这两颗宿主没挂 = 请求排进模块级队列等一个永远不来的
+          宿主，promise 永不 settle、也不报错 —— 挂载缺失只会在点下去那一刻无声地卡住。
+        */}
+        <AppAlertHost />
+        <AppShareToastHost />
+        {bootState !== null && bootState.kind === 'version-too-new' ? (
+          <VersionTooNewScreen onRetry={retry} />
+        ) : null}
+        {bootState?.kind !== 'version-too-new' ? (
+          <ChatScreenPortsProvider ports={isReady ? chatPorts : null}>
+            <View style={styles.flex}>
+              <BlurTargetView ref={fullscreenBlurTargetRef} style={styles.flex}>
+                {/*
+                  根导航用 Stack，不是 Slot：Slot 没有导航栈，切分组就会把聊天页整个卸掉 —— 背后只剩一片白，
+                  回来还得重新装载。两个分组按语义分开呈现：
+                    · `(main)` 仍是 transparentModal —— 它现在只剩设置弹层，弹层必须与背后的聊天页共存
+                      （遮罩压暗的是**真实存在**的聊天界面，不是一张截图），所以聊天页留在下面不 detach，
+                      代价是一次透明合成，而设置本来就是低频动作；
+                    · `(screen)` 是普通推屏 —— 钱包 / 模型 / 数据保护 / 会话抽屉是换屏，聊天页应当正常 detach。
+                      以前它们也在 `(main)` 里，于是每次进这些整屏页都要做整屏透明合成、聊天页还不释放，
+                      那才是切页卡顿的结构性原因。V3 用原生淡入淡出连接同风格外壳，避免整屏横向滑动。
+                */}
+                <Stack screenOptions={{ headerShown: false, animation: 'none' }}>
+                  <Stack.Screen
+                    name="(main)"
+                    options={{
+                      presentation: 'transparentModal',
+                      animation: reducedMotion ? 'none' : 'fade',
+                      animationDuration: 200,
+                      contentStyle: { backgroundColor: 'transparent' },
+                    }}
+                  />
+                  {/* The auxiliary groups are opaque: one native transition, not stacked transparent sheets. */}
+                  <Stack.Screen name="(screen)" options={{ animation: reducedMotion ? 'none' : 'fade', animationDuration: 180 }} />
+                  <Stack.Screen name="(auth)" options={{ animation: reducedMotion ? 'none' : 'fade', animationDuration: 180 }} />
+                </Stack>
+                <LazyMathWorkHostSlot />
+              </BlurTargetView>
+              <FullscreenZoomHost blurTarget={fullscreenBlurTargetRef} />
+            </View>
+          </ChatScreenPortsProvider>
+        ) : null}
+      </ShellRuntimeProvider>
+      </BackNavigationProvider>
+    </MobileProviders>
+  )
+}
+
+const styles = StyleSheet.create({
+  flex: { flex: 1 }, container: { padding: 24, gap: 12 },
+  centered: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24, gap: 12 },
+  startupSurface: { backgroundColor: '#0F162F' }, startupArtwork: { width: 180, height: 180 },
+  title: { fontSize: 18, fontWeight: '600' }, subtitle: { fontSize: 15, fontWeight: '600', marginTop: 8 },
+  body: { fontSize: 14, lineHeight: 20 }, line: { fontSize: 13, lineHeight: 18 },
+  hint: { fontSize: 13, lineHeight: 18, color: MOBILE_THEME.color.textMuted },
+  banner: { padding: 12, gap: 6, borderRadius: MOBILE_THEME.radius.sm },
+  bannerWarn: { backgroundColor: '#fdf2f2', borderColor: MOBILE_THEME.color.danger, borderWidth: 1 },
+  button: { paddingVertical: 12, paddingHorizontal: 16, borderRadius: MOBILE_THEME.radius.md, backgroundColor: MOBILE_THEME.color.surface, borderColor: MOBILE_THEME.color.border, borderWidth: 1 },
+  buttonText: { fontSize: 14, color: MOBILE_THEME.color.text }, link: { fontSize: 14, color: MOBILE_THEME.color.danger },
+})

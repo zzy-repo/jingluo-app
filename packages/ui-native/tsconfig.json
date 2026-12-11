@@ -1,0 +1,60 @@
+{
+  // 为什么每个包自带一份 tsconfig：根 tsconfig.json 的 include 只有 ["src", "rspack.config.ts"]（Web 树），
+  // 不含 packages/ 与 apps/。不新增这份配置，`npx tsc --noEmit` 对本包**一行都不检查**——
+  // 「类型通过」就会变成空话。这里的配置与根保持同一套 strict 开关，只换 include。
+  //
+  // W11-05：`src/types/react-native.d.ts` 那份**假类型桩已删除**，现在检查的是真 RN 0.88.1 /
+  // FlashList 2.3.3 / Reanimated 4.7.1 的官方类型。真源仍是 apps/mobile/package.json 的依赖矩阵
+  // （本仓库不 install、不钉版本）；这里只解决「怎么找到它」：
+  //
+  // 为什么必须写 paths：`react-native` 装在 `apps/mobile/node_modules`（pnpm 按 importer 装），
+  // 而 Node/TS 的模块解析只往**上**找 node_modules —— 从 `packages/ui-native/src` 出发永远走不到
+  // 兄弟目录 `apps/mobile`。所以用 5 条相对映射把名字指过去；不指过去的话，删了桩就整片
+  // 「Cannot find module 'react-native'」，类型检查又退回空跑。
+  //
+  // 为什么连 react / react/jsx-runtime 也映射：RN 0.88 的官方类型要求 react 19 的 ReactNode
+  // （18 的 ReactNode 不含 bigint，JSX 元素类型直接对不上，会冒出 24 条 TS2786）。
+  // 上游 Web 树用的是 react 18，本包消费方 apps/mobile 用的是 react 19 —— 这里与消费方对齐，
+  // 只有一条口径；两个 react 类型副本同时在场比「版本对不上」更难查。
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      // 跨包：本包真的 import `@jingluo/design-tokens`（theme/tokens.ts、components/*、settings/*），
+      // 依赖已写进 package.json 的 `dependencies: workspace:*`。下面几条映射只是让 tsc 在
+      // 「还没建 workspace 链接」的机器上也能解析到同一个入口文件（与对方 package.json 的 exports 同口径）。
+      // **为什么逐条写到 `.ts` 而不是只留一条 `@jingluo/design-tokens/*`**：本包的 typecheck 跑的是仓库根的
+      // TypeScript 7，它不会对 paths 通配结果再做 `.ts` 后缀补全（TS2307），写成具体文件才解析得到；
+      // apps/mobile 那边用的是 TS 6（通配可用），但两边都写具体文件 = 不依赖 tsc 版本的行为差异。
+      "@jingluo/design-tokens": ["../design-tokens/index.ts"],
+      "@jingluo/design-tokens/tokens": ["../design-tokens/tokens.ts"],
+      "@jingluo/design-tokens/palette": ["../design-tokens/palette.ts"],
+      "@jingluo/design-tokens/presentation": ["../design-tokens/presentation.ts"],
+      "@jingluo/design-tokens/webVars": ["../design-tokens/webVars.ts"],
+      "@jingluo/design-tokens/*": ["../design-tokens/*"],
+      "react": ["../../apps/mobile/node_modules/@types/react/index.d.ts"],
+      "react/jsx-runtime": ["../../apps/mobile/node_modules/@types/react/jsx-runtime.d.ts"],
+      "react/jsx-dev-runtime": ["../../apps/mobile/node_modules/@types/react/jsx-dev-runtime.d.ts"],
+      "react-native": ["../../apps/mobile/node_modules/react-native/types_generated/index.d.ts"],
+      "@shopify/flash-list": ["../../apps/mobile/node_modules/@shopify/flash-list/dist/index.d.ts"],
+      "react-native-reanimated": ["../../apps/mobile/node_modules/react-native-reanimated/lib/typescript/index.d.ts"],
+      // 图标集（src/icons）用 react-native-svg 画旧版 SVG。它同样只装在 apps/mobile/node_modules
+      // （15.16.0），从 packages/ui-native/src 往上找 node_modules 走不到 → 必须显式映射。
+      "react-native-svg": ["../../apps/mobile/node_modules/react-native-svg/lib/typescript/index.d.ts"],
+      // #41：safeArea/screenInsets.ts 真的 import `react-native-safe-area-context`（平台安全区唯一真源）。
+      // 它同样只装在 apps/mobile/node_modules，从本包往上找 node_modules 走不到 → 必须显式映射，
+      // 否则「导出 useScreenInsets」这件事在本包的 typecheck 里根本没有被检查过（假通过）。
+      "react-native-safe-area-context": [
+        "../../apps/mobile/node_modules/react-native-safe-area-context/lib/typescript/src/index.d.ts"
+      ],
+      // Phase 6：本包源码里对 design-tokens 的引用已从相对路径改成包名，所以这份 program 也要能解析它。
+      // 与 apps/mobile 的 paths 同口径：design-tokens 的源码在包根（无 src/ 层）。
+      "@jingluo/design-tokens": ["../design-tokens/index.ts"],
+      "@jingluo/design-tokens/*": ["../design-tokens/*.ts"]
+    },
+    // 零 DOM 的**类型层**防线：RN 里没有 DOM，根 tsconfig 带 DOM lib 会让 `document` /
+    // `HTMLElement` 类型检查通过，而真机上那是 ReferenceError。去掉 DOM lib 之后这类代码是
+    // TS2304/TS2552 直接红。与 guards.ts 的静态文本守卫互补（那条管 import 与 JSX）。
+    "lib": ["ESNext"]
+  },
+  "include": ["src"]
+}

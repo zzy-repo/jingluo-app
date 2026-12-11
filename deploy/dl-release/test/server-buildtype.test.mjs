@@ -30,17 +30,8 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { ATTR_DEBUGGABLE_RES_ID } from '../apk-manifest.mjs';
-import { artifactFileName } from '../../../shared/artifact-name.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-// #836：产物文件名前缀的唯一来源是 config/appIdentity.json 的 artifactPrefix。
-// 断言「落盘成什么名字」必须**跟着配置走**，不许再写一份字面量 —— 否则改名时用例会先绿后红，
-// 或者更糟：用例永远绿，而线上名字已经换了。
-const ARTIFACT_PREFIX = JSON.parse(
-  fs.readFileSync(path.resolve(HERE, '../../../config/appIdentity.json'), 'utf8'),
-).artifactPrefix
-const apkNameOf = (version) => artifactFileName({ prefix: ARTIFACT_PREFIX, version })
-
 const SERVER = path.resolve(HERE, '..', 'server.mjs');
 
 // ------------------------------------------------- 最小 AXML / ZIP（造一个真 APK）
@@ -264,35 +255,26 @@ async function startServer() {
   const apkDir = path.join(work, 'apk');
   fs.mkdirSync(apkDir);
   const token = `test-token-${process.pid}-${Date.now()}`;
-  // #641：读令牌（token）+ 发布令牌（publish-token），写端点只认后者
   const tokenFile = path.join(work, 'token');
-  fs.writeFileSync(tokenFile, `${token}-read\n`, { mode: 0o600 });
-  const publishTokenFile = path.join(work, 'publish-token');
-  fs.writeFileSync(publishTokenFile, `${token}\n`, { mode: 0o600 });
+  fs.writeFileSync(tokenFile, `${token}\n`, { mode: 0o600 });
   const releasesFile = path.join(work, 'releases.json');
   const variantsFile = path.join(work, 'artifact-variants.json');
-  // #620：公网端点只收 artifactVariant="standard" —— 这个夹具的 APK 没有变体标记
-  // （它的 AXML 编码器不写 meta-data），所以在这里用**服务器侧白名单**把它的 sha256 登记成
-  // standard（白名单本来就是给「没有标记的历史包」用的补救通道）。这样每一行验的仍是它
-  // 自己要验的 buildType 契约，而不是被变体闸提前拦下。
-  fs.writeFileSync(
-    variantsFile,
-    `${JSON.stringify({ apks: { [hex(APK_BYTES)]: { variant: 'standard', version: '1.4.0', note: '#620 夹具' } } }, null, 2)}\n`,
-  );
+  fs.writeFileSync(variantsFile, '{"apks":{}}\n');
 
   // 假 aapt2：每次调用记一行（用来断言「非法 buildType 根本没走到解析 APK」），
   // badging 从 badging.txt 回放，xmltree 空输出 = 无变体标记（unknown）。
-  const stub = path.join(work, 'aapt2');
+  // 用 .mjs + node 跑而不是 `#!/bin/sh`：Windows 没有 sh、也不认 shebang，
+  // `#!/bin/sh` 的替身在那边根本起不来（详见 server.mjs 的「aapt2 执行层」）。
+  const stub = path.join(work, 'aapt2.mjs');
   const stubLog = path.join(work, 'aapt2-calls.log');
   const badgingFile = path.join(work, 'badging.txt');
   fs.writeFileSync(
     stub,
-    `#!/bin/sh
-echo "$*" >> "${stubLog}"
-if [ "$1" = "dump" ] && [ "$2" = "badging" ]; then cat "${badgingFile}"; fi
-exit 0
+    `import fs from 'node:fs'
+const args = process.argv.slice(2)
+fs.appendFileSync(${JSON.stringify(stubLog)}, args.join(' ') + '\\n')
+if (args[0] === 'dump' && args[1] === 'badging') fs.writeFileSync(1, fs.readFileSync(${JSON.stringify(badgingFile)}))
 `,
-    { mode: 0o755 },
   );
 
   const port = await freePort();
@@ -300,7 +282,6 @@ exit 0
     env: {
       ...process.env,
       DL_TOKEN_FILE: tokenFile,
-      DL_PUBLISH_TOKEN_FILE: publishTokenFile,
       DL_APK_DIR: apkDir,
       DL_RELEASES_JSON: releasesFile,
       DL_VARIANTS_FILE: variantsFile,
@@ -395,20 +376,13 @@ test('非法 buildType（release/debug/空串/null）→ 400 BAD_BUILD_TYPE，�
   assert.equal(fs.readFileSync(ctx.stubLog, 'utf8'), '', '非法 buildType 时不该解析 APK（aapt2 未调用）');
 });
 
-test('字段缺失 → 仍按 versionName 推导（-beta → prerelease），但公网清单只收 stable → 400 BUILD_TYPE_NOT_PUBLIC', async () => {
-  // #620 / 裁决 #614 决定 2/3：预发布版不进公网清单（走 GitHub Release 的 prerelease 资产）。
-  // 这条用例的**前半段语义没变**：推导还在（否则报错说不清是「没写」还是「写错了」），
-  // 只是推导出来的 prerelease 现在被接口拒绝 —— 收紧，不是放宽。
-  const before = sha256File(ctx.releasesFile);
-  const beforeApk = fs.readdirSync(ctx.apkDir);
+test('字段缺失 → 保留历史行为：按 versionName 推导（-beta → prerelease）', async () => {
   ctx.badging('1.4.1-beta.1', 19);
   const r = await ctx.post({ changes: ['缺 buildType'] });
-  assert.equal(r.status, 400, `推导出 prerelease 应被拒，实际 ${r.status} ${r.text}`);
-  assert.equal(r.json.code, 'BUILD_TYPE_NOT_PUBLIC');
-  assert.match(r.json.message, /prerelease/, '文案要说明推导结果是 prerelease（证明推导真的发生了）');
-  assert.match(r.json.message, /GitHub Release/, '要指出预发布该走哪里');
-  assert.equal(sha256File(ctx.releasesFile), before, '被拒后 releases.json 必须字节不变');
-  assert.deepEqual(fs.readdirSync(ctx.apkDir), beforeApk, '被拒后 APK 目录必须不变（含无 .upload-* 残留）');
+  assert.equal(r.status, 200, r.text);
+  const man = JSON.parse(fs.readFileSync(ctx.releasesFile, 'utf8'));
+  assert.equal(man.latest, '1.4.1-beta.1');
+  assert.equal(man.releases[0].buildType, 'prerelease');
 });
 
 test('字段缺失 + 正式版本号 → stable（buildTypeFor 的另一个分支）', async () => {
@@ -419,21 +393,13 @@ test('字段缺失 + 正式版本号 → stable（buildTypeFor 的另一个分�
   assert.equal(man.releases[0].buildType, 'stable');
 });
 
-test('合法显式值原样写入：显式 stable 写 stable；显式 prerelease 在公网端点被拒（#620）', async () => {
-  // 「显式值不被版本号推导覆盖」这半条断言在私有端点仍然成立（见
-  // server-variant-gate-620.test.mjs 的 V10：显式 prerelease + 推导会得 stable → 私有清单仍写 prerelease）。
-  const before = sha256File(ctx.releasesFile);
+test('合法显式值原样写入（版本号推导会得 stable，显式 prerelease 必须写 prerelease）', async () => {
   ctx.badging('1.6.0', 21);
-  const rejected = await ctx.post({ buildType: 'prerelease', changes: ['显式预发布'] });
-  assert.equal(rejected.status, 400, `公网端点不收 prerelease，实际 ${rejected.status} ${rejected.text}`);
-  assert.equal(rejected.json.code, 'BUILD_TYPE_NOT_PUBLIC');
-  assert.equal(sha256File(ctx.releasesFile), before, '被拒的上传不许改清单');
-
-  const ok = await ctx.post({ buildType: 'stable', changes: ['显式渠道'] });
-  assert.equal(ok.status, 200, ok.text);
+  const r = await ctx.post({ buildType: 'prerelease', changes: ['显式渠道'] });
+  assert.equal(r.status, 200, r.text);
   const man = JSON.parse(fs.readFileSync(ctx.releasesFile, 'utf8'));
   assert.equal(man.releases[0].version, '1.6.0');
-  assert.equal(man.releases[0].buildType, 'stable');
+  assert.equal(man.releases[0].buildType, 'prerelease');
 });
 
 test('历史清单脏（buildType:"release"）→ 409 MANIFEST_DIRTY，APK 与 releases.json 都不落盘', async () => {
@@ -469,8 +435,5 @@ test('清单干净 + 合法 buildType → 200，且落盘的清单整份合法',
   const man = JSON.parse(fs.readFileSync(ctx.releasesFile, 'utf8'));
   assert.equal(man.latest, '1.8.0');
   assert.deepEqual(man.releases.map((x) => x.buildType), ['stable', 'stable']);
-  assert.ok(
-    fs.existsSync(path.join(ctx.apkDir, apkNameOf('1.8.0'))),
-    `APK 应已落盘（${apkNameOf('1.8.0')}）`,
-  );
+  assert.ok(fs.existsSync(path.join(ctx.apkDir, 'deepseek-chat-1.8.0.apk')), 'APK 应已落盘');
 });

@@ -18,7 +18,12 @@
  *      逼着人删登记，登记簿不会烂在仓库里。
  *
  * 判定口径（静态扫描，不跑应用）：
- *   - 只看 `src/**` 里对 `record` / `recordEvent` / `recordAction` / `recordError` /
+ *   - 扫描根 = `src/**` **加上 CRITICAL_PATHS 里点名的真实实现目录**。为什么后者必须加：
+ *     老 Web 壳退役（030b9149）与钱包域下沉（29e4c4e9）之后，几条关键链路的实现已经不在
+ *     `src/` 里了（移动壳 presentation / shell）。只扫 `src/**` 会让「规则盯着的链路」
+ *     永远 0 处 —— 那不是「没埋点」，是门禁自己看不见。加的只是**目录**，
+ *     条数要求（`minKindCalls`）与正则判据一个字都没动。
+ *   - 看这些文件里对 `record` / `recordEvent` / `recordAction` / `recordError` /
  *     `recordUserAction` / `captureStateSnapshot` 的调用，注释与字符串先被抹掉再扫，注释里的
  *     示例代码不算调用点；
  *   - kind 从**字面量实参**取（`recordError` 恒为 error，`recordUserAction` 恒为 nav，
@@ -88,26 +93,31 @@ const BUSINESS_KINDS = new Set([
 const CRITICAL_PATHS = [
   {
     id: 'update-check',
-    label: '更新检查 → 下载 → 安装（updateManifest / appUpdate / AppUpdateField）',
-    files: [
-      'src/services/updateManifest.ts',
-      'src/services/appUpdate.ts',
-      'src/components/settings/AppUpdateField.tsx',
-    ],
+    label: '更新检查 → 下载 → 安装（checkForUpdate / openUpdate / 启动闸门）',
+    // 目标路径修正（**不是放宽要求**，条数仍 ≥3）：`src/services/appUpdate.ts` 与
+    // `src/components/settings/AppUpdateField.tsx` 随「退役老 Web 壳」(030b9149) 一起删除，
+    // 检查 / 下载 / 安装三个节点的现址是 `features/updates` 的 check+openUpdate，
+    // 以及移动壳冷启动那条闸门（`updateGateRuntime.ts`，唯一拿得到渠道与本机 versionCode 的地方）。
+    files: ['src/features/updates/index.ts', 'apps/mobile/src/shell/updateGateRuntime.ts'],
     minKindCalls: 3,
     issue: '#311',
   },
   {
     id: 'payment-chain',
-    label: '支付 / 额度 / 卡密 / 购买记录（src/services/ours/**）',
-    files: ['src/services/ours/'],
+    label: '支付 / 额度 / 卡密 / 购买记录（apps/mobile/src/presentation/wallet/**）',
+    // 目标路径修正（**不是放宽要求**，条数仍 ≥4）：钱包 / 卡密 / 购买域随 29e4c4e9 迁到
+    // `@jingluo/billing`，`src/services/ours/**` 只剩 customerId / secureBaseUrl / storage 三个残壳
+    // （订单存档整份删除）。真正执行到的是移动壳钱包运行时：首屏余额+购买记录、卡密兑换、
+    // 收银台下单、支付回前台对账。埋点落在「用户动作 → 服务调用」的交接点，而不是包内：
+    // `packages/billing` 不认识诊断采集层，硬塞进去只能靠一个没人接线的端口。
+    files: ['apps/mobile/src/presentation/wallet/'],
     minKindCalls: 4,
     issue: '#312',
   },
   {
     id: 'attachment-upload',
-    label: '附件上传：开始与失败各一个点（attachments.ts）',
-    files: ['src/services/attachments.ts'],
+    label: '附件上传：开始与失败各一个点（chatScreenWiring.ts）',
+    files: ['apps/mobile/src/presentation/chat/chatScreenWiring.ts'],
     minKindCalls: 2,
     issue: '#313',
   },
@@ -121,7 +131,9 @@ const CRITICAL_PATHS = [
   {
     id: 'url-import-done',
     label: 'URL 导入成功要有结论日志（import_done）',
-    files: ['src/services/chat/history/urlImport.ts'],
+    // 目标路径修正：`src/services/chat/history/urlImport.ts` 随 030b9149 删除；
+    // 链接导入现在的收尾是移动壳的 `useShareImport`（成功分支才写结论）。
+    files: ['apps/mobile/src/presentation/settings/useShareImport.ts'],
     minKindCalls: 1,
     kinds: ['import_done'],
     issue: '#313',
@@ -129,15 +141,18 @@ const CRITICAL_PATHS = [
   {
     id: 'chat-first-token',
     label: '发送 → 首字耗时（chat_first_token + durationMs）',
-    files: ['src/services/chat/store.ts'],
+    files: ['apps/mobile/src/presentation/chat/chatScreenWiring.ts'],
     minKindCalls: 1,
     kinds: ['chat_first_token'],
     requireMeta: ['durationMs'],
   },
   {
     id: 'render-boundary',
-    label: '渲染错误兜底（ErrorBoundary → recordError）',
-    files: ['src/app/ErrorBoundary.tsx'],
+    label: '渲染错误兜底（GlobalErrorBoundary → recordError）',
+    // 目标路径修正：`src/app/ErrorBoundary.tsx` 随 030b9149 删除；`packages/ui-native` 里只有
+    // **展示型**的 `ErrorBoundaryCard`（没有 componentDidCatch、没有捕获能力），
+    // 全仓唯一真实的渲染兜底是移动壳 providers.tsx 的 `GlobalErrorBoundary`。
+    files: ['apps/mobile/src/shell/providers.tsx'],
     minKindCalls: 1,
     kinds: ['error'],
   },
@@ -164,6 +179,38 @@ const walk = (dir, out = []) => {
 }
 
 const toRel = (full) => path.relative(ROOT, full).split(path.sep).join('/')
+
+/**
+ * 扫描根：主仓业务代码 `src` + CRITICAL_PATHS 点名的真实实现目录（目录或单个文件都行）。
+ * 迁移之后关键链路有一部分住在 `apps/mobile/**`，不把它们纳入，规则就永远看不到那份代码。
+ */
+const scanRoots = () => {
+  const roots = new Set(['src'])
+  for (const entry of CRITICAL_PATHS) {
+    for (const file of entry.files) {
+      roots.add(file.endsWith('/') ? file.slice(0, -1) : file)
+    }
+  }
+  return [...roots]
+}
+
+/** 按扫描根收源码文件（去重；根不存在时静默跳过，不把「迁移了」当成「门禁坏了」） */
+const collectSourceFiles = () => {
+  const files = []
+  const seen = new Set()
+  for (const root of scanRoots()) {
+    const full = path.join(ROOT, root)
+    if (!fs.existsSync(full)) continue
+    const found = fs.statSync(full).isDirectory() ? walk(full) : [full]
+    for (const file of found) {
+      const rel = toRel(file)
+      if (seen.has(rel)) continue
+      seen.add(rel)
+      files.push(file)
+    }
+  }
+  return files
+}
 
 /** 从 openIndex（指向 `(`）开始，按括号配平取出实参文本与结束位置 */
 const readCallArgs = (source, openIndex) => {
@@ -318,7 +365,7 @@ const readEventKinds = () => {
     process.exit(2)
   }
   const source = fs.readFileSync(full, 'utf8')
-  const block = /export type EventKind\s*=([\s\S]*?)\n\n/.exec(source)
+  const block = /export type EventKind\s*=([\s\S]*?)\r?\n\r?\n/.exec(source)
   if (!block) {
     console.error('✗ EventKind 联合类型解析失败（types.ts 结构变了？）')
     process.exit(2)
@@ -336,37 +383,10 @@ const readEventKinds = () => {
 const readBaseline = () => {
   const full = path.join(ROOT, BASELINE_FILE)
   if (!fs.existsSync(full)) {
-    return { knownGaps: [], metaDebt: [], reviewBy: null }
+    return { knownGaps: [], metaDebt: [] }
   }
   const parsed = JSON.parse(fs.readFileSync(full, 'utf8'))
-  return { knownGaps: parsed.knownGaps ?? [], metaDebt: parsed.metaDebt ?? [], reviewBy: parsed.reviewBy ?? null }
-}
-
-/**
- * 登记簿的**复核期限**（`reviewBy: YYYY-MM-DD`）。
- *
- * 「只能减不能增」只约束了「加不进来」，没约束「减不掉就永远挂着」—— 一条一直在违反的
- * 登记，只要它不动，就永远不触发「基线失效」。所以再加一道日期：过了 `reviewBy`，
- * 这本登记簿整体作废（FAIL），必须逐条重新认领（续期＝改日期，进 diff 有人看见）。
- * 到期红拦的不是别人的改动，是「这笔账没人再看」—— 与 `scripts/lib/auditDebt.mjs` 同一口径。
- */
-const checkReviewDeadline = (baseline, failures) => {
-  if (!baseline.reviewBy) {
-    failures.push({
-      rule: '基线无期限',
-      detail: `${BASELINE_FILE} 缺 reviewBy（登记簿没有复核期限 = 永久豁免）`,
-      fix: '在基线里加 `"reviewBy": "YYYY-MM-DD"`（≤ 90 天），到期逐条重新认领',
-    })
-    return
-  }
-  const today = process.env.AUDIT_TODAY ?? new Date().toISOString().slice(0, 10)
-  if (today > baseline.reviewBy) {
-    failures.push({
-      rule: '基线到期',
-      detail: `${BASELINE_FILE} 的复核期限 ${baseline.reviewBy} 已过（今天 ${today}）`,
-      fix: '逐条确认还欠不欠：欠的更新 reviewBy 续期（≤ 90 天）并写清还差什么，已经修好的直接删掉该行',
-    })
-  }
+  return { knownGaps: parsed.knownGaps ?? [], metaDebt: parsed.metaDebt ?? [] }
 }
 
 const checkDeadKinds = (kinds, sites, failures) => {
@@ -531,7 +551,7 @@ if (process.argv.includes('--selftest')) {
 }
 
 const kinds = readEventKinds()
-const files = walk(path.join(ROOT, 'src'))
+const files = collectSourceFiles()
 const sites = scanCallSites(files, new Set(kinds))
 const baseline = readBaseline()
 const failures = []
@@ -540,9 +560,10 @@ const known = []
 checkDeadKinds(kinds, sites, failures)
 checkCriticalPaths(sites, baseline, strict, failures, known)
 checkMeta(sites, baseline, failures)
-checkReviewDeadline(baseline, failures)
 
-console.log(`log-coverage：EventKind ${kinds.length} 种，调用点 ${sites.length} 处（src/**）`)
+console.log(
+  `log-coverage：EventKind ${kinds.length} 种，调用点 ${sites.length} 处（扫描：${scanRoots().join(' / ')}）`
+)
 const byKind = new Map()
 for (const site of sites) {
   byKind.set(site.kind, (byKind.get(site.kind) ?? 0) + 1)

@@ -114,7 +114,15 @@ export const CAPABILITY_RULES = [
   },
   {
     id: 'localStorage',
-    pattern: /(?<![\w$])localStorage\s*\.\s*(?:getItem|setItem|removeItem|clear)/gu,
+    // 三种形态都算「碰了宿主 localStorage」（W9-07 补齐后两种，此前只认方法调用）：
+    //   1. 方法调用          `localStorage.getItem(...)` / `window.localStorage.setItem(...)`
+    //   2. 可用性探测        `typeof localStorage === 'undefined' ? null : localStorage`
+    //   3. 把对象整体取出来  `globalThis.localStorage` / `(globalThis as { localStorage?: … }).localStorage`
+    // 第 2、3 类是「不调方法但把宿主存储当值用」，例如
+    // `src/services/chat/protection/snapshotKeyManager.ts:261` 取出 `localStorage` 交给
+    // SecureStorePort 当快照密钥介质 —— 只认方法调用会让这种调用点在盘点表里整行消失。
+    pattern:
+      /(?<![\w$])localStorage\s*\.\s*(?:getItem|setItem|removeItem|clear)|\btypeof\s+localStorage\b|\.\s*localStorage(?![\w$])/gu,
     chrome: 4,
     risk: '中',
     guardTokens: ['localStorage', 'window.localStorage'],

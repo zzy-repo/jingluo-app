@@ -43,9 +43,6 @@
     "domain08-feedback-negative.test.mjs": {
       "ms": 29568
     },
-    "domain09-delete-all-retention.test.mjs": {
-      "ms": 10834
-    },
     "domain09-settings-reload.test.mjs": {
       "ms": 25456
     },
@@ -73,6 +70,9 @@
     "internal-build.test.mjs": {
       "ms": 9279
     },
+    "issue-234-invite-copy.test.mjs": {
+      "ms": 16928
+    },
     "legacy-config.test.mjs": {
       "ms": 7091
     },
@@ -90,6 +90,9 @@
     },
     "motion.test.mjs": {
       "ms": 24312
+    },
+    "ours-services.test.mjs": {
+      "ms": 40416
     },
     "paths.test.mjs": {
       "ms": 4396
@@ -136,6 +139,5 @@
     "url-import-web.test.mjs": {
       "ms": 2595
     }
-  },
-  "notAnExemption": "这张表**不是豁免**：没登记的文件按 30000ms 估重后照样会被分进某个分片，没有任何红被放行、没有任何用例被跳过。所以它不适用「豁免必须有到期日」（第 7 条）—— 对它套到期日只是纯摩擦。`check:exemptions` 只做登记完整性检查（ms 是正数、文件名还在磁盘上）。"
+  }
 }

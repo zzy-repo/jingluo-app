@@ -1,18 +1,25 @@
 import { BackupError, fail } from './errors.js'
 import {
   EXPORT_FORMAT_VERSION,
-  type ChatMessage,
   type FileEntry,
-  type Fragment,
   type SearchResult,
-  type SessionBranchOf,
-  type SessionFile,
   type SessionIndexEntry,
 } from './format.js'
+import type {
+  ArchiveChatMessage,
+  ArchiveExtras,
+  ArchiveFragment,
+  ArchiveSessionFile,
+} from './types.js'
 
 /**
  * 按格式定义校验，返回只含已定义字段的新对象：容器与元数据严格校验，无法解析的内容片段丢弃。
  * 可空字段必须显式为 null；可选字段允许缺省，存在时严格校验。
+ *
+ * 未知内容（W4-A / 06 卷 4.3.2、spec E10「不静默丢失」）：**认识的键照常结构化，不认识的键
+ * 收进 `extras` 原样带回**；整个片段类型不认识时保留为 `unknown` 片段而不是丢掉。
+ * `toArchive.ts` 再把这些原样写回，所以「旧版本写出的归档被新版本读写一遍」不掉字。
+ * 未知键只在真的存在时才产生，干净的 v3 归档扫描结果与 `format.ts` 完全一致。
  */
 
 type Read<T> = (value: unknown) => T
@@ -66,6 +73,37 @@ const oneOf =
   (value) =>
     values.includes(value as T) ? (value as T) : invalid()
 
+/**
+ * 收集对象上**不认识的键**：值一律原样带走（来自 `JSON.parse`，可结构化克隆）。
+ * 一个都没有时返回 undefined，保证干净对象上不长出多余字段。
+ */
+const extras = (
+  item: Record<string, unknown>,
+  known: readonly string[]
+): ArchiveExtras | undefined => {
+  let rest: ArchiveExtras | undefined
+  for (const key of Object.keys(item)) {
+    if (known.includes(key)) {
+      continue
+    }
+    if (rest === undefined) {
+      rest = {}
+    }
+    rest[key] = item[key]
+  }
+  return rest
+}
+
+/** 认识的字段结构化之后，把不认识的键挂在 `.extras` 上（缺省不挂）。 */
+const withExtras = <T extends object>(
+  item: Record<string, unknown>,
+  known: readonly string[],
+  value: T
+): T & { extras?: ArchiveExtras } => {
+  const rest = extras(item, known)
+  return rest === undefined ? value : { ...value, extras: rest }
+}
+
 const tipStyle = oneOf('INFO', 'WARNING', 'CAUTION')
 const searchStatus = oneOf('WIP', 'FINISHED', 'FAILED')
 const toolMetadata = (item: Record<string, unknown>) => ({
@@ -85,9 +123,21 @@ const searchResult: Read<SearchResult> = (value) => {
   }
 }
 
-const fileEntry: Read<FileEntry> = (value) => {
+const FILE_ENTRY_KEYS = [
+  'id',
+  'file_name',
+  'file_size',
+  'token_usage',
+  'inserted_at',
+  'export_path',
+  'is_image',
+  'width',
+  'height',
+] as const
+
+const fileEntry: Read<FileEntry & { extras?: ArchiveExtras }> = (value) => {
   const item = record(value)
-  return {
+  return withExtras(item, FILE_ENTRY_KEYS, {
     id: string(item.id),
     file_name: string(item.file_name),
     file_size: count(item.file_size),
@@ -97,61 +147,86 @@ const fileEntry: Read<FileEntry> = (value) => {
     is_image: boolean(item.is_image),
     width: nullable(count)(item.width),
     height: nullable(count)(item.height),
-  }
+  })
 }
 
-const readFragment: Read<Fragment> = (value) => {
+const readFragment: Read<ArchiveFragment> = (value) => {
   const item = record(value)
   const type = string(item.type)
   switch (type) {
     case 'REQUEST':
-      return { type, content: string(item.content) }
+      return withExtras(item, ['type', 'content'], { type, content: string(item.content) })
     case 'RESPONSE':
-      return { type, content: string(item.content) }
+      return withExtras(item, ['type', 'content'], { type, content: string(item.content) })
     case 'TEMPLATE_RESPONSE':
-      return { type, content: string(item.content) }
+      return withExtras(item, ['type', 'content'], { type, content: string(item.content) })
     case 'THINK':
-      return {
+      return withExtras(item, ['type', 'content', 'elapsed_secs'], {
         type,
         content: string(item.content),
         elapsed_secs: nullable(number)(item.elapsed_secs),
-      }
+      })
     case 'TIP':
-      return { type, content: string(item.content), style: tipStyle(item.style) }
+      return withExtras(item, ['type', 'content', 'style'], {
+        type,
+        content: string(item.content),
+        style: tipStyle(item.style),
+      })
     case 'CONTENT_RISK':
-      return { type, content: string(item.content), style: tipStyle(item.style) }
+      return withExtras(item, ['type', 'content', 'style'], {
+        type,
+        content: string(item.content),
+        style: tipStyle(item.style),
+      })
     case 'PARTIAL_FILE_READ': {
       const ratio = number(item.ratio)
-      return { type, ratio: ratio >= 0 && ratio <= 100 ? ratio : invalid() }
+      return withExtras(item, ['type', 'ratio'], {
+        type,
+        ratio: ratio >= 0 && ratio <= 100 ? ratio : invalid(),
+      })
     }
     case 'TOOL_SEARCH':
-      return {
+      return withExtras(item, ['type', 'queries', 'results', 'status', 'stage_id', 'group_id'], {
         type,
         queries: list(string)(item.queries),
         results: list(searchResult)(item.results),
         ...('status' in item ? { status: searchStatus(item.status) } : {}),
         ...toolMetadata(item),
-      }
+      })
     case 'TOOL_OPEN':
-      return {
-        type,
-        status: searchStatus(item.status),
-        url: nullable(string)(item.url),
-        title: nullable(string)(item.title),
-        ...('snippet' in item ? { snippet: nullable(string)(item.snippet) } : {}),
-        ...('site_name' in item ? { site_name: nullable(string)(item.site_name) } : {}),
-        published_at: nullable(time)(item.published_at),
-        ...toolMetadata(item),
-      }
+      return withExtras(
+        item,
+        [
+          'type',
+          'status',
+          'url',
+          'title',
+          'snippet',
+          'site_name',
+          'published_at',
+          'stage_id',
+          'group_id',
+        ],
+        {
+          type,
+          status: searchStatus(item.status),
+          url: nullable(string)(item.url),
+          title: nullable(string)(item.title),
+          ...('snippet' in item ? { snippet: nullable(string)(item.snippet) } : {}),
+          ...('site_name' in item ? { site_name: nullable(string)(item.site_name) } : {}),
+          published_at: nullable(time)(item.published_at),
+          ...toolMetadata(item),
+        }
+      )
     case 'TOOL_FIND':
-      return {
+      return withExtras(item, ['type', 'status', 'pattern', 'stage_id', 'group_id'], {
         type,
         status: oneOf('WIP', 'FINISHED', 'NO_RESULT', 'FAILED')(item.status),
         ...('pattern' in item ? { pattern: string(item.pattern) } : {}),
         ...toolMetadata(item),
-      }
+      })
     case 'READ_LINK':
-      return {
+      return withExtras(item, ['type', 'results'], {
         type,
         results: list((result) => {
           const entry = record(result)
@@ -161,33 +236,38 @@ const readFragment: Read<Fragment> = (value) => {
             ...('title' in entry ? { title: nullable(string)(entry.title) } : {}),
           }
         })(item.results),
-      }
+      })
     case 'FILE':
-      return { type, files: list(fileEntry)(item.files) }
+      return withExtras(item, ['type', 'files'], { type, files: list(fileEntry)(item.files) })
     case 'TOOL_IMAGE_SEARCH':
-      return {
-        type,
-        status: searchStatus(item.status),
-        ...('image_indexes' in item ? { image_indexes: list(count)(item.image_indexes) } : {}),
-        ...toolMetadata(item),
-        results: list((result) => {
-          const entry = record(result)
-          return {
-            title: string(entry.title),
-            source_page_url: string(entry.source_page_url),
-            snippet: string(entry.snippet),
-            site_name: nullable(string)(entry.site_name),
-            published_at: nullable(time)(entry.published_at),
-          }
-        })(item.results),
-      }
+      return withExtras(
+        item,
+        ['type', 'status', 'image_indexes', 'results', 'stage_id', 'group_id'],
+        {
+          type,
+          status: searchStatus(item.status),
+          ...('image_indexes' in item ? { image_indexes: list(count)(item.image_indexes) } : {}),
+          ...toolMetadata(item),
+          results: list((result) => {
+            const entry = record(result)
+            return {
+              title: string(entry.title),
+              source_page_url: string(entry.source_page_url),
+              snippet: string(entry.snippet),
+              site_name: nullable(string)(entry.site_name),
+              published_at: nullable(time)(entry.published_at),
+            }
+          })(item.results),
+        }
+      )
     default:
-      return invalid()
+      // 整个片段类型不认识：整段原样留着，导入后作为不透明块占位（E10：不因不支持呈现而丢失）。
+      return { type: 'unknown', raw: item }
   }
 }
 
 /** 单个内容片段不兼容不影响其余消息；容器、元数据和后续消息树校验仍严格执行。 */
-const fragment: Read<Fragment | null> = (value) => {
+const fragment: Read<ArchiveFragment | null> = (value) => {
   try {
     return readFragment(value)
   } catch (error) {
@@ -198,9 +278,22 @@ const fragment: Read<Fragment | null> = (value) => {
   }
 }
 
-const message: Read<ChatMessage> = (value) => {
+const MESSAGE_KEYS = [
+  'id',
+  'parent_id',
+  'role',
+  'status',
+  'thinking_enabled',
+  'search_enabled',
+  'accumulated_token_usage',
+  'inserted_at',
+  'fragments',
+  'model',
+] as const
+
+const message: Read<ArchiveChatMessage> = (value) => {
   const item = record(value)
-  return {
+  return withExtras(item, MESSAGE_KEYS, {
     id: count(item.id),
     parent_id: nullable(count)(item.parent_id),
     role: oneOf('USER', 'ASSISTANT')(item.role),
@@ -216,9 +309,12 @@ const message: Read<ChatMessage> = (value) => {
     thinking_enabled: boolean(item.thinking_enabled),
     search_enabled: boolean(item.search_enabled),
     accumulated_token_usage: count(item.accumulated_token_usage),
+    ...('model' in item ? { model: string(item.model) } : {}),
     inserted_at: time(item.inserted_at),
-    fragments: list(fragment)(item.fragments).filter((item): item is Fragment => item !== null),
-  }
+    fragments: list(fragment)(item.fragments).filter(
+      (entry): entry is ArchiveFragment => entry !== null
+    ),
+  })
 }
 
 /** 会话 ID 用于拼接条目名，不能含路径分隔符 */
@@ -250,42 +346,19 @@ export const readSessionIndex: Read<SessionIndexEntry[]> = list((value) => {
   }
 })
 
-const branchOf: Read<SessionBranchOf> = (value) => {
-  const item = record(value)
-  return {
-    session_id: sessionId(item.session_id),
-    message_id: nullable(string)(item.message_id),
-    created_at: time(item.created_at),
-  }
-}
+const SESSION_KEYS = [
+  'id',
+  'title',
+  'pinned',
+  'current_message_id',
+  'inserted_at',
+  'updated_at',
+  'messages',
+] as const
 
-/**
- * #831 分支来源是**可选**字段，而且坏了不许连累整条会话：
- *  - 老归档没有它 → 正常导入（当作普通会话）；
- *  - 有但形状不对 → 丢掉这一项，会话照常导入（与「单个内容片段不兼容」同一口径）。
- *
- * 为什么不像容器字段那样直接失败：`branch_of` 只影响列表徽标与「跳回父会话」，
- * 把它当成致命错误等于「一个展示用字段坏了就丢整条会话」。而降级态本来就有：
- * 父会话不在本机时徽标显示「来源已不在本机」，导入不会失败（#831 第 7 条）。
- */
-const optionalBranchOf: Read<SessionBranchOf | undefined> = (value) => {
-  if (value === undefined) {
-    return undefined
-  }
-  try {
-    return branchOf(value)
-  } catch (error) {
-    if (error instanceof BackupError) {
-      return undefined
-    }
-    throw error
-  }
-}
-
-export const readSessionFile: Read<SessionFile> = (value) => {
+export const readSessionFile: Read<ArchiveSessionFile> = (value) => {
   const item = record(value)
-  const origin = optionalBranchOf(item.branch_of)
-  return {
+  return withExtras(item, SESSION_KEYS, {
     id: sessionId(item.id),
     title: nullable(string)(item.title),
     pinned: false,
@@ -293,6 +366,5 @@ export const readSessionFile: Read<SessionFile> = (value) => {
     inserted_at: time(item.inserted_at),
     updated_at: time(item.updated_at),
     messages: list(message)(item.messages),
-    ...(origin === undefined ? {} : { branch_of: origin }),
-  }
+  })
 }

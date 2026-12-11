@@ -6,12 +6,8 @@
  *
  * 请求方向（Anthropic 请求体 → OpenAI 请求体）
  * - system → messages 头部的 {role:'system'}
- * - messages 里 user / assistant 原样映射；content 是 block 数组时文本按空行拼接，
- *   **内联图片（`source.type === 'base64'`）翻成 `{type:'image_url', image_url:{url:'data:…'}}`**
- *   （#551：openai / ours 两条渠道共用这一处翻译）。`source.type === 'file'`（Files API 的
- *   file_id）与 document 块在这条协议里没有对应字段，只能丢 —— 但按 `providerCapability.ts` 的 `visionFor()` 能力表，
- *   走 openai 协议的渠道产不出这两种来源，所以不会误伤真实内容。
- *   没有图片时 content 保持纯字符串，请求体与改造前逐字节一致。
+ * - messages 里 user / assistant 原样映射；content 是 block 数组时只取 type:'text' 拼接，
+ *   图片（image）与文档（document）直接丢弃（openai spec 的 caps.vision=false，界面上也传不出附件）
  * - thinking 字段的落地方式由 spec.reasoningParam 决定（#297，三档）：
  *   · `none`（默认）→ 丢弃。OpenAI 协议没有这个字段，DeepSeek 的 reasoning_effort 不是通用的
  *     chat/completions 参数，转发给第三方中转只会换来 400；openai spec 默认就是这一档，
@@ -33,7 +29,12 @@
  * 脏数据一律容错，不抛错也不卡死：空 choices、delta 为空对象、非 JSON 的 data 行、
  * 多 choices（只取 index 0）、没有 [DONE] 的断流（照常收尾）、只带 usage 的收尾 chunk。
  */
-import type { ServerSentEvent } from './sse.js'
+import {
+  parseBillingReceipt,
+  parseCompactSseFrame,
+  type BillingReceipt,
+  type ServerSentEvent,
+} from './sse.js'
 import {
   reasoningEffortOf,
   reasoningParamOf,
@@ -50,23 +51,10 @@ import type {
 
 // ---------- 请求方向 ----------
 
-/**
- * OpenAI chat/completions 的 content part（#551）：只有文本与图片两种，够用且各家兼容面最广。
- * 图片用 data URI 内联（`data:image/png;base64,…`）—— 这条协议没有 file_id 概念，
- * 我们的 openai / ours 渠道也没有 Files API，所以内联是唯一形状。
- */
-export type OpenAIContentPart =
-  | { type: 'text'; text: string }
-  | { type: 'image_url'; image_url: { url: string } }
-
-/**
- * OpenAI chat/completions 的 message。
- * content 是**纯字符串**当且仅当消息里没有图片：不带图时请求体与改造前逐字节一致
- * （#345 的前缀稳定性依赖这一点），带图时才升级成 content 数组。
- */
+/** OpenAI chat/completions 的 message；content 一律是纯字符串 */
 export type OpenAIChatMessage = {
   role: 'system' | 'user' | 'assistant'
-  content: string | OpenAIContentPart[]
+  content: string
 }
 
 /** 本应用实际会发出的 OpenAI 请求体（基础对话 + 可选的显式思考参数） */
@@ -118,42 +106,8 @@ export const contentToString = (content: MessageParam['content']): string => {
     .join('\n\n')
 }
 
-/**
- * 内容块里的图片 → OpenAI 的 `image_url` part（#551）。
- *
- * 只认 `source.type === 'base64'`：那是 anthropic / openai / ours 三家在内部统一后的形状
- * （`InlineImageBlockParam`）。`source.type === 'file'`（deepseek 的 Files API file_id）
- * 在 OpenAI 协议下无处安放 —— 这条协议没有引用服务端文件的字段，只能丢；
- * 而按 `providerCapability.ts` 的 `visionFor()` 能力表，openai 渠道根本产不出 file 型的图片来源，所以这里不会误伤。
- */
-const imagePartsOf = (content: MessageParam['content']): OpenAIContentPart[] => {
-  if (typeof content === 'string') {
-    return []
-  }
-  const parts: OpenAIContentPart[] = []
-  for (const block of content) {
-    if (block.type !== 'image') {
-      continue
-    }
-    const source = block.source
-    if (source.type !== 'base64') {
-      continue
-    }
-    parts.push({
-      type: 'image_url',
-      image_url: { url: `data:${source.media_type};base64,${source.data}` },
-    })
-  }
-  return parts
-}
-
-/**
- * 空消息判定：没有文本**也没有可发送的图片**才算空。
- * 只把图片当空气会丢掉「只发图不说话」的那种消息（#551）。
- */
 const isEmptyContent = (message: MessageParam): boolean =>
-  message.role === 'latest_reminder' ||
-  (contentToString(message.content).trim() === '' && imagePartsOf(message.content).length === 0)
+  message.role === 'latest_reminder' || contentToString(message.content).trim() === ''
 
 /**
  * Anthropic 请求体 → OpenAI 请求体（thinking 按 spec.reasoningParam 决定丢弃还是翻译）。
@@ -176,19 +130,7 @@ export const toOpenAIRequest = (
     if (message.role !== 'user' && message.role !== 'assistant') {
       continue
     }
-    // 图片只有 user 侧才会有（assistant 的回传内容里没有图片块）
-    const images = message.role === 'user' ? imagePartsOf(message.content) : []
-    if (images.length === 0) {
-      // 没有图片：维持纯字符串 content（改造前的形状，一字不差）
-      messages.push({ role: message.role, content: contentToString(message.content) })
-      continue
-    }
-    const text = contentToString(message.content)
-    // 有图片：content 升级成 part 数组，文本在前、图片在后（与 Anthropic 侧 image block 的相对顺序一致）
-    messages.push({
-      role: message.role,
-      content: text ? [{ type: 'text', text }, ...images] : images,
-    })
+    messages.push({ role: message.role, content: contentToString(message.content) })
   }
   return {
     model: body.model,
@@ -218,17 +160,6 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value)
 
 const isString = (value: unknown): value is string => typeof value === 'string'
-
-/**
- * 错误帧原文进 `ApiError.detail` 的预算（#929）：与「上游返回网页」的响应摘要
- * （`client.ts` 的 `HTML_SNIPPET_CHARS`）同一个 200 字口径 —— detail 会落进日志与折叠区，
- * 上游偶尔会回一整页 HTML 当错误帧，不能原样塞进去。
- */
-const ERROR_FRAME_SNIPPET_CHARS = 200
-
-/** 错误帧原文 → 单行摘要（换行折叠成空格，超预算截断） */
-const frameSnippet = (data: string): string =>
-  data.replace(/\s+/g, ' ').trim().slice(0, ERROR_FRAME_SNIPPET_CHARS)
 
 const num = (value: unknown): number =>
   typeof value === 'number' && Number.isFinite(value) ? value : 0
@@ -260,28 +191,11 @@ export const readUsage = (value: unknown): MessageUsage | null => {
   }
 }
 
-/**
- * 流里明确下发了错误帧（部分中转在断流前回 `{"error":{...}}`），交给 client.ts 转成 ApiError。
- *
- * #929：**错误帧里的机器可读码必须跟着一起走**。改前这里只传 `message`，于是
- * `client.ts` 只能造出一个「没有任何证据」的 `ApiError('stream', ...)`：
- * 上层（`errors.ts` 的分类、`errorNotice.ts` 的文案表）拿不到 code，一律落到
- * 「未知错误」——今日 631 条 `status_code=200` 的失败里 604 条是这么变成「未知」的。
- * Anthropic 协议那一路早就带了（`readUpstreamCode`），这里补齐同一条口径。
- */
+/** 流里明确下发了错误帧（部分中转在断流前回 `{"error":{...}}`），交给 client.ts 转成 ApiError */
 export class OpenAIStreamError extends Error {
-  /**
-   * 错误帧里的上游短码：`error.code` ?? `error.type`（前者是网关写法，后者是 OpenAI 官方写法）。
-   * 两个都没有时是 undefined —— 不编造，与 `client.ts` 的 `readUpstreamCode` 同一判据。
-   */
-  readonly upstreamCode?: string
-  /** 错误帧原文（整行 data），只进 `ApiError.detail` 给日志与折叠区，不进主文案 */
-  readonly detail?: string
-  constructor(message: string, upstreamCode?: string, detail?: string) {
+  constructor(message: string) {
     super(message)
     this.name = 'OpenAIStreamError'
-    this.upstreamCode = upstreamCode
-    this.detail = detail
   }
 }
 
@@ -365,14 +279,22 @@ function* appendDelta(
   }
 }
 
+export type OpenAIStreamTranslateOptions = {
+  id?: string
+  model?: string
+  /** 为 true 时严格校验流式收尾（无帧或无 [DONE]/finish_reason 时不伪造 message_stop） */
+  strictTerminal?: boolean
+  onReceipt?: (receipt: BillingReceipt) => void
+  onIncomplete?: (info: { frames: number; sawTerminal: boolean }) => void
+}
+
 /**
- * 把 OpenAI SSE 事件序列翻译成 Anthropic 风格事件序列。
- * 无论上游怎么脏，结束时一定补齐 content_block_stop / message_delta / message_stop，
- * 所以上层不会因为缺 [DONE] 而卡在 streaming 状态。
+ * 把 OpenAI SSE 事件序列翻译成 Anthropic 风格事件序列（兼容 `compact-v1` 极简帧与 `billing_receipt`）。
+ * 默认（strictTerminal=false）无论上游怎么脏都补齐结尾事件；strictTerminal=true 时未正常收尾不伪造 `message_stop`。
  */
 export async function* translateOpenAIStream(
   events: SseSource,
-  fallback: { id?: string; model?: string } = {}
+  fallback: OpenAIStreamTranslateOptions = {}
 ): AsyncGenerator<MessageStreamEvent> {
   const state: TranslatorState = {
     started: false,
@@ -383,6 +305,8 @@ export async function* translateOpenAIStream(
     id: fallback.id ?? '',
     model: fallback.model ?? '',
   }
+  let frames = 0
+  let sawTerminal = false
 
   for await (const event of asAsyncIterable(events)) {
     const data = typeof event?.data === 'string' ? event.data.trim() : ''
@@ -391,6 +315,8 @@ export async function* translateOpenAIStream(
       continue
     }
     if (data === '[DONE]') {
+      frames += 1
+      sawTerminal = true
       break
     }
     let payload: unknown
@@ -403,23 +329,56 @@ export async function* translateOpenAIStream(
     if (!isRecord(payload)) {
       continue
     }
-    if (isString(payload.error) || isRecord(payload.error)) {
-      const detail = isRecord(payload.error) ? payload.error : {}
-      /**
-       * #929：把错误帧里的 `code` / `type` 一起抛出去。
-       * 顺序与 `client.ts` 的 `readUpstreamCode` 一致（code 优先，type 兜底）；
-       * 空串 / 非字符串当作没有 —— 上游偶尔写 `"code": ""`，那种情况不能当成证据。
-       * 原文（`data`）一并带上：上层拿不到可读原因时，折叠区与诊断里至少还有它。
-       */
-      const upstreamCode = [detail.code, detail.type].find(
-        (candidate) => isString(candidate) && candidate.trim() !== ''
-      )
+    frames += 1
+    if (isString(payload.error) || isRecord(payload.error) || isString(payload.err) || isRecord(payload.err)) {
+      const rawErr = payload.error ?? payload.err
+      const detail = isRecord(rawErr) ? rawErr : {}
       throw new OpenAIStreamError(
-        isString(detail.message) ? detail.message : JSON.stringify(payload.error),
-        isString(upstreamCode) ? upstreamCode.trim() : undefined,
-        frameSnippet(data)
+        isString(detail.message) ? detail.message : JSON.stringify(rawErr)
       )
     }
+    const receipt = parseBillingReceipt(payload.billing_receipt ?? payload.receipt ?? payload.br)
+    if (receipt !== undefined) {
+      if (receipt.usage !== undefined && state.usage === null) {
+        state.usage = receipt.usage
+      }
+      fallback.onReceipt?.(receipt)
+    }
+
+    const hasChoices = Array.isArray(payload.choices)
+    if (!hasChoices) {
+      const compact = parseCompactSseFrame(data)
+      if (compact !== null && compact.compact) {
+        if (!state.started) {
+          if (compact.id !== undefined) {
+            state.id = compact.id
+          }
+          if (compact.model !== undefined) {
+            state.model = compact.model
+          }
+          yield* startMessage(state)
+        }
+        if (compact.usage !== undefined) {
+          state.usage = compact.usage
+        }
+        if (compact.thinkingDelta !== undefined && compact.thinkingDelta !== '') {
+          yield* appendDelta(state, 'thinking', compact.thinkingDelta)
+        }
+        if (compact.textDelta !== undefined && compact.textDelta !== '') {
+          yield* appendDelta(state, 'text', compact.textDelta)
+        }
+        if (compact.finishReason !== undefined) {
+          state.stopReason = mapFinishReason(compact.finishReason)
+          yield* closeBlock(state)
+          sawTerminal = true
+        }
+        if (compact.done === true) {
+          sawTerminal = true
+        }
+        continue
+      }
+    }
+
     // 首个能解析的 chunk 就开消息，即使它只带 role，正文稍后才到
     if (!state.started) {
       if (isString(payload.id)) {
@@ -434,7 +393,7 @@ export async function* translateOpenAIStream(
     if (usage) {
       state.usage = usage
     }
-    const choices = Array.isArray(payload.choices) ? payload.choices.filter(isRecord) : []
+    const choices = hasChoices ? (payload.choices as unknown[]).filter(isRecord) : []
     // 空 choices 常见于只带 usage 的收尾 chunk，不能当成错误。
     // 同一 chunk 带多条 choices 时只认 index 为 0 的那条（n=1 请求的正常形态）；
     // 上游偶尔不写 index，此时只有单条才当作第一条。
@@ -467,10 +426,16 @@ export async function* translateOpenAIStream(
       // 让紧随其后的 usage-only chunk 也能并进同一条 message_delta。
       state.stopReason = mapFinishReason(finish)
       yield* closeBlock(state)
+      sawTerminal = true
     }
   }
 
-  // 收尾：保证事件序列完整（断流、空流、没有 [DONE] 都在这里补齐）
+  if (fallback.strictTerminal === true && (frames === 0 || !sawTerminal)) {
+    fallback.onIncomplete?.({ frames, sawTerminal })
+    return
+  }
+
+  // 收尾：保证事件序列完整（断流、空流、没有 [DONE] 在非严格模式下补齐）
   if (!state.started) {
     yield* startMessage(state)
   }

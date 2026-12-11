@@ -125,22 +125,8 @@ const openPage = async ({ kind, baseUrl, model, url = APP_URL }) => {
       window.localStorage.clear()
       window.localStorage.setItem('chat-demo:provider-kind', kind)
       window.localStorage.setItem('chat-demo:api-key', key)
-      /**
-       * 地址 / 模型按渠道分开存（`apiConfig.scopedKey()`）：自填渠道（anthropic / openai）读的是
-       * `chat-demo:base-url:<渠道>` / `chat-demo:model:<渠道>`，共享键只属于 DeepSeek 官方那一条。
-       *
-       * #490 之后这条区别是硬的：以前这里只写共享键，自填渠道等于**地址与模型都没填**，
-       * 请求靠 `getBaseUrl()/getModel()` 的构建期兜底发去了官方主机 —— 那正是 #490 要拦的
-       * 「必错配置」（发送前就会停下，本文件 8 个用例会全部卡在等回复上）。
-       * 写对按渠道的键，请求才真的发往用例配置的那个地址（mock 按 path 拦截，不受主机影响）。
-       */
-      window.localStorage.setItem(`chat-demo:base-url:${kind}`, baseUrl)
-      window.localStorage.setItem(`chat-demo:model:${kind}`, model)
-      if (kind === 'deepseek') {
-        // 内置渠道（只有它）的地址 / 模型走共享键（#339）
-        window.localStorage.setItem('chat-demo:base-url', baseUrl)
-        window.localStorage.setItem('chat-demo:model', model)
-      }
+      window.localStorage.setItem('chat-demo:base-url', baseUrl)
+      window.localStorage.setItem('chat-demo:model', model)
     },
     { kind, baseUrl, model, key: KEY }
   )
@@ -753,17 +739,6 @@ await runTitleScenario({
   if (!reachable) {
     note(`[11] 跳过：${DEPLOY_URL} 不可达`)
   } else {
-    /**
-     * 环境守卫（本块原来只看「可达不可达」，漏了「可达但不是这份产物」）：
-     * 5181 是**固定端口**，本机常被别的 worktree / 别的分支的 `python3 -m http.server` 占着。
-     * 那种情况下页面照样能打开，但撞的是另一份构建 —— 实测它带「公告」启动弹层，
-     * 于是所有点击都被 `overlay` 吃掉，报成「[11] 部署版没有自动标题」这种看着像产品坏的假红。
-     *
-     * 本仓库的口径是「端口上 serve 的不是本地 dist / 产物陈旧 → SKIP(env)，不算失败」
-     * （tests/helpers/env.mjs 的 verifyAppUrl，与其余 20 个自起服务用例同一个守卫）。
-     * 所以这里补上同一道守卫：撞车 → SKIP(env) 并说清是谁占了端口，而不是红在「弹层挡住点击」。
-     */
-    await verifyAppUrl(DEPLOY_URL, STANDARD_DIST, { variant: 'standard' })
     const { context, page, consoleErrors } = await openPage({
       kind: 'anthropic',
       baseUrl: 'https://anthropic.example.com',

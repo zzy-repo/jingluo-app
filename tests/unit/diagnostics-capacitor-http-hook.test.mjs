@@ -10,31 +10,17 @@
 //
 // 桩照着 Capacitor 8 的真实形态摆：`registerPlugin()` 返回 `new Proxy({}, { get })`，
 // `get` 每次都现造一个新函数、没有 `set` 陷阱，插件方法体里调 `cap.nativePromise(plugin, name, options)`。
-// #507：`__ENDPOINTS__` 全局兜底 —— 装载即挂（幂等）。单跑本文件（不经 run-layer 的 `--import` 预加载）也不会
-// `ReferenceError: __ENDPOINTS__ is not defined`；走门禁时与预加载是同一份模块，无副作用叠加。
-import '../helpers/injected.mjs'
-
-import { registerHooks } from 'node:module'
+import { installTsResolve } from '../helpers/dom-env.mjs'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 let caseSeq = 0
 let stubUrl = ''
 
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === '@capacitor/core') {
-      return { url: stubUrl, shortCircuit: true }
-    }
-    try {
-      return nextResolve(specifier, context)
-    } catch (error) {
-      if (specifier.startsWith('.') && specifier.endsWith('.js')) {
-        return nextResolve(specifier.slice(0, -3) + '.ts', context)
-      }
-      throw error
-    }
-  },
+// `stubUrl` 是模块级 let，每个用例装采集层之前会重写它 —— 不能在装 hook 时固化成静态 stubs，
+// 只能走 onResolve 现读；返回 undefined 表示「不管」，交给后续的 .ts / workspace 解析。
+installTsResolve({
+  onResolve: (specifier) => (specifier === '@capacitor/core' ? { url: stubUrl, shortCircuit: true } : undefined),
 })
 
 const define = (name, value) =>

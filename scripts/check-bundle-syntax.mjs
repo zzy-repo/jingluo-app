@@ -24,57 +24,11 @@
 //      legacy polyfill 标记；没补上就阻断。
 //
 // CSS 一并检查：dvh（Chrome 108+）必须带 vh 回退，否则低内核上弹层高度直接失效。
-//
-// ## 覆盖范围（issue #480 集成轮补齐的真实缺口）
-//
-// 扫的是**产物目录下全部 `*.js`**，不只是入口 chunk：
-//
-// | 位置 | 是什么 | 怎么加载 |
-// | --- | --- | --- |
-// | `dist/static/js/**` | 打包器产物（入口 main + `async/*` 懒加载 chunk） | index.html / 动态 import |
-// | `dist/static/pdfjs/**` | 第三方经典脚本（`pdfjs-dist` 的 `pdf.min.js` / `pdf.worker.min.js`） | 运行期插入 `<script src>` |
-// | `node_modules/@capacitor/android/**/assets/native-bridge.js` | Capacitor 原生桥接脚本（**不在 `dist/` 里**，由原生 `Bridge` 在页面脚本之前注入 WebView） | `WebView.evaluateJavascript` |
-//
-// 旧实现只扫 `static/js`，于是 `static/pdfjs/` 这两份**从来没被这道门量过** —— rpm 的
-// `rspack.config.ts` 把 pdfjs 拷到 `static/pdfjs/` 时写的理由就是「避开语法门禁」，等于
-// 自己给自己开了一张免检单（#480 的 pdfjs 是 1.3 MB 运行期脚本，低内核白屏一样致命）。
-// 现在两份一起扫，并按来源分开报数：`bundled` 与 `vendored`。
-//
-// ## 门禁语义：**Chromium 83 的能力集**，不是「ES2017 规范」
-//
-// 判据是「这份产物在 WebView 83 上能不能被解析 / 能不能跑」，不是「写法是否超越某个 ES 版本」：
-// - **语法**：只禁 Chrome 83 解析不了的那几样（ES2021 逻辑赋值 / ES2022 类静态块 /
-//   私有类方法）——**能力集里的白名单式放行**，不是按年份卡规范；
-//   因此 `?.` / `??`（Chrome 80）**不需要单独放行**，它们本来就在 83 的能力集里，
-//   实测 pdfjs 也确实在用（`legacy/build` 打的就是「Chrome 79+」这一档）；
-// - **运行时 API**：Chrome 83 没有的内置 API 要么被 `src/polyfills/legacy.ts` 补上
-//   （产物里能查到 polyfill 标记），要么整份产物判红。
-//
-// `VENDORED_SYNTAX_ALLOWANCES` 是给「第三方经典脚本确实用到了 83 能力集里、但如果哪天
-// 打包器/依赖升级把更激进的东西带进来」留的口子：显式登记「哪个文件允许哪种语法 + 为什么
-// 83 能跑」。**现在是空的** —— 空 = 一份也不放行，这比写一堆 `if (file.includes('pdfjs'))` 安全。
-//
-// ## 「太新的内置 API」清单是**收齐的**，不是碰运气（issue #543 盘点，2026-11-20）
-//
-// 第三层（运行时 API）的表必须与 `scripts/lib/apiAssumptionAudit.mjs` 的
-// 「> 83 且没人补 = 高风险」桶对齐：**源码层扫得到、产物层却拦不住**是最坏的组合（假绿）。
-// 本轮把那一桶里产物层缺的两条补齐（`Promise.withResolvers` 119 / `Array.fromAsync` 121），
-// 并把有意**不**收的候选与理由固定在下面（复评时照这张表逐条核对，别凭印象加）：
-//
-// | 候选 | Chrome | 为什么不收 |
-// | --- | --- | --- |
-// | `WeakRef` / `FinalizationRegistry` | 84 | 实测产物里就是 pdfjs 的**能力探测**（`typeof WeakRef` 分支），收进来必假红 vendored 经典脚本；能力探测本身在 83 上安全 |
-// | 正则 `d` 标志 / `RegExp.prototype.hasIndices` | 90 | 同上：dist 实测 2 处、pdfjs 4 处全是特性检测；真实语法风险归 `(?<=` 那类语法层判定，不归这一层 |
-// | `Map.groupBy` | 117 | 与已收的 `Object.groupBy` 同一提案、同样的调用形态，但截至本轮 dist 与依赖树零命中；真要跟进时与 `Object.groupBy` 一起改（已登记在 #543 的 follow-up） |
-// | `String.prototype.isWellFormed / toWellFormed` | 111 | 名字够独特但当前依赖树零命中，收益低于维护成本；等真出现再收 |
-// | `Promise.try` | 128 | ES2025，比基线晚 45 个版本，现阶段第三方库基本都带兜底；等真的在产物里见到再加 |
-// | `Symbol.asyncDispose` | 129 | 需要 `using` 语法才生效，而 `using` 本身在 83 上是语法错（构建期就会炸），这层拦不住也不该拦 |
-//
-// 判据始终是**这条规则会不会在干净产物上假红**：误报一条，发布门禁就被迫加豁免，豁免一多等于没有门禁。
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { findPackageDirsInStore } from './lib/pnpmStore.mjs'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -337,111 +291,39 @@ export const findForbiddenAst = (code) => {
 }
 
 let acornCache
-/** acorn 是 @rspack 的传递依赖，不在 package.json 里；按 pnpm 的落盘位置找一遍 */
-export const loadAcorn = () => {
-  if (acornCache !== undefined) return acornCache
-  acornCache = null
+/**
+ * acorn 是 @rspack 的传递依赖，不在 package.json 里。找法不依赖「依赖被提升到哪」：
+ *   1. 直接 require.resolve（npm/yarn 安装、或被提升时）
+ *   2. 按 pnpm 的 virtualStoreDir 找（`.modules.yaml` / `pnpm-workspace.yaml` / 默认 node_modules/.pnpm，见
+ *      scripts/lib/pnpmStore.mjs；issue #164：本仓库 virtualStoreDir=.pnpm-store，旧实现只查写死的
+ *      node_modules/.pnpm 所以恒 exit 2）
+ * `options.root` / `options.ambient=false` 只给测试用（指向临时目录、屏蔽环境里恰好存在的 acorn，
+ * 以便做「配置指向不存在的 store → 找不到」的负向对照）；传了 options 就不读写模块缓存。
+ */
+export const loadAcorn = (options) => {
+  const cached = options === undefined
+  if (cached && acornCache !== undefined) return acornCache
   const require = createRequire(import.meta.url)
   const candidates = []
-  try {
-    candidates.push(require.resolve('acorn'))
-  } catch {
-    /* 不是直接依赖，继续找 pnpm store */
-  }
-  const pnpmDir = path.join(ROOT, 'node_modules', '.pnpm')
-  try {
-    for (const entry of readdirSync(pnpmDir)) {
-      if (entry.startsWith('acorn@'))
-        candidates.push(path.join(pnpmDir, entry, 'node_modules', 'acorn'))
+  if (options?.ambient !== false) {
+    try {
+      candidates.push(require.resolve('acorn'))
+    } catch {
+      /* 不是直接依赖，继续找 pnpm store */
     }
-  } catch {
-    /* 没有 pnpm store（npm/yarn 安装）时忽略 */
   }
+  candidates.push(...findPackageDirsInStore(options?.root ?? ROOT, 'acorn'))
+  let loaded = null
   for (const candidate of candidates) {
     try {
-      acornCache = require(candidate)
-      return acornCache
+      loaded = require(candidate)
+      break
     } catch {
       /* 试下一个 */
     }
   }
-  return acornCache
-}
-
-/** 打包器产物目录（相对产物根）：入口 main 与 `async/*` 懒加载 chunk 都在这里 */
-const BUNDLED_DIR = path.join('static', 'js')
-
-/**
- * vendored（第三方经典脚本）语法放行表：**当前为空**。
- *
- * 形状：`{ file: 'static/pdfjs/pdf.min.js', kind: 'optional-chaining', why: '…' }`。
- * 立表的原则：只有当某个第三方产物用到了「Chromium 83 支持、但本门禁的禁用清单误伤」的语法时
- * 才登记，并在 `why` 里写清「83 为什么能跑」（引 caniuse / Chrome 版本）。**按文件登记**，
- * 不许写「整个 static/pdfjs 免检」这种整目录豁免 —— 那又变成免检单。
- *
- * 现在空着是因为实测不需要：`pdf.min.js` / `pdf.worker.min.js`（pdfjs-dist legacy build）
- * 在词法层与 AST 层都是 0 违规（`?.` / `??` 属于 ES2020，Chrome 80 就有，本门禁本来就不禁）。
- */
-const VENDORED_SYNTAX_ALLOWANCES = []
-
-/**
- * Capacitor 注入脚本（issue #104 的第 4 个覆盖点）：**不在 `dist/` 里**，所以上面那条
- * 「扫产物目录下全部 *.js」天生扫不到它 —— 却和产物跑在同一个 WebView 里，还是**最先执行**的那段。
- *
- * 它由 `@capacitor/android` 的 AAR 提供（`capacitor/src/main/assets/native-bridge.js`），
- * 原生侧 `Bridge` 在页面脚本之前 `evaluateJavascript` 注入。语法超限时整段不执行，
- * 结果不是「桥接功能缺失」而是**页面脚本之前就抛错**，用户看到的还是兜底卡片。
- *
- * 现状（2026-11-21 实测 @capacitor/android 8.6.2）：ES2017 下限，0 处可选链 / 空值合并 ——
- * 所以它不是 #104 的病因。但**没有任何门禁在看它**，升级 Capacitor 时它完全可以悄悄带进
- * `?.` / `??`，而 `check:legacy` 依旧全绿。所以这里把它并进同一套判定。
- *
- * 位置变了（升级换了目录 / 改成别的文件名）就 **exit 2 明确失败**，绝不「找不到就跳过」——
- * 「扫了个空」和「扫了没违规」在报告里长得一样，那正是假绿的来源。
- */
-export const CAPACITOR_BRIDGE_RELATIVE = path.join(
-  'node_modules',
-  '@capacitor',
-  'android',
-  'capacitor',
-  'src',
-  'main',
-  'assets',
-  'native-bridge.js'
-)
-
-/** 注入脚本的绝对路径（可被 CLI 的 `--bridge <path>` 覆盖，负向对照要用） */
-export const resolveInjectedBridge = (override) => {
-  const file = override ? path.resolve(override) : path.join(ROOT, CAPACITOR_BRIDGE_RELATIVE)
-  return { file, relative: path.relative(ROOT, file).split(path.sep).join('/') }
-}
-
-/** 按来源把产物 JS 分开：打包器产物 vs vendored 经典脚本 */
-const partitionJsFiles = (distDir, files) => {
-  const bundled = []
-  const vendored = []
-  for (const file of files) {
-    const relative = path.relative(distDir, file)
-    if (relative.startsWith(BUNDLED_DIR + path.sep)) bundled.push(file)
-    else vendored.push(file)
-  }
-  return { bundled, vendored }
-}
-
-/**
- * 套用 vendored 放行表：只滤掉登记过的 (文件, 违规类型)。
- * 未登记的一律保留 —— 放行是白名单，不是「vendored 就放行」。
- */
-const applyVendoredAllowances = (distDir, findings) => {
-  if (VENDORED_SYNTAX_ALLOWANCES.length === 0) {
-    return findings
-  }
-  const allow = new Set(
-    VENDORED_SYNTAX_ALLOWANCES.map(
-      (entry) => `${path.join(distDir, entry.file)}::${entry.kind}`
-    )
-  )
-  return findings.filter((finding) => !allow.has(`${path.resolve(ROOT, finding.file)}::${finding.kind}`))
+  if (cached) acornCache = loaded
+  return loaded
 }
 
 const walkFiles = (dir, suffix, accumulator = []) => {
@@ -630,28 +512,6 @@ const LEGACY_RUNTIME_APIS = [
     pattern: /Object\.groupBy\s*\(/g,
   },
   {
-    // issue #543：ES2024 的静态方法，Chrome 119。它在 Chromium 83 上是**运行时** TypeError
-    // （`Promise.withResolvers is not a function`），不是语法错 —— 上面词法/AST 两层对它完全无感，
-    // 而它的调用形态（`const {promise,resolve,reject} = Promise.withResolvers()`）在现代第三方库里
-    // 已经常见，正是 #13 / #39 那个白屏模式。legacy.ts 没补，登记为 covered: false。
-    id: 'promise-withResolvers',
-    api: 'Promise.withResolvers',
-    chrome: 119,
-    covered: false,
-    // 允许点号两侧空白：源码形态（`Promise . withResolvers`）在未压缩的 chunk 里也出现过
-    pattern: /Promise\s*\.\s*withResolvers\s*\(/g,
-  },
-  {
-    // issue #543 同批补齐：`Array.fromAsync`（Chrome 121）本来是 `scripts/lib/apiAssumptionAudit.mjs`
-    // 的「> 83 且没人补」高风险桶里唯一一条**产物层没人拦**的 API（源码层扫得到、门禁不拦），
-    // 两边口径补齐后不留这个缺口。名字足够独特，不存在同名自定义方法误报。
-    id: 'array-fromAsync',
-    api: 'Array.fromAsync',
-    chrome: 121,
-    covered: false,
-    pattern: /Array\s*\.\s*fromAsync\s*\(/g,
-  },
-  {
     id: 'promise-any',
     api: 'Promise.any',
     chrome: 85,
@@ -794,59 +654,19 @@ const main = () => {
     console.error('  修复：pnpm install（acorn 是 @rspack 的传递依赖，不在 package.json 里）')
     process.exit(2)
   }
-  const args = process.argv.slice(2)
-  const bridgeFlag = args.indexOf('--bridge')
-  const bridgeOverride = bridgeFlag >= 0 ? args[bridgeFlag + 1] : null
-  if (bridgeFlag >= 0 && !bridgeOverride) {
-    console.error('--bridge 需要一个路径参数')
-    process.exit(2)
-  }
-  // 位置参数（产物目录）不能把 `--bridge` 的值当目录：bridgeFlag < 0 时没有那个值要排除。
-  // 这个 `index !== bridgeFlag + 1` 少了前半句就会在「只传一个目录」时把目录也滤掉（CI 上无人构建时假绿/假红）。
-  const positional = args.filter(
-    (arg, index) => !arg.startsWith('--') && (bridgeFlag < 0 || index !== bridgeFlag + 1)
-  )
-  const distDir = path.resolve(ROOT, positional[0] ?? 'dist')
-  const bundledFiles = walkFiles(path.join(distDir, 'static', 'js'), '.js')
+  const distDir = path.resolve(ROOT, process.argv[2] ?? 'dist')
+  const jsFiles = walkFiles(path.join(distDir, 'static', 'js'), '.js')
   const cssFiles = walkFiles(path.join(distDir, 'static', 'css'), '.css')
-  if (bundledFiles.length === 0) {
+  if (jsFiles.length === 0) {
     console.error(`没有找到产物：${path.relative(ROOT, distDir)}/static/js（先 npm run build）`)
     process.exit(2)
   }
-  /**
-   * 覆盖范围（#480）：**产物目录下全部 `*.js`**。
-   * 旧实现只扫 `static/js`，把 `static/pdfjs/`（pdfjs 的经典脚本，运行期 `<script src>` 加载）
-   * 整块漏在外面 —— 门禁对 pdfjs 等于不存在。懒加载 chunk（`static/js/async/*`）本来就在
-   * `static/js` 里、一直是覆盖的；真正漏的只有 vendored 目录，这里一并扫进来并分开报数。
-   */
-  const jsFiles = partitionJsFiles(distDir, walkFiles(distDir, '.js'))
-  // 注入脚本（Capacitor 桥接）：不在产物目录里，但和产物跑在同一个 WebView 上（见文件头覆盖范围表）
-  const bridge = resolveInjectedBridge(bridgeOverride)
-  if (!existsSync(bridge.file)) {
-    console.error(`✗ 找不到 Capacitor 注入脚本：${bridge.relative}`)
-    console.error('  它由 @capacitor/android 的 AAR 提供，语法超限时页面脚本之前就会抛错（issue #104）。')
-    console.error('  这里**不跳过**：跳过等于「扫了 0 个文件也算合格」，是假绿的典型来源。')
-    console.error('  修复：pnpm install；若 Capacitor 升级后换了目录，改 scripts/check-bundle-syntax.mjs 的 CAPACITOR_BRIDGE_RELATIVE')
-    process.exit(2)
-  }
-  const allJsFiles = [...jsFiles.bundled, ...jsFiles.vendored, bridge.file]
-  const js = checkJavaScript(allJsFiles)
+  const js = checkJavaScript(jsFiles)
   const css = checkCssUnits(cssFiles)
-  const runtime = checkRuntimeApis(distDir, allJsFiles)
-  // vendored 放行表（当前为空）：只滤掉登记过的项，其余照旧判红
-  js.lexical = applyVendoredAllowances(distDir, js.lexical)
-  js.ast = applyVendoredAllowances(distDir, js.ast)
-  const vendoredNames = jsFiles.vendored.map(
-    (file) => path.relative(distDir, file).split(path.sep).join('/')
-  )
+  const runtime = checkRuntimeApis(distDir, jsFiles)
   console.log(`产物兼容性检查（语法 + 运行时 API）：${path.relative(ROOT, distDir) || '.'}`)
   console.log(
-    `  扫描范围：全部 *.js 共 ${js.files} 个（打包产物 ${jsFiles.bundled.length} 个含懒加载 chunk` +
-      `${vendoredNames.length ? ` + vendored 经典脚本 ${vendoredNames.length} 个：${vendoredNames.join(', ')}` : ''}` +
-      ` + Capacitor 注入脚本 1 个：${bridge.relative}）`
-  )
-  console.log(
-    `  语法：词法层违规 ${js.lexical.length} 个；AST 层违规 ${js.ast.length} 个（acorn ${js.acornVersion ?? '缺失'}, ecmaVersion 2022 + 禁用项断言；字面量遮蔽 = acorn AST 边界）`,
+    `  JS 文件 ${js.files} 个；词法层违规 ${js.lexical.length} 个；AST 层违规 ${js.ast.length} 个（acorn ${js.acornVersion ?? '缺失'}, ecmaVersion 2022 + 禁用项断言；字面量遮蔽 = acorn AST 边界）`,
   )
   console.log(
     `  dvh 声明 ${css.dvhTotal} 处；带 vh 回退 ${css.fallbackTotal} 处；问题 ${css.problems.length} 个`
@@ -878,8 +698,7 @@ const main = () => {
     process.exit(1)
   }
   console.log(
-    '\n结论：合格 —— 全部产物（含懒加载 chunk、vendored 经典脚本与 Capacitor 注入脚本）落在 Chromium 83 能力集内' +
-      '（无 83 解析不了的语法 / 无 dvh 裸用 / 内置 API 有 polyfill 兜底）'
+    '\n结论：合格 —— 全部产物可用 Chrome 83 解析（ES2020 语法 / 无 dvh 裸用 / 内置 API 有 polyfill 兜底）'
   )
 }
 

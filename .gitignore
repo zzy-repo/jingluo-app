@@ -5,6 +5,10 @@ dist-baseline/
 # 自动标题验收用的标准构建产物（DIST_OUT=dist-standard，脚本会自己重新构建）
 dist-standard/
 build/
+# Issue #7：脚本目录叫 scripts/build/，被上面那条 `build/` 规则连带忽略了。
+# 这七个构建模块是源码不是生成物，必须入库（不是放宽规则，只是给目录开一个例外）。
+!scripts/build/
+!scripts/build/**
 android/build/
 android/app/build/
 android/.gradle/
@@ -57,6 +61,41 @@ dl-release-token*
 # #456：跨 runner 判定的运行记录（每个 runner/分片一份，CI 里作为 artifact 上传，不入库）
 .flaky-runs/
 
-# 预发布环境秘密项（只在 140 上，不进 git）
-deploy/sub2api-pre/seed.local.env
-deploy/sub2api-pre/seed.upstream.local.sql
+# 台账区按设计不入库：它不是产品代码，是「谁在哪个 commit 交了什么证据」的过程记录，
+# 随工作轮次不停增删（W8-19 已把误提交的 14 个文件从索引里移出，磁盘文件保留）。
+# 之所以写进 .gitignore 而不是靠「提交时留意」：这些文件每次跑门禁都会变，
+# 靠人记不住，只要漏一次就会再把过程产物混进产品仓库。
+02-交付台账/
+
+# W14-06：expo prebuild 生成的 android 工程是生成物，不入库（Gradle 产物数百 MB）
+apps/mobile/android/
+
+# pnpm 虚拟 store（相对路径，per-worktree，不提交）
+.pnpm-store/
+
+# 本地截图与探针产物
+/artifacts/
+/.tmp-probe/
+/.tmp-shots/
+/.playwright-cli/
+/.npmrc
+
+# Expo 生成物
+apps/mobile/.expo/
+
+# 调试脚本运行态
+scripts/debug/*.pid
+scripts/debug/nohup.out
+
+# 验收留档（本地运行产物，不入库）
+output/
+
+# 解析基准用的超大样本（本地生成，不入库）
+poc/specialized/excel/benchmarks/large_*.xlsx
+poc/specialized/word/fixtures/large_20mb.docx
+
+# PoC 运行的本地结果留档（可重新生成）
+poc/specialized/**/results.json
+poc/specialized/**/*-runs.json
+poc/specialized/**/*-runs.png
+poc/specialized/pdf/glyph-evidence/table-cid-control.png

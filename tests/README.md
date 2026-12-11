@@ -29,7 +29,7 @@ tests/
 - 发布使用固定 commit 的独立工作树和私有产物目录，记录 commit、构建类型、构建参数、产物哈希；不要把正在开发的工作树或共享 `dist/` 当发布源。标准/内测产物分开且只读复用，路径本身不证明版本或构建类型。
 - 本轮审计定位的重复编译热点：`diagnostics-contract` 原先每次强制 rspack build；`auto-title` 缺标准包时隐式 build，且输出硬编码。仅改这两套：注入 `STANDARD_DIST_DIR`（auto-title 也接受 `DIST_DIR`），contract 的 `DIST_DIR` 指内测包；缺 `index.html` 立即失败，**不自动 rebuild**。需要构建时先向协作者报告，再由产物拥有者单次构建、记录固定 commit；本轮没有构建。
 - 单元层（L0）的装配只有一个入口（#366）：`tests/helpers/dom-env.mjs` —— `installTsResolve({ stubs })`（`.js→.ts` 解析 + 模块替身）、`loadTsModule('src/…')`（动态加载源码）、`setupDom()`（localStorage / document / window / rAF 的最小替身）。**新用例不要再自己抄 `registerHooks` / `asTypescript`**：仓库里 90 个文件各抄过一份，合计约 3000 行样板。样板见 `openai-adapter` / `chat-context-budget-long-session` / `import-error-copy` / `import-network-classification` / `import-unreachable-copy`。
-- 单元层（L0）现在**一进程跑一批**（#366 第二批）：`tests/run-layer.mjs unit` 按「夹具家族」把相邻文件分成批次，一个进程内顺序跑完一批（149 个文件 → 33 个进程、L0 墙钟 82s → ~18s）。三条约束保证等价：① 一个文件 import 完、它的用例全部跑完，才 import 下一个（`tests/helpers/merged-entry.mjs`：不用 `node:test` 的 `run({isolation:'none'})` —— 它先把整批文件都 import 一遍，模块级装配会互相覆盖）；② 每个文件前后对 `globalThis` 做快照/还原，文件间的 `localStorage`/`document`/`__xxx` 开关不互相污染；③ 批次里一旦有红，就按**单文件进程**重跑这批里的红文件，结果以单文件为准（合并只允许「更快」，不允许改变判定）。新增用例放 `tests/unit/` 即可自动进批；**要独占进程**的（起子进程、真计时窗口、要 APP_URL/DIST_DIR 注入、自收摊脚本）登记进 `tests/run-layer.mjs` 的 `UNIT_SOLO`。车道数默认取 **min(本机核数（上限 4）, 内存预算)**（#487：每车道按 320 MB 估、给宿主预留 768 MB，可用内存不够就自动压车道并在终端写明理由），`--jobs N` 或 `TEST_JOBS=N` 可覆盖；怀疑并发把某条计时用例挤红时先用 `TEST_JOBS=1` 复跑。**批次进程没跑完（OOM / 被信号杀掉 / 超时）不再判红**：主队列排空后整批独占串行重跑（子进程堆上限 `TEST_CHILD_HEAP_MB`，默认按可用内存算），能过就记 `PASS(degraded)` 并在 summary 里单列 —— 降级必须留痕；串行仍崩才判真失败，并打印真实 stderr 与死因分类（`oom` / `killed` / `signal` / `exit`）。
+- 单元层（L0）现在**一进程跑一批**（#366 第二批）：`tests/run-layer.mjs unit` 按「夹具家族」把相邻文件分成批次，一个进程内顺序跑完一批（149 个文件 → 33 个进程、L0 墙钟 82s → ~18s）。三条约束保证等价：① 一个文件 import 完、它的用例全部跑完，才 import 下一个（`tests/helpers/merged-entry.mjs`：不用 `node:test` 的 `run({isolation:'none'})` —— 它先把整批文件都 import 一遍，模块级装配会互相覆盖）；② 每个文件前后对 `globalThis` 做快照/还原，文件间的 `localStorage`/`document`/`__xxx` 开关不互相污染；③ 批次里一旦有红，就按**单文件进程**重跑这批里的红文件，结果以单文件为准（合并只允许「更快」，不允许改变判定）。新增用例放 `tests/unit/` 即可自动进批；**要独占进程**的（起子进程、真计时窗口、要 APP_URL/DIST_DIR 注入、自收摊脚本）登记进 `tests/run-layer.mjs` 的 `UNIT_SOLO`。车道数默认取本机核数（上限 4），`--jobs N` 或 `TEST_JOBS=N` 可覆盖；怀疑并发把某条计时用例挤红时先用 `TEST_JOBS=1` 复跑。
 - 两套 suite 改用共享静态服务 helper：`listen(0)` 原子分配 loopback 端口，启动成功后才进入浏览器步骤；关闭自身 server 并等待完成。显式 `PORT` / `STANDARD_PORT` 仍支持，发布服务必须记录并独占所选端口。其他 suite 的固定端口、截图路径和生命周期尚未全面迁移。
 - runner 串行，每个文件默认 180 秒 deadline；`--timeout-ms` 可显式调整，超时报 TIMEOUT 和非零退出。
   **`integration/feedback-scroll` 必带 `--timeout-ms 600000`**：它串行跑 5 个触控场景、每个场景几十次 CDP 滑动，
@@ -56,7 +56,7 @@ node tests/run-layer.mjs integration --failed-from /tmp/title-result.json --case
 | pnpm | 12+（实测 12.14.0） | 仓库用 pnpm；`npm install` 也能装，但锁文件是 `pnpm-lock.yaml` |
 | Chromium | `npx playwright install chromium` | integration / e2e / device(部分) 都要它 |
 | 静态产物 | `pnpm build`（标准包）/ `pnpm build:internal`（内测包） | 见下面第 3 节的表格，不同用例要的产物不同 |
-| Android 模拟器 | 只有 `device/` 需要 | 需要 `adb`、一个已启动的 AVD |
+| Android 模拟器 | 只有 `device/` 需要 | 需要 `adb`、一个已启动的 AVD；`adb` / APK 由脚本自己按下面的顺序探测，探测不到就 `SKIP(env)` |
 | 真 key | 只有 `e2e/` 需要 | `E2E_API_KEY` **只走环境变量**，绝不写进文件 |
 
 ## 2. 一次性安装
@@ -66,10 +66,6 @@ cd /root/deepseek-app
 pnpm install                      # 会装上 playwright 1.64.1（根 package.json 的 devDependencies）
 npx playwright install chromium   # 下载浏览器（~150MB，只需一次）
 ```
-
-> L0 里只有一个用例要**真 IndexedDB**：`tests/unit/attachment-preserve-import-531.test.mjs`
-> 验 `commitStaging()` 对 `files` store 的替换语义（#531），桩掉 db 就等于把被测物换成替身，
-> 所以宿主用 `fake-indexeddb`（纯 JS 内存实现，随 `pnpm install` 一起装，无需额外步骤）。
 
 > 历史坑：以前 `tests/node_modules` 是指向本机路径的软链，`pnpm install` 也会跳过它。
 > **软链已删除**，依赖统一由根 `package.json` 管；如果你在哪里又看到这个软链，直接删掉，别再建。
@@ -121,7 +117,7 @@ diagnostics-contract / auto-title）**不吃外部 `APP_URL`**，runner 会把 `
 | server | `node tests/run-layer.mjs server`（= `pnpm run test:dl-release`） | ~7s（5 个文件 / 37 条） | 无（纯 Node，不启浏览器、不读产物、不要 aapt2 —— 假 aapt2 只回放文本） |
 | integration | `npm run test:integration` | 8~15 分钟（18 个文件） | `npx playwright install chromium`；**标准构建**（`pnpm build` 后把 `dist/` 挂在 `APP_URL`，默认 `http://127.0.0.1:5181`）；内测类用例还要一份**内测构建**在 `dist/`（或 `DIST_DIR` 指定） |
 | e2e | `npm run test:e2e` | 1~2 分钟 | `E2E_API_KEY`、真上游可达、`dist/` 已部署在 `E2E_APP_URL`；`diagnostics-upload` 还要能访问反馈后端 |
-| device | `npm run test:device` | 3~8 分钟 | 已启动的 AVD（`-memory 1280`）+ `adb` + 一份装好的 APK |
+| device | `npm run test:device` | 3~8 分钟 | 已启动的 AVD（`-memory 1280`）+ `adb` + 一份已构建的 debug APK（三者都由脚本自己探测，见下面第 3 节末的设备探测顺序） |
 
 ### 单个文件单独跑（调试时最常用）
 
@@ -145,11 +141,23 @@ E2E_API_KEY=sk-xxx node tests/e2e/real-upstream.test.mjs
 | `integration/mode-switch-plain` | 两份产物：`PLAIN_URL`（当前标准构建）/ `BASELINE_URL`（改动前 baseline），默认 5191 / 5192 |
 | `e2e/real-upstream` | `E2E_API_KEY` + 真上游；**跑之前确认上游 IP 没被绑在 lo 上**（`ip addr del 140.210.13.146/32 dev lo`） |
 | `e2e/diagnostics-upload` | 真实反馈后端可达（会真的提交一条反馈） |
-| `device/url-import-device` | AVD + `adb`；脚本自己起 5227 提供 20MB 导入包 |
+| `device/url-import-device` | AVD + `adb` + 已构建的 debug APK；脚本自己起 5227 提供 20MB 导入包（要 `python3`/`python`） |
+| `device/emu-smoke` | 独立 AVD（`AVD_PORT`，默认 5570，**不许同时开两台**）+ **必须显式给 `APK`**（缺了退出码 2，不做任何设备操作） |
+
+**设备层的前置探测顺序（`url-import-device.test.mjs` 自己走，不用手工配）**
+
+- `adb`：`ADB` → `ANDROID_HOME` / `ANDROID_SDK_ROOT` 下的 `platform-tools/adb(.exe)` → 常见安装位
+  （`D:/android-sdk`、`%LOCALAPPDATA%\Android\Sdk`、`~/Android/Sdk`、`/opt/android-sdk`、`/root/android-sdk`）→ `PATH`。
+- APK：`APK` → **本工作树**的 `android/app/build/outputs/apk/debug/app-debug.apk` → **主仓库**同名路径。
+- 归档目录用 `node:os` 的 `tmpdir()`（不再写死 `/tmp`；可用 `ARCHIVE_DIR` 覆盖）。
+- **探测不到一律 `SKIP(env)`（退出码 77）并在 stdout 打 `SKIP(env) <原因>`**，不会抛错、也不会记成 FAIL：
+  显式给的 `ADB`/`APK` 指向不存在的路径同样按 77 处理（不静默回退到别的 adb）。
+- 多台设备时用 `ANDROID_SERIAL` 指定；`emulator-5554` 视为共用实例，默认拒绝，确需使用设 `ALLOW_SHARED_EMU=1`。
+- Windows 上 `tests/README.md` 里的 `cd /root/deepseek-app` 这类历史命令只适用于 Linux 容器，本机按实际仓库路径跑。
 
 ## 4. 哪些不用跑
 
-- **`device/`**：需要模拟器，CI 和日常开发都不跑，只在改动「从链接导入 / CapacitorHttp」时手动跑。
+- **`device/`**：需要模拟器，CI 和日常开发都不跑，只在改动「从链接导入 / CapacitorHttp」时手动跑。缺 adb / 缺 APK / 没接设备时用例自己 `SKIP(env)`（退出码 77），**不要为了让它"跑起来"去伪造 APK 或指向别人的模拟器**；`emulator-5554` 是共用实例，默认不碰。同时只允许开一台模拟器（内存有限）。
 - **`e2e/`**：要真 key、真上游、真后端，只在**发版前**跑；`diagnostics-upload` 会往真实后端写数据，别在联调时乱跑。
 - **`integration/` 里的 `mode-switch-plain`、`auto-title`、`diagnostics-contract`**：要临时构建/占端口，改到相关代码时才跑。
 - **`tools/`**：不是测试，是人工排障脚本（例如 `diagnostics-blind-export.mjs` 导出真实反馈 body）。
@@ -253,17 +261,9 @@ E2E_API_KEY=sk-xxx npm run test:e2e               # 真上游握手（发版前�
 | --- | --- |
 | `tests/domain-map.json` | 改动路径 glob → 用例文件 glob，10 个域（对齐 `docs/testing/coverage/domain-*.md`） |
 | `tests/fast-subset.json` | `test:fast` 排除的 20 个最慢单元文件 + 逐条理由（它们仍在 `pnpm test` / `test:full` 里跑） |
-| `tests/timing-baseline.json` | 各层上次实测耗时/用例数（只由 `test:report --measure` 写，供看板引用）+ **超时档**（`timeoutClasses` / `fileTimeoutClasses`，#733，runner 读它决定每个文件给多少秒） |
+| `tests/timing-baseline.json` | 各层上次实测耗时/用例数（只由 `test:report --measure` 写，供看板引用） |
 | `tests/test-layout-baseline.json` | 布局门禁的存量豁免清单（**只减不增**，#408 后已清空：命名 / 孤儿 / 落位 / fixture 散放全 0） |
 | `tests/test-duplication-baseline.json` | 逐字重复门禁的存量豁免清单（21 组，#408 起从 32 组降下来；新组不许进，抽掉一组删一条） |
 | `tests/test-duplication-whitelist.json` | 允许长期存在的跨层重复（必须写 reason），R1 组 / R2 topic / R3 title 三种键 |
-| `tests/flaky-registry.json` | flaky 登记簿 + `quarantine`（隔离 = 跳过用例，属豁免）+ `infraSignatures`（runner 崩溃签名，不放行文件） |
-| `tests/adversarial/baseline.json` | 对抗用例基线：`green` / `known-defect`（后者是豁免，必须带 reason + followUp + reviewAfter） |
-| `tests/integration-shard-weights.json` | 集成层逐文件耗时（只影响分片均衡度，**不是豁免**：没登记的文件照样会跑） |
-| `tests/exemption-ledger.json` | 豁免总数快照（只追加）。用途是让「豁免只增不减」显形，**不设上限** |
-
-上面凡是「允许它先这样」的表（基线 / 白名单 / 隔离区 / 排除名单）都受同一份契约约束：条目必须带
-`reason` + 证据 + 承接单 + 到期日，条件不成立（跑绿 / 对象没了 / 承接单关闭 / 到期）就自己红 ——
-见 [`docs/testing/exemptions.md`](../docs/testing/exemptions.md) 与 `scripts/check-test-exemptions.mjs`。
 
 使用场景与判红口径见 `docs/TESTING-POLICY.md` 第 10 节。

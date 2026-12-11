@@ -4,10 +4,6 @@
  * 只测 scripts/shot-mobile.mjs 里的纯函数（参数解析、视口/场景规范化、截图命名）。
  * 真正截图要开浏览器，属于 UI 验收工具，不在单测里跑。
  */
-// #507：`__ENDPOINTS__` 全局兜底 —— 装载即挂（幂等）。单跑本文件（不经 run-layer 的 `--import` 预加载）也不会
-// `ReferenceError: __ENDPOINTS__ is not defined`；走门禁时与预加载是同一份模块，无副作用叠加。
-import '../helpers/injected.mjs'
-
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
@@ -49,14 +45,14 @@ describe('parseArgs', () => {
 
   it('环境变量兜底，命令行优先', () => {
     const env = {
-      SHOT_PAGES: 'account-consume',
+      SHOT_PAGES: 'payment-records',
       SHOT_VIEWPORTS: '360',
       SHOT_OUT: 'docs/ui/env',
       SHOT_DIST_DIR: 'dist-env',
       SHOT_PORT: '5600',
     }
     const fromEnv = parseArgs([], env)
-    assert.deepEqual(fromEnv.pages, ['account-consume'])
+    assert.deepEqual(fromEnv.pages, ['payment-records'])
     assert.deepEqual(fromEnv.viewports, ['360'])
     assert.equal(fromEnv.out, 'docs/ui/env')
     assert.equal(fromEnv.dist, 'dist-env')
@@ -102,8 +98,8 @@ describe('resolvePages', () => {
   })
 
   it('按给定顺序返回并去重', () => {
-    assert.deepEqual(resolvePages(['account-consume', 'header-scroll-top', 'account-consume'], PAGES), [
-      'account-consume',
+    assert.deepEqual(resolvePages(['payment-records', 'header-scroll-top', 'payment-records'], PAGES), [
+      'payment-records',
       'header-scroll-top',
     ])
   })
@@ -113,7 +109,7 @@ describe('resolvePages', () => {
   })
 
   it('三个验收场景都在注册表里，且各自指向 docs/ui 目录', () => {
-    for (const name of ['header-scroll-top', 'reading-settings', 'ours-buy-inapp']) {
+    for (const name of ['header-scroll-top', 'reading-settings', 'payment-records']) {
       assert.ok(name in PAGES, `缺少场景 ${name}`)
       assert.match(PAGES[name].dir, /^docs\/ui\/\d{3}-/u)
       assert.equal(typeof PAGES[name].run, 'function')

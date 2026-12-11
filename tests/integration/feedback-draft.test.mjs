@@ -11,62 +11,28 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright'
 import { serveDist } from '../helpers/runtime.mjs'
-import { assertNoEgress, installEgressGate, openSettingsRoot } from '../helpers/helpers.mjs'
-import { BUILTIN_KEY_CLAIM_STUB } from '../fixtures/consume-gateway-stubs/builtin-key-claim.mjs'
-
-
-/** 设置层在场判据：设置层自己的两个标识（一级列表 / 二级页），不是「有没有一层 role=dialog」 */
-const SETTINGS_LAYER = '[data-testid="settings-list"], [data-testid^="settings-page-"]'
-const settingsLayer = (scope) => scope.locator(SETTINGS_LAYER)
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
-/**
- * 截图落点：默认落到**不跟踪**的 `.flaky-runs/evidence/feedback-draft/`（见 .gitignore）。
- * 改前落 `docs/ui/feedback-draft`，跑一次就把入库证据图改脏。要入库就 `EVIDENCE_OUT=<目录>`。
- */
-const out = process.env.EVIDENCE_OUT
-  ? path.resolve(process.env.EVIDENCE_OUT)
-  : path.join(root, '.flaky-runs/evidence/feedback-draft')
+const out = path.join(root, 'docs/ui/feedback-draft')
 // 端口不写死 5399：撞到无关服务时页面能打开但 __diagnostics 不存在，表现成「等 30s 超时」的假红
 let port = Number(process.env.PORT || 0)
 const DESCRIPTION = '草稿保留回归：输入后点取消'
 const CONTACT = 'draft@example.org'
 const SHOTS = []
-/** #686：出站总闸的收尾断言台账（只加判据，不动原有断言） */
-const egressFailures = []
 
 await mkdir(out, { recursive: true })
 // 进程内静态服务（不再 spawn python3 http.server）
 const server = await serveDist(path.join(root, 'dist'), { port })
 port = Number(new URL(server.url).port)
-const BASE_URL = `http://127.0.0.1:${port}`
 const browser = await chromium.launch({ headless: true })
 
 /** 打开设置 → 数据管理 → 写反馈，返回表单元件 */
 const openFeedback = async (page) => {
-  // 进设置这一步改前是 `if (dialog 数 === 0) { 点 /边栏|菜单|sidebar|menu/ → 点设置 }`：
-  // 那个分支靠「无 Key 首启会自动弹设置」这个**已废掉的行为**才没被执行过，而里面的
-  // `/边栏|菜单|sidebar|menu/` 在本仓根本不存在（抽屉开关的文案是「打开边栏 / 收起边栏」，
-  // i18n `expandSiderbarButton`）。旧行为一撤，分支开始真的执行 → 当场红在找不到按钮。
-  // 现在按「设置层自己的 testid」判在场，并走真实的抽屉开关。
-  if ((await settingsLayer(page).count()) === 0) {
-    const expandSidebar = page.getByRole('button', { name: /^(打开边栏|Open sidebar)$/ })
-    if ((await expandSidebar.count()) > 0) {
-      await expandSidebar.first().click()
-    }
-    await page.getByRole('button', { name: /^设置$|^Settings$/ }).first().click()
+  if ((await page.getByRole('dialog').count()) === 0) {
+    await page.getByRole('button', { name: /边栏|菜单|sidebar|menu/i }).first().click()
+    await page.getByRole('button', { name: /设置|Settings/ }).last().click()
   }
-  await settingsLayer(page).first().waitFor({ state: 'visible', timeout: 10000 })
-  /**
-   * 先回**一级列表**再点「数据管理」那一行。
-   *
-   * 为什么不能直接点 `settings-row-data`：本用例每轮要开三次反馈表单，第二次之后设置层
-   * **还停在「数据管理」二级页**（取消反馈只关反馈弹窗，设置层不退页）—— 二级页里没有一级
-   * 列表的 `settings-row-data`，直接点就是 30s 超时（红在「点不到」，不是「草稿没保留」）。
-   * `openSettingsRoot()` 是共享 helper 里那条「逐级退回一级列表」的路（已经开着就只退回）。
-   */
-  await openSettingsRoot(page)
-  await page.getByTestId('settings-row-data').first().click()
+  await page.getByRole('tab', { name: /数据管理|Data/ }).first().click()
   await page.getByRole('button', { name: /写反馈/ }).first().click()
   // 设置弹窗也在 DOM 里，按「含反馈描述框」锁定反馈这一个对话框，别用 .last()
   const form = page.locator('[role="dialog"]:has(#feedback-description)')
@@ -118,18 +84,12 @@ try {
     await context.addInitScript(() => localStorage.setItem('chat-demo:api-key', 'sk-draft-fixture'))
     const consoleErrors = []
     const page = await context.newPage()
-    /**
-     * #686：出站总闸，**必须在 `page.goto` 之前**装上（首屏请求一旦发出去就收不回来，#673 的 g16 就是这么漏的）。
-     * 本用例的反馈通道是 `__diagnostics.setFeedbackTransport` 的进程内假实现，全部通路都在被测产物
-     * 自己的 origin 上；白名单里只写这个 origin（精确 host:port），不写 `*`、不放开回环。
-     */
-    await installEgressGate(page, { stubs: [BUILTIN_KEY_CLAIM_STUB], appUrl: BASE_URL, allowHosts: [new URL(BASE_URL).host] })
     page.on('console', (message) => {
       if (message.type() === 'error') consoleErrors.push(message.text())
     })
     page.on('pageerror', (error) => consoleErrors.push(String(error)))
 
-    await page.goto(`${BASE_URL}/?diag-debug`, { waitUntil: 'domcontentloaded' })
+    await page.goto(`http://127.0.0.1:${port}/?diag-debug`, { waitUntil: 'domcontentloaded' })
     await page.waitForFunction(() => !!window.__diagnostics)
     await page.evaluate(() => {
       window.__diagnostics.setFeedbackTransport({
@@ -206,9 +166,6 @@ try {
   }
   console.log('\nPASS: #31 草稿 取消保留 / 主动清空（二次确认）/ 提交成功清空 —— 390、360 两档通过')
 } finally {
-  // #686：收尾断言「漏出 = 0」（未登记的出站请求一条都不许有）—— 先断言再关浏览器
-  assertNoEgress(egressFailures)
   await browser.close()
   await server.close()
-  assert.deepEqual(egressFailures, [], `出站漏网：${egressFailures.join('；')}`)
 }

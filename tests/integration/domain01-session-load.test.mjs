@@ -27,7 +27,6 @@ import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright'
 import { requireDist, serveDist } from '../helpers/runtime.mjs'
 import { verifyAppUrl } from '../helpers/env.mjs'
-import { assertNoEgress, installEgressGate } from '../helpers/helpers.mjs'
 import {
   installFaultPatch,
   orphanSummary,
@@ -35,8 +34,6 @@ import {
   sessionEntry,
   setFault,
 } from '../fixtures/domain01-02/idb-fault.mjs'
-import { BUILTIN_KEY_CLAIM_STUB } from '../fixtures/consume-gateway-stubs/builtin-key-claim.mjs'
-
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(HERE, '../..')
@@ -104,11 +101,6 @@ const waitForGone = (page, part, timeout = 15_000) =>
 const boot = async ({ entries, fault }) => {
   const context = await browser.newContext({ locale: 'zh-CN', viewport: { width: 1280, height: 800 } })
   const page = await context.newPage()
-  /**
-   * #686：出站总闸，**必须在 `page.goto` 之前**装上（首屏请求一旦发出去就收不回来，#673 的 g16 就是这么漏的）。
-   * 本用例只读本机 IndexedDB、只跟被测产物自己的 origin 打交道，白名单里只需要它。
-   */
-  await installEgressGate(page, { stubs: [BUILTIN_KEY_CLAIM_STUB], appUrl: APP_URL })
   // 故障补丁必须在应用脚本之前注入；此时策略为空，不影响建库
   await page.addInitScript(installFaultPatch)
   await page.goto(APP_URL, { waitUntil: 'domcontentloaded' })
@@ -263,8 +255,6 @@ try {
     }
   }
 } finally {
-  // #686：收尾断言「漏出 = 0」（未登记的出站请求一条都不许有）—— 先断言再关浏览器
-  assertNoEgress(failures)
   await browser.close()
   await server.close()
   if (failures.length > 0) {

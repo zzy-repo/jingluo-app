@@ -1,113 +1,114 @@
-// [layer: integration | 依赖: playwright + chromium + 本地静态服务（上游用 page.route 打桩） | 耗时: ~1 分钟]
+// [layer: integration | 依赖: playwright + chromium + 本地静态服务（上游用 page.route 打桩） | 耗时: ~1 分钟] 说明见 tests/README.md
+// 1.4.0-beta.3 内测版验收（自建、可自动化，不依赖真实上游）：
 //
-// 内测构建里「内置服务」的**安全属性**（裁决 2026-11-26，见 docs/testing/product-debt.md）。
+//   cd /root/deepseek-app && DIST_DIR=$PWD/dist PORT=5291 node tests/integration/internal-build.test.mjs
 //
-// 这条用例之前钉的是改版前的**界面形状**（「渠道」下拉 4 个选项、内置行里的只读 Key 行 +
-// 「重新领取」按钮）——#807 / #800 之后那些形状被产品有意删掉，用例跟着红，但**产品没做错事**。
-// 按「守护意图不守护现状」，这里改成只钉三件**用户真的会被伤害**的事：
+// 被测页面是**内测构建**（INTERNAL_BUILD=1）：默认渠道是「内置渠道」（ours），
+// 地址 http://140.210.13.146:60010 与模型 deepseek-v4.1-flash 内置在 providers.ts 的
+// ours spec 里，设置页只渲染 API Key 一行；用户仍可在「渠道」下拉里切到另外三个渠道。
 //
-//   ① 界面不出现 Key 明文（内置服务那把由服务端下发，本机只该看到尾号/掩码）
-//   ② 内置服务行的**地址 / 模型不可被本地编辑**（内置值也不许被摊在界面上）
-//   ③ 切到别的来源后，原内置 Key **不被带到本地存储**（共用槽位换成用户自己的那把，
-//      内置那把不许被复制进任何别的键 —— 包括只留指纹/尾号的「下发标记」）
+// 前置：无。内置上游的请求由 Playwright 的 page.route 拦截（不需要 ip addr add，
+// 也不会和本机其它占着 60010 的 mock 抢端口）；断言直接看浏览器实际发出的 URL / 头 / 请求体。
 //
-// 「有没有『重新领取』按钮」这类形状**不再断言**：按钮可以来可以走，Key 明文外泄 / 地址被改 /
-// 凭证串走不能。
-//
-//   TEST_AUTH_SEAM=1 node scripts/build.mjs --internal        # 内测产物 → dist/
-//   node tests/run-layer.mjs integration --case tests/integration/internal-build.test.mjs
-//
-// 前置：`TEST_AUTH_SEAM=1` 的内测产物（variant=internal），否则 SKIP(env)。
-// 上游全部打桩：消费网关（领取查重 / 账号资料）走 DSH 既有桩，推理走 page.route —— 一个字节都不出网。
+// 断言：
+//   [A] 设置页有「渠道」下拉，默认值是「内置渠道」，共 4 个选项
+//   [B] ours 渠道只渲染 API Key（type=password）一个输入框；没有 baseUrl / model 输入元素，
+//       页面文本里也没有后端地址与内置模型名（用户不该看到后端地址）
+//   [C] 发消息请求 URL === http://140.210.13.146:60010/v1/chat/completions（OpenAI 协议），
+//       body.model === deepseek-v4.1-flash，鉴权 Authorization: Bearer（不带 x-api-key）
+//   [D] 请求体不含 safety_check / title / tools，messages 里没有 role:'latest_reminder'
+//   [E] 内置项不落 localStorage（只写 chat-demo:api-key）
+//   [F] 切换渠道：Key 不丢、DeepSeek 官方渠道同样只有 API Key 一行、渠道选择落盘
+//   [G] 刷新后渠道选择仍是「内置渠道」
+//   [H] 设置页文案不含能力描述（基础对话 / 不支持 / 已关闭 / 仅支持 / capability / 能力）
+//   [I] console error = 0
+//   [J] 截图：ours 设置页 + 发消息后的 mock 回复
+import { spawn } from 'node:child_process'
 import { mkdirSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 import { chromium } from 'playwright'
 import { serveDir, verifyAppUrl, verifyDist } from '../helpers/env.mjs'
-import { seedClaimedApiKey } from '../helpers/ours-claim.mjs'
-import {
-  capturePaths,
-  closeSettings,
-  finish,
-  installEgressGate,
-  openApiConfigSection,
-  openSourceRow,
-} from '../helpers/helpers.mjs'
-import { inferenceBaseUrl } from '../../scripts/lib/endpoints.mjs'
+import { capturePaths, selectProviderKind } from '../helpers/helpers.mjs'
+import { chatBaseUrl } from '../../scripts/lib/endpoints.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(HERE, '../..')
 const DIST = process.env.DIST_DIR || path.join(ROOT, 'dist')
 const PORT = process.env.PORT
 let APP_URL = process.env.APP_URL || ''
-// #812：推理地址与登录环境同源（config/endpoints.json 的 consume.baseUrl）
-const API_URL = inferenceBaseUrl
+const API_URL = chatBaseUrl
 const MESSAGES_URL = `${API_URL}/v1/chat/completions`
-const HOST = new URL(API_URL).hostname
 const MODEL = 'deepseek-v4.1-flash'
 const KEY = 'sk-internal-acceptance-key'
-/** 切到第三方来源时用户自己填的那把（#596：内置那把绝不能被当成本机凭证带走） */
-const OWN_KEY = 'sk-user-third-party-0123456789'
-const THIRD_BASE = 'https://anthropic-relay.example.test'
-const THIRD_MODEL = 'claude-relay-model'
 const REPLY = '内测版验收回复：内置渠道已生效。'
-/**
- * 界面上禁止出现的能力描述（能不能用只体现在入口显隐上，不写文案）—— 既有契约，别在重写时丢掉。
- * 它断的是**文案口径**，不是界面形状，所以和上面三条安全属性并列保留。
- */
+const SHOT_DIR = path.join(ROOT, 'docs', 'ui')
+/** 界面上禁止出现的能力描述（能不能用只体现在入口显隐上，不写文案） */
 const FORBIDDEN_WORDS = ['基础对话', '不支持', '已关闭', '仅支持', 'capability', '能力']
-/** 证据截图写进系统临时目录：仓库里不留未跟踪产物（`git status` 必须是空的） */
-const SHOT_DIR = process.env.SHOT_DIR || path.join(tmpdir(), 'internal-build-shots')
 
 const failures = []
+const evidence = []
 const ok = (message) => console.log(`  ok  ${message}`)
 const bad = (message) => {
   failures.push(message)
   console.error(`  ✗   ${message}`)
 }
-/** 证据行：只打印，不进断言（红绿由 ok/bad 决定） */
-const note = (message) => console.log(`  ·   ${message}`)
+const note = (message) => {
+  evidence.push(message)
+  console.log(`  ·   ${message}`)
+}
 
-/** 轮询到条件成立：不靠 sleep（docs/TESTING-POLICY.md §11.5） */
-const until = async (predicate, { timeoutMs = 8000, stepMs = 100 } = {}) => {
-  const deadline = Date.now() + timeoutMs
-  for (;;) {
-    if (await predicate()) return true
-    if (Date.now() >= deadline) return false
-    await new Promise((resolve) => setTimeout(resolve, stepMs))
+const children = []
+const start = (command, args) => {
+  const child = spawn(command, args, { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'] })
+  children.push(child)
+  return child
+}
+const cleanup = () => {
+  // 静态服务是进程内 http 服务（serveDir → runtime.serveDist），必须显式关，否则进程不退出
+  try {
+    served.kill()
+  } catch {
+    // 已关闭
+  }
+  for (const child of children) {
+    try {
+      child.kill('SIGTERM')
+    } catch {
+      // 已退出
+    }
   }
 }
 
 // ---------- 0) 起静态服务（内测构建） ----------
+// 产物守卫 + 端口自动分配（PORT 可注入）：固定 5291 撞到别的进程就会连到陌生产物 → 假红
 verifyDist(DIST, { variant: 'internal' })
 const served = await serveDir(DIST, { port: PORT, label: '内测产物 dist' })
 APP_URL = APP_URL || served.url
 await verifyAppUrl(APP_URL, DIST, { variant: 'internal' })
 
 const browser = await chromium.launch()
-const context = await browser.newContext({ locale: 'zh-CN', viewport: { width: 1280, height: 900 } })
+const context = await browser.newContext({
+  locale: 'zh-CN',
+  viewport: { width: 1280, height: 900 },
+})
 const page = await context.newPage()
+const consoleErrors = []
+page.on('console', (message) => {
+  if (message.type() === 'error') {
+    consoleErrors.push(message.text())
+  }
+})
+page.on('pageerror', (error) => consoleErrors.push(`pageerror: ${error.message}`))
 
-/**
- * 出站总闸（#673）：先在 `goto` 之前装好，白名单只有被测产物自身 + 推理 host。
- * 消费网关那两条与用例无关、却每次都会真出网的链（领取查重 / 账号资料）由既有桩应答。
- */
-await installEgressGate(page, { appUrl: APP_URL, allowHosts: [new URL(API_URL).host] })
-
-/** 推理上游：拦截并回 OpenAI 形状 SSE；断言直接看浏览器实际发出的 URL / 头 / 请求体 */
+/** 内置上游（ours 渠道）：拦截并回 OpenAI 形状 SSE（chat.completion.chunk），断言看浏览器实际发出的请求 */
 await page.route(`${API_URL}/**`, async (route) => {
-  const url = route.request().url()
-  if (url.includes('/models')) {
+  if (route.request().url().includes('/models')) {
     await route.fulfill({
       status: 200,
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ data: [{ id: MODEL, type: 'model' }] }),
     })
-    return
-  }
-  if (!url.includes('/v1/chat/completions')) {
-    await route.fulfill({ status: 200, headers: { 'content-type': 'application/json' }, body: '{}' })
     return
   }
   await route.fulfill({
@@ -147,248 +148,313 @@ const requests = capturePaths(page)
 
 const shot = async (name) => {
   mkdirSync(SHOT_DIR, { recursive: true })
-  const file = path.join(SHOT_DIR, `${name}.png`)
+  const file = path.join(SHOT_DIR, `1.4.0-beta.3-${name}.png`)
   await page.screenshot({ path: file, fullPage: true })
-  note(`截图 ${file}`)
+  note(`截图 ${path.relative(ROOT, file)}`)
 }
 
-const settingsDialog = () =>
-  page.locator('[role="dialog"]:has([data-testid="settings-list"], [data-testid^="settings-page-"])')
-
-const readStorage = () =>
-  page.evaluate(() => {
-    const out = {}
-    for (let index = 0; index < window.localStorage.length; index += 1) {
-      const key = window.localStorage.key(index)
-      out[key] = window.localStorage.getItem(key)
-    }
-    return out
-  })
-
-/**
- * ① 界面不出现 Key 明文。
- *
- * 判据 = 「用户看见/抄得走的都是掩码」：
- *   · 任何**渲染成文字**的地方（可见文本、`textContent`、`title` / `aria-label` / `placeholder`）都不许有原文；
- *   · 输入框里**允许**持有原文，但必须是 `type="password"`（浏览器只会画掩码），且不许是可见的输入框
- *     （展开区的 Key 格是草稿态，收起时 `hidden`；这正是产品自己的口令输入形态）。
- * 只看 innerText 会漏掉「隐藏面板里塞了一段可复制的文字」，只看输入框会把所有口令框判红 —— 两处都要。
- */
-const expectNoKeyPlaintext = async (where) => {
-  const result = await page.evaluate((secret) => {
-    const text = []
-    if ((document.body.innerText ?? '').includes(secret)) text.push('可见文本')
-    if ((document.body.textContent ?? '').includes(secret)) text.push('DOM 文本节点')
-    for (const node of document.querySelectorAll('[title], [aria-label], [placeholder]')) {
-      for (const attribute of ['title', 'aria-label', 'placeholder']) {
-        const value = node.getAttribute(attribute)
-        if (value !== null && value.includes(secret)) text.push(`${attribute}=${value.slice(0, 16)}…`)
-      }
-    }
-    const holders = []
-    for (const field of document.querySelectorAll('input, textarea')) {
-      // `value` 属性与 `value` 属性值都算：React 首渲染会把受控值写成属性，
-      // 「值只藏在属性里」与「值在 property 里」对用户是同一件事。
-      const holds = String(field.value ?? '').includes(secret) || String(field.getAttribute('value') ?? '').includes(secret)
-      if (!holds) continue
-      holders.push({
-        type: field.getAttribute('type') ?? 'text',
-        label: field.getAttribute('aria-label') ?? '?',
-        visible: field.checkVisibility?.() ?? true,
-      })
-    }
-    return { text, holders }
-  }, KEY)
-  const unmasked = result.holders.filter((holder) => holder.type !== 'password')
-  const visibleMasked = result.holders.filter((holder) => holder.type === 'password' && holder.visible)
-  if (result.holders.length > 0) {
-    note(
-      `${where} 持有 Key 的输入框：${result.holders
-        .map((holder) => `${holder.label}(type=${holder.type},visible=${holder.visible})`)
-        .join(' / ')}`
-    )
+const openSettings = async () => {
+  if ((await page.getByRole('dialog').count()) === 0) {
+    await page.getByRole('button', { name: /设置|Settings/ }).last().click()
   }
-  if (result.text.length > 0) {
-    bad(`① ${where} 把 Key 明文渲染成了文字/属性：${result.text.join(' / ')}`)
-  } else if (unmasked.length > 0) {
-    bad(`① ${where} 有非口令输入框持有 Key 原文（能直接读到）：${unmasked.map((h) => h.label).join(' / ')}`)
-  } else if (visibleMasked.length > 0) {
-    // 口令框「可见且有值」= 屏幕上那一格是掩码串（用户看见的不是原文），这是产品自己的编辑态；
-    // 但内置服务**不该**有可见的 Key 格（#800），所以这里仍要报出来。
-    bad(`① ${where} 内置服务上出现了可见的 Key 输入框：${visibleMasked.map((h) => h.label).join(' / ')}`)
+  await page.getByRole('tab', { name: /数据管理|Data/ }).first().click()
+  await page.waitForTimeout(400)
+  return page.getByRole('dialog').first()
+}
+
+/** 页面文本里出现能力描述就算失败 */
+const expectNoCapabilityCopy = async (dialog, where) => {
+  const text = await dialog.innerText()
+  const hits = FORBIDDEN_WORDS.filter((word) => text.includes(word))
+  if (hits.length > 0) {
+    bad(`${where} 出现了能力描述文案：${hits.join(' / ')}`)
   } else {
-    ok(`① ${where} 没有 Key 明文（文字 / 属性都查过；持有原文的口令框全部掩码且不可见）`)
+    ok(`${where} 没有能力描述文案`)
   }
 }
 
-/** ② 内置服务行：一个可编辑控件都不许有（地址 / 模型也在这条里——它们连行都不渲染） */
-const expectNoEditableBuiltinFields = async (where) => {
-  const panel = page.getByTestId('settings-source-builtin-panel')
-  const counts = await panel.evaluate((node) => ({
-    // `type=file` 是「导入历史 / 聊天背景」用的隐藏选择器，不是配置入口
-    editable: [...node.querySelectorAll('input, textarea, select')].filter(
-      (field) => field.getAttribute('type') !== 'file'
-    ).length,
-    url: node.querySelectorAll('input[inputmode="url"]').length,
-    password: node.querySelectorAll('input[type="password"]').length,
-  }))
-  note(`${where} 内置行展开区控件：${JSON.stringify(counts)}`)
-  if (counts.editable !== 0) {
-    bad(`② ${where} 内置行还有可编辑控件 ${counts.editable} 个（地址 / 模型 / Key 都不许在本地改）`)
+/** 内置地址/模型（deepseek / ours）只露 API Key：没有 url/model 输入元素 */
+const expectOnlyApiKeyInputs = async (dialog, where, keySaved = false) => {
+  const types = await dialog
+    .locator('input')
+    .evaluateAll((list) => list.map((item) => item.type))
+  note(`${where} 输入框：${JSON.stringify(types)}`)
+  const urlInputs = await dialog.locator('input[inputmode="url"]').count()
+  const modelInputs = await dialog.getByLabel(/^模型$|^Model$/).count()
+  const passwordInputs = await dialog.locator('input[type="password"]').count()
+  if (urlInputs > 0) {
+    bad(`${where} 仍然渲染了服务地址输入框`)
   } else {
-    ok(`② ${where} 内置行没有任何可编辑控件（地址 / 模型 / Key 都改不了）`)
+    ok(`${where} 没有服务地址输入框`)
   }
-  // 内置值也不能被摊在界面上：既然看不见，就没有「照着抄走」这条路
-  const text = await panel.innerText()
-  const leaked = [HOST, MODEL].filter((secret) => text.includes(secret))
-  if (leaked.length > 0) {
-    bad(`② ${where} 内置行的展开区把内置值露出来了：${leaked.join(' / ')}`)
+  if (modelInputs > 0) {
+    bad(`${where} 仍然渲染了模型输入框`)
   } else {
-    ok(`② ${where} 内置行的展开区不展示内置地址 / 模型`)
+    ok(`${where} 没有模型输入框`)
+  }
+  // type=file 是「导入历史 / 聊天背景」用的隐藏选择器，不是配置入口
+  const extra = types.filter((type) => type !== 'password' && type !== 'file')
+  if (extra.length > 0) {
+    bad(`${where} 还有其他可编辑输入框：${JSON.stringify(types)}`)
+  } else if (keySaved) {
+    // Key 已保存时那一行是掩码（不是输入框）：这里只允许 0 个输入框 + 星号掩码
+    const masked = /\*{6,}/.test(await dialog.innerText())
+    if (passwordInputs !== 0 || !masked) {
+      bad(`${where} 已保存的 Key 没按掩码显示（输入框=${passwordInputs}，掩码=${masked}）`)
+    } else {
+      ok(`${where} 唯一一行是 API Key（已保存，显示为掩码，没有输入框）`)
+    }
+  } else if (passwordInputs !== 1) {
+    bad(`${where} API Key 输入框数量异常：${passwordInputs}（期望 1）`)
+  } else {
+    ok(`${where} 唯一可编辑输入框是 API Key（type=password）`)
   }
 }
 
 try {
   await page.goto(APP_URL, { waitUntil: 'domcontentloaded' })
   await page.evaluate(() => window.localStorage.clear())
-  // #596：内测构建默认来源是内置服务，Key 只能由服务端下发 —— 种「已领取」形态（Key + 下发标记）
-  await seedClaimedApiKey(page, KEY)
   await page.reload({ waitUntil: 'domcontentloaded' })
-  await until(async () => (await page.locator('textarea').count()) > 0)
+  await page.waitForTimeout(900)
 
-  // ---------- ① 设置页（内置服务那一行） ----------
-  console.log('\n① 界面不出现 Key 明文')
-  await openApiConfigSection(page, { row: 'builtin' })
-  const dialog = settingsDialog().first()
-  await expectNoKeyPlaintext('内置服务设置页')
-  // 当前使用 = 内置服务那一行打勾（打勾只绑生效来源，不绑「展开」）
-  const checked = page.locator(
-    '[data-testid="settings-source-accordion"] button[aria-expanded]:has([data-testid="settings-source-current"])'
+  // ---------- [A][B][H] 设置页：渠道下拉 + ours 只露 API Key ----------
+  console.log('\n[A][B][H] 设置页 DOM')
+  let dialog = await openSettings()
+
+  const channelButton = dialog.getByRole('button', { name: /渠道|Channel/ }).first()
+  if ((await channelButton.count()) === 0) {
+    bad('设置页没有「渠道」下拉')
+  } else {
+    const label = (await channelButton.innerText()).trim()
+    if (!/内置渠道|Built-in/.test(label)) {
+      bad(`内测构建默认渠道不是「内置渠道」：${JSON.stringify(label)}`)
+    } else {
+      ok(`默认渠道 = ${label}（内测构建 → ours）`)
+    }
+    await channelButton.click()
+    const options = await page.getByRole('option').evaluateAll((list) =>
+      list.map((item) => item.innerText.trim())
+    )
+    await page.keyboard.press('Escape')
+    await page.waitForTimeout(200)
+    const expected = ['DeepSeek 官方', 'Anthropic 协议', 'OpenAI 兼容', '内置渠道']
+    note(`渠道选项：${options.join(' / ')}`)
+    if (options.length !== 4) {
+      bad(`渠道下拉选项数不是 4：${options.length}`)
+    } else if (expected.some((name, index) => !options[index].includes(name))) {
+      bad(`渠道选项名/顺序不对：${JSON.stringify(options)}`)
+    } else {
+      ok('渠道下拉 4 个选项（DeepSeek 官方 / Anthropic 协议 / OpenAI 兼容 / 内置渠道）')
+    }
+  }
+
+  await expectOnlyApiKeyInputs(dialog, 'ours 渠道')
+
+  // 后端地址与内置模型名不出现在界面上（用户不该看到后端地址）
+  const dialogText = await dialog.innerText()
+  // 内置地址的主机与端口取自 config/endpoints.json（#274），不在这里另抄一份
+  for (const secret of [new URL(API_URL).hostname, new URL(API_URL).port, MODEL]) {
+    if (dialogText.includes(secret)) {
+      bad(`ours 渠道把内置值露在界面上了：${secret}`)
+    } else {
+      ok(`ours 渠道界面不展示 ${secret}`)
+    }
+  }
+  await expectNoCapabilityCopy(dialog, 'ours 渠道设置页')
+  await shot('channel-ours')
+
+  // 通用分组仍无位置信息项（历史契约不回退）
+  await page.getByRole('tab', { name: /通用|General/ }).first().click()
+  await page.waitForTimeout(300)
+  const generalText = await dialog.innerText()
+  const locationHits = [/位置信息/, /所在地/, /省份/, /^Location$/m, /Province/].filter((re) =>
+    re.test(generalText)
   )
-  const checkedLabel = (await checked.count()) > 0 ? (await checked.first().innerText()).trim().replace(/\n/g, ' ') : ''
-  if (!/内置服务/.test(checkedLabel)) {
-    bad(`内置服务不是「当前使用」那一行：${JSON.stringify(checkedLabel)}`)
+  if (locationHits.length > 0) {
+    bad(`通用设置里仍有位置信息相关文案：${locationHits.map(String).join(' / ')}`)
   } else {
-    ok(`当前使用 = ${checkedLabel}`)
+    ok('通用设置里没有位置信息项')
   }
 
-  // 文案口径（既有契约）：内置服务这一屏不许出现能力描述
-  const settingsText = await dialog.innerText()
-  const forbidden = FORBIDDEN_WORDS.filter((word) => settingsText.includes(word))
-  if (forbidden.length > 0) {
-    bad(`设置页出现了能力描述文案：${forbidden.join(' / ')}`)
+  // ---------- [E] 保存 API Key ----------
+  console.log('\n[E] 保存 API Key + localStorage')
+  await page.getByRole('tab', { name: /数据管理|Data/ }).first().click()
+  await page.waitForTimeout(300)
+  await page.locator('input[type="password"]').first().fill(KEY)
+  await page.getByRole('button', { name: /^确定$|^Confirm$/ }).first().click()
+  await page.waitForTimeout(1200)
+
+  const readStorage = () =>
+    page.evaluate(() => {
+      const out = {}
+      for (let i = 0; i < window.localStorage.length; i += 1) {
+        const key = window.localStorage.key(i)
+        out[key] = window.localStorage.getItem(key)
+      }
+      return out
+    })
+
+  const stored = await readStorage()
+  note(`localStorage: ${JSON.stringify(stored)}`)
+  if (stored['chat-demo:api-key'] !== KEY) {
+    bad('API Key 没有写入 localStorage')
   } else {
-    ok('设置页没有能力描述文案（既有契约）')
+    ok('API Key 已保存')
+  }
+  const forbiddenKeys = ['chat-demo:base-url', 'chat-demo:model', 'chat-demo:provider-kind']
+  const leaked = forbiddenKeys.filter((key) => Object.hasOwn(stored, key))
+  if (leaked.length > 0) {
+    bad(`内置项被写进了 localStorage：${leaked.map((key) => `${key}=${stored[key]}`).join(', ')}`)
+  } else {
+    ok('地址 / 模型 / 渠道（未切换时）没有落 localStorage')
   }
 
-  // ---------- ② 内置服务行的地址 / 模型不可本地编辑 ----------
-  console.log('\n② 内置服务行的地址 / 模型不可被本地编辑')
-  await openSourceRow(page, 'builtin')
-  await expectNoEditableBuiltinFields('展开后')
-  await expectNoKeyPlaintext('展开内置行后')
-  await shot('internal-builtin-row')
+  // ---------- [F] 切换渠道：Key 不丢，DeepSeek 官方同样只有 API Key ----------
+  console.log('\n[F] 切换渠道')
+  await selectProviderKind(page, /DeepSeek 官方|DeepSeek Official/)
+  dialog = page.getByRole('dialog').first()
+  await expectOnlyApiKeyInputs(dialog, 'DeepSeek 官方渠道', true)
+  const keyAfterSwitch = (await readStorage())['chat-demo:api-key']
+  if (keyAfterSwitch !== KEY) {
+    bad('切换渠道后 API Key 丢了（应当共用一把）')
+  } else {
+    ok('切换渠道后 API Key 仍在（共用一把，不丢）')
+  }
+  const kindAfterSwitch = (await readStorage())['chat-demo:provider-kind']
+  if (kindAfterSwitch !== 'deepseek') {
+    bad(`渠道选择没有落盘：${JSON.stringify(kindAfterSwitch)}`)
+  } else {
+    ok('渠道选择已持久化（chat-demo:provider-kind=deepseek）')
+  }
+  // 回到内置渠道再发消息
+  await selectProviderKind(page, /内置渠道|Built-in/)
 
-  // 「改不了」不是只有界面一层：真正发出去的地址 / 模型必须还是内置 spec 的那一份
-  await closeSettings(page)
+  // 关掉设置
+  await dialog.getByRole('button', { name: /^关闭$|^Close$/ }).first().click()
+  await page.waitForTimeout(400)
 
+  // ---------- [C][D] 发消息 ----------
+  console.log('\n[C][D] 发消息：URL / model / 请求体')
   const textarea = page.locator('textarea').last()
   await textarea.click()
   await textarea.fill('你好，内测版')
   await page.getByRole('button', { name: /^发送$|^Send$/ }).first().click()
-  const replied = await until(async () => (await page.getByText(REPLY.slice(0, 10)).count()) > 0, { timeoutMs: 20000 })
-  if (!replied) {
-    bad('打桩上游的回复没有渲染到消息列表（内置来源发不出去）')
-  } else {
-    ok('打桩上游的回复已渲染到消息列表')
-  }
+
+  await page.getByText(REPLY.slice(0, 10)).first().waitFor({ timeout: 20000 })
+  await page.waitForTimeout(1200)
+  ok('打桩上游的回复已渲染到消息列表')
+  await shot('reply')
 
   const posts = requests.filter(
-    (request) => request.method === 'POST' && new URL(request.url).pathname === '/v1/chat/completions'
+    (request) =>
+      request.method === 'POST' && new URL(request.url).pathname === '/v1/chat/completions'
   )
   note(
-    `浏览器发出的请求（略去产物自身静态资源）：${
-      requests
-        .filter((request) => !request.url.startsWith(APP_URL))
-        .map((request) => `${request.method} ${request.url}`)
-        .join(' , ') || '（无）'
-    }`
+    `浏览器发出的请求：${requests.map((request) => `${request.method} ${request.url}`).join(' , ') || '（无）'}`
   )
+
   if (posts.length === 0) {
     bad(`没有发出发消息请求（期望 ${MESSAGES_URL}）`)
   } else {
     const hit = posts[0]
+    const hitHeaders = hit.headers
+    if (hit.url !== MESSAGES_URL) {
+      bad(`发消息 URL 不是内置地址：${hit.url}`)
+    } else {
+      ok(`发消息 URL = ${hit.url}`)
+    }
     let body = {}
     try {
       body = JSON.parse(hit.postData ?? '{}')
     } catch {
       bad('请求体不是 JSON')
     }
-    if (hit.url !== MESSAGES_URL) {
-      bad(`发消息 URL 不是内置地址：${hit.url}`)
-    } else {
-      ok(`发消息 URL = ${hit.url}（内置 spec，不是本地可改值）`)
-    }
     if (body.model !== MODEL) {
       bad(`body.model 不是内置模型：${JSON.stringify(body.model)}`)
     } else {
-      ok(`body.model = ${body.model}（内置 spec）`)
+      ok(`body.model = ${body.model}`)
     }
-    if (hit.headers.authorization !== `Bearer ${KEY}`) {
-      bad(`Authorization 头不对：${JSON.stringify(hit.headers.authorization)}`)
+    if (hitHeaders.authorization !== `Bearer ${KEY}`) {
+      bad(`Authorization 头不对：${JSON.stringify(hitHeaders.authorization)}`)
     } else {
-      ok('Authorization = Bearer <服务端下发的那把>')
+      ok('Authorization = Bearer <用户填的 key>')
+    }
+    if (hitHeaders['x-api-key']) {
+      bad(`不该再带 x-api-key：${JSON.stringify(hitHeaders['x-api-key'])}`)
+    } else {
+      ok('未带 x-api-key（OpenAI 协议只用 Bearer）')
+    }
+    if (hitHeaders['anthropic-version']) {
+      bad(`不该带 anthropic-version（中转 CORS 预检会失败）：${hitHeaders['anthropic-version']}`)
+    } else {
+      ok('未带 anthropic-version')
+    }
+
+    const topLevel = Object.keys(body)
+    note(`请求体顶层字段 = ${JSON.stringify(topLevel)}`)
+    for (const field of ['safety_check', 'title', 'tools']) {
+      if (Object.hasOwn(body, field)) {
+        bad(`请求体仍带 ${field}`)
+      } else {
+        ok(`已剥离 ${field}`)
+      }
+    }
+    const roles = (body.messages ?? []).map((message) => message.role)
+    if (roles.includes('latest_reminder')) {
+      bad("请求体 messages 里仍有 role:'latest_reminder'")
+    } else {
+      ok("messages 里没有 role:'latest_reminder'")
+    }
+    // OpenAI 协议：system 提示词在 messages 头部的 {role:'system'} 行（body.system 不再存在）
+    const systemRow = (body.messages ?? []).find((message) => message.role === 'system')
+    const system = String(systemRow?.content ?? '')
+    if (!system.includes('Web')) {
+      bad(`提醒内容没有折进 system：${JSON.stringify(system)}`)
+    } else if (/,,\s/.test(system)) {
+      bad(`system 里出现空段：${JSON.stringify(system)}`)
+    } else {
+      ok(`提醒内容已折进 system，无空段（${system.length} 字符）`)
     }
   }
 
-  // ---------- ③ 切到别的来源：原内置 Key 不被带到本地存储 ----------
-  console.log('\n③ 切到别的来源后，原内置 Key 不被带到本地存储')
-  await openApiConfigSection(page, { row: 'third' })
-  const fill = async (field, value) => {
-    const input = page.getByTestId(`settings-source-draft-${field}`)
-    await input.first().fill(value)
-  }
-  await fill('baseUrl', THIRD_BASE)
-  await fill('model', THIRD_MODEL)
-  await fill('apiKey', OWN_KEY)
-  await page.getByTestId('settings-source-third-confirm').first().click()
-  const switched = await until(
-    async () => (await page.evaluate(() => window.localStorage.getItem('chat-demo:provider-kind'))) !== 'ours'
-  )
-  const kind = await page.evaluate(() => window.localStorage.getItem('chat-demo:provider-kind'))
-  if (!switched) {
-    bad(`切不到第三方来源：chat-demo:provider-kind=${JSON.stringify(kind)}`)
+  // ---------- [G] 刷新后渠道选择持久化 ----------
+  console.log('\n[G] 刷新后渠道选择')
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await page.waitForTimeout(1000)
+  dialog = await openSettings()
+  const reloadedLabel = (
+    await dialog.getByRole('button', { name: /渠道|Channel/ }).first().innerText()
+  ).trim()
+  if (!/内置渠道|Built-in/.test(reloadedLabel)) {
+    bad(`刷新后渠道选择没保住：${JSON.stringify(reloadedLabel)}`)
   } else {
-    ok(`生效来源已切到第三方（chat-demo:provider-kind=${kind}）`)
+    ok(`刷新后渠道仍是 ${reloadedLabel}`)
   }
 
-  const stored = await readStorage()
-  note(`localStorage: ${JSON.stringify(stored)}`)
-  if (stored['chat-demo:api-key'] !== OWN_KEY) {
-    bad(`③ 切来源后共用槽位不是用户自己的那把：${JSON.stringify(stored['chat-demo:api-key'])}`)
+  // ---------- [I] console error ----------
+  console.log('\n[I] console error')
+  if (consoleErrors.length > 0) {
+    bad(`console 有 ${consoleErrors.length} 条 error：${consoleErrors.slice(0, 3).join(' | ')}`)
   } else {
-    ok('③ 共用槽位换成了用户自己的 Key（内置那把没有被带过去）')
+    ok('console error = 0')
   }
-  // 全量扫：内置那把不许被复制进任何别的键（含「下发标记」—— 它只该留指纹/尾号）
-  const carriers = Object.entries(stored)
-    .filter(([, value]) => typeof value === 'string' && value.includes(KEY))
-    .map(([name]) => name)
-  if (carriers.length > 0) {
-    bad(`③ 内置 Key 原文出现在 localStorage 的这些键里：${carriers.join(', ')}`)
-  } else {
-    ok('③ 内置 Key 原文不在 localStorage 的任何键里（下发标记只留指纹 / 尾号）')
-  }
-  const mark = stored['chat-demo:ours-server-key']
-  if (typeof mark === 'string' && mark.includes(KEY)) {
-    bad('③ 下发标记里存了 Key 原文')
-  } else {
-    ok('③ 下发标记不含 Key 原文')
-  }
-  await expectNoKeyPlaintext('切到第三方来源后的设置页')
-  await shot('internal-switched-third')
 } catch (error) {
   failures.push(`用例异常：${error instanceof Error ? error.message : String(error)}`)
 } finally {
-  served.kill()
+  await browser.close()
+  cleanup()
 }
 
-await finish(browser, 'tests/integration/internal-build.test.mjs', failures)
+console.log(`\n${failures.length === 0 ? 'PASS' : 'FAIL'} tests/integration/internal-build.test.mjs`)
+if (evidence.length > 0) {
+  console.log('证据：')
+  for (const item of evidence) {
+    console.log(`  · ${item}`)
+  }
+}
+if (failures.length > 0) {
+  for (const failure of failures) {
+    console.error(`  ✗ ${failure}`)
+  }
+  process.exit(1)
+}

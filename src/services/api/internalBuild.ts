@@ -8,9 +8,7 @@
  */
 
 /**
- * 是否内测构建：由 rspack 的 DefinePlugin 注入（`INTERNAL_BUILD=1 pnpm build:internal`）。
- * 非打包环境（node 单测直接 import 源码、dev server 默认构建）取不到该常量，
- * 用 try/catch 兜底成 false，避免 ReferenceError。
+ * 是否内测构建：定义在 `../internalBuildFlag.ts`（无依赖的叶子模块，i18n 也用它），
+ * 这里 re-export 保持旧导入路径不变。
  */
-export const INTERNAL_BUILD: boolean =
-  typeof __INTERNAL_BUILD__ === 'undefined' ? false : __INTERNAL_BUILD__
+export { INTERNAL_BUILD } from '../internalBuildFlag.js'

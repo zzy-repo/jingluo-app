@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import { getApiOrigin, getLegacyHosts } from '@jingluo/app-config'
 import { captureStateSnapshot, recordAction } from '../diagnostics/collector.js'
 import { cacheCustomerId, resetCustomerIdCache } from '../ours/customerId.js'
 import {
@@ -11,21 +12,20 @@ import {
   type KeyIdentityView,
 } from '../invite/keyIdentity.js'
 import { isKeyFormatInvalid } from './keyFailure.js'
-import { checkSendConfig, type SendConfigVerdict } from './sendConfigCheck.js'
 import {
-  managedKeyVerdict,
-  serverKeyMark,
-  usesManagedKey,
-  type ManagedKeyVerdict,
-  type ServerKeyMark,
-} from './managedKey.js'
+  createSecureCredential,
+  type CredentialMigrationResult,
+  type LegacyTextStore,
+  type SecureProtection,
+} from '../platform/secureCredential.js'
+import { createWebLocalSecureBackend } from '../platform/secureStoreSelection.js'
+import type { StorageLike } from '../platform/secureStoreWeb.js'
 import {
   DEFAULT_PROVIDER_KIND,
   getSpec,
   isUserField,
   isProviderKind,
   type ProviderKind,
-  type ProviderProtocol,
   type ProviderSpec,
 } from './providers.js'
 
@@ -33,7 +33,10 @@ import {
  * 配置：当前渠道 + 三个字段，全部存 localStorage。
  * - chat-demo:provider-kind        当前渠道（deepseek / anthropic / openai / ours）；旧用户没有这个 key，
  *                                  按当前构建的默认渠道处理（内测包 ours / 标准包 deepseek）
- * - chat-demo:api-key              API Key：**所有渠道共用一把**（切换渠道不丢，界面会提示可重填）
+ * - chat-demo:api-key              API Key：**所有渠道共用一把**（切换渠道不丢，界面会提示可重填）。
+ *                                  W4-G 起它不再是唯一存放点：真正的读写在 SecureStorePort
+ *                                  （`chat-demo:secure:api-key`），这个键降级为「迁移来源 + 兼容镜像」，
+ *                                  见下面 `apiKeyCredential` 的注释。
  * - chat-demo:base-url:<渠道>      用户自填渠道（anthropic / openai）的服务地址，按渠道分开存，
  *                                  切渠道不会把 A 的地址带给 B
  * - chat-demo:model:<渠道>         同上，按渠道分开存的模型
@@ -54,7 +57,7 @@ export type ApiConfig = {
 }
 
 /** 构建期注入的默认服务地址，仅在服务类型与已存值都取不到时兜底 */
-export const DEFAULT_BASE_URL: string = __API_ORIGIN__
+export const DEFAULT_BASE_URL: string = getApiOrigin()
 export const DEFAULT_MODEL = 'deepseek-flash'
 
 export const CONFIG_KEYS = {
@@ -69,24 +72,6 @@ export const CONFIG_KEYS = {
    * 「这条记录还是不是当前这把 Key 的」（判定在 `../invite/keyIdentity.ts`，这里只管读写）。
    */
   keyIdentity: 'chat-demo:key-identity',
-  /**
-   * 「我们的渠道」服务端下发标记（Issue #596）：`{f: 指纹, tail: 尾 4 位, at: 下发时间, id?: Key 的 id}`。
-   *
-   * 与 `chat-demo:api-key` 分开存，理由和上面的身份记录一样：Key 会被多条路径覆写，
-   * 而「这把 Key 是服务端给的那把吗」必须能独立回答。**只有下发成功才会写它**
-   * （`applyManagedKey`），手填走 `setApiKey` 写不到这里 —— 所以「手填混过发送前校验」
-   * 在结构上不可能发生。
-   */
-  serverKey: 'chat-demo:ours-server-key',
-  /**
-   * 第三方服务的协议判定缓存（Issue #794）：`{ "<baseUrl>": { p: 'anthropic'|'openai', at: 毫秒 } }`。
-   *
-   * 只有**兜底探测**（地址主机与模型名都判不出来时的那一次 `GET /v1/models`）的结论落在这里：
-   * 按 baseUrl 存，下次同一条地址直接用，不再探第二遍（issue 的「只探一次、缓存结果」）。
-   * 它不是第二个渠道状态 —— 真正生效的协议始终是 `chat-demo:provider-kind`，
-   * 这里只是「这条地址上次探出来是什么」的备忘录（判定逻辑在 `./protocolDetect.ts`）。
-   */
-  protocolCache: 'chat-demo:protocol-cache',
 } as const
 
 /** 用户自填字段按渠道分开存：chat-demo:base-url:anthropic 这类 */
@@ -104,18 +89,84 @@ const read = (key: string) => {
   }
 }
 
-const write = (key: string, value: string | null): boolean => {
+const write = (key: string, value: string | null) => {
   try {
     if (value === null) {
       localStorage.removeItem(key)
     } else {
       localStorage.setItem(key, value)
     }
-    return true
   } catch {
-    return false
+    // 存储不可用时只在内存中生效
   }
 }
+
+// ------------------------------------------------------------------ API Key 的存放介质（W4-G）
+
+/**
+ * 凭据字段清单（W4-G 只动这一项，理由是审计给的级别）：
+ *
+ * | 字段 | 位置 | 级别 | 处理 |
+ * |---|---|---|---|
+ * | API Key | `chat-demo:api-key` | **A（可直接盗刷）** | 经 SecureStorePort 读写，见下 |
+ * | Key 身份记录 | `chat-demo:key-identity` | B（只有不可逆指纹，不含 Key） | **不动**：它不是凭据，且读写点全同步 |
+ *
+ * 账号 token：审计结论是「本应用没有账号 token 概念，凭据就是 API Key」（Bearer / x-api-key），
+ * 所以这一项没有第二个字段要迁。
+ *
+ * **介质诚实（验收口径）**：`createWebLocalSecureBackend()` 的介质是 `'plain-storage'` ——
+ * WebView localStorage 换了个 key，**不是加密**。所以这个账号今天的安全收益是 **0**：
+ * 能读 App 私有目录的路径照样读得到 Key 明文，`allowBackup="true"` 的 Auto Backup 照样能带走它。
+ * 真正落地提升只有一条路（原生 Keystore / Keychain 适配器 + 把 Manifest 的 allowBackup 关掉或
+ * 精确排除凭据），本机都没有条件做：见 `02-交付台账/refactor-deliverables/evidence/w4-g-report.md`。
+ *
+ * 介质不比明文强时，`secureCredential` 会继续写一份**明文本地镜像**（就是 `chat-demo:api-key`）：
+ * 它不降低安全性（同一个文件、同一档保护），也不提供安全性 —— 它的作用是「旧读点 / 回退旧版本
+ * 仍然读得到同一把 Key」。介质一旦换成 OS 托管，镜像自动停写，并由下面的启动迁移清掉历史残留。
+ */
+const legacyTextStore: LegacyTextStore = {
+  getItem: (key) => read(key),
+  setItem: (key, value) => write(key, value),
+  removeItem: (key) => write(key, null),
+}
+
+/** 宿主 localStorage；取不到（无痕 / 分区存储被拒）= null，端口会报 unavailable，迁移失败关闭 */
+const hostStorage = (): StorageLike | null => {
+  try {
+    return typeof localStorage === 'undefined' ? null : localStorage
+  } catch {
+    return null
+  }
+}
+
+const apiKeyBackend = createWebLocalSecureBackend(hostStorage())
+
+const apiKeyCredential = createSecureCredential({
+  backend: apiKeyBackend,
+  secureKey: 'api-key',
+  legacyKey: CONFIG_KEYS.apiKey,
+  legacy: legacyTextStore,
+  onResult: (result) => {
+    /**
+     * 只在「真的动过东西」时记一条：migrated / already-migrated（清了明文）与 failed。
+     * empty / hydrated / superseded 是每次启动的常态，记进去只会淹没真正的事件。
+     * 另外：没有明文可迁 + 介质不可用（无痕 / 分区存储被拒）也不算事件 —— 结果里照样是
+     * `failed`（调用方读得到），只是不必进诊断流水。
+     */
+    const nothingToMigrate = result.status === 'failed' && result.legacyRetained === false
+    if (result.status === 'empty' || result.status === 'hydrated' || result.status === 'superseded' || nothingToMigrate) {
+      return
+    }
+    // 只记结论 / 介质 / 分类，绝不记 Key 原文（连长度都不记：这条路径上没有诊断需要）
+    recordAction('config_change', 'provider-api-key-store', {
+      result: result.status,
+      backend: apiKeyBackend.name,
+      protection: apiKeyBackend.protection,
+      ...(result.kind === undefined ? {} : { kind: result.kind }),
+      ...(result.legacyRetained === undefined ? {} : { legacyRetained: result.legacyRetained }),
+    })
+  },
+})
 
 /**
  * 服务地址校验：必须是 http(s) 且能被 new URL() 解析，保存时去掉尾斜杠。
@@ -166,12 +217,12 @@ const readHost = (baseUrl: string): string => {
  * - 第二代：beta.8 及之前的对话上游（现行地址见 providers.ts 的 ours.defaults）
  *
  * 用户本地存过这些地址的话，升级后它们已经不通了；读到即视为「没配过」，
- * 回落到当前 spec 的内置默认（对话上游 = config/endpoints.json 的 consume.baseUrl，#869）。
+ * 回落到当前 spec 的内置默认（对话上游 = config/endpoints.json 的 chatBaseUrl）。
  *
  * 名单本身来自 config/endpoints.json 的 `legacyHosts`（#274）：它是**旧域名重写表**，
  * 迁移一次加一行，删了会让老配置失联，所以只搬来源、不删不缩。
  */
-export const LEGACY_HOSTS: readonly string[] = __ENDPOINTS__.legacyHosts
+export const LEGACY_HOSTS: readonly string[] = getLegacyHosts()
 
 /** 已存地址是否指向已下线的主机 */
 const isLegacyHost = (baseUrl: string): boolean => {
@@ -244,9 +295,7 @@ const storedModel = (kind: ProviderKind): string => {
 export const readLegacySharedModel = (): string => (read(CONFIG_KEYS.model) ?? '').trim()
 
 /** 迁移专用：清掉老版共享模型键（等价于用户手工 `removeItem('chat-demo:model')`） */
-export const clearLegacySharedModel = (): void => {
-  write(CONFIG_KEYS.model, null)
-}
+export const clearLegacySharedModel = (): void => write(CONFIG_KEYS.model, null)
 
 /**
  * 迁移专用：按原样读 / 写任意配置键。
@@ -256,9 +305,7 @@ export const clearLegacySharedModel = (): void => {
  * 的口径统一，也让宿主能力盘点（docs/capabilities/host.md）只多一个调用点而不是一个新文件。
  */
 export const readConfigValue = (key: string): string | null => read(key)
-export const writeConfigValue = (key: string, value: string | null): void => {
-  write(key, value)
-}
+export const writeConfigValue = (key: string, value: string | null): void => write(key, value)
 
 /**
  * 迁移专用：清键之后把界面 state 里的模型同步成当前渠道真正生效的值。
@@ -275,13 +322,13 @@ const initialKind = getProviderKind()
 /** 已保存的原始值（空串表示没配置过，使用默认值） */
 export const useApiConfig = create<ApiConfig>(() => ({
   kind: initialKind,
-  apiKey: read(CONFIG_KEYS.apiKey) ?? '',
+  apiKey: apiKeyCredential.read(),
   baseUrl: storedBaseUrl(initialKind),
   model: storedModel(initialKind),
 }))
 
 /**
- * 当前渠道是不是「我们的渠道」（自有渠道）。
+ * 当前渠道是不是「内置渠道」（自有渠道）。
  *
  * 判定源只有渠道本身（`chat-demo:provider-kind === 'ours'`，见 providers.ts 的 spec），
  * 不看地址、不看域名——第三方 / 自定义 baseUrl 一律不算，所以这里也不硬编码任何主机。
@@ -298,7 +345,8 @@ export const getCurrentSpec = (): ProviderSpec => getSpec(getProviderKind())
  * 服务地址：已存的值优先（升级前配过中转的用户保持原样），
  * 其次用当前 spec 的内置默认，最后回落到构建期地址。
  */
-const resolveBaseUrl = (spec = getCurrentSpec()): string => {
+const resolveBaseUrl = (): string => {
+  const spec = getCurrentSpec()
   if (spec.locked) {
     // 内置锁定渠道（ours）：地址由 spec.defaults 决定，已存值一律不参与
     return spec.defaults?.baseUrl ?? DEFAULT_BASE_URL
@@ -324,68 +372,15 @@ const resolveModel = (): string => {
   return spec.defaults?.model ?? DEFAULT_MODEL
 }
 
-/** 每次请求都重新读取，切换/修改后立即生效 */
-export const getApiKey = (): string => read(CONFIG_KEYS.apiKey) ?? ''
+/**
+ * 每次请求都重新读取，切换/修改后立即生效。
+ *
+ * W4-G：读的是凭据的内存镜像（介质 = SecureStorePort）。迁移没跑完 / 跑失败时镜像为空，
+ * `read()` 会回落读旧明文 —— 也就是改动前的行为，所以老用户在第一条消息里就不会「Key 不见了」。
+ */
+export const getApiKey = (): string => apiKeyCredential.read()
 export const getBaseUrl = (): string => resolveBaseUrl()
 export const getModel = (): string => resolveModel()
-
-// ---------------------------------------------------------------- 发送前必错配置（#490）
-
-/**
- * 已存地址的**原样**（不经过 `normalizeBaseUrl`，只按已下线主机那条既有规矩丢弃）。
- *
- * 为什么不复用 `storedBaseUrl`：那个函数回答的是「发请求时用哪个地址」，非法值会被
- * `normalizeBaseUrl` 判成 `''`（于是请求悄悄落到构建期默认地址上）；而 #490 要回答的是
- * 「用户到底填了什么」—— 填成 `api.example.com`（缺协议）时，`storedBaseUrl` 已经把它抹成 `''`，
- * 于是「缺协议」这一类**永远命中不了**。原样读出来才判得清他是没填，还是填错了。
- */
-const rawStoredBaseUrl = (kind: ProviderKind): string => {
-  const spec = getSpec(kind)
-  if (spec.locked || !isUserField(spec, 'baseUrl')) {
-    // 内置地址的渠道（ours）与地址不可编辑的官方渠道：用户没有「填过」，不该被这一栏判死
-    return ''
-  }
-  const key = kind === LEGACY_KIND ? CONFIG_KEYS.baseUrl : scopedKey('baseUrl', kind)
-  return dropLegacyHost((read(key) ?? '').trim())
-}
-
-/**
- * 「地址到底填了什么」：已存值优先，其次 spec 内置默认；**不套构建期的 `DEFAULT_BASE_URL`**。
- *
- * 为什么要与 `getBaseUrl()` 分开：那个兜底（`__API_ORIGIN__`）是给「只有一个官方渠道」的年代
- * 用的，对自填渠道来说它是**别人的地址**。判定「用户填了没有」必须看用户真正填的那一份，
- * 否则空地址会被兜底填成一个看着合法的 URL，拦截永远命中不了（#490 的第 3 类）。
- */
-export const configuredBaseUrl = (): string => {
-  const spec = getCurrentSpec()
-  if (spec.locked) {
-    return spec.defaults?.baseUrl ?? ''
-  }
-  return rawStoredBaseUrl(spec.kind) || spec.defaults?.baseUrl || ''
-}
-
-/**
- * 「模型到底填了什么」：与 `configuredBaseUrl` 同一个理由，**不套 `DEFAULT_MODEL`**。
- *
- * 以前自填渠道没填模型时，`getModel()` 会回 `deepseek-flash`（官方渠道的默认值），
- * 于是一个「必错配置」在界面上看着完全正常 —— 请求发出去只会换回 400 模型不存在（#490 的第 1 类）。
- */
-export const configuredModel = (): string => {
-  const spec = getCurrentSpec()
-  if (spec.locked) {
-    return spec.defaults?.model ?? ''
-  }
-  return storedModel(spec.kind) || spec.defaults?.model || ''
-}
-
-/**
- * 发送前必错配置判定：把「当前渠道 + 用户真正填的值」喂给纯函数 `checkSendConfig()`。
- *
- * 判定逻辑一个字都不在这里（`sendConfigCheck.ts` 是纯函数、可单测）；这里只负责**取哪几个值**。
- * `spec` 也传进去：接口尾巴是从渠道表派生的，判定要知道「当前渠道的接口长什么样」。
- */
-export const checkCurrentSendConfig = (): SendConfigVerdict =>
-  checkSendConfig({ spec: getCurrentSpec(), baseUrl: configuredBaseUrl(), model: configuredModel() })
 
 // ------------------------------------------------------------------ Key 身份（Issue #451）
 
@@ -403,7 +398,7 @@ export const getCurrentKeyIdentity = (): KeyIdentityView =>
 /**
  * 记一次「这把 Key 刚刚被确认可用」（Issue #451 第 1 点）。
  *
- * **只在真的拿到成功应答时调**：设置里校验 Key、连通性测试、我们的渠道 Key 探测、
+ * **只在真的拿到成功应答时调**：设置里校验 Key、连通性测试、内置渠道 Key 探测、
  * 重置额度、兑换卡密五处。当前没有 Key → 什么都不写（返回 false）。
  *
  * 为什么不在这里猜测聊天是否成功：那条路径在 `services/chat/*`，不在 #451 允许改动的文件面内，
@@ -420,104 +415,6 @@ export const recordKeySuccess = (apiKey?: string, at: number = Date.now()): bool
 }
 
 /**
- * 服务端下发标记的存储形态（Issue #596）：键名压到最短，坏数据一律当没有。
- * 只留指纹 / 尾号 / 时间 / id —— **Key 原文不进这条记录**（与 #451 的身份记录同一口径）。
- */
-const isServerKeyMark = (value: unknown): value is ServerKeyMark => {
-  if (value === null || typeof value !== 'object') {
-    return false
-  }
-  const record = value as Record<string, unknown>
-  return (
-    typeof record.fingerprint === 'string' &&
-    record.fingerprint !== '' &&
-    typeof record.tail === 'string' &&
-    typeof record.at === 'number' &&
-    Number.isFinite(record.at)
-  )
-}
-
-/** 已记录的服务端下发标记；没下发过 / 记录坏了都是 null */
-export const getServerKeyMark = (): ServerKeyMark | null => {
-  const raw = read(CONFIG_KEYS.serverKey)
-  if (raw === null) {
-    return null
-  }
-  try {
-    const parsed: unknown = JSON.parse(raw)
-    return isServerKeyMark(parsed) ? parsed : null
-  } catch {
-    return null
-  }
-}
-
-/**
- * 记下「服务端刚才把这把 Key 下发给了本机」。**只在下发成功之后调用**（见 managedKey.ts）。
- *
- * 单独一个函数而不是塞进 `setApiKey`：手填 Key 与下发 Key 必须走两条路，
- * 否则「标记还在、Key 被换掉」这种事故就能靠手填复现（#596 第 3 条要防的就是它）。
- */
-export const markServerKey = (apiKey: string, id?: number, at: number = Date.now()): boolean => {
-  const value = apiKey.trim()
-  if (value === '') {
-    return false
-  }
-  const mark = serverKeyMark(value, at, id)
-  return write(CONFIG_KEYS.serverKey, JSON.stringify(mark))
-}
-
-/** 清掉下发标记（退出账号 / 记录坏了自愈时用）；不动 Key 本身 */
-export const clearServerKeyMark = (): void => {
-  write(CONFIG_KEYS.serverKey, null)
-}
-
-/**
- * 落盘一把**服务端下发**的 Key：Key 本身 + 下发标记**同时写**（Issue #596 第 3 条）。
- *
- * 两件事分开写会出现「界面尾号来自 A、请求用的是 B」的中间态；这一个入口保证
- * 「显示的那把 = 发送时用的那把 = 服务端刚下发的那把」。
- */
-export const applyManagedKey = (
-  apiKey: string,
-  id?: number,
-  options?: { selectBuiltin: boolean }
-): boolean => {
-  const value = apiKey.trim()
-  if (value === '') {
-    return false
-  }
-  const previousKey = getApiKey()
-  const previousMark = read(CONFIG_KEYS.serverKey)
-  const previousKind = read(CONFIG_KEYS.kind)
-  const select = options?.selectBuiltin && !usesManagedKey(getProviderKind())
-  // 共享密钥会用于当前渠道。先确保存储能切到内置服务，再写密钥，三项写完才通知界面。
-  if (select && !write(CONFIG_KEYS.kind, 'ours')) {
-    return false
-  }
-  if (!markServerKey(value, id) || !write(CONFIG_KEYS.apiKey, value)) {
-    write(CONFIG_KEYS.serverKey, previousMark)
-    if (select) {
-      write(CONFIG_KEYS.kind, previousKind)
-    }
-    return false
-  }
-  if (select) {
-    updateProviderState('ours')
-  }
-  updateApiKeyState(value, previousKey)
-  return true
-}
-
-/**
- * 「我们的渠道」下本机 Key 与服务端的关系（Issue #596 的判据）。
- * 其它渠道恒为 `ok` —— 那是用户自己的 Key，我们不管。
- */
-export const getManagedKeyVerdict = (): ManagedKeyVerdict =>
-  usesManagedKey(getProviderKind())
-    ? managedKeyVerdict({ localKey: getApiKey(), mark: getServerKeyMark() })
-    : 'ok'
-
-/**
  * 发送前能不能放行（Issue #451 第 2 点）：`ok` 放行 / `missing` 没填 / `format` 本地就能判死的格式问题。
  *
  * 三态而不是布尔：调用方对前三者的处理不同 ——
@@ -526,22 +423,12 @@ export const getManagedKeyVerdict = (): ManagedKeyVerdict =>
  *    不给他这句话，他只会以为 Key 被删了；
  *  - 两者都**不发请求**，所以拿不到 401 也拿不到上游原文 —— 这条拦截的全部价值就在这里。
  *
- * #596 给「我们的渠道」加了两档（`claim` / `stale`），排在最前面：这两档说的是
- * 「本地 Key 不是服务端那把」，先于格式判断 —— 一把格式完美的手填 Key 同样要被拦。
- *
- * 判据只有 `isKeyFormatInvalid`（#374 定的口径）+ `managedKeyVerdict`（#596），本函数不另立一套：
+ * 判据只有 `isKeyFormatInvalid`（#374 定的口径），本函数不另立一套：
  * 两处判断一旦分叉，就会出现「发送被拦、但失败文案说没问题」这种互相打架的状态。
  */
-export type PreSendApiKeyStatus = 'ok' | 'missing' | 'format' | 'claim' | 'stale'
+export type PreSendApiKeyStatus = 'ok' | 'missing' | 'format'
 
 export const checkApiKeyBeforeSend = (): PreSendApiKeyStatus => {
-  if (usesManagedKey(getProviderKind())) {
-    const verdict = getManagedKeyVerdict()
-    if (verdict !== 'ok') {
-      return verdict === 'stale' ? 'stale' : 'claim'
-    }
-    return 'ok'
-  }
   const apiKey = getApiKey()
   if (apiKey.trim() === '') {
     return 'missing'
@@ -578,10 +465,7 @@ export const joinUrl = (baseUrl: string, path: string): string => {
 /** GET 模型列表：baseUrl + paths.models（官方 /models，Anthropic 兼容 /v1/models） */
 export const getModelsUrl = (): string => joinUrl(getBaseUrl(), getCurrentSpec().paths.models)
 /** 发消息：baseUrl + paths.messages */
-export const getMessagesUrl = (kind = getProviderKind()): string => {
-  const spec = getSpec(kind)
-  return joinUrl(resolveBaseUrl(spec), spec.paths.messages)
-}
+export const getMessagesUrl = (): string => joinUrl(getBaseUrl(), getCurrentSpec().paths.messages)
 /** ASR / TTS 等工具接口前缀 */
 export const getToolsBaseUrl = (): string => joinUrl(getBaseUrl(), getCurrentSpec().paths.tools)
 
@@ -603,10 +487,6 @@ export const supportsFileUpload = (): boolean => Boolean(getCurrentSpec().paths.
 export const setProviderKind = (kind: ProviderKind) => {
   const next = isProviderKind(kind) ? kind : DEFAULT_PROVIDER_KIND
   write(CONFIG_KEYS.kind, next)
-  updateProviderState(next)
-}
-
-const updateProviderState = (next: ProviderKind): void => {
   // 地址/模型按渠道分开存，切换后要把界面上的已存值换成新渠道的
   useApiConfig.setState({ kind: next, baseUrl: storedBaseUrl(next), model: storedModel(next) })
   recordAction('config_change', 'provider-kind', { result: 'saved', kind: next })
@@ -617,11 +497,9 @@ const updateProviderState = (next: ProviderKind): void => {
 export const setApiKey = (apiKey: string) => {
   const value = apiKey.trim()
   const previous = getApiKey()
-  write(CONFIG_KEYS.apiKey, value || null)
-  updateApiKeyState(value, previous)
-}
-
-const updateApiKeyState = (value: string, previous: string): void => {
+  // W4-G：经 SecureStorePort 写（同步镜像 + 异步落地）。介质读不回来时 onResult 会记一条 failed，
+  // 明文镜像按介质强弱决定写不写 —— 细节见 `apiKeyCredential` 的注释，别在这里猜。
+  apiKeyCredential.write(value)
   useApiConfig.setState({ apiKey: value })
   /**
    * #451：Key 身份记录跟着这次写入走 ——
@@ -646,47 +524,17 @@ const updateApiKeyState = (value: string, previous: string): void => {
   })
 }
 
-/**
- * 读**指定来源槽位**已存的那一格（Issue #807）。
- *
- * 为什么需要「指定 kind」而不再只读当前生效来源：「模型来源」手风琴里，用户展开的是**正在查看**
- * 的那一行，它可以不是生效来源（展开 ≠ 生效，见 `sourceAccordion.ts` 文件头）。草稿要把
- * 「这一行自己的地址/模型」原样取回来，所以按 kind 读；值仍然只从既有的 scoped 键取，
- * 不新增第二份存储。
- *
- * 取不到用户填过的值时才回落到 `spec.defaults`（与 `getBaseUrl` / `getModel` 同一口径）。
- */
-export const readSourceField = (kind: ProviderKind, field: 'baseUrl' | 'model'): string => {
-  const spec = getSpec(kind)
-  if (!spec.locked) {
-    const stored = field === 'baseUrl' ? storedBaseUrl(kind) : storedModel(kind)
-    if (stored) {
-      return stored
-    }
-  }
-  const fallback = field === 'baseUrl' ? spec.defaults?.baseUrl : spec.defaults?.model
-  return fallback ?? ''
-}
-
-/**
- * 保存**指定来源槽位**的服务地址；非法返回 false 且不写入。空值等于清除（回到内置默认地址）。
- *
- * #807 起 `setBaseUrl(value)` 就是「对生效来源调用它」的简写 —— 字段的落盘位置没变，
- * 只是多了一个能指向「正在查看但不是生效来源」那一槽的入口。
- */
-export const setBaseUrlFor = (kind: ProviderKind, baseUrl: string): boolean => {
-  const spec = getSpec(kind)
+/** 保存服务地址；非法返回 false 且不写入。空值等于清除（回到内置默认地址） */
+export const setBaseUrl = (baseUrl: string): boolean => {
+  const spec = getCurrentSpec()
   if (!isUserField(spec, 'baseUrl')) {
     // 内置地址的渠道（deepseek / ours）：写不进去（设置页也不渲染这一行）
     return false
   }
-  const effective = kind === getProviderKind()
-  const key = scopedKey('baseUrl', kind)
+  const key = scopedKey('baseUrl', spec.kind)
   if (!baseUrl.trim()) {
     write(key, null)
-    if (effective) {
-      useApiConfig.setState({ baseUrl: '' })
-    }
+    useApiConfig.setState({ baseUrl: '' })
     return true
   }
   const value = normalizeBaseUrl(baseUrl)
@@ -695,31 +543,23 @@ export const setBaseUrlFor = (kind: ProviderKind, baseUrl: string): boolean => {
     return false
   }
   write(key, value)
-  if (effective) {
-    useApiConfig.setState({ baseUrl: value })
-  }
+  useApiConfig.setState({ baseUrl: value })
   recordAction('config_change', 'provider-base-url', { result: 'saved', host: readHost(value) })
   void captureStateSnapshot('after-config-change')
   return true
 }
 
-/** 保存服务地址（生效来源）；非法返回 false 且不写入。空值等于清除（回到内置默认地址） */
-export const setBaseUrl = (baseUrl: string): boolean => setBaseUrlFor(getProviderKind(), baseUrl)
-
-/** 保存**指定来源槽位**的模型；空值非法（返回 false），清除请传 `reset` */
-export const setModelFor = (kind: ProviderKind, model: string, reset = false): boolean => {
-  const spec = getSpec(kind)
+/** 保存模型；空值非法（返回 false），清除请传 null */
+export const setModel = (model: string, reset = false): boolean => {
+  const spec = getCurrentSpec()
   if (!isUserField(spec, 'model')) {
     // 内置模型的渠道（deepseek / ours）：写不进去（设置页也不渲染这一行）
     return false
   }
-  const effective = kind === getProviderKind()
-  const key = scopedKey('model', kind)
+  const key = scopedKey('model', spec.kind)
   if (reset) {
     write(key, null)
-    if (effective) {
-      useApiConfig.setState({ model: '' })
-    }
+    useApiConfig.setState({ model: '' })
     return true
   }
   const value = model.trim()
@@ -728,175 +568,60 @@ export const setModelFor = (kind: ProviderKind, model: string, reset = false): b
     return false
   }
   write(key, value)
-  if (effective) {
-    useApiConfig.setState({ model: value })
-  }
+  useApiConfig.setState({ model: value })
   recordAction('config_change', 'provider-model', { result: 'saved', model: value })
   void captureStateSnapshot('after-config-change')
   return true
 }
 
-/** 保存模型（生效来源）；空值非法（返回 false），清除请传 `reset` */
-export const setModel = (model: string, reset = false): boolean =>
-  setModelFor(getProviderKind(), model, reset)
+// ------------------------------------------------------------------ 凭据存储接线（W4-G）
 
-// ------------------------------------------- 第三方服务的协议自动适配（Issue #794）
-
-/**
- * 是不是「第三方服务」那两种协议（`openai` / `anthropic`）。
- *
- * #794 之后这两种协议**不再是两个渠道**：用户只填「服务地址 / API Key / 模型」，
- * 协议由 `./protocolDetect.ts` 按地址主机、模型名、缓存、老配置提示依次判定。
- * 判定逻辑本身不在这里（本文件只管存取），这里只给出「谁属于第三方服务这一个槽位」。
- */
-export const isThirdPartyKind = (kind: ProviderKind): kind is ProviderProtocol =>
-  kind === 'anthropic' || kind === 'openai'
-
-/** 第三方协议的另一半（`openai` ↔ `anthropic`）；不是第三方就返回 null */
-const otherThirdPartyKind = (kind: ProviderKind): ProviderKind | null => {
-  if (!isThirdPartyKind(kind)) {
-    return null
-  }
-  return kind === 'openai' ? 'anthropic' : 'openai'
-}
+/** 迁移只跑一次：启动时的自动调用与显式调用共享同一个 Promise，不许互相覆盖 */
+let apiKeyMigration: Promise<CredentialMigrationResult> | null = null
 
 /**
- * 协议自动判定把当前 kind 从 `openai` 换成 `anthropic`（或反向）时，把「服务地址 / 模型」搬过去。
+ * 一次性迁移：把老用户 localStorage 里的明文 Key 搬进安全存储，成功后清掉明文残留。
  *
- * 为什么必须搬：这两个字段是按渠道分开存的（`chat-demo:base-url:<渠道>`，见本文件头）。
- * 协议一换、键一换，用户刚填的地址就会「凭空消失」——那正是 #794 要避免的第二类事故
- * （「换个协议我填的东西全没了」）。#794 之后这两种协议共用**一个槽位**（用户不再二选一），
- * 所以这里是「搬」（写新键 + 清旧键），不是「各留一份」：留着两份就会有两份不一致的地址，
- * 下次判定换回来时谁说了算又成了猜。
- *
- * 只搬第三方 ↔ 第三方：官方（`deepseek`）与内置（`ours`）的地址/模型从不参与（前者属于官方端点、
- * 后者 locked 根本不落盘）。返回是否真的搬了值（用于诊断与单测）。
+ * - **可重入**：重复调用返回同一个结果；迁移逻辑本身也幂等（第二遍是 `hydrated`，不再写、不再清）。
+ * - **失败关闭**：任何一步失败都不动旧明文（`getApiKey()` 继续读得到，用户不会丢 Key），
+ *   失败分类在结果里，并已由 `apiKeyCredential` 的 onResult 记进诊断。
+ * - **对外 API 不变**：调用方照旧同步用 `getApiKey()` / `setApiKey()`，这里只换介质。
  */
-export const adoptThirdPartyConfig = (next: ProviderKind): boolean => {
-  if (!isThirdPartyKind(next)) {
-    return false
-  }
-  const from = otherThirdPartyKind(next)
-  if (from === null) {
-    return false
-  }
-  let moved = false
-  for (const field of ['baseUrl', 'model'] as const) {
-    const target = scopedKey(field, next)
-    if ((read(target) ?? '').trim() !== '') {
-      // 目标键已有值（例如老用户两种协议都填过）：协议是自动判定的，以「刚在用的这一份」为准
-      write(target, null)
-    }
-    const source = (read(scopedKey(field, from)) ?? '').trim()
-    if (source === '') {
-      continue
-    }
-    write(target, source)
-    write(scopedKey(field, from), null)
-    moved = true
-  }
-  if (moved) {
-    recordAction('config_change', 'third-party-adopt', { result: 'saved', from, to: next })
-  }
-  return moved
-}
-
-/** 判定缓存里的一条记录：只留协议与时间（坏数据一律当没有，见 `readCachedProtocol`） */
-type ProtocolCacheEntry = { p: ProviderProtocol; at: number }
-
-/** 缓存最多记多少条地址：够覆盖用户折腾过的几条中转，又不至于把 localStorage 塞满 */
-const PROTOCOL_CACHE_LIMIT = 8
-
-const readProtocolCache = (): Record<string, ProtocolCacheEntry> => {
-  const raw = read(CONFIG_KEYS.protocolCache)
-  if (raw === null || raw.trim() === '') {
-    return {}
-  }
-  try {
-    const parsed: unknown = JSON.parse(raw)
-    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return {}
-    }
-    const out: Record<string, ProtocolCacheEntry> = {}
-    for (const [baseUrl, value] of Object.entries(parsed as Record<string, unknown>)) {
-      if (value === null || typeof value !== 'object') {
-        continue
+export const migrateApiKeyToSecureStore = (): Promise<CredentialMigrationResult> => {
+  if (apiKeyMigration === null) {
+    apiKeyMigration = apiKeyCredential.migrate().then((result) => {
+      /**
+       * 迁完把界面 state 同步成介质里的值。store 的初值是模块加载时读的（那时镜像还空、读的是明文），
+       * 「上一次启动已经迁完、明文已被清掉」这一档只有在这里能补上 —— 否则界面显示空、请求却带着 Key。
+       * 值没变就不 setState：避免每次启动都白通知一轮订阅者。
+       */
+      const stored = apiKeyCredential.read()
+      if (useApiConfig.getState().apiKey !== stored) {
+        useApiConfig.setState({ apiKey: stored })
       }
-      const entry = value as Record<string, unknown>
-      const protocol = entry.p
-      const at = entry.at
-      if ((protocol === 'anthropic' || protocol === 'openai') && typeof at === 'number') {
-        out[baseUrl] = { p: protocol, at }
-      }
-    }
-    return out
-  } catch {
-    return {}
+      return result
+    })
   }
+  return apiKeyMigration
 }
 
-/** 这条地址上次探测出来的协议；没探过 / 记录坏了都是 null（调用方回落到下一条判据） */
-export const readCachedProtocol = (baseUrl: string): ProviderProtocol | null => {
-  const key = baseUrl.trim()
-  if (key === '') {
-    return null
-  }
-  return readProtocolCache()[key]?.p ?? null
-}
+/** 等最后一次 Key 写入落地（测试 / 退出前用；失败已在诊断里记过，这里不抛） */
+export const flushApiKeyStore = (): Promise<void> => apiKeyCredential.flush()
 
-/**
- * 记下「这条地址探测出来的协议是 X」（#794 的「判定结果落盘缓存，下次直接用」）。
- *
- * **只记成功探测的结论**：探测失败不写缓存（写一个猜的值会把下一次的真正探测挡在门外），
- * 失败时的兜底由调用方按 `openai` 发，不落盘。
- */
-export const rememberProtocol = (baseUrl: string, protocol: ProviderProtocol): boolean => {
-  const key = baseUrl.trim()
-  if (key === '' || (protocol !== 'anthropic' && protocol !== 'openai')) {
-    return false
-  }
-  const cache: Record<string, ProtocolCacheEntry> = { ...readProtocolCache(), [key]: { p: protocol, at: Date.now() } }
-  // 只留最近的几条：按时间戳排序后重建对象（不 delete 动态键，也顺手把插入顺序理顺）
-  const kept: Record<string, ProtocolCacheEntry> = {}
-  for (const [entryKey, entry] of Object.entries(cache)
-    .sort((left, right) => right[1].at - left[1].at)
-    .slice(0, PROTOCOL_CACHE_LIMIT)) {
-    kept[entryKey] = entry
-  }
-  write(CONFIG_KEYS.protocolCache, JSON.stringify(kept))
-  recordAction('config_change', 'third-party-protocol', {
-    result: 'detected',
-    protocol,
-    host: readHost(key),
-  })
-  return true
-}
+/** 当前 Key 的存放状态：界面 / 诊断 / 报告据此如实说明「到底强在哪」，不含 Key 原文 */
+export const getApiKeyStoreStatus = (): {
+  backend: string
+  protection: SecureProtection
+  mirrorsPlaintext: boolean
+  last: CredentialMigrationResult
+} => ({
+  backend: apiKeyBackend.name,
+  protection: apiKeyBackend.protection,
+  mirrorsPlaintext: apiKeyCredential.mirrorsPlaintext(),
+  last: apiKeyCredential.last(),
+})
 
-/**
- * 「第三方服务」这一行点进去时，表单该落在哪个协议上（#794 之后两种协议是同一个槽位）。
- *
- * 用户不再选协议，所以这个值只影响**读哪一份已存地址/模型**（按渠道分开存的，见文件头）：
- *  1. 当前 kind 本来就是第三方 → 就用它（来回切来源时不打乱手上的那份）；
- *  2. 否则看哪一边真存过地址/模型 → 用那一边（老用户配置在 anthropic 槽里，不能让他一进来就看到空表）；
- *  3. 都没存过 → `openai`（与 `protocolDetect` 的兜底一致：第三方服务默认按 OpenAI 兼容发）。
- *
- * 老配置不需要额外迁移：`chat-demo:provider-kind` 本来就是「上次用的协议」，它原值参与
- * `protocolDetect` 里「沿用既有字段」那一档（issue 说的「旧配置提示」）—— 不新增键，也不改写历史值。
- *
- * 只读判定，不写任何状态：真正落盘发生在用户填完之后（以及自动适配判定之后）。
- */
-export const thirdPartyEntryKind = (): ProviderProtocol => {
-  const current = getProviderKind()
-  if (isThirdPartyKind(current)) {
-    return current
-  }
-  for (const kind of ['anthropic', 'openai'] as const) {
-    if (
-      (read(scopedKey('baseUrl', kind)) ?? '').trim() !== '' ||
-      (read(scopedKey('model', kind)) ?? '').trim() !== ''
-    ) {
-      return kind
-    }
-  }
-  return 'openai'
-}
+// 启动即迁移一次：老用户的明文 Key 在这一刻搬进介质、并清掉明文残留。
+// 不 await（模块初始化必须同步完成）；失败不抛出，只体现在 getApiKeyStoreStatus().last 与诊断里。
+void migrateApiKeyToSecureStore()
+

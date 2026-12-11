@@ -1,0 +1,26 @@
+{
+  "name": "@jingluo/contracts",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "跨端零依赖契约：文件/存储/备份/迁移端口与 DTO 的唯一真源。禁止任何第三方依赖与平台库。",
+  "exports": {
+    "./files": "./src/files.ts",
+    "./security": "./src/security.ts",
+    "./storage": "./src/storage.ts",
+    "./migration": "./src/migration.ts",
+    "./attachments": "./src/attachments.ts",
+    "./limits": "./src/limits.ts",
+    "./context": "./src/context.ts",
+    "./contextMode": "./src/contextMode.ts",
+    "./gatewayErrors": "./src/gatewayErrors.ts",
+    "./contextSync": "./src/contextSync.ts",
+    "./capability": "./src/capability.ts",
+    "./diagnosticsPorts": "./src/diagnosticsPorts.ts",
+    "./authWire": "./src/authWire.ts",
+    "./consumeEndpoints": "./src/consumeEndpoints.ts",
+    "./apiWire": "./src/apiWire.ts"
+  },
+  "sideEffects": false,
+  "matrixNote": "本包必须保持「纯 TS 零依赖」：不 import react*/expo*/idb/@capacitor/*/node 内置/DOM 全局。门禁 packages/contracts 由 scripts/check-mono-boundaries.mjs 的 MONO-CONTRACTS-ZERO 规则强制。"
+}

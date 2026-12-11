@@ -18,29 +18,11 @@
           "tests/unit/capabilities.test.mjs",
           "tests/unit/check-capabilities.test.mjs",
           "tests/integration/caps.test.mjs",
-          "tests/golden/g01-*.test.mjs",
-          "tests/golden/g16-*.test.mjs"
-        ],
-        "src/index.html": [
-          "tests/unit/legacy-boot-guard.test.mjs",
-          "tests/integration/paths.test.mjs",
-          "tests/integration/caps.test.mjs",
-          "tests/golden/g01-*.test.mjs"
-        ],
-        "src/app/**": [
-          "tests/unit/error-report.test.mjs",
-          "tests/unit/compat-guard-baseline.test.mjs",
-          "tests/unit/render-process-gone.test.mjs",
-          "tests/unit/modal-touch-scroll.test.mjs",
-          "tests/integration/error-boundary.test.mjs",
-          "tests/integration/domain01-*.test.mjs",
           "tests/golden/g01-*.test.mjs"
         ],
         "src/polyfills/**": [
           "tests/unit/legacy-polyfills.test.mjs",
           "tests/unit/legacy-replace-all.test.mjs",
-          "tests/unit/legacy-webview-compat.test.mjs",
-          "tests/unit/intl-displaynames-fallback.test.mjs",
           "tests/unit/intl-segmenter-fallback.test.mjs",
           "tests/unit/diagnostics-capability-truth.test.mjs",
           "tests/regression/issue-79-replace-all-polyfill.test.mjs",
@@ -48,36 +30,26 @@
         ],
         "src/utils/capabilities.ts": [
           "tests/unit/capabilities.test.mjs",
-          "tests/unit/capabilities-docs-sync.test.mjs",
           "tests/unit/host-capability-audit.test.mjs",
           "tests/integration/caps.test.mjs"
         ],
-        "src/utils/flexGap.ts": [
-          "tests/unit/flex-gap-fallback.test.mjs",
-          "tests/unit/gen-gap-plain-css.test.mjs"
-        ],
-        "src/**/*.css": [
-          "tests/unit/flex-gap-fallback.test.mjs",
-          "tests/unit/scrollbar-gutter-fallback.test.mjs",
-          "tests/unit/focus-visible-fallback.test.mjs",
-          "tests/unit/container-query-fallback.test.mjs"
-        ],
-        "src/components/auth/**": [
-          "tests/golden/g16-*.test.mjs",
-          "tests/unit/consume-panels-487.test.mjs"
+        "apps/mobile/src/bootstrap/**": [
+          "tests/unit/w16-required-version-gate.test.mjs",
+          "tests/unit/issue-279-themed-app-alert.test.mjs",
+          "tests/unit/mobile-account-billing-assembly.test.mjs"
         ]
       },
       "tests": {
         "unit": [
-          "tests/unit/legacy-boot-guard.test.mjs",
           "tests/unit/issue-219-displaynames-boot-guard.test.mjs",
           "tests/unit/compat-baseline.test.mjs",
           "tests/unit/compat-env-fields.test.mjs",
-          "tests/unit/compat-guard-diagnostics.test.mjs"
+          "tests/unit/compat-guard-diagnostics.test.mjs",
+          "tests/unit/wave1-invariants-and-ux.test.mjs",
+          "tests/unit/wave2-perf-invariants-ux.test.mjs"
         ],
         "regression": ["tests/regression/issue-13-legacy-syntax-gate.test.mjs", "tests/regression/issue-130-fetchable-port.test.mjs"],
-        "integration": ["tests/integration/legacy-config.test.mjs"],
-        "golden": ["tests/golden/g01-startup.test.mjs", "tests/golden/g16-account-optional.test.mjs"]
+        "integration": ["tests/integration/legacy-config.test.mjs"]
       }
     },
     {
@@ -87,63 +59,66 @@
       "paths": {
         "src/services/chat/reply.ts": [
           "tests/unit/chat-*.test.mjs",
-          "tests/unit/official-error-classify.test.mjs",
-          "tests/unit/stream-idle-timeout.test.mjs",
+          "tests/unit/sr-stream-failure-classification.test.mjs",
+          "tests/unit/issue-299-markdown-stream-cadence.test.mjs",
+          "tests/unit/issue-2xx-stream-timeout-budget.test.mjs",
           "tests/unit/model-invalid-copy.test.mjs",
           "tests/integration/domain02-*.test.mjs",
-          "tests/golden/g02-*.test.mjs",
-          "tests/golden/g14-*.test.mjs"
+          "tests/golden/g02-*.test.mjs"
         ],
         "src/services/chat/streamNotice.ts": ["tests/unit/chat-wait-*.test.mjs", "tests/integration/domain02-wait-thinking-ui.test.mjs"],
         "src/services/chat/waitStage.ts": ["tests/unit/chat-wait-*.test.mjs", "tests/integration/domain02-wait-thinking-ui.test.mjs"],
-        "src/services/chat/latestReminder.ts": ["tests/unit/latest-reminder-fields.test.mjs", "tests/unit/chat-context-budget-long-session.test.mjs"],
-        "src/services/chat/replyErrorReport.ts": ["tests/unit/official-error-classify.test.mjs", "tests/integration/domain02-reply-error-ui.test.mjs"],
-        "src/services/chat/contextBudget.ts": ["tests/unit/context-budget.test.mjs", "tests/unit/chat-context-budget-long-session.test.mjs", "tests/unit/chat-context-limit-error.test.mjs"],
-        "src/services/chat/branches.ts": ["tests/unit/session-repair.test.mjs", "tests/unit/chat-context-budget-long-session.test.mjs", "tests/integration/domain02-stop-regenerate.test.mjs"],
-        "src/services/chat/describe.ts": ["tests/unit/model-invalid-copy.test.mjs", "tests/unit/official-error-classify.test.mjs", "tests/unit/chat-context-limit-error.test.mjs"],
-        "src/services/chat/drafts.ts": [
-          "tests/unit/attachment-endpoint-303.test.mjs",
-          "tests/unit/chat-context-budget-long-session.test.mjs",
-          "tests/integration/feedback-draft.test.mjs",
-          "tests/golden/g14-*.test.mjs"
-        ],
-        "src/services/attachments/**": [
-          "tests/unit/attachment-*.test.mjs",
-          "tests/unit/docx-parser-480.test.mjs",
-          "tests/unit/feedback-images.test.mjs",
-          "tests/unit/attachment-endpoint-360.test.mjs",
-          "tests/golden/g13-*.test.mjs",
-          "tests/golden/g14-*.test.mjs"
-        ],
-        "src/components/attachments/**": [
-          "tests/unit/attachment-failure-copy-574.test.mjs",
-          "tests/unit/feedback-images.test.mjs",
-          "tests/golden/g13-*.test.mjs"
-        ],
-        "src/services/chat/autoTitle*.ts": ["tests/unit/auto-title-*.test.mjs", "tests/integration/auto-title.test.mjs"],
+        "src/services/chat/latestReminder.ts": [],
+        "src/services/chat/replyErrorReport.ts": ["tests/unit/issue-227-chat-error-banner-frame.test.mjs", "tests/unit/chat-error-single-exit-118.test.mjs", "tests/integration/domain02-reply-error-ui.test.mjs"],
+        "src/services/chat/contextBudget.ts": ["tests/unit/chat-history-window.test.mjs"],
+        "src/services/chat/pure/contextBudget.ts": ["tests/unit/chat-history-window.test.mjs"],
+        "src/services/chat/branches.ts": ["tests/unit/85-chat-action-row-set.test.mjs", "tests/integration/domain02-stop-regenerate.test.mjs"],
+        "src/services/chat/describe.ts": ["tests/unit/model-invalid-copy.test.mjs"],
+        "src/services/chat/drafts.ts": ["tests/unit/chat-composer-draft-store.test.mjs", "tests/integration/feedback-draft.test.mjs"],
+        "src/services/chat/autoTitle*.ts": ["tests/unit/auto-title-*.test.mjs", "tests/unit/auto-title-stream.test.mjs", "tests/integration/auto-title.test.mjs", "tests/unit/w6c-probe-and-autotitle.test.mjs"],
+        "src/services/chat/pure/autoTitleQueue.ts": ["tests/unit/auto-title-*.test.mjs", "tests/unit/w6c-probe-and-autotitle.test.mjs"],
         "src/services/chat/requestBody.ts": ["tests/unit/thinking-*.test.mjs", "tests/integration/request-body.test.mjs", "tests/integration/provider-channels.test.mjs"],
+        "src/services/chat/pure/chatPlans.ts": ["tests/unit/p2-7e-chat-plans.test.mjs", "tests/unit/chat-edit-send-and-waiting.test.mjs", "tests/unit/chat-scoped-continuation.test.mjs"],
+        "src/services/chat/pure/requestBody.ts": ["tests/unit/thinking-*.test.mjs", "tests/integration/request-body.test.mjs", "tests/integration/provider-channels.test.mjs"],
         "src/components/messages/**": [
-          "tests/unit/message-list-virtual.test.mjs",
-          "tests/unit/thinking-display.test.mjs",
-          "tests/unit/copy-limit.test.mjs",
+          "tests/unit/chat-optimistic-wait.test.mjs",
+          "tests/unit/issue-319-retry-stream.test.mjs",
           "tests/integration/copy-limit.test.mjs",
           "tests/integration/domain02-stop-regenerate.test.mjs"
         ],
-        "src/components/chatInput/**": ["tests/unit/enter-key-mode.test.mjs", "tests/integration/full-acceptance.test.mjs", "tests/golden/g02-*.test.mjs"],
-        "src/components/markdown/**": ["tests/unit/has-fallback.test.mjs", "tests/integration/full-acceptance.test.mjs"],
-        "src/components/files/**": ["tests/unit/attachment-endpoint-303.test.mjs", "tests/unit/feedback-images.test.mjs"],
-        "src/services/markdown/**": ["tests/unit/has-fallback.test.mjs"],
-        "src/services/speech/**": ["tests/unit/thinking-entry-consistency.test.mjs", "tests/integration/request-body.test.mjs"],
-        "src/services/memory/**": ["tests/unit/memory-embedding-api.test.mjs"],
-        "src/services/attachments.ts": ["tests/unit/attachment-endpoint-303.test.mjs", "tests/unit/feedback-images.test.mjs", "tests/unit/log-313-attachment-import.test.mjs"],
-        "src/services/uploadExts.ts": ["tests/unit/attachment-endpoint-303.test.mjs", "tests/unit/feedback-images.test.mjs"],
-        "src/utils/clipboard.ts": ["tests/unit/copy-limit.test.mjs", "tests/integration/copy-limit.test.mjs"],
-        "src/utils/savePlainText.ts": ["tests/unit/copy-limit.test.mjs", "tests/unit/export-text-bridge.test.mjs"]
+        "src/components/chatInput/**": ["tests/integration/full-acceptance.test.mjs", "tests/golden/g02-*.test.mjs"],
+        "src/components/markdown/**": ["tests/integration/full-acceptance.test.mjs"],
+        "src/components/files/**": ["tests/unit/attachment-draft.test.mjs", "tests/unit/chat-attachment-picker.test.mjs"],
+        "src/services/markdown/**": [],
+        "src/services/speech/**": ["tests/integration/request-body.test.mjs"],
+        "src/services/attachments.ts": [
+          "tests/unit/attachment-endpoint-360.test.mjs",
+          "tests/unit/attachment-sdk-bounded-read.test.mjs",
+          "tests/unit/attachment-sdk-fallback-parity.test.mjs",
+          "tests/unit/attachment-sdk-native-host-contract.test.mjs",
+          "tests/unit/attachment-sdk-native-identity.test.mjs",
+          "tests/unit/attachment-sdk-rollback-toggle.test.mjs",
+          "tests/unit/attachment-sdk-route-table.test.mjs",
+          "tests/unit/attachment-sdk-routed-registry.test.mjs",
+          "tests/unit/attachment-sdk-specialized-host.test.mjs"
+        ],
+        "src/services/uploadExts.ts": ["tests/unit/attachment-endpoint-360.test.mjs"],
+        "src/utils/clipboard.ts": ["tests/integration/copy-limit.test.mjs"],
+        "src/utils/savePlainText.ts": [],
+        "apps/mobile/src/presentation/chat/**": [
+          "tests/unit/chat-composer-206.test.mjs",
+          "tests/unit/chat-composer-autogrow-193.test.mjs",
+          "tests/unit/chat-keyboard-viewport.test.mjs",
+          "tests/unit/chat-web-host-adapter.test.mjs",
+          "tests/unit/chat-window-layout.test.mjs",
+          "tests/unit/chat-round-deadline.test.mjs",
+          "tests/unit/chat-round-sqlite-incremental.test.mjs"
+        ]
       },
       "tests": {
-        "unit": ["tests/unit/quota-exhausted.test.mjs", "tests/unit/api-request-timeout.test.mjs"],
+        "unit": ["tests/unit/api-request-timeout.test.mjs", "tests/unit/responses-terminal-settle.test.mjs"],
         "integration": ["tests/integration/mode-switch.test.mjs"],
-        "golden": ["tests/golden/g02-chat.test.mjs", "tests/golden/g13-documents.test.mjs", "tests/golden/g14-vision.test.mjs"]
+        "golden": ["tests/golden/g02-chat.test.mjs"]
       }
     },
     {
@@ -158,34 +133,30 @@
           "tests/unit/model-probe-status.test.mjs",
           "tests/unit/api-request-timeout.test.mjs",
           "tests/unit/api-assumption-audit.test.mjs",
-          "tests/unit/key-rejection-303.test.mjs",
+          "tests/unit/w4d-*.test.mjs",
+          "tests/unit/w6c-probe-and-autotitle.test.mjs",
           "tests/integration/provider-channels.test.mjs",
           "tests/integration/provider-anthropic.test.mjs",
           "tests/integration/probe-auth.test.mjs",
           "tests/integration/probe-auth-protocols.test.mjs",
           "tests/integration/probe-nokey.test.mjs",
           "tests/integration/request-body.test.mjs",
-          "tests/integration/upstream-html.test.mjs",
-          "tests/golden/g03-*.test.mjs",
-          "tests/golden/g14-*.test.mjs"
+          "tests/integration/upstream-html.test.mjs"
         ],
+        "src/services/net/**": ["tests/unit/p3c-*.test.mjs", "tests/unit/w6c-probe-and-autotitle.test.mjs"],
         "src/components/settings/ApiConfigFields.tsx": [
-          "tests/unit/domain03-provider-config-matrix.test.mjs",
           "tests/integration/domain03-settings-probe-model.test.mjs",
-          "tests/integration/provider-channels.test.mjs",
-          "tests/golden/g03-*.test.mjs"
+          "tests/integration/provider-channels.test.mjs"
         ],
         "src/components/settings/useApiKeyForm.ts": [
-          "tests/unit/domain03-provider-config-matrix.test.mjs",
           "tests/integration/provider-channels.test.mjs",
           "tests/integration/probe-nokey.test.mjs"
         ]
       },
       "tests": {
-        "unit": ["tests/unit/thinking-adapters.test.mjs", "tests/unit/attachment-endpoint-303.test.mjs", "tests/unit/domain03-provider-probe-matrix.test.mjs"],
+        "unit": ["tests/unit/domain03-provider-probe-matrix.test.mjs", "tests/unit/provider-caps-lock.test.mjs"],
         "integration": ["tests/integration/paths.test.mjs", "tests/integration/caps.test.mjs"],
-        "regression": ["tests/regression/issue-39-legacy-runtime-api-gate.test.mjs"],
-        "golden": ["tests/golden/g03-channel.test.mjs"]
+        "regression": ["tests/regression/issue-39-legacy-runtime-api-gate.test.mjs"]
       }
     },
     {
@@ -195,36 +166,38 @@
       "paths": {
         "src/services/chat/store.ts": [
           "tests/unit/session-*.test.mjs",
-          "tests/unit/import-partial-skip.test.mjs",
-          "tests/unit/quota-exhausted.test.mjs",
+          "tests/unit/chat-drawer-selection.test.mjs",
           "tests/integration/domain04-session-list-flow.test.mjs",
           "tests/integration/domain01-session-load.test.mjs",
-          "tests/golden/g01-*.test.mjs",
-          "tests/golden/g04-*.test.mjs"
+          "tests/golden/g01-*.test.mjs"
         ],
-        "src/services/chat/db.ts": ["tests/unit/session-*.test.mjs", "tests/integration/domain04-session-list-flow.test.mjs", "tests/golden/g01-*.test.mjs"],
-        "src/services/chat/view.ts": ["tests/unit/domain04-session-load-matrix.test.mjs", "tests/integration/domain04-session-list-flow.test.mjs", "tests/golden/g01-*.test.mjs"],
+        "src/services/chat/db.ts": ["tests/unit/session-*.test.mjs", "tests/integration/domain04-session-list-flow.test.mjs"],
+        "src/services/chat/storage/**": ["tests/unit/p3a-*.test.mjs"],
+        "src/services/chat/storage/migration/**": ["tests/unit/p3b-*.test.mjs"],
+        "packages/infrastructure/src/storage/sqlite/**": [
+          "tests/unit/w8-11-sqlite-repository-contract.test.mjs",
+          "tests/unit/fixE-sqlite-tx.test.mjs",
+          "tests/unit/sqlite-recent-history-page.test.mjs",
+          "tests/unit/sqlite-write-metrics.test.mjs",
+          "tests/unit/sqlite-write-priority.test.mjs",
+          "tests/unit/storage-compat-golden.test.mjs",
+          "tests/unit/storage-legacy-upgrade.test.mjs"
+        ],
+        "packages/infrastructure/src/storage/sqlite/repository.ts": ["tests/unit/settings-delete-all-sessions.test.mjs"],
+        "packages/infrastructure/src/migration/bridge/**": [],
+        "src/services/chat/view.ts": ["tests/integration/domain04-session-list-flow.test.mjs"],
         "src/services/chat/sessionGroups.ts": ["tests/unit/session-*.test.mjs", "tests/integration/domain04-session-list-flow.test.mjs"],
         "src/components/session/**": [
-          "tests/unit/mobile-header-scroll-top.test.mjs",
-          "tests/unit/message-list-virtual.test.mjs",
           "tests/integration/domain01-session-load.test.mjs",
           "tests/integration/motion.test.mjs",
           "tests/golden/g01-*.test.mjs"
         ],
-        "src/components/sider/**": [
-          "tests/integration/motion.test.mjs",
-          "tests/integration/domain04-session-list-flow.test.mjs",
-          "tests/integration/mode-switch.test.mjs",
-          "tests/golden/g01-*.test.mjs",
-          "tests/golden/g04-*.test.mjs"
-        ],
+        "src/components/sider/**": ["tests/integration/motion.test.mjs", "tests/integration/domain04-session-list-flow.test.mjs", "tests/integration/mode-switch.test.mjs"],
         "src/components/search/**": ["tests/integration/domain04-session-list-flow.test.mjs", "tests/integration/motion.test.mjs"]
       },
       "tests": {
-        "unit": ["tests/unit/domain04-session-crud-matrix.test.mjs", "tests/unit/import-clock-monotonic.test.mjs"],
-        "integration": ["tests/integration/mode-switch-request.test.mjs", "tests/integration/mode-switch-plain.test.mjs"],
-        "golden": ["tests/golden/g04-session.test.mjs"]
+        "unit": ["tests/unit/domain04-session-crud-matrix.test.mjs"],
+        "integration": ["tests/integration/mode-switch-request.test.mjs", "tests/integration/mode-switch-plain.test.mjs"]
       }
     },
     {
@@ -236,10 +209,10 @@
           "tests/unit/domain05-*.test.mjs",
           "tests/unit/import-*.test.mjs",
           "tests/unit/archive-fixture-roundtrip.test.mjs",
+          "tests/unit/p3g-*.test.mjs",
+          "tests/unit/p3h-*.test.mjs",
+          "tests/unit/w4a-*.test.mjs",
           "tests/unit/url-import-*.test.mjs",
-          "tests/unit/export-text-bridge.test.mjs",
-          "tests/unit/log-313-attachment-import.test.mjs",
-          "tests/unit/limits-config.test.mjs",
           "tests/regression/issue-32-archive-entry-order.test.mjs",
           "tests/regression/issue-34-import-size-limit.test.mjs",
           "tests/regression/issue-38-stall-vs-progress.test.mjs",
@@ -247,102 +220,89 @@
           "tests/regression/issue-111-import-error-tiers.test.mjs",
           "tests/integration/domain05-*.test.mjs",
           "tests/integration/url-import-*.test.mjs",
-          "tests/golden/g05-*.test.mjs",
-          "tests/golden/g06-*.test.mjs"
+          "tests/golden/g05-*.test.mjs"
         ],
+        "src/services/chat/pure/evolutionProof.ts": [],
         "src/services/chat/backup.ts": [
           "tests/unit/domain05-*.test.mjs",
           "tests/unit/import-*.test.mjs",
           "tests/integration/domain05-ui-export-import.test.mjs",
-          "tests/golden/g05-*.test.mjs",
-          "tests/golden/g06-*.test.mjs"
+          "tests/golden/g05-*.test.mjs"
         ],
-        "src/services/exportText.ts": ["tests/unit/export-text-bridge.test.mjs", "tests/unit/domain05-export-contract.test.mjs", "tests/integration/domain05-ui-export-import.test.mjs"],
-        "src/services/limits.ts": ["tests/unit/limits-config.test.mjs", "tests/unit/domain05-import-limit-table.test.mjs"],
+        "src/services/exportText.ts": ["tests/integration/domain05-ui-export-import.test.mjs"],
+        "src/services/chat/protection/snapshotCrypto.ts": [],
+        "src/services/chat/protection/snapshotKeyManager.ts": [],
+        "src/services/chat/protection/guard.ts": ["tests/unit/backup-temporary-sweep.test.mjs"],
+        "src/services/chat/protection/idbAdapter.ts": ["tests/unit/storage-web-snapshot-idb.test.mjs"],
+        "src/services/chat/protection/idbBackends.ts": ["tests/unit/legacy-idb-attachment-chunks.test.mjs"],
+        "src/services/chat/protection/restoreIdb.ts": [
+          "tests/unit/first-run-backup-restore-table.test.mjs",
+          "tests/unit/backup-restore-concurrency.test.mjs",
+          "tests/unit/c-line-legacy-backup-archive.test.mjs",
+          "tests/unit/legacy-backup-import-226.test.mjs",
+          "tests/unit/immediate-conversation-backup.test.mjs"
+        ],
+        "src/services/limits.ts": [],
         "src/components/settings/SettingsDialog.tsx": [
           "tests/unit/domain05-*.test.mjs",
-          "tests/unit/import-skipped-ui.test.mjs",
-          "tests/unit/i18n-missing-key.test.mjs",
           "tests/integration/domain05-ui-export-import.test.mjs",
-          "tests/integration/domain09-settings-reload.test.mjs",
-          "tests/golden/g06-*.test.mjs"
+          "tests/integration/domain09-settings-reload.test.mjs"
         ],
-        "src/components/settings/importSkipped.ts": ["tests/unit/import-skipped-ui.test.mjs", "tests/unit/i18n-missing-key.test.mjs", "tests/integration/domain05-ui-export-import.test.mjs"]
+        "src/components/settings/importSkipped.ts": [
+          "tests/unit/issue-2xx-import-skip-attachments.test.mjs",
+          "tests/integration/domain05-ui-export-import.test.mjs"
+        ],
+        "src/components/settings/restoreEntry.ts": []
       },
       "tests": {
-        "unit": ["tests/unit/legacy-webview-compat.test.mjs"],
+        "unit": ["tests/unit/t4-archive-chain.test.mjs"],
         "integration": ["tests/integration/full-acceptance.test.mjs"],
-        "golden": ["tests/golden/g05-import.test.mjs", "tests/golden/g06-export-import.test.mjs"]
+        "golden": ["tests/golden/g05-import.test.mjs"]
       }
     },
     {
       "id": "domain06",
       "name": "额度与卡密（邀请 / 领取）",
       "doc": "docs/testing/coverage/domain-06-07.md",
-      "note": "旧体系的回归基准（领取 / 额度 / 卡密兑换 / 订单状态 / 购买链路）已随 W1-D 删除，待阶段③按新链路重建；删除清单与重建要求见 docs/testing/rebuild-after-refactor.md",
       "paths": {
         "src/services/invite/**": [
+          "tests/unit/domain06-*.test.mjs",
           "tests/unit/invite-*.test.mjs",
-          "tests/integration/ours-services.test.mjs"
+          "tests/integration/ours-services.test.mjs",
+          "tests/integration/issue-234-invite-copy.test.mjs"
         ],
         "src/services/ours/api.ts": [
-          "tests/unit/ours-api.test.mjs",
-          "tests/unit/format-points-i18n.test.mjs",
+          "tests/unit/domain06-*.test.mjs",
           "tests/integration/ours-services.test.mjs",
-          "tests/integration/quota-exhausted.test.mjs",
-          "tests/golden/g12-*.test.mjs",
-          "tests/golden/g15-*.test.mjs"
+          "tests/integration/quota-exhausted.test.mjs"
         ],
-        "src/services/ours/customerId.ts": ["tests/unit/ours-inapp-buy.test.mjs", "tests/integration/ours-services.test.mjs"],
-        "src/services/ours/storage.ts": ["tests/integration/ours-services.test.mjs"],
-        "src/services/ours/mask.ts": ["tests/unit/domain08-redact-negative.test.mjs", "tests/unit/format-points-i18n.test.mjs"],
-        "src/components/consume/AccountConsumePage.tsx": [
-          "tests/integration/ours-services.test.mjs",
-          "tests/unit/consume-panels-487.test.mjs",
-          "tests/golden/g15-*.test.mjs"
-        ],
-        "src/components/consume/BuyTab.tsx": [
-          "tests/unit/ours-inapp-buy.test.mjs",
-          "tests/unit/pay-link.test.mjs",
-          "tests/unit/checkout-login-gate.test.mjs",
-          "tests/golden/g15-*.test.mjs"
-        ],
-        "src/components/consume/checkoutGate.ts": ["tests/unit/checkout-login-gate.test.mjs"],
-        "src/services/consume/**": [
-          "tests/unit/consume-*.test.mjs",
-          "tests/golden/g12-*.test.mjs"
-        ],
-        "src/components/settings/douyinAccount.ts": ["tests/unit/douyin-account.test.mjs", "tests/integration/ours-services.test.mjs"]
+        "src/services/ours/customerId.ts": ["tests/unit/domain06-*.test.mjs", "tests/integration/ours-services.test.mjs"],
+        "src/services/ours/storage.ts": ["tests/unit/domain06-*.test.mjs", "tests/integration/ours-services.test.mjs"],
+        "src/services/ours/mask.ts": ["tests/unit/domain06-*.test.mjs"],
+        "src/components/settings/OursServicesDialog.tsx": ["tests/integration/ours-services.test.mjs"],
+        "src/components/settings/douyinAccount.ts": ["tests/integration/ours-services.test.mjs"]
       },
       "tests": {
         "unit": ["tests/unit/provider-ours.test.mjs"],
-        "integration": ["tests/integration/domain08-feedback-negative.test.mjs"],
-        "golden": ["tests/golden/g12-consume.test.mjs", "tests/golden/g15-purchase.test.mjs"]
+        "integration": ["tests/integration/domain08-feedback-negative.test.mjs"]
       }
     },
     {
       "id": "domain07",
       "name": "购买与订单",
       "doc": "docs/testing/coverage/domain-06-07.md",
-      "note": "旧体系的回归基准（领取 / 额度 / 卡密兑换 / 订单状态 / 购买链路）已随 W1-D 删除，待阶段③按新链路重建；删除清单与重建要求见 docs/testing/rebuild-after-refactor.md",
       "paths": {
-        "src/services/ours/purchases.ts": [
-          "tests/unit/ours-purchases.test.mjs",
-          "tests/integration/ours-services.test.mjs",
-          "tests/golden/g15-*.test.mjs"
-        ],
-        "src/services/ours/paymentRecords.ts": ["tests/unit/ours-payment-records.test.mjs", "tests/integration/ours-services.test.mjs"],
-        "src/services/ours/transport.ts": [
-          "tests/unit/ours-inapp-buy.test.mjs",
-          "tests/unit/pay-link.test.mjs",
-          "tests/integration/ours-services.test.mjs",
-          "tests/golden/g15-*.test.mjs"
-        ]
+        "src/services/ours/purchases.ts": ["tests/unit/domain07-*.test.mjs", "tests/integration/ours-services.test.mjs"],
+        "src/services/ours/paymentRecords.ts": ["tests/unit/domain07-*.test.mjs", "tests/integration/ours-services.test.mjs"],
+        "src/services/ours/trail.ts": ["tests/unit/domain07-*.test.mjs", "tests/integration/ours-services.test.mjs"],
+        "src/services/ours/transport.ts": ["tests/integration/ours-services.test.mjs"],
+        "src/components/settings/PurchaseRecords*.tsx": ["tests/integration/ours-services.test.mjs"],
+        "src/components/settings/PaymentRecordsDialog.tsx": ["tests/integration/ours-services.test.mjs"],
+        "src/components/settings/PaymentTrail*.ts*": ["tests/unit/domain07-*.test.mjs", "tests/integration/ours-services.test.mjs"]
       },
       "tests": {
-        "unit": ["tests/unit/limits-config.test.mjs"],
-        "integration": ["tests/integration/quota-exhausted.test.mjs"],
-        "golden": ["tests/golden/g15-purchase.test.mjs"]
+        "unit": [],
+        "integration": ["tests/integration/quota-exhausted.test.mjs"]
       }
     },
     {
@@ -353,24 +313,25 @@
         "src/services/diagnostics/**": [
           "tests/unit/domain08-*.test.mjs",
           "tests/unit/diagnostics-*.test.mjs",
+          "tests/unit/diagnostics-log-fields.test.mjs",
+          "tests/unit/diagnostics-response-bytes.test.mjs",
+          "tests/unit/diagnostics-fetch-channel.test.mjs",
+          "tests/unit/diagnostics-capacitor-http-hook.test.mjs",
+          "tests/unit/recent-bug-diagnostics-217.test.mjs",
           "tests/unit/feedback-export.test.mjs",
-          "tests/unit/feedback-images.test.mjs",
           "tests/integration/diagnostics.test.mjs",
-          "tests/integration/diagnostics-contract.test.mjs",
           "tests/integration/feedback-export.test.mjs",
           "tests/integration/domain08-feedback-negative.test.mjs",
-          "tests/integration/log-viewer.test.mjs",
-          "tests/golden/g09-*.test.mjs"
+          "tests/integration/log-viewer.test.mjs"
         ],
-        "src/services/feedbackDraft.ts": ["tests/unit/feedback-draft.test.mjs", "tests/integration/feedback-draft.test.mjs"],
-        "src/components/settings/FeedbackDialog.tsx": ["tests/unit/feedback-draft.test.mjs", "tests/integration/feedback-draft.test.mjs", "tests/integration/feedback-scroll.test.mjs", "tests/integration/domain08-feedback-negative.test.mjs"],
-        "src/components/settings/logView.ts": ["tests/unit/log-viewer.test.mjs", "tests/integration/log-viewer.test.mjs"],
-        "src/app/diagnosticsContext.ts": ["tests/unit/error-report.test.mjs", "tests/unit/domain08-log-integrity.test.mjs", "tests/integration/error-boundary.test.mjs"]
+        "src/services/feedbackDraft.ts": ["tests/integration/feedback-draft.test.mjs"],
+        "src/components/settings/FeedbackDialog.tsx": ["tests/integration/feedback-draft.test.mjs", "tests/integration/feedback-scroll.test.mjs", "tests/integration/domain08-feedback-negative.test.mjs"],
+        "src/services/diagnostics/logView.ts": ["tests/unit/log-viewer.test.mjs", "tests/integration/log-viewer.test.mjs"],
+        "src/app/diagnosticsContext.ts": ["tests/integration/error-boundary.test.mjs"]
       },
       "tests": {
-        "unit": ["tests/unit/error-report.test.mjs"],
-        "integration": ["tests/integration/feedback-draft.test.mjs"],
-        "golden": ["tests/golden/g09-diagnostics.test.mjs"]
+        "unit": [],
+        "integration": ["tests/integration/feedback-draft.test.mjs"]
       }
     },
     {
@@ -378,25 +339,18 @@
       "name": "设置与持久化",
       "doc": "docs/testing/coverage/domain-08-09.md",
       "paths": {
-        "src/services/settings.ts": ["tests/unit/domain09-*.test.mjs", "tests/unit/reading-settings.test.mjs", "tests/integration/domain09-settings-reload.test.mjs"],
-        "src/services/api/apiConfig.ts": [
-          "tests/unit/domain09-*.test.mjs",
-          "tests/unit/config-migration.test.mjs",
-          "tests/unit/domain03-provider-config-matrix.test.mjs",
-          "tests/integration/domain09-settings-reload.test.mjs",
-          "tests/golden/g03-*.test.mjs",
-          "tests/golden/g14-*.test.mjs"
-        ],
-        "src/services/api/configMigration.ts": ["tests/unit/domain09-config-migration-invariants.test.mjs", "tests/unit/config-migration.test.mjs", "tests/integration/domain09-settings-reload.test.mjs"],
-        "src/i18n/**": ["tests/unit/i18n-missing-key.test.mjs", "tests/unit/format-points-i18n.test.mjs", "tests/regression/issue-94-i18n-parity.test.mjs"],
-        "src/components/settings/ChatBackgroundField.tsx": ["tests/integration/domain09-settings-reload.test.mjs", "tests/unit/domain09-settings-persistence.test.mjs"],
-        "src/components/settings/settingsDialogState.ts": ["tests/unit/domain09-settings-persistence.test.mjs", "tests/integration/domain09-delete-all-retention.test.mjs", "tests/integration/domain09-settings-reload.test.mjs"],
-        "src/utils/safeArray.ts": ["tests/unit/domain09-settings-persistence.test.mjs", "tests/unit/config-migration.test.mjs"]
+        "src/services/settings.ts": ["tests/unit/domain09-*.test.mjs", "tests/integration/domain09-settings-reload.test.mjs"],
+        "src/services/api/apiConfig.ts": ["tests/unit/domain09-*.test.mjs", "tests/integration/domain09-settings-reload.test.mjs"],
+        "src/services/api/configMigration.ts": ["tests/integration/domain09-settings-reload.test.mjs"],
+        "src/services/platform/**": ["tests/unit/p3d-*.test.mjs", "tests/unit/w4g-*.test.mjs"],
+        "src/i18n/**": ["tests/regression/issue-94-i18n-parity.test.mjs"],
+        "src/components/settings/ChatBackgroundField.tsx": ["tests/integration/domain09-settings-reload.test.mjs"],
+        "src/components/settings/settingsDialogState.ts": ["tests/integration/domain09-settings-reload.test.mjs"],
+        "src/utils/safeArray.ts": []
       },
       "tests": {
-        "unit": ["tests/unit/modal-touch-scroll.test.mjs"],
-        "integration": ["tests/integration/legacy-config.test.mjs"],
-        "golden": []
+        "unit": [],
+        "integration": ["tests/integration/legacy-config.test.mjs"]
       }
     },
     {
@@ -404,24 +358,25 @@
       "name": "发布与更新",
       "doc": "docs/testing/coverage/domain-10.md",
       "paths": {
-        "src/services/appUpdate.ts": ["tests/unit/domain10-*.test.mjs", "tests/unit/app-update.test.mjs", "tests/integration/domain10-update-*.test.mjs", "tests/integration/update-stuck-button-373.test.mjs", "tests/golden/g10-*.test.mjs"],
-        "src/services/updateManifest.ts": ["tests/unit/domain10-*.test.mjs", "tests/unit/update-manifest-compat.test.mjs", "tests/unit/app-update.test.mjs", "tests/integration/domain10-update-check-flow.test.mjs", "tests/golden/g10-*.test.mjs"],
-        "src/services/updateFailure.ts": ["tests/unit/domain10-*.test.mjs", "tests/unit/update-failure.test.mjs", "tests/integration/update-stuck-button-373.test.mjs"],
+        "src/services/appUpdate.ts": ["tests/unit/domain10-*.test.mjs", "tests/integration/domain10-update-*.test.mjs", "tests/golden/g10-*.test.mjs"],
+        "src/services/updateManifest.ts": ["tests/unit/domain10-*.test.mjs", "tests/unit/update-manifest-compat.test.mjs", "tests/integration/domain10-update-check-flow.test.mjs", "tests/golden/g10-*.test.mjs"],
+        "src/services/updateFailure.ts": ["tests/unit/domain10-*.test.mjs"],
         "src/services/updateReport.ts": ["tests/unit/domain10-*.test.mjs", "tests/unit/releases-manifest-buildtype.test.mjs"],
-        "src/components/settings/AppUpdateField.tsx": ["tests/unit/domain10-*.test.mjs", "tests/integration/domain10-update-check-flow.test.mjs", "tests/integration/update-stuck-button-373.test.mjs", "tests/golden/g10-*.test.mjs"],
+        "src/components/settings/AppUpdateField.tsx": ["tests/unit/domain10-*.test.mjs", "tests/integration/domain10-update-check-flow.test.mjs", "tests/golden/g10-*.test.mjs"],
         "scripts/release-*.mjs": ["tests/unit/releases-manifest-buildtype.test.mjs", "tests/unit/domain10-release-gate-matrix.test.mjs", "tests/unit/app-identity.test.mjs"],
         "scripts/validate-releases-manifest.mjs": ["tests/unit/releases-manifest-buildtype.test.mjs", "tests/unit/domain10-release-gate-matrix.test.mjs"],
         "scripts/check-manifest-fixtures.mjs": ["tests/unit/domain10-gate-wiring.test.mjs", "tests/unit/releases-manifest-buildtype.test.mjs"],
         "deploy/dl-release/**": ["tests/unit/releases-manifest-buildtype.test.mjs", "tests/unit/domain10-release-gate-matrix.test.mjs"],
         "shared/build-types.*": ["tests/unit/domain10-release-gate-matrix.test.mjs", "tests/unit/domain10-gate-wiring.test.mjs", "tests/unit/releases-manifest-buildtype.test.mjs"],
-        "scripts/build.mjs": ["tests/unit/legacy-bundle-target.test.mjs", "tests/unit/guard-es5-gate.test.mjs", "tests/unit/compat-baseline.test.mjs"],
-        "rspack.config.ts": ["tests/unit/legacy-bundle-target.test.mjs", "tests/unit/guard-es5-gate.test.mjs", "tests/integration/internal-build.test.mjs"],
+        "scripts/build.mjs": ["tests/unit/compat-baseline.test.mjs"],
+        "scripts/perf-bench.mjs": ["tests/unit/w7-perf-bench.test.mjs"],
+        "rspack.config.ts": ["tests/integration/internal-build.test.mjs"],
         ".github/workflows/release.yml": ["tests/unit/domain10-gate-wiring.test.mjs", "tests/unit/releases-manifest-buildtype.test.mjs"],
-        "android/app/src/main/java/com/example/deepseekchat/AppUpdatePlugin.java": ["tests/unit/domain10-native-progress-order.test.mjs", "tests/unit/domain10-variant-matrix.test.mjs"],
-        "android/app/src/main/java/com/example/deepseekchat/UpdateEndpoint.java": ["tests/unit/domain10-variant-matrix.test.mjs"]
+        "android/app/src/main/java/com/example/deepseekchat/AppUpdatePlugin.java": [],
+        "android/app/src/main/java/com/example/deepseekchat/UpdateEndpoint.java": []
       },
       "tests": {
-        "unit": ["tests/unit/domain10-gate-wiring.test.mjs", "tests/unit/domain10-variant-matrix.test.mjs"],
+        "unit": ["tests/unit/domain10-gate-wiring.test.mjs"],
         "regression": ["tests/regression/issue-95-legacy-bundle-no-dist.test.mjs"],
         "integration": ["tests/integration/internal-build.test.mjs"],
         "golden": ["tests/golden/g10-update.test.mjs"]
@@ -431,17 +386,23 @@
       "id": "domain11",
       "name": "邮箱账号（绑定 / 换机登录）",
       "doc": "docs/testing/coverage/domain-11.md",
-      "note": "旧设备码通道的邮箱用例（domain11-email-parse / contract-c9-email）随 #590 删除；邮箱能力本身保留（sub2api 复用），当前由「账户与消费 → 邮箱」面板的用例与 services/consume/email.ts 覆盖，待阶段③按新链路重建契约用例",
       "paths": {
-        "src/services/consume/email.ts": ["tests/unit/consume-panels-invite-email.test.mjs", "tests/unit/consume-panels-487.test.mjs"],
-        "src/services/invite/emailCooldown.ts": ["tests/unit/consume-panels-invite-email.test.mjs", "tests/unit/consume-panels-487.test.mjs"],
-        "src/components/consume/EmailBindPanel.tsx": ["tests/unit/consume-panels-invite-email.test.mjs", "tests/unit/consume-panels-487.test.mjs"],
-        "src/components/consume/emailBindPanelModel.ts": ["tests/unit/consume-panels-invite-email.test.mjs", "tests/unit/consume-panels-487.test.mjs"]
+        "src/services/invite/**email**": ["tests/unit/domain11-*.test.mjs", "tests/integration/domain11-email-flow.test.mjs", "tests/golden/g11-*.test.mjs"],
+        "src/services/invite/api.ts": ["tests/integration/domain11-email-flow.test.mjs", "tests/golden/g11-*.test.mjs"],
+        "src/components/settings/OursServicesDialog.tsx": ["tests/unit/domain11-*.test.mjs", "tests/integration/domain11-email-flow.test.mjs", "tests/golden/g11-*.test.mjs"],
+        "src/i18n/**": []
       },
       "tests": {
-        "unit": ["tests/unit/consume-panels-invite-email.test.mjs"],
-        "integration": [],
-        "golden": []
+        "unit": [
+          "tests/unit/account-session-races.test.mjs",
+          "tests/unit/app-config-consume-pay.test.mjs",
+          "tests/unit/billing-idempotency-schema-version.test.mjs",
+          "tests/unit/issue-230-wallet-auth-return.test.mjs",
+          "tests/unit/issue-2xx-wallet-error-empty-split.test.mjs",
+          "tests/unit/sqlite-billing-idempotency-schema.test.mjs"
+        ],
+        "integration": ["tests/integration/domain11-email-flow.test.mjs"],
+        "golden": ["tests/golden/g11-email.test.mjs"]
       }
     }
   ],

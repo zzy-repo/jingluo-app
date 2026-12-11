@@ -12,15 +12,14 @@
  *   1. deepseek  DeepSeek 官方：地址与模型内置（https://api.deepseek.com / deepseek-flash），只需 Key，能力全开
  *   2. anthropic Anthropic 协议：地址 / 模型 / Key 都要自己填，只有对话 + 深度思考
  *   3. openai    OpenAI 兼容：地址 / 模型 / Key 都要自己填，只有基础对话；深度思考按 reasoningParam 三档（#297）
- *   4. ours      我们的渠道：地址与模型内置（见下），只需 Key，走 OpenAI 协议（/v1/chat/completions + Bearer），
+ *   4. ours      内置渠道：地址与模型内置（见下），只需 Key，走 OpenAI 协议（/v1/chat/completions + Bearer），
  *                基础对话 + 深度思考（`reasoning_effort`，档位 high；#363 起真的下发）
  *
  * 内置地址/模型的渠道（deepseek / ours）在 fields 里没有 baseUrl / model，
  * 设置页因此不渲染地址与模型输入行，值只从 defaults 取。
  */
+import { getApiOrigin, getChatBaseUrl } from '@jingluo/app-config'
 import { INTERNAL_BUILD } from './internalBuild.js'
-import { inferenceBaseUrl } from './environment.js'
-import { LIMITS, type RequestTimeoutOverride } from '../limits.js'
 
 export type ProviderKind = 'deepseek' | 'anthropic' | 'openai' | 'ours'
 
@@ -78,14 +77,7 @@ export type ProviderCaps = {
   search: boolean
   /** 服务端自动生成会话标题 */
   title: boolean
-  /**
-   * **UI 上有没有图片附件入口**（不是「图片怎么发」——那是 `attachments/providerCapability.ts`
-   * 的 `image` 维度，#562 的单一能力表）。
-   *
-   * 三个 base64 渠道（anthropic / openai / ours）从 #552 起置 true：它们不走 Files API，
-   * 图片在本地编码后内联（`visionFor(kind).base64`），入口与通路同时打开，不会出现
-   * 「入口亮着、点下去拿不到图」的假承诺。
-   */
+  /** 图片等附件（Files API + image/document block） */
   vision: boolean
   /** 朗读（TTS） */
   tts: boolean
@@ -110,15 +102,8 @@ export type ProviderPaths = {
    * 永远不靠猜路径。
    */
   files?: string
-  /**
-   * 向量化（embedding）端点。**没有这一项 = 该渠道没有 embedding 能力**（#397），
-   * 与 `files` 同一套纪律：能力显式声明，绝不从别的路径猜。
-   *
-   * 为什么只有 OpenAI 兼容渠道声明：DeepSeek 官方与 Anthropic 协议都没有 `/embeddings`，
-   * 猜一个过去只会变成日志里刷屏的 404（#303 的教训）。记忆检索在没有这一项的渠道上
-   * 直接退化为纯 BM25，一次请求都不发。
-   */
-  embedding?: string
+  // 向量化（embedding）端点已随记忆向量检索一起下线（823a141 移除 src/services/memory/ 与
+  // src/services/api/embedding.ts，无替代实现）。字段一并删除：留着只会让人以为还有调用方。
 }
 
 export type ProviderSpec = {
@@ -205,12 +190,14 @@ type RawProviderSpec = Omit<ProviderSpec, 'caps'> & { caps: Omit<ProviderCaps, '
 const RAW_SPECS: Record<ProviderKind, RawProviderSpec> = {
   deepseek: {
     kind: 'deepseek',
-    label: { zh: '官方渠道', en: 'Official channel' },
+    label: { zh: 'DeepSeek 官方', en: 'DeepSeek Official' },
     protocol: 'anthropic',
     // 官方地址与模型内置，用户只需要填 Key；内置渠道优先 spec.defaults，
     // 只有老中转（共享 chat-demo:base-url 仍在用）才保留已存模型，见 apiConfig.ts（#339）
     fields: ['apiKey'],
-    defaults: { baseUrl: 'https://api.deepseek.com', model: 'deepseek-flash' },
+    // 内置地址与 apiOrigin 同源（Issue #6 去掉这处字面量副本）：默认值仍是 https://api.deepseek.com，
+    // 由 @jingluo/app-config 的 getApiOrigin() 给出，换公开 API 地址时只改注入点。
+    defaults: { baseUrl: getApiOrigin(), model: 'deepseek-flash' },
     paths: { models: '/models', messages: '/anthropic/v1/messages', tools: '/v1/tools', files: '/anthropic/v1/files' },
     auth: 'x-api-key',
     // 官方 CORS 白名单包含 anthropic-version（实测 OPTIONS 允许 x-api-key,anthropic-version）
@@ -239,7 +226,7 @@ const RAW_SPECS: Record<ProviderKind, RawProviderSpec> = {
       text: true,
       search: false,
       title: false,
-      vision: true,
+      vision: false,
       tts: false,
       asr: false,
     },
@@ -252,18 +239,15 @@ const RAW_SPECS: Record<ProviderKind, RawProviderSpec> = {
     protocol: 'openai',
     // 任意 OpenAI 兼容上游（官方 / 中转 / 本地 vLLM、Ollama…）：地址与模型都要自己填
     fields: ['baseUrl', 'apiKey', 'model'],
-    // OpenAI 兼容协议自带 /v1/embeddings（记忆检索的向量来源，#397）；deepseek / anthropic / ours 没有这条路由
     paths: {
       models: '/v1/models',
       messages: '/v1/chat/completions',
       tools: '',
-      embedding: '/v1/embeddings',
     },
     // Authorization: Bearer <key>
     auth: 'bearer',
     /**
-     * 只做基础对话：搜索/标题/语音/朗读全关；图片附件从 #552 起可用（本地 base64 内联，
-     * 不需要 Files API —— 这个协议的上游一般也没有那条路由），文档走文本注入（#480）。
+     * 只做基础对话：搜索/标题/附件/语音/朗读全关。
      * 深度思考走 reasoningParam 三档（#297）：默认 `none` = 请求侧丢弃 thinking，
      * 与 1.3.0 行为逐字一致（第三方中转不受影响）；配成另外两档才会露开关、才会发显式参数。
      */
@@ -271,7 +255,7 @@ const RAW_SPECS: Record<ProviderKind, RawProviderSpec> = {
       text: true,
       search: false,
       title: false,
-      vision: true,
+      vision: false,
       tts: false,
       asr: false,
     },
@@ -284,22 +268,22 @@ const RAW_SPECS: Record<ProviderKind, RawProviderSpec> = {
     // 地址与模型内置（locked）：设置页只有 API Key 一行，用户看不到也不该看到后端地址
     fields: ['apiKey'],
     // 2026-11-18 起该上游走 OpenAI 协议：/v1/chat/completions + Authorization: Bearer
-    //
-    // **地址 = 登录环境**（#812）：以前这里取的是另一份 `chatBaseUrl`（旧池域 / 生产环境），
-    // 而登录走 `consume.baseUrl`。staging 包只覆盖了后者，于是「staging 发的 Key 打到生产网关」
-    // → `/v1/models`、`/v1/chat/completions` 全 401，客户端提示的却是「Key 无效」（Key 本身是好的）。
-    // 现在地址只从 `consume.baseUrl` 派生（见 services/api/environment.ts），
-    // 同环境是构造出来的：想分叉都没有第二个开关可改。
-    defaults: { baseUrl: inferenceBaseUrl(__ENDPOINTS__), model: 'deepseek-v4.1-flash' },
+    // 地址唯一来源是 config/endpoints.json 的 chatBaseUrl（#274），经 @jingluo/app-config 注入
+    defaults: { baseUrl: getChatBaseUrl(), model: 'deepseek-v4.1-flash' },
     paths: { models: '/v1/models', messages: '/v1/chat/completions', tools: '' },
     auth: 'bearer',
     // 不带 anthropic-version：OpenAI 协议路径不需要；带上去反而会让中转 CORS 预检失败
     locked: true,
     caps: {
       text: true,
-      search: false,
+      /**
+       * 内置渠道的联网搜索走**网关侧注入**（2026-12-09）：
+       * 前端不再声明 `deepseek_web_search` 之类的函数，只发标准的 `tool_choice`，
+       * 工具定义（名称/Schema）由前置网关给出并服务端执行。开关本身沿用同一枚。
+       */
+      search: true,
       title: false,
-      vision: true,
+      vision: false,
       tts: false,
       asr: false,
     },
@@ -337,13 +321,16 @@ const SPECS: Record<ProviderKind, ProviderSpec> = {
 }
 
 /**
- * 默认渠道：内测构建默认「我们的渠道」，标准构建默认「DeepSeek 官方」。
+ * 默认渠道：内测构建默认「内置渠道」，标准构建默认「DeepSeek 官方」。
  * 用户切换过就按 localStorage 里存的那一个来（见 apiConfig.ts）。
  */
 export const DEFAULT_PROVIDER_KIND: ProviderKind = INTERNAL_BUILD ? 'ours' : 'deepseek'
 
 /** 可切换的渠道（顺序即下拉里的展示顺序） */
 export const PROVIDER_KINDS: ProviderKind[] = ['deepseek', 'anthropic', 'openai', 'ours']
+
+/** Anthropic 协议渠道的标识（单一来源；其他模块引用它，不再自己写字面量） */
+export const ANTHROPIC_PROVIDER_KIND = PROVIDER_KINDS[1] as 'anthropic'
 
 /** 下拉里的选项（顺序即展示顺序） */
 export const PROVIDER_SPECS: ProviderSpec[] = PROVIDER_KINDS.map((kind) => SPECS[kind])
@@ -354,49 +341,6 @@ export const isProviderKind = (value: unknown): value is ProviderKind =>
 /** 取 spec：未知/缺省（旧用户没有这个 key）一律按 deepseek 处理 */
 export const getSpec = (kind?: string | null): ProviderSpec =>
   isProviderKind(kind) ? SPECS[kind] : SPECS[DEFAULT_PROVIDER_KIND]
-
-/**
- * 三段超时的**渠道解析**（#568）：表在 `LIMITS.requestTimeouts.channels`，这里只做查表 + 回落。
- *
- * 为什么要有这一层而不是各处直接读 LIMITS：调用方（`api/client.ts`）只关心
- * 「当前渠道 + 这一轮开不开深度思考」对应的三个数字，不该知道表怎么组织的；
- * 而渠道表本身属于「渠道的形状」，跟 paths / caps 放在同一份配置里才好对照着看。
- *
- * 缺项一律回落默认值：新增渠道不登记也能跑（拿默认档），只是享受不到按渠道放宽。
- */
-/**
- * 渠道 → 三段超时的覆盖值（#568）。**逐行点名**，不用 `channels[spec.kind]` 动态索引：
- * - `Record<ProviderKind, …>` 让「新增渠道必须登记」变成编译期错误（漏登记不编译）；
- * - `tests/unit/limits-config.test.mjs` 的「每个 LIMITS 叶子都有人引用」门禁能逐条核对到，
- *   动态索引会让那张表的数字变成谁都查不到的孤儿。
- */
-const CHANNEL_TIMEOUTS: Record<ProviderKind, RequestTimeoutOverride> = {
-  deepseek: { thinkingFirstTokenMs: LIMITS.requestTimeouts.channels.deepseek.thinkingFirstTokenMs },
-  anthropic: {
-    thinkingFirstTokenMs: LIMITS.requestTimeouts.channels.anthropic.thinkingFirstTokenMs,
-  },
-  ours: {
-    firstTokenMs: LIMITS.requestTimeouts.channels.ours.firstTokenMs,
-    thinkingFirstTokenMs: LIMITS.requestTimeouts.channels.ours.thinkingFirstTokenMs,
-  },
-  openai: { thinkingFirstTokenMs: LIMITS.requestTimeouts.channels.openai.thinkingFirstTokenMs },
-}
-
-export const timeoutsFor = (
-  spec: Pick<ProviderSpec, 'kind'>,
-  options: { thinking?: boolean } = {}
-): { connectMs: number; firstTokenMs: number; idleMs: number } => {
-  const defaults = LIMITS.requestTimeouts
-  const channel = CHANNEL_TIMEOUTS[spec.kind]
-  const firstTokenMs = options.thinking
-    ? (channel.thinkingFirstTokenMs ?? defaults.firstTokenMs)
-    : (channel.firstTokenMs ?? defaults.firstTokenMs)
-  return {
-    connectMs: channel.connectMs ?? defaults.connectMs,
-    firstTokenMs,
-    idleMs: channel.idleMs ?? defaults.idleMs,
-  }
-}
 
 /** 该渠道是否要用户自己填这个字段（不在 fields 里就是内置值） */
 export const isUserField = (spec: ProviderSpec, field: ProviderField): boolean =>
@@ -436,8 +380,3 @@ export const requestGates = (spec: ProviderSpec): Record<RequestGate, boolean> =
   thinking_budget: Boolean(spec.thinkingBudget),
   reasoning_param: thinkingAvailable(spec),
 })
-
-// 图片（vision）通路**不在这里**：`src/services/attachments/providerCapability.ts` 是唯一的
-// 渠道能力表（#562）。它把「怎么收文档」（#480）与「怎么收图片」（#551）放在同一个
-// `ChannelCapability` 对象里，一个渠道一行 —— 本文件只描述渠道的静态形状
-// （`paths` 有没有端点、`caps` 有没有入口），不回答「附件该怎么发」。

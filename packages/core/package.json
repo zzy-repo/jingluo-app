@@ -1,0 +1,16 @@
+{
+  "name": "@jingluo/core",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "跨端业务用例层：附件业务域（原件收录 / 解析编排 / 引用计数 / 上下文注入 / 渠道能力闸门）。只有纯逻辑，IO 一律走注入端口。",
+  "exports": {
+    "./assets": "./src/assets/index.ts",
+    "./data-protection": "./src/data-protection/index.ts",
+    "./history": "./src/history/index.ts",
+    "./context": "./src/context/index.ts",
+    "./contextSync": "./src/contextSync/index.ts"
+  },
+  "sideEffects": false,
+  "matrixNote": "本包纯业务：禁止依赖 @jingluo/infrastructure、react*、expo*、idb、fflate、DOM 全局与 Node 内置（门禁 scripts/check-mono-boundaries.mjs 的 MONO-CORE-PURE 强制）。契约只走 @jingluo/contracts/*。"
+}

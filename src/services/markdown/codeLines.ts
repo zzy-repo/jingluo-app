@@ -1,187 +1,255 @@
 /**
- * 代码块行号 / 下载用的纯函数（issue #486 P0-1、P0-4）。
+ * 代码块的「行号」与「下载文件名扩展名」—— 纯逻辑，不碰 UI（上游 #486 / #821 的纯逻辑部分）。
  *
- * 为什么不按 `code.split('\n')` 逐行高亮：Prism 的 token 可以**跨行**（块注释、模板字符串、
- * Python docstring），逐行喂给语法分析会把一条 token 切成两半，颜色与内容都会错。
- * 所以高亮仍然整段做一次（`Prism.highlight(code, …)`），这里只把**已经高亮好的 HTML** 按换行切成
- * 若干行，并在切点补上「行尾闭合 / 下一行重开」的标签 —— 输出仍然是原样 HTML，交给 `pre` 的
- * `innerHTML` 一次性写入，行数变化不会额外产生 React 节点。
+ * 只做两件事，都没有 React / DOM / 平台依赖，Web 与 RN 两个渲染层可以共用：
+ *
+ *   1. `computeCodeLines(source)`：把一段代码原文切成**按源码行**编号的行列表。
+ *      标题栏那个「行号」开关打开后，渲染器逐行吐 `no` 即可。
+ *
+ *   2. `numberVisualLines(visuals)`：软换行之后的**视觉行**怎么编号。
+ *      上游口径是「自动换行的续行仍与源码列对齐，不会把折行算成新的一行」——
+ *      也就是说折出来的续行**不编号**（`no: null`），只留一个悬挂列给渲染器用。
+ *      这一步必须在渲染层之外定死，否则 Web 与 RN 各写一遍，折一次就多一个号。
+ *
+ *   3. `guessExtensionByLanguage(language)`：代码块下载时的默认文件名后缀。
+ *
+ * ── 行数口径（写死并测到，别再各处自己数）─────────────────────────────────
+ *
+ * | 原文          | 行数 | 说明                                             |
+ * | ------------- | ---- | ------------------------------------------------ |
+ * | `''`          | 0    | 空代码块没有行，不产生「第 1 行是空的」          |
+ * | `'a'`         | 1    |                                                  |
+ * | `'a\n'`       | 1    | 末尾换行**不**产生多余空行                       |
+ * | `'a\nb\n'`    | 2    | 同上（文件末尾带换行是最常见的形式）             |
+ * | `'a\nb\n\n'`  | 3    | 作者手写的空行要保留（只吃掉末尾那一个终结符）   |
+ * | `'\n'`        | 1    | 一行空行                                         |
+ *
+ * 三种换行（`\r\n` / `\r` / `\n`）等价对待，且**不**出现在任何一行的 `text` 里：
+ * 行号是按源码行算的，把 `\r` 留在行尾会让 RN 的 `<Text>` 里多出一个不可见的回车。
  */
 
-type OpenTag = { name: string; open: string }
+/** 一行源码。`no` 是 1 起的源码行号（不是视觉行序号）。 */
+export interface CodeLine {
+  readonly no: number
+  readonly text: string
+}
 
-/** 取标签名与「重开时原样再写一遍」的起始标签（属性要保留，否则重开的那段会丢高亮类名） */
-const parseOpenTag = (tag: string): OpenTag | null => {
-  const match = /^<\s*([a-zA-Z][^\s/>]*)([^>]*)>$/.exec(tag)
-  if (!match) {
-    return null
+export interface CodeLines {
+  readonly lines: readonly CodeLine[]
+  /** 源码行数 = `lines.length`；单独给出来是为了调用方不必再数一遍 */
+  readonly lineCount: number
+}
+
+/** 一个终结符算一次折行：`\r\n` 必须在 `\r` 之前匹配，否则会被拆成两个空行 */
+const lineTerminator = /\r\n|\r|\n/g
+
+/**
+ * 把代码原文切成按源码行编号的行。
+ *
+ * 末尾只吃掉**一个**终结符带来的空段：`'a\nb\n'` 是 2 行（文件末尾换行是常态，不该多出一个
+ * 空的「第 3 行」），但 `'a\nb\n\n'` 是 3 行（那个空行是作者写的）。
+ * 空字符串是 0 行 —— 空代码块不该显示「1」。
+ */
+export const computeCodeLines = (source: string): CodeLines => {
+  if (source === '') {
+    return { lines: [], lineCount: 0 }
   }
-  return { name: match[1], open: `<${match[1]}${match[2]}>` }
+  const texts = source.split(lineTerminator)
+  if (texts.length > 1 && texts[texts.length - 1] === '') {
+    texts.pop()
+  }
+  const lines = texts.map((text, index) => ({ no: index + 1, text }))
+  return { lines, lineCount: lines.length }
 }
 
 /**
- * 把 Prism 高亮后的 HTML 按换行切成逐行 HTML；跨行 token 在行尾闭合、下一行按原属性重开。
+ * 软换行之后的一个视觉行。
  *
- * 契约：`lines.join('\n')` 与输入只差「补出来的开闭标签」，渲染结果与整段渲染完全一致
- * （标签只是闭合后在同一位置重开，浏览器排版不变）。
+ * `sourceLine` 是它来自的源码行号（1 起）：软换行出来的续行与它的首行**同号**。
  */
-export const splitHighlightedLines = (html: string): string[] => {
-  const lines: string[] = []
-  const stack: OpenTag[] = []
-  const closeAll = () => {
-    let result = ''
-    for (let index = stack.length - 1; index >= 0; index -= 1) {
-      result += `</${stack[index].name}>`
-    }
-    return result
-  }
-  const reopenAll = () => {
-    let result = ''
-    for (const tag of stack) {
-      result += tag.open
-    }
-    return result
-  }
-  let current = ''
-  let index = 0
-  while (index < html.length) {
-    if (html.charCodeAt(index) !== 60 /* < */) {
-      // 纯文本段：只有这里可能出现换行
-      const next = html.indexOf('<', index)
-      const end = next === -1 ? html.length : next
-      const parts = html.slice(index, end).split('\n')
-      for (let part = 0; part < parts.length; part += 1) {
-        current += parts[part]
-        if (part < parts.length - 1) {
-          lines.push(current + closeAll())
-          current = reopenAll()
-        }
-      }
-      index = end
-      continue
-    }
-    const close = html.indexOf('>', index)
-    if (close === -1) {
-      current += html.slice(index)
-      index = html.length
-      continue
-    }
-    const tag = html.slice(index, close + 1)
-    current += tag
-    if (tag.startsWith('</')) {
-      stack.pop()
-    } else if (!tag.endsWith('/>')) {
-      const parsed = parseOpenTag(tag)
-      if (parsed) {
-        stack.push(parsed)
-      }
-    }
-    index = close + 1
-  }
-  lines.push(current)
-  return lines
+export interface VisualLine {
+  readonly text: string
+  readonly sourceLine: number
+}
+
+/** 视觉行的编号结果：续行的 `no` 是 `null`（留空，不重复编号也不另起一号）。 */
+export interface NumberedVisualLine {
+  readonly no: number | null
+  readonly text: string
 }
 
 /**
- * 语言名 → 下载文件名用的扩展名。键是「代码块里写的语言名」（含常见别名），
- * 不是 Prism 语言 id：用户写 ```py 时下载的文件名也该是 .py。
- * 不在表里的语言一律 .txt —— 猜错扩展名比给一个通用的 txt 更让人困惑。
+ * 给视觉行编号：同一条源码行折出来的续行**不编号**。
+ *
+ * 上游口径「折行不算新的一行」就落在这一个判断上：`no` 只在源码行的第一个视觉行上出现。
+ * 渲染器拿到 `null` 就画等宽的空档（`marginLeft` / 空 span 都行），行号列因此天然对齐。
  */
-const EXTENSIONS: Record<string, string> = {
-  bash: 'sh',
-  shell: 'sh',
-  sh: 'sh',
-  zsh: 'sh',
-  console: 'sh',
-  c: 'c',
-  'c++': 'cpp',
-  cc: 'cpp',
-  cpp: 'cpp',
-  cplusplus: 'cpp',
-  'c#': 'cs',
-  cs: 'cs',
-  csharp: 'cs',
-  css: 'css',
-  dart: 'dart',
-  diff: 'diff',
-  patch: 'diff',
-  docker: 'dockerfile',
-  dockerfile: 'dockerfile',
-  go: 'go',
-  golang: 'go',
-  graphql: 'graphql',
-  gql: 'graphql',
-  haskell: 'hs',
-  hs: 'hs',
-  html: 'html',
-  xml: 'xml',
-  vue: 'vue',
-  ini: 'ini',
-  toml: 'toml',
-  java: 'java',
-  js: 'js',
-  javascript: 'js',
-  jsx: 'jsx',
-  json: 'json',
-  jsonc: 'json',
-  kotlin: 'kt',
-  kt: 'kt',
-  latex: 'tex',
-  tex: 'tex',
-  lua: 'lua',
-  makefile: 'mk',
-  mk: 'mk',
-  markdown: 'md',
-  md: 'md',
-  matlab: 'm',
-  mermaid: 'mmd',
-  nginx: 'conf',
-  objc: 'm',
-  objectivec: 'm',
-  perl: 'pl',
-  php: 'php',
-  powershell: 'ps1',
-  ps1: 'ps1',
-  protobuf: 'proto',
-  proto: 'proto',
-  py: 'py',
-  python: 'py',
-  r: 'r',
-  rb: 'rb',
-  ruby: 'rb',
-  rs: 'rs',
-  rust: 'rs',
-  scala: 'scala',
-  scss: 'scss',
-  sql: 'sql',
-  swift: 'swift',
-  ts: 'ts',
-  tsx: 'tsx',
-  typescript: 'ts',
-  yaml: 'yml',
-  yml: 'yml',
-}
-
-/** 原型链上的键（`toString` / `constructor` 这类）不算语言名 */
-const hasLanguage = (name: string): boolean => Object.prototype.hasOwnProperty.call(EXTENSIONS, name)
-
-const safeExtension = (infostring: string): string => {
-  const name = infostring.trim().toLowerCase()
-  if (hasLanguage(name)) {
-    return EXTENSIONS[name]
-  }
-  // 允许 `python title=foo` 这种带元信息的写法，以及 ```{.python} 这类写法
-  const head = name.split(/[\s{,}]/)[0]
-  if (head !== '' && hasLanguage(head)) {
-    return EXTENSIONS[head]
-  }
-  return 'txt'
-}
+export const numberVisualLines = (visuals: readonly VisualLine[]): readonly NumberedVisualLine[] =>
+  visuals.map((visual, index) => ({
+    no: index > 0 && visuals[index - 1].sourceLine === visual.sourceLine ? null : visual.sourceLine,
+    text: visual.text,
+  }))
 
 /**
- * 代码下载的默认文件名：`snippet.<扩展名>`。
+ * 代码块语言名 → 下载文件名扩展名（含点，因此空语言回落 `.txt`）。
  *
- * 不带上会话 / 代码块序号：同一目录下多次下载时由系统自己加 `(1)`，比我们猜一个可能碰撞的
- * 序号更容易认（也避免文件名里出现时间戳这种不可复现的东西）。
+ * 覆盖常用语言与它们的常见别名；表里没有的按纯文本处理 —— 猜错的扩展名比 `.txt` 更烦人
+ * （双击用错程序打开），所以这里**不**做模糊猜测。
  */
-export const codeFileName = (infostring: string): string => `snippet.${safeExtension(infostring)}`
+const extensions: Readonly<Record<string, string>> = {
+  // 脚本 / 前端
+  js: '.js',
+  javascript: '.js',
+  mjs: '.mjs',
+  cjs: '.cjs',
+  node: '.js',
+  jsx: '.jsx',
+  ts: '.ts',
+  typescript: '.ts',
+  tsx: '.tsx',
+  coffee: '.coffee',
+  // 数据 / 配置
+  json: '.json',
+  json5: '.json5',
+  jsonc: '.jsonc',
+  yaml: '.yaml',
+  yml: '.yaml',
+  toml: '.toml',
+  ini: '.ini',
+  conf: '.conf',
+  env: '.env',
+  dotenv: '.env',
+  properties: '.properties',
+  // 标记 / 样式
+  html: '.html',
+  htm: '.html',
+  xml: '.xml',
+  svg: '.svg',
+  vue: '.vue',
+  svelte: '.svelte',
+  astro: '.astro',
+  css: '.css',
+  scss: '.scss',
+  sass: '.scss',
+  less: '.less',
+  stylus: '.styl',
+  md: '.md',
+  markdown: '.md',
+  mdx: '.mdx',
+  rst: '.rst',
+  tex: '.tex',
+  latex: '.tex',
+  // 后端 / 系统
+  py: '.py',
+  python: '.py',
+  python3: '.py',
+  rb: '.rb',
+  ruby: '.rb',
+  java: '.java',
+  kt: '.kt',
+  kotlin: '.kt',
+  kts: '.kts',
+  scala: '.scala',
+  groovy: '.groovy',
+  gradle: '.gradle',
+  c: '.c',
+  h: '.h',
+  cpp: '.cpp',
+  'c++': '.cpp',
+  cc: '.cpp',
+  cxx: '.cpp',
+  hpp: '.hpp',
+  'c#': '.cs',
+  cs: '.cs',
+  csharp: '.cs',
+  go: '.go',
+  golang: '.go',
+  rs: '.rs',
+  rust: '.rs',
+  swift: '.swift',
+  m: '.m',
+  mm: '.mm',
+  objc: '.m',
+  objectivec: '.m',
+  php: '.php',
+  lua: '.lua',
+  r: '.r',
+  dart: '.dart',
+  pl: '.pl',
+  perl: '.pl',
+  jl: '.jl',
+  julia: '.jl',
+  ex: '.ex',
+  exs: '.exs',
+  elixir: '.ex',
+  erl: '.erl',
+  erlang: '.erl',
+  hs: '.hs',
+  haskell: '.hs',
+  clj: '.clj',
+  clojure: '.clj',
+  fs: '.fs',
+  'f#': '.fs',
+  fsharp: '.fs',
+  vb: '.vb',
+  vbnet: '.vb',
+  asm: '.asm',
+  // shell
+  sh: '.sh',
+  bash: '.sh',
+  shell: '.sh',
+  shellscript: '.sh',
+  zsh: '.sh',
+  console: '.sh',
+  ps1: '.ps1',
+  powershell: '.ps1',
+  bat: '.bat',
+  batch: '.bat',
+  cmd: '.cmd',
+  // 查询 / 协议 / 基础设施
+  sql: '.sql',
+  graphql: '.graphql',
+  gql: '.graphql',
+  proto: '.proto',
+  protobuf: '.proto',
+  prisma: '.prisma',
+  tf: '.tf',
+  terraform: '.tf',
+  hcl: '.hcl',
+  docker: '.dockerfile',
+  dockerfile: '.dockerfile',
+  makefile: '.mk',
+  make: '.mk',
+  cmake: '.cmake',
+  nginx: '.conf',
+  // 纯文本与给不出语言的
+  txt: '.txt',
+  text: '.txt',
+  plaintext: '.txt',
+  plain: '.txt',
+  diff: '.diff',
+  patch: '.diff',
+  log: '.log',
+  csv: '.csv',
+}
+
+/** 未知语言的回落值。 */
+export const FALLBACK_EXTENSION = '.txt'
+
+/**
+ * 按语言猜下载用的文件扩展名（含点）。
+ *
+ * 入参就是 mdast `code` 节点的 `lang`：可能为 `null`（围栏后什么都没写），
+ * 也可能带着 info string 的其余部分（` ```js title="a" ` 里 mdast 给的 `lang` 已经是 `js`，
+ * 但别的解析器会给整串 `js title="a"`）—— 所以只取第一个词。
+ * 大小写不敏感，前导点忽略（` ```.ts ` 这种写法也给 `.ts`）。
+ * 认不出来一律 `FALLBACK_EXTENSION`（`.txt`）。
+ */
+export const guessExtensionByLanguage = (language: string | null | undefined): string => {
+  const first = (language ?? '')
+    .trim()
+    .split(/\s+/)[0]
+    .toLowerCase()
+    .replace(/^\./, '')
+  return Object.hasOwn(extensions, first) ? extensions[first] : FALLBACK_EXTENSION
+}

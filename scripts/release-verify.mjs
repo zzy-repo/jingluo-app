@@ -2,10 +2,8 @@
 /**
  * release-verify.mjs —— 复核「线上 releases.json 真的生效了」（Issue #107 的「校验」这一步）。
  *
- * `https://dl.rose7.cn/releases.json` 是**dl 分发侧**的事实来源：存量客户端的自动更新看它。
- * 注意（裁决 #614 决定 2）：正式发布渠道已改成 GitHub Release，~~`release.yml`~~ 不在这里取任何东西了
- * （那个 workflow 已于 `ce7968e3` / 2026-11-24 整条删除，仓库里**没有任何流水线**再读这份清单），
- * 本脚本复核的是「dl 清单真的写进去了没有」（internal/私有包与历史版本仍需要它）。所以上传返回 ok:true 之后，真正的验收是：
+ * `https://dl.rose7.cn/releases.json` 是**唯一事实来源**：App 的自动更新看它、release.yml 也从它取
+ * file/md5/changes 去镜像 GitHub Release。所以上传返回 ok:true 之后，真正的验收是：
  *   1. releases.json 里出现这个版本，并且 latest / releases[0] / 记录三处对得上
  *   2. 记录的 versionCode / size / sha256 / buildType 与本次一致
  *   3. 把 APK 从 dl 下载回来算 sha256，与本地构建产物、与记录里的 sha256 三者一致
@@ -18,7 +16,7 @@
  *
  * 退出码：
  *   0  线上已生效且三方 hash 一致（可以往下打 tag）
- *   1  不一致 / 线上还没有这个版本（不是发版阻塞项 —— 正式发布只走 GitHub Release，但这说明上传没生效）
+ *   1  不一致 / 线上还没有这个版本（**此时绝不能打 tag**：release.yml 会 404）
  *   2  用法或网络错误
  */
 
@@ -134,7 +132,7 @@ async function main(argv) {
   log.head(`2) 定位记录 ${version}`);
   const idx = releases.findIndex((r) => r && r.version === version);
   if (idx < 0) {
-    fail(`releases.json 里没有 ${version} —— 上传没生效（或发的是另一个版本）。若这次是 internal/私有包，先修上传再交付；standard 正式版走 GitHub Release，不阻塞打 tag`);
+    fail(`releases.json 里没有 ${version} —— 上传没生效（或发的是另一个版本）。**此时绝不能打 tag**：release.yml 会 404 退出`);
     log.info(`线上最新是 ${manifest.latest}（releases[0].version=${releases[0] && releases[0].version}）`);
     if (args.json === true) console.log(JSON.stringify({ ok: false, version, latest: manifest.latest, fails }, null, 2));
     return EXIT_FAIL;
@@ -240,7 +238,7 @@ async function main(argv) {
     return EXIT_FAIL;
   }
   console.log(`  PASS  ${version} 已在线上生效，hash 一致`);
-  console.log(`  下一步: 打 tag v${version} 并推送（推 tag **不触发任何 workflow** —— 仓库里已没有发布流水线），然后按 docs/RELEASE-MANUAL.md §6.1 做法 A 手工 gh release create`);
+  console.log(`  下一步: 打 tag v${version} 并推送（会触发 .github/workflows/release.yml 镜像 GitHub Release）`);
   if (args.json === true) console.log(JSON.stringify({ ok: true, version, record, warns }, null, 2));
   return EXIT_OK;
 }

@@ -70,7 +70,7 @@ try {
       })
     })
 
-    // 设置 → 数据管理 → 填 Key → 切到我们的渠道 → 关闭
+    // 设置 → 数据管理 → 填 Key → 切到内置渠道 → 关闭
     if ((await page.getByRole('dialog').count()) === 0) {
       await page.getByRole('button', { name: /设置|Settings/ }).last().click()
       await page.waitForTimeout(300)
@@ -81,7 +81,7 @@ try {
     await page.getByRole('button', { name: /^确定$|^Confirm$/ }).first().click()
     await page.waitForTimeout(400)
     await page.getByRole('button', { name: /渠道|Channel|服务类型|Service type/ }).first().click()
-    await page.getByRole('option', { name: /我们的渠道|Our Channel/ }).first().click()
+    await page.getByRole('option', { name: /内置渠道|Built-in/ }).first().click()
     await page.waitForTimeout(400)
     const dialog = page.getByRole('dialog').first()
     if ((await dialog.count()) > 0) {

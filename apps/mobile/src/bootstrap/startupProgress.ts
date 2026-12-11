@@ -1,0 +1,72 @@
+type StartupMilestone = 'checking' | 'staging' | 'sealing' | 'migrating' | 'applying' | 'readback' | 'verifying' | 'preparing'
+
+export type StartupProgressStatus = Readonly<
+  { phase: StartupMilestone; processedBytes?: number; totalBytes?: number } |
+  { phase: 'spool'; processedBytes: number; totalBytes?: number } |
+  { phase: 'transfer'; processedBytes: number; totalBytes: number }
+>
+
+export type StartupProgressReporter = (status: StartupProgressStatus) => void
+
+export type StartupProgressSnapshot = Readonly<{
+  status: StartupProgressStatus | { phase: 'ready' }
+  /** Visual stage position, not a percentage of total work or time. */
+  position: number
+  active: boolean
+}>
+
+export const initialStartupProgress: StartupProgressSnapshot = { status: { phase: 'checking' }, position: 0, active: true }
+
+export const startupProgressRatio = (processed?: number, total?: number): number | undefined =>
+  processed !== undefined && total !== undefined && Number.isSafeInteger(processed) &&
+  Number.isSafeInteger(total) && processed >= 0 && total > 0 && processed <= total
+    ? processed / total
+    : undefined
+
+// Fixed stage ticks. Stages that report valid byte counts interpolate within their dedicated span.
+const MILESTONES: Record<StartupMilestone | 'spool', number> = {
+  checking: 0, staging: 0.08, spool: 0.12, sealing: 0.55, migrating: 0.60,
+  applying: 0.66, readback: 0.82, verifying: 0.90, preparing: 0.95,
+}
+const TRANSFER_START = 0.14
+const STAGE_NEXT_TICKS: Record<StartupMilestone | 'spool', number> = {
+  checking: MILESTONES.staging,
+  staging: MILESTONES.spool,
+  spool: TRANSFER_START,
+  sealing: MILESTONES.migrating,
+  migrating: MILESTONES.applying,
+  applying: MILESTONES.readback,
+  readback: MILESTONES.verifying,
+  verifying: MILESTONES.preparing,
+  preparing: 0.99,
+}
+
+export const advanceStartupProgress = (
+  previous: StartupProgressSnapshot,
+  status: StartupProgressStatus,
+): StartupProgressSnapshot => {
+  if (previous.status.phase === 'ready') return previous
+  if (status.phase === 'transfer') {
+    const ratio = startupProgressRatio(status.processedBytes, status.totalBytes)
+    return {
+      status,
+      position: Math.max(previous.position, TRANSFER_START + (ratio ?? 0) * (MILESTONES.sealing - TRANSFER_START)),
+      active: ratio === undefined,
+    }
+  }
+  const start = MILESTONES[status.phase]
+  const ratio = startupProgressRatio(status.processedBytes, status.totalBytes)
+  if (ratio !== undefined) {
+    const end = STAGE_NEXT_TICKS[status.phase]
+    return {
+      status,
+      position: Math.max(previous.position, start + ratio * (end - start)),
+      active: false,
+    }
+  }
+  // interrupted-commit recovery may read back, then re-enter apply; keep the fill but report the real work.
+  return { status, position: Math.max(previous.position, start), active: true }
+}
+
+// Separate from the progress reporter: only successful startup permission may fill the bar.
+export const completeStartupProgress = (): StartupProgressSnapshot => ({ status: { phase: 'ready' }, position: 1, active: false })

@@ -1,8 +1,9 @@
 import type { ServerToolUseBlock } from '../../api/types.js'
-import { getVisibleMessages, normalizeSession } from '../branches.js'
+import { getVisibleMessages, normalizeSession } from '../pureMessages.js'
 import { describeReply } from '../describe.js'
 import type { AssistantMessage, Message, ReplyBlock, Session, UserMessage } from '../types.js'
 import { fail } from './errors.js'
+import type { ArchiveExtras } from './types.js'
 import type {
   ChatMessage,
   ChatMessageStatus,
@@ -23,56 +24,79 @@ const isoOrNull = (value: string | null) => {
   return Number.isFinite(ms) ? iso(ms) : null
 }
 
+/**
+ * 把导入时收下的未知键**原样摊回**归档对象（W4-A / E10「不静默丢失」）。
+ *
+ * 归档里的未知键是直接摊在对象上的，导入侧把它们收进 `.extras`，导出侧再摊回来 —— 只有两边
+ * 合起来才是完整往返。`format.ts` 的类型不知道这些键，所以这里局部宽化一次：未知键与已知键
+ * 的键集互斥（`schema.ts` 就是按「已知键之外」收的），展开不会覆盖任何已知字段。
+ */
+const spreadExtras = <T extends object>(value: T, extras: ArchiveExtras | undefined): T =>
+  extras === undefined ? value : ({ ...value, ...extras } as T)
+
 const userFragments = (message: UserMessage, exportImage: ExportImage): Fragment[] => {
+  const fragmentExtras = message.archiveFragmentExtras
   const files = message.files.map((file): FileEntry => {
     const isImage = file.isImage
-    return {
-      id: file.id,
-      file_name: file.name,
-      file_size: file.size,
-      token_usage: null,
-      inserted_at: iso(message.createdAt),
-      export_path: exportImage({ id: file.id, name: file.name, isImage }),
-      is_image: isImage,
-      width: null,
-      height: null,
-    }
+    return spreadExtras(
+      {
+        id: file.id,
+        file_name: file.name,
+        file_size: file.size,
+        token_usage: null,
+        inserted_at: iso(message.createdAt),
+        export_path: exportImage({ id: file.id, name: file.name, isImage }),
+        is_image: isImage,
+        width: null,
+        height: null,
+      },
+      file.archiveExtras
+    )
   })
   return [
-    ...(files.length > 0 ? [{ type: 'FILE' as const, files }] : []),
-    { type: 'REQUEST', content: message.content },
+    ...(files.length > 0
+      ? [spreadExtras({ type: 'FILE' as const, files }, fragmentExtras?.FILE)]
+      : []),
+    spreadExtras({ type: 'REQUEST' as const, content: message.content }, fragmentExtras?.REQUEST),
   ]
 }
 
-const toolFragment = (tool: ServerToolUseBlock, result: ReplyBlock | undefined): Fragment[] => {
+const toolFragment = (
+  tool: ServerToolUseBlock,
+  result: ReplyBlock | undefined,
+  extras: ArchiveExtras | undefined
+): Fragment[] => {
   const { input } = tool
   if (input.action === 'search') {
     const items = result?.type === 'web_search_tool_result' ? result.content : []
     return [
-      {
-        type: 'TOOL_SEARCH',
-        queries: input.queries,
-        status:
-          result?.type !== 'web_search_tool_result'
-            ? 'WIP'
-            : items.some((item) => item.type === 'web_search_tool_result_error')
-              ? 'FAILED'
-              : 'FINISHED',
-        results: items.flatMap((item) =>
-          item.type === 'web_search_result'
-            ? [
-                {
-                  url: item.url,
-                  title: item.title,
-                  snippet: item.snippet,
-                  published_at: isoOrNull(item.page_age),
-                  site_name: item.site_name,
-                  site_icon: item.site_icon ?? null,
-                },
-              ]
-            : []
-        ),
-      },
+      spreadExtras(
+        {
+          type: 'TOOL_SEARCH' as const,
+          queries: input.queries,
+          status:
+            result?.type !== 'web_search_tool_result'
+              ? ('WIP' as const)
+              : items.some((item) => item.type === 'web_search_tool_result_error')
+                ? ('FAILED' as const)
+                : ('FINISHED' as const),
+          results: items.flatMap((item) =>
+            item.type === 'web_search_result'
+              ? [
+                  {
+                    url: item.url,
+                    title: item.title,
+                    snippet: item.snippet,
+                    published_at: isoOrNull(item.page_age),
+                    site_name: item.site_name,
+                    site_icon: item.site_icon ?? null,
+                  },
+                ]
+              : []
+          ),
+        },
+        extras
+      ),
     ]
   }
   // 成功结果的 URL / 标题用于展示，加密页面签名原样保存供后续请求恢复上下文。
@@ -82,44 +106,60 @@ const toolFragment = (tool: ServerToolUseBlock, result: ReplyBlock | undefined):
       result.content.type === 'web_fetch_result' &&
       result.signature?.trim()
       ? [
-          {
-            type: 'READ_LINK',
-            results: [
-              {
-                ...(result.content.url || input.url
-                  ? { url: result.content.url || input.url }
-                  : {}),
-                title: result.content.content.title,
-                signature: result.signature,
-              },
-            ],
-          },
+          spreadExtras(
+            {
+              type: 'READ_LINK' as const,
+              results: [
+                {
+                  ...(result.content.url || input.url
+                    ? { url: result.content.url || input.url }
+                    : {}),
+                  title: result.content.content.title,
+                  signature: result.signature,
+                },
+              ],
+            },
+            extras
+          ),
         ]
       : []
   }
   const content = result?.type === 'web_fetch_tool_result' ? result.content : undefined
   const page = content?.type === 'web_fetch_result' ? content : undefined
-  const status = !content ? 'WIP' : page ? 'FINISHED' : 'FAILED'
+  const status = !content ? ('WIP' as const) : page ? ('FINISHED' as const) : ('FAILED' as const)
   if (input.action === 'find_in_page') {
-    return [{ type: 'TOOL_FIND', status, pattern: input.pattern }]
+    return [spreadExtras({ type: 'TOOL_FIND' as const, status, pattern: input.pattern }, extras)]
   }
   return [
-    {
-      type: 'TOOL_OPEN',
-      status,
-      url: input.url || page?.url || null,
-      title: page?.content.title ?? null,
-      snippet: page ? '' : null,
-      site_name: null,
-      published_at: page ? isoOrNull(page.published_at) : null,
-    },
+    spreadExtras(
+      {
+        type: 'TOOL_OPEN' as const,
+        status,
+        url: input.url || page?.url || null,
+        title: page?.content.title ?? null,
+        snippet: page ? '' : null,
+        site_name: null,
+        published_at: page ? isoOrNull(page.published_at) : null,
+      },
+      extras
+    ),
   ]
+}
+
+/**
+ * 相邻同类正文合并时的累加器：未知键直接摊在这段片段上（归档 JSON 的形态），
+ * 后出现的同名键覆盖先出现的，保证反复导入导出收敛到同一段。
+ */
+type TextRun = Record<string, unknown> & {
+  type: 'RESPONSE' | 'TEMPLATE_RESPONSE'
+  content: string
 }
 
 /**
  * 内容块按顺序转换为片段：相邻同类正文合并，服务端模板保留 TEMPLATE_RESPONSE；
  * 引用改由正文外的来源表示，不写入标记；
- * 本轮调用过联网能力时，剥除模型原样输出的 [citation:N]。
+ * 本轮调用过联网能力时，剥除模型原样输出的 [citation:N]；
+ * 不透明块（归档里当前版本不认识的片段）按原位原样写回，一个键都不改。
  */
 const assistantFragments = (message: AssistantMessage): Fragment[] => {
   const { blocks } = message
@@ -131,13 +171,22 @@ const assistantFragments = (message: AssistantMessage): Fragment[] => {
   }
   const usedWeb = blocks.some((block) => block.type === 'server_tool_use')
   const fragments: Fragment[] = []
-  let response: { type: 'RESPONSE' | 'TEMPLATE_RESPONSE'; content: string } | undefined
+  let response: TextRun | undefined
   for (const block of blocks) {
+    if (block.type === 'opaque') {
+      // 原样写回：`payload` 就是归档里的那个片段对象，连键序都不动。
+      fragments.push({ ...block.payload } as Fragment)
+      response = undefined
+      continue
+    }
     if (block.type === 'text') {
       const type = block.isTemplate ? 'TEMPLATE_RESPONSE' : 'RESPONSE'
       if (!response || response.type !== type) {
-        response = { type, content: '' }
-        fragments.push(response)
+        response = { type, content: '', ...block.archiveExtras } satisfies TextRun
+        fragments.push(response as unknown as Fragment)
+      } else if (block.archiveExtras !== undefined) {
+        // 相邻同类正文合并成一段：未知键并到同一段上（同键以后出现的为准）。
+        Object.assign(response, block.archiveExtras)
       }
       response.content += usedWeb ? block.text.replace(/\[citation:\d+\]/g, '') : block.text
       continue
@@ -146,19 +195,22 @@ const assistantFragments = (message: AssistantMessage): Fragment[] => {
       block.type === 'thinking'
         ? block.thinking
           ? [
-              {
-                type: 'THINK',
-                content: block.thinking,
-                elapsed_secs:
-                  block.elapsedSeconds ??
-                  (block.startedAt === undefined || block.endedAt === undefined
-                    ? null
-                    : (block.endedAt - block.startedAt) / 1000),
-              },
+              spreadExtras(
+                {
+                  type: 'THINK' as const,
+                  content: block.thinking,
+                  elapsed_secs:
+                    block.elapsedSeconds ??
+                    (block.startedAt === undefined || block.endedAt === undefined
+                      ? null
+                      : (block.endedAt - block.startedAt) / 1000),
+                },
+                block.archiveExtras
+              ),
             ]
           : []
         : block.type === 'server_tool_use'
-          ? toolFragment(block, results.get(block.id))
+          ? toolFragment(block, results.get(block.id), block.archiveExtras)
           : []
     if (converted.length > 0) {
       fragments.push(...converted)
@@ -206,11 +258,38 @@ const contextTokens = ({ usage }: AssistantMessage) =>
       usage.output_tokens
     : 0
 
-/** 消息按父节点优先重新编号为 1…n，保证 parent_id 小于 id。 */
+/**
+ * 本地 id 里能直接当归档编号用的那一份：导入时本地 id 就是归档里的数字 id（`String(n)`），
+ * 沿用它消息编号才不会被重排（T4 实测的「往返不保真」）。
+ */
+const originalNumber = (id: string): number | null => {
+  if (!/^\d+$/.test(id)) {
+    return null
+  }
+  const value = Number(id)
+  return Number.isSafeInteger(value) && value >= 1 ? value : null
+}
+
+/**
+ * 消息按父节点优先编号，保证 parent_id 小于 id。
+ * 能用原来的编号就用（往返后 id / parent_id / rootMessageId 都不变），
+ * 冲突、被占用或父 id 不小于子 id 时才退回顺序编号。
+ */
 const numberMessages = (messages: Message[]) => {
   const byId = new Map(messages.map((message) => [message.id, message]))
   const ids = new Map<string, number>()
   const ordered: Message[] = []
+  const used = new Set<number>()
+  let next = 1
+  const take = (preferred: number | null, floor: number): number => {
+    if (preferred !== null && preferred > floor && !used.has(preferred)) {
+      return preferred
+    }
+    while (used.has(next) || next <= floor) {
+      next += 1
+    }
+    return next
+  }
   const visit = (message: Message, depth: number) => {
     if (ids.has(message.id)) {
       return
@@ -220,7 +299,14 @@ const numberMessages = (messages: Message[]) => {
       // 父节点缺失或成环时数据已损坏。
       visit(parent && depth < messages.length ? parent : fail('backupInvalidBranches'), depth + 1)
     }
-    ids.set(message.id, ordered.push(message))
+    const floor = message.parentId ? (ids.get(message.parentId) ?? 0) : 0
+    const number = take(originalNumber(message.id), floor)
+    used.add(number)
+    ids.set(message.id, number)
+    if (number >= next) {
+      next = number + 1
+    }
+    ordered.push(message)
   }
   messages.forEach((message) => visit(message, 0))
   return { ordered, ids }
@@ -243,40 +329,37 @@ export const toSessionFile = (original: Session, exportImage: ExportImage): Sess
       parent_id: message.parentId ? (ids.get(message.parentId) ?? null) : null,
     }
     const reply = message.role === 'assistant' ? message : firstReply.get(message.id)
-    return {
-      ...tree,
-      role: message.role === 'user' ? 'USER' : 'ASSISTANT',
-      status: message.role === 'user' ? 'FINISHED' : replyStatus(message),
-      thinking_enabled: reply?.thinking ?? false,
-      search_enabled: reply?.search ?? false,
-      accumulated_token_usage: message.role === 'user' ? 0 : contextTokens(message),
-      inserted_at: iso(message.createdAt),
-      fragments:
-        message.role === 'user' ? userFragments(message, exportImage) : assistantFragments(message),
-    }
+    return spreadExtras(
+      {
+        ...tree,
+        role: message.role === 'user' ? ('USER' as const) : ('ASSISTANT' as const),
+        status: message.role === 'user' ? ('FINISHED' as const) : replyStatus(message),
+        thinking_enabled: reply?.thinking ?? false,
+        search_enabled: reply?.search ?? false,
+        accumulated_token_usage: message.role === 'user' ? 0 : contextTokens(message),
+        // 归档 v3 没有模型字段；本地明确记过模型时补一个可选字段，导入侧再带回来。
+        ...(message.role === 'assistant' && message.model !== null ? { model: message.model } : {}),
+        inserted_at: iso(message.createdAt),
+        fragments:
+          message.role === 'user' ? userFragments(message, exportImage) : assistantFragments(message),
+      },
+      message.archiveExtras
+    ) as ChatMessage
   })
   const current = getVisibleMessages(session).at(-1)
-  return {
-    id: session.id,
-    title: session.title || null,
-    pinned: false,
-    // 格式要求非空；空会话没有消息可指向，写 0。
-    current_message_id: current ? id(current) : 0,
-    inserted_at: iso(session.createdAt),
-    updated_at: iso(session.updatedAt),
-    messages,
-    // #831：会话级分支的来源必须随归档走（#307 / #390 往返契约）。
-    // 不是分支出来的会话**不写这个字段**（可选字段缺省 = 普通会话，与老包同形）。
-    ...(session.branchOf === undefined
-      ? {}
-      : {
-          branch_of: {
-            session_id: session.branchOf.sessionId,
-            message_id: session.branchOf.messageId === undefined ? null : session.branchOf.messageId,
-            created_at: iso(session.branchOf.createdAt),
-          },
-        }),
-  }
+  return spreadExtras(
+    {
+      id: session.id,
+      title: session.title || null,
+      pinned: false,
+      // 格式要求非空；空会话没有消息可指向，写 0。
+      current_message_id: current ? id(current) : 0,
+      inserted_at: iso(session.createdAt),
+      updated_at: iso(session.updatedAt),
+      messages,
+    },
+    session.archiveExtras
+  )
 }
 
 export const toIndexEntry = (file: SessionFile): SessionIndexEntry => ({

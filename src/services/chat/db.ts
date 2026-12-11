@@ -1,184 +1,63 @@
+/**
+ * 会话仓储门面（Monorepo 解耦 Phase 3 · P3-i 的 IDB 切片）。
+ *
+ * 真源已迁到 `packages/infrastructure/src/storage/idb/idbSessionRepository.ts`：schema（v12–v15 升级）、
+ * 连接单例、以及「读写会话 / 摘要 / 原件」的仓储事务都在那里。本文件只留三样东西：
+ *   ① 域口径映射（摘要怎么算、哪些原件被引用、落盘前怎么归一化、置顶键怎么长）—— 注入给
+ *      基础设施包的 `IdbSessionMapper`，好让 `packages/infrastructure` 不必知道 `Session` 是什么；
+ *   ② 尚未切片的启动闸门 `runChatBoot` 与迁移 journal（下一刀）；
+ *   ③ 历史导入暂存（`clearStaging` / `commitStaging` / `mergeStaging`）与应用素材读写（再下一刀）。
+ *
+ * **导出签名一个都没变**：10 处调用方 + 11 条测试按名字 import 本模块（`src/main.tsx`、`store.ts`、
+ * `background.ts`、`backup.ts`、`appAssets.ts`、`runtimeInfoPort.ts` …），且
+ * `chat/sessionRepository.ts` 的 `DbModuleSatisfiesSessionRepository` 在编译期钉住整模块形状。
+ * 门面写法与 Phase 2 迁解析器时一致（`export *` 转发 + 本地补齐 `export *` 表达不了的部分，
+ * 见 `src/infrastructure/attachments/parsers/*.ts`）。
+ */
+export * from '../../../packages/infrastructure/src/storage/idb/index.js'
+
 import {
-  openDB,
-  type DBSchema,
-  type IDBPDatabase,
-  type IDBPObjectStore,
-  type IDBPTransaction,
-  type StoreNames,
-} from 'idb'
+  abortChatTransaction as abortTransaction,
+  CHAT_DB_NAME,
+  createIdbSessionRepository,
+  DB_VERSION,
+  getChatIdb,
+  openChatIdbWithoutVersion,
+  type ChatIdb,
+  type StoredAsset,
+} from '../../../packages/infrastructure/src/storage/idb/index.js'
+import { createId } from '../../utils/id.js'
 import {
   planMerge,
   type MergePlan,
   type MergePolicy,
   type SessionRef,
 } from './history/mergeSessions.js'
-import { isAttachmentBlobKey } from '../attachments/blobKeys.js'
-import { normalizeStorageEstimate } from '../storage.js'
-import type { DocumentAttachment } from '../attachments/types.js'
-import { toSessionSummary, type Session, type SessionSummary } from './types.js'
+import { utf8, webCryptoSha256 } from './protection/canonical.js'
+import { currentCompactionScopeId, dropCompactionBySession } from './compaction/compactionScope.js'
 import {
-  classifyStorageFailure,
-  errorMessageOf,
-  errorNameOf,
-  normalizeStorageFailure,
-  storageFailureOf,
-  type StorageFailure,
-  type StorageFailureKind,
-} from './storageFailure.js'
+  bootContinuation,
+  decideBoot,
+  mayInitializeEmptyDatabase,
+  refuseBoot,
+  type BootContinuation,
+  type BootPorts,
+} from './storage/migration/boot.js'
+import { databaseExists } from './storage/migration/idbPorts.js'
+import { beginAttempt, emptyJournal, finishAttempt, writeJournal } from './storage/migration/journal.js'
+import type { Checksum, StorageWitness, TextStore } from './storage/migration/ports.js'
+import { writeStateFile } from './storage/migration/state.js'
+import type { LaunchDecision, MigrationFailure } from './storage/migration/types.js'
+import { assertSessionTimestamps, requireIntegerTimestamp, withoutUndefined } from './storage/integrity.js'
+import type { StoredFile } from './storage/sessionRepository.js'
+import { toSessionSummary, type Session, type SessionSummary } from './types.js'
 
-/**
- * IndexedDB 存储结构版本；新增或调整存储、索引时递增。
- *
- * v12 → v13（#480）：只**新增**两个文档附件存储（`attachments` / `attachmentTexts`）与它们的索引，
- * 不迁移、不改写、不清空任何已有的会话 / 摘要 / 原件数据 —— 升级回调里全部是 `contains()` 守卫，
- * 老用户升级后打开旧会话得到的内容与升级前逐字节相同。
- *
- * v13 → v14（#399）：只**新增**一个窗口记忆存储（`sessionMemory`）与它的 `sessionId` 索引，
- * 同样不迁移、不改写、不清空任何已有数据。记忆是**派生数据**（丢了能重算），
- * 所以升级时**不从消息重建**：老用户升上来记忆是空的，第一次写记忆时才建条目。
- * 「旧 store / 旧数据一条不动」由 `tests/unit/memory-session-scope-399.test.mjs` 的 T7 钉住。
- *
- * v14 → v15（#831 会话级分支）：只**新增**一个索引 —— `sessionSummaries` 上的 `branchOf`
- * （keyPath `branchOf.sessionId`），让「从哪条会话分叉出来的」在列表层可查（徽标降级判定、
- * 跳回父会话、以及将来的「本会话的分支」列表），不必把全部摘要读进内存再扫。
- *
- * 为什么**不**新建 store、也不回填旧记录：分支来源是会话记录上一个**可选字段**（`branchOf`，
- * 见 `types.ts`），IndexedDB 是 schemaless 的 —— 老记录没有这个字段照样读得出来，只是不进这条索引
- * （IndexedDB 对缺键的记录天然跳过索引项）。因此升级不搬家、不改写、不需要「补字段」这一步。
- *
- * 升级回调全程 `objectStoreNames.contains()` / `indexNames.contains()` 守卫（#209）：
- * 同一个回调**重复执行**不会抛错（`createIndex` 重复建会抛 ConstraintError），
- * v12 → v15 的跨版本升级也能一步到位 —— 由 `tests/unit/session-branch-831.test.mjs` 的 ⑦ 钉住。
- *
- * **导出给测试用**（#547）：`tests/helpers/chat-db.mjs` 从这里取 `DB_VERSION` / `DB_NAME`，
- * L1 集成用例的 fixture 不再各写一份「12」「13」—— 版本号只有这一处来源，加 store 时改这里就够了。
- */
-export const DB_VERSION = 15
 
-/** IndexedDB 库名；只在这里出现一次，测试夹具同样从这里取（#547）。 */
-export const DB_NAME = 'chat-demo'
-
-/** 文件原件按附件的本地 id 存储，所有引用同一 id 的消息共用一份；用于缩略图、打开查看，以及没有 serverId 时补传。 */
-export type StoredFile = {
-  id: string
-  blob: Blob
-}
+/** 文件原件按附件的本地 id 存储，所有引用同一 id 的消息共用一份；用于缩略图、打开查看，以及没有 serverId 时补传。类型定义迁至 storage/，此处再导出。 */
+export type { StoredFile }
 
 /** 文件引用留在摘要中，删除会话时通过索引判断原件是否仍被引用。 */
 type StoredSessionSummary = SessionSummary & { fileIds: string[] }
-
-/** 应用级素材（如聊天背景图）：按固定 key 存取，与会话/附件数据互不影响。 */
-export type StoredAsset = { key: string; blob: Blob; updatedAt: number }
-
-/**
- * #480 文档附件元数据：字段与 `attachments/types.ts` 的 `DocumentAttachment` 完全一致。
- * `localPath` 是**内容寻址**的 blob key（`attachment-<sha256>`，存在上面的 `files` 存储里），
- * 同一份文件被多次添加时共用一份原件；`parsedTextPath` 指向 `attachmentTexts` 的主键。
- */
-export type StoredAttachment = DocumentAttachment
-
-/**
- * #480 附件解析全文：按 `sha256 + parserVersion` 内容寻址（主键 `key`），
- * 同一文件同一解析器版本只解析一次、只存一份。除正文外还带解析结论（页数 / 警告 / 状态），
- * 这样缓存命中时能还原出与首次解析完全一致的结果对象，而不是「有正文、没结论」的半份数据。
- */
-export type StoredAttachmentText = {
-  /** `${sha256}:${parserVersion}` */
-  key: string
-  sha256: string
-  parserVersion: string
-  text: string
-  /**
-   * **正文字符数**（#544）：不含 PDF 的 `[第N页]` 标记与页间分隔换行，
-   * 与 `ParsedDocument.characterCount` 同口径；`text` 本身可能带标记，两者不要互相换算。
-   */
-  characterCount: number
-  status: Extract<DocumentAttachment['status'], 'success' | 'partial'>
-  totalPages?: number
-  extractedPages?: number
-  warnings?: string[]
-  createdAt: number
-}
-
-/**
- * #399 窗口记忆：**按会话隔离**的一条记忆（原文片段 / 摘要片段，附带可选向量）。
- *
- * `id = `${sessionId}:${key}`` —— **会话 ID 是主键的一部分**，这是隔离的落点：两个会话用同一个
- * `key` 写记忆，落在两条不同的记录上，谁也读不到谁的。反过来说，把 `sessionId` 从主键里去掉
- * （改成全局键 `key`）会让 `tests/unit/memory-session-scope-399.test.mjs` 的隔离用例当场变红 ——
- * 那条用例就是这条不变量的负向对照。
- *
- * `sessionId` 索引只服务两件事：① 删会话时按会话整批清理（`deleteSession`）；② 按会话取全量。
- * 读写都走主键，索引不参与「按 key 取某一条」。
- */
-export type StoredSessionMemory = {
-  /** `${sessionId}:${key}` */
-  id: string
-  sessionId: string
-  /** 会话内的记忆键（chunk 序号 / 摘要块 id 等，由写入口决定） */
-  key: string
-  /** 记忆正文 */
-  text: string
-  /**
-   * 向量：**只有 embedding 开关打开且请求成功时才有**（#398/#399）。
-   * 关闭态一条都不写 —— 那既保证了「关闭即零请求」，也保证关闭态的记忆不占向量字节，
-   * 召回退回到本地 BM25（`recall.js` 的 `recallSync` 本来就是这条路）。
-   */
-  vec?: number[]
-  /** 向量模型名（换模型后旧向量不该被当成同一空间比较） */
-  model?: string
-  /** 向量维度（缺席 = 没有向量） */
-  dim?: number
-  /**
-   * 预计算的字节数（正文 UTF-8 字节 + 向量 4 字节/分量）：容量判定不必把整批正文读进内存再算。
-   * 口径的唯一实现在 `memory/sessionMemory.ts` 的 `memoryEntryBytes()`。
-   */
-  bytes: number
-  createdAt: number
-  /** 最近一次写入时间：容量淘汰按它排序（规则见 `memory/sessionMemory.ts` 的 `evictOldest`） */
-  updatedAt: number
-}
-
-interface ChatDB extends DBSchema {
-  /** 当前使用的会话，界面读写都在这里 */
-  sessions: { key: string; value: Session }
-  sessionSummaries: {
-    key: string
-    value: StoredSessionSummary
-    /** fileIds：删会话时判断原件是否还有主；branchOf：#831 按「来源父会话」查分支 */
-    indexes: { fileIds: string; branchOf: string }
-  }
-  /** 当前使用的文件原件 */
-  files: { key: string; value: StoredFile }
-  /**
-   * 历史导入的暂存：导入过程中会话与原件只写入这两个存储，`sessions` / `files` 保持不变；
-   * 全部校验通过后在一个事务中替换正式数据并清空暂存，失败时只清空暂存。
-   */
-  sessionsStaging: { key: string; value: Session }
-  filesStaging: { key: string; value: StoredFile }
-  /** 应用素材：聊天背景等全局资源，主键是固定 key，不随会话删除 */
-  appAssets: { key: string; value: StoredAsset }
-  /** #480 文档附件元数据：与会话/消息分表，消息里只留附件 id */
-  attachments: {
-    key: string
-    value: StoredAttachment
-    /** sha256：同一内容被多次添加时据此判断原件是否还有人引用 */
-    indexes: { sha256: string; parsedTextPath: string }
-  }
-  /** #480 附件解析全文：主键 `sha256:parserVersion` */
-  attachmentTexts: { key: string; value: StoredAttachmentText; indexes: { sha256: string } }
-  /**
-   * #399 窗口记忆（v14）：**按会话隔离**，主键里带 `sessionId`，`sessionId` 索引用于按会话
-   * 整批读写 / 删除。与 `sessions` 在同一个库里，删会话时同一个事务里一起清（不新开第二套 DB）。
-   */
-  sessionMemory: {
-    key: string
-    value: StoredSessionMemory
-    indexes: { sessionId: string }
-  }
-}
-
-let dbPromise: Promise<IDBPDatabase<ChatDB>> | null = null
 
 /** 会话引用的本地原件 id（去重）：删除会话时判断原件是否还有主，增量导入时判断要搬哪些原件。 */
 const referencedFileIds = (session: Session): string[] => [
@@ -194,939 +73,97 @@ const storedSummary = (session: Session): StoredSessionSummary => ({
   fileIds: referencedFileIds(session),
 })
 
-const abortTransaction = (tx: { abort(): void }) => {
-  try {
-    tx.abort()
-  } catch {
-    // 事务已因请求失败中止。
-  }
-}
-
-// ---------------------------------------------------------------- 存储写失败分级（P0 事故修复）
-//
-// 判定规则与结构化描述搬到了 `./storageFailure.js`（#937 / #938）：那套东西是纯函数、有两个调用方
-// （本模块的写入路径 + `chat/store.ts` 的抛出路径），而 store 的 L0 用例会把 `./db.js` 整个换成内存假库，
-// 规则留在本模块里就等于「谁 import 谁就得连假库一起改」，恰恰会把 #938 的被测对象挡在替身后面。
-// 这里原样转出，既有 import 路径（本模块内部、组件、用例）一律不用动。
-export {
-  STORAGE_FAILURE_KINDS,
-  classifyStorageFailure,
-  errorMessageOf,
-  errorNameOf,
-  isSpaceFullError,
-  isStorageFailureKind,
-  normalizeStorageFailure,
-  storageFailureOf,
-  type StorageFailure,
-  type StorageFailureKind,
-} from './storageFailure.js'
-
-/** 横幅档位（三档，与文案一一对应；`unavailable` 不给重试按钮） */
-export type SaveBannerTier = 'retry' | 'quota' | 'unavailable'
-
-export const saveBannerTierOf = (kind: StorageFailureKind): SaveBannerTier =>
-  kind === 'unavailable' ? 'unavailable' : kind === 'quota' ? 'quota' : 'retry'
-
-/** 严重度：会话级失败同时有多种原因时，**最严重的那条**决定文案（`unavailable` > `quota` > 可重试） */
-const TIER_SEVERITY: Record<SaveBannerTier, number> = { retry: 0, quota: 1, unavailable: 2 }
-
-/** 纯函数（L0 可单测）：从 `sessionSaveErrors`（含旧布尔值）里选出横幅档位。 */
-export const selectSaveBannerTier = (
-  errors: Record<string, StorageFailure | boolean | undefined> | null | undefined
-): SaveBannerTier | null => {
-  if (!errors) {
-    return null
-  }
-  let tier: SaveBannerTier | null = null
-  for (const value of Object.values(errors)) {
-    const failure = normalizeStorageFailure(value)
-    if (!failure) {
-      continue
-    }
-    const next = saveBannerTierOf(failure.kind)
-    if (tier === null || TIER_SEVERITY[next] > TIER_SEVERITY[tier]) {
-      tier = next
-    }
-  }
-  return tier
-}
-
-export type SaveBannerMessageKey =
-  | 'sessionSaveFailedRetryable'
-  | 'sessionSaveFailedQuota'
-  | 'sessionSaveFailedUnavailable'
-
-/** 档位 → i18n key（zh/en 成对存在，`check-i18n` 的 R1/R4 会盯住） */
-export const SAVE_BANNER_MESSAGE: Record<SaveBannerTier, SaveBannerMessageKey> = {
-  retry: 'sessionSaveFailedRetryable',
-  quota: 'sessionSaveFailedQuota',
-  unavailable: 'sessionSaveFailedUnavailable',
-}
-
-/** `unavailable` 档位**不显示重试按钮**：环境写不进去，点了也是同一个结果。 */
-export const saveBannerRetryable = (tier: SaveBannerTier): boolean => tier !== 'unavailable'
-
-// ---------------------------------------------------------------- 不可克隆字段的兜底剔除
-
-/** 兜底剔除的路径上限：坏字段多到几十个时，说明数据早就坏了，不必逐个试完 */
-const STRIP_PATHS_MAX = 24
-
-const isNonCloneableValue = (value: unknown): boolean =>
-  typeof value === 'function' || typeof value === 'symbol'
-
 /**
- * 「下一层」里该被剔掉的成员：函数 / symbol，**以及**克隆不了的**非数组对象**
- * （`WeakMap` / `Proxy` / 带 getter 的宿主对象这些）。
+ * 落盘前的统一归一化（W10-06 D1/D3，口径见 `storage/integrity.ts`，与 SQLite / 内存 fake 同一处实现）：
  *
- * 为什么连「非函数对象」也剔：剔除的判定标准是「`structuredClone` 一定失败」，不是「看起来像代码」。
- * 一个 `new WeakMap()` 挂在某条消息上，后果和不小心挂了个函数完全一样 —— 整条会话存不上。
- * 反过来，**数组一律不动**（消息正文、`blocks` 都在数组里）：宁可这一级修复失败、整条会话上报，
- * 也不许把用户的对话内容当成「可疑对象」删掉。
- */
-const isStrippableMember = (value: unknown): boolean => {
-  if (isNonCloneableValue(value)) {
-    return true
-  }
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    !Array.isArray(value) &&
-    !isCloneable(value)
-  )
-}
-
-/**
- * `structuredClone` 能不能克隆它。**不能**克隆时返回 false；宿主没有 `structuredClone` 时返回 true
- * （老 WebView：这里没有判据，交给 IndexedDB 自己抛 `DataCloneError`，别凭空删字段）。
- */
-const isCloneable = (value: unknown): boolean => {
-  if (typeof structuredClone !== 'function') {
-    return true
-  }
-  try {
-    structuredClone(value)
-    return true
-  } catch {
-    return false
-  }
-}
-
-/**
- * 「会话里混进不可克隆字段」的兜底：**先顶层浅扫，再逐字段试一次**。
+ *  1. 时间戳必须是非负整数毫秒 —— 非整数直接 `StorageIntegrityError`（不静默截断）；
+ *  2. 深剥显式 `undefined` 键 —— structured clone 本来会把 `{ a: 1, b: undefined }` 原样存成带 `b`
+ *     的对象，而 SQLite 的 payload 是 JSON 文本（自己就会丢这个键）。两边都按「不落盘」办，
+ *     读回来才是同一份形状。
  *
- * 三级顺序（每一级都只在上一级失败后才走）：
- *  1. 顶层浅扫：值是 `function` / `symbol` 的字段直接剔掉（这就是 `DataCloneError` 的典型来源）；
- *  2. 逐个顶层字段 `structuredClone` 试一次：克隆不了的字段再试一次**只往下一层**的修复
- *     （数组逐元素 / 对象逐属性剔掉坏成员）—— 这一级是为了「宁可少一个字段，也别整条会话不落盘」；
- *  3. 修不动的**关键字段**（`messages` / `id` / `title` …）**不删**：宁可直接失败并上报，
- *     也不能存一条「标题在、消息没了」的空壳把用户的对话抹掉。
+ * 归一化在**开事务之前**做：校验失败时库里一个字节都没动（与 `SAVE-ATOMIC` 同一口径）。
+ */
+const storableSession = (session: Session): Session => {
+  assertSessionTimestamps(session)
+  return withoutUndefined(session)
+}
+
+/**
+ * 域类型收窄后的连接（原 `getDB` 的本地实现）：建库 / 升级 / 进程内单例都在基础设施包里，
+ * 本文件这一行只是把值类型钉到 `Session` / `StoredFile` 上，供下面残留的暂存事务使用。
+ * 每个操作拿到连接后立即创建事务；IndexedDB 按创建顺序执行范围重叠的事务，读取总能看到之前发起的写入。
+ */
+const getDB = () => getChatIdb<Session, SessionSummary, StoredFile>()
+
+// ───────────────── 会话仓储（真源在 packages/infrastructure，这里只注入域口径） ─────────────────
+
+/**
+ * 域口径映射：`referencedFileIds` / `storedSummary` / `storableSession` 都是业务规则
+ * （摘要取哪几个字段、`pinnedAt` 缺键即未置顶、时间戳必须是非负整数毫秒），所以留在业务侧；
+ * IDB 事务、`fileIds` 多值索引计数、孤儿原件清理留在基础设施包里
+ * （见 `createIdbSessionRepository` 的文档：误删比孤儿严重得多，只删「确认无人引用」的原件）。
+ */
+const idbRepository = createIdbSessionRepository<Session, SessionSummary, StoredFile>({
+  prepareSession: storableSession,
+  toStoredSummary: storedSummary,
+  readSummary: toSessionSummary,
+  referencedFileIds,
+  // 与改前同一落库结果，只是不改入参对象：写进 IDB 的是这里返回的那一份。
+  withPinnedAt: (session, pinnedAt) => {
+    const next: Session = { ...session }
+    if (pinnedAt === undefined) {
+      delete next.pinnedAt
+    } else {
+      next.pinnedAt = pinnedAt
+    }
+    return next
+  },
+  withTitle: (session, title) => ({ ...session, title }),
+}, {
+  // 删会话必须显式清 B 类派生（压缩纪元）：IndexedDB 没有外键级联，SQLite 侧那条
+  // `ON DELETE CASCADE` 在这里没有等价物。作用域**现读**（切号后不能拿旧作用域去删）。
+  readScopeId: () => currentCompactionScopeId(),
+  compaction: { dropBySession: (scopeId, sessionId) => dropCompactionBySession(scopeId, sessionId) },
+})
+
+/**
+ * 逐个按名字再导出（不要改成导出 `idbRepository` 对象）：10 处调用方与 11 条测试按名字
+ * import 本模块，`chat/sessionRepository.ts` 的编译期断言也钉在模块形状上。
  *
- * 返回值里的 `removed` 只有**字段路径**（`messages[2].onDone` 这种），不含任何正文 —— 直接可进诊断包。
+ * `loadFileBytes` 是本次新增的**字节口径**读取（`Uint8Array`，= `@jingluo/contracts/storage`
+ * 的 `BinarySource`）；原有的 `loadFile` 仍返回 `Blob`，签名不变（改它就是破坏调用方）。
  */
-export const stripNonCloneableFields = <T extends object>(value: T): { value: T; removed: string[] } => {
-  if (isCloneable(value)) {
-    return { value, removed: [] }
-  }
-  const removed: string[] = []
-  // ① 顶层浅扫：不可克隆的原始值（函数 / symbol）直接不进副本
-  const scanned = omitKeys(value as Record<string, unknown>, (key, item) => {
-    if (!isNonCloneableValue(item)) {
-      return false
-    }
-    removed.push(key)
-    return true
-  })
-  if (isCloneable(scanned)) {
-    return { value: scanned as T, removed }
-  }
-  // ② 逐个顶层字段试一次；克隆不了的先试「只往下一层」的修复
-  const next: Record<string, unknown> = {}
-  for (const key of Object.keys(scanned)) {
-    const item = scanned[key]
-    if (isCloneable(item)) {
-      next[key] = item
-      continue
-    }
-    const repaired = repairOneLevel(key, item)
-    if (repaired !== null && isCloneable(repaired.value)) {
-      next[key] = repaired.value
-      removed.push(...repaired.removed)
-      continue
-    }
-    if (PROTECTED_SESSION_KEYS.has(key)) {
-      // ③ 关键字段修不动也不删（见上面第 3 条）：带着它返回，让上层如实失败并上报
-      next[key] = item
-      continue
-    }
-    removed.push(key)
-    if (removed.length >= STRIP_PATHS_MAX) {
-      break
-    }
-  }
-  return { value: next as T, removed }
-}
+export const {
+  loadSessionSummaries,
+  loadSession,
+  saveSession,
+  renameSession,
+  deleteSession,
+  loadFile,
+  loadFileBytes,
+} = idbRepository
 
 /**
- * 按判定函数过滤对象键，返回**新对象**（不改调用方传入的那个）。
- * 为什么不用 `delete`：兜底剔字段是「造一份干净副本去重试」，不是就地改用户的会话对象 ——
- * 就地 delete 会把内存里那份会话也改掉（用户正在看的消息可能因此少字段）。
+ * W10-06 D3：置顶时间戳与其它时间戳同一口径（非整数失败关闭，不许把 1.5 存成列里的 REAL）。
+ * 校验留在业务侧、且在开事务之前：失败时库里一个字节都没动。
  */
-const omitKeys = (
-  source: Record<string, unknown>,
-  shouldOmit: (key: string, value: unknown) => boolean
-): Record<string, unknown> => {
-  const out: Record<string, unknown> = {}
-  for (const key of Object.keys(source)) {
-    if (!shouldOmit(key, source[key])) {
-      out[key] = source[key]
-    }
-  }
-  return out
-}
-
-/** 删掉就等于抹掉用户对话的字段：修不动时宁可失败，也不产出空壳 */
-const PROTECTED_SESSION_KEYS = new Set(['id', 'messages', 'title', 'createdAt', 'updatedAt', 'rootMessageId'])
-
-/**
- * 只往下一层：数组逐元素、对象逐属性剔掉不可克隆成员；修不动返回 null。
- * 同样是**造新对象**而不是就地删（用户的会话正文不许被兜底逻辑改动）。
- */
-const repairOneLevel = (
-  key: string,
-  value: unknown
-): { value: unknown; removed: string[] } | null => {
-  const removed: string[] = []
-  if (Array.isArray(value)) {
-    const items = value.map((item, index) => {
-      if (isCloneable(item) || item === null || typeof item !== 'object') {
-        return item
-      }
-      const copy = omitKeys(item as Record<string, unknown>, (member, memberValue) => {
-        if (!isStrippableMember(memberValue)) {
-          return false
-        }
-        removed.push(`${key}[${index}].${member}`)
-        return true
-      })
-      return isCloneable(copy) ? copy : item
-    })
-    return { value: items, removed }
-  }
-  if (typeof value === 'object' && value !== null) {
-    const copy = omitKeys(value as Record<string, unknown>, (member, memberValue) => {
-      if (!isStrippableMember(memberValue)) {
-        return false
-      }
-      removed.push(`${key}.${member}`)
-      return true
-    })
-    return isCloneable(copy) ? { value: copy, removed } : null
-  }
-  return null
-}
-
-// ---------------------------------------------------------------- 持久化存储（防整库被淘汰）
-
-/**
- * 申请「持久化存储」：`navigator.storage.persist()`。
- *
- * 不申请的话整库是 *best-effort* 的，系统在空间紧张时可以直接把整个 IndexedDB 清掉 ——
- * 界面表现是「清后台再打开，列表空的、连横幅都没有」，而代码里一条报错都不会有。
- * 这正是「网页端 / 手表端也丢」那条现场：不是我们写失败，是数据被系统淘汰了。
- *
- * 三条纪律：
- *  1. **幂等**：只问一次，结果缓存；重复调用返回同一个 promise；
- *  2. **失败静默**：没有 `storage.persist`（老 WebView / 部分内嵌浏览器）或用户拒绝，都不抛错；
- *  3. **不阻塞首屏**：调用方 `void` 掉它，绝不 `await`。
- */
-let persistRequest: Promise<boolean> | undefined
-
-const storageManager = (): StorageManager | undefined => {
-  if (typeof navigator === 'undefined') {
-    return undefined
-  }
-  const storage = (navigator as Navigator & { storage?: StorageManager }).storage
-  return storage && typeof storage === 'object' ? storage : undefined
-}
-
-export const ensurePersistentStorage = (): Promise<boolean> => {
-  if (persistRequest) {
-    return persistRequest
-  }
-  const storage = storageManager()
-  if (!storage || typeof storage.persist !== 'function') {
-    persistRequest = Promise.resolve(false)
-    return persistRequest
-  }
-  persistRequest = (async () => {
-    try {
-      if (typeof storage.persisted === 'function' && (await storage.persisted())) {
-        return true
-      }
-      return await storage.persist()
-    } catch {
-      return false
-    }
-  })()
-  return persistRequest
-}
-
-/** 当前是否已被批准持久化（`undefined` = 这个宿主没有这套 API）：诊断包用 */
-export const isStoragePersisted = async (): Promise<boolean | undefined> => {
-  const storage = storageManager()
-  if (!storage || typeof storage.persisted !== 'function') {
-    return undefined
-  }
-  try {
-    return await storage.persisted()
-  } catch {
-    return undefined
-  }
-}
-
-/**
- * 读一次占用 / 额度，**只用于留痕与「该腾多少」的参考**，不拿它当写不写得进去的判据。
- *
- * 收口规则见 `services/storage.ts`：脏值（设备实测 `usage ≈ UINT64_MAX`）一律当**未知**
- * 返回 `undefined`，诊断里就是 `usage ?` —— 不许把读不懂的数当成真实占用记进日志。
- */
-const estimateStorage = async (): Promise<{ usage?: number; quota?: number } | undefined> => {
-  const storage = storageManager()
-  if (!storage || typeof storage.estimate !== 'function') {
-    return undefined
-  }
-  try {
-    const space = normalizeStorageEstimate(await storage.estimate())
-    return space === undefined ? undefined : { usage: space.usage, quota: space.quota }
-  } catch {
-    return undefined
-  }
-}
-
-/**
- * 库结构升级回调：**只新增、不迁移、不清空**（#399 起的口径，v12→v13、v13→v14 都是这样）。
- *
- * 为什么从 `getChatDB()` 里提出来单独导出：迁移不变量用例（
- * `tests/unit/memory-session-scope-399.test.mjs` 的 T7）需要在**一个历史版本的真库**上跑
- * **同一个**回调，才能证明「旧 store / 旧数据一条不动」。用例里另写一份 schema 就等于把被验的
- * 东西换成替身 —— 那份替身漂移时不会报错，只会让用例在「库长得和真机不一样」的前提下变绿
- * （#547 的教训，见 `tests/helpers/chat-db.mjs` 文件头）。这里导出的就是这个回调本体，
- * 版本号仍然只有 `openDB(DB_NAME, DB_VERSION, …)` 那一处。
- */
-export const upgradeChatDB = (
-  db: IDBPDatabase<ChatDB>,
-  _oldVersion: number,
-  _newVersion: number | null,
-  tx: IDBPTransaction<ChatDB, StoreNames<ChatDB>[], 'versionchange'>
-): void => {
-  // 初始化当前格式需要的存储与索引，不迁移旧消息。
-  for (const name of ['sessions', 'files', 'sessionsStaging', 'filesStaging'] as const) {
-    if (!db.objectStoreNames.contains(name)) {
-      db.createObjectStore(name, { keyPath: 'id' })
-    }
-  }
-  const summaries = db.objectStoreNames.contains('sessionSummaries')
-    ? tx.objectStore('sessionSummaries')
-    : db.createObjectStore('sessionSummaries', { keyPath: 'id' })
-  if (!summaries.indexNames.contains('fileIds')) {
-    summaries.createIndex('fileIds', 'fileIds', { multiEntry: true })
-  }
-  /**
-   * #831 会话级分支（v14 → v15）：`branchOf.sessionId` 索引。
-   *
-   * 用 `indexNames.contains()` 守卫是**可重复执行**的前提（#209：不假设字段 / 索引存在）；
-   * 老记录没有 `branchOf` 字段 → 不进索引，读起来与升级前完全一样，不需要回填。
-   */
-  if (!summaries.indexNames.contains('branchOf')) {
-    summaries.createIndex('branchOf', 'branchOf.sessionId')
-  }
-  // 应用素材（聊天背景等）单独一个 store：只新增，不重建、不清空已有会话/原件
-  if (!db.objectStoreNames.contains('appAssets')) {
-    db.createObjectStore('appAssets', { keyPath: 'key' })
-  }
-  // #480 文档附件（v12 → v13）：同样只新增。
-  // `sha256` 索引用于「同内容的原件/全文还有没有人引用」的计数，`parsedTextPath` 索引用于
-  // 「这段全文还有没有附件指向它」的计数 —— 都走索引计数，不扫全表。
-  if (!db.objectStoreNames.contains('attachments')) {
-    const attachments = db.createObjectStore('attachments', { keyPath: 'id' })
-    attachments.createIndex('sha256', 'sha256')
-    // 未解析的附件没有 parsedTextPath，IndexedDB 会自然跳过这类记录，正是想要的行为
-    attachments.createIndex('parsedTextPath', 'parsedTextPath')
-  }
-  if (!db.objectStoreNames.contains('attachmentTexts')) {
-    const texts = db.createObjectStore('attachmentTexts', { keyPath: 'key' })
-    texts.createIndex('sha256', 'sha256')
-  }
-  // #399 窗口记忆（v13 → v14）：同样只新增，不动任何已有 store。
-  // 主键里带会话 ID（`sessionId:key`），`sessionId` 索引只用于「按会话取全量 / 整批删除」。
-  if (!db.objectStoreNames.contains('sessionMemory')) {
-    const memory = db.createObjectStore('sessionMemory', { keyPath: 'id' })
-    memory.createIndex('sessionId', 'sessionId')
-  }
-}
-
-const forgetConnection = (connection: Promise<IDBPDatabase<ChatDB>>) => {
-  if (dbPromise === connection) {
-    dbPromise = null
-  }
-}
-
-/**
- * 能力探测：宿主到底有没有 IndexedDB（#209 口径 —— 能力探测替代一切假设）。
- *
- * 三种环境会没有它：Safari 无痕窗口、WebView 关闭了存储、第三方 iframe 的分区存储被拦。
- * 不探测的后果不是「慢」，而是**反复失败**：每次读写都会再 `openDB()` 一次、必然抛错，
- * 横幅永远消不掉、日志被刷满 —— 根因是「这台机器没有这个能力」，重试一万次也一样。
- */
-export class StorageUnavailableError extends Error {
-  constructor() {
-    super('IndexedDB is not available in this environment')
-    this.name = 'StorageUnavailableError'
-  }
-}
-
-/**
- * 另一个标签页攥着旧连接、升级被挡住（`blocked` 事件）。
- *
- * 之前 `openDB` 的 `blocked` **完全没处理**：请求既不成功也不失败，`getChatDB()` 的 promise
- * 永远 pending，界面就永远停在「正在加载对话…」——用户以为是卡死，其实是另一个页面没关。
- */
-export class StorageBlockedError extends Error {
-  /** 界面档位（store 直接读这个字段，因此不必 import 本类、测试替身也不必实现它） */
-  readonly initFailure = 'blocked' as const
-
-  constructor() {
-    super('Another tab holds an older database connection')
-    this.name = 'StorageBlockedError'
-  }
-}
-
-/**
- * 库版本比代码新（`VersionError`）：`requested version < existing version`。
- *
- * 只会出现在「装过更新的构建 / 别的标签页先升过库」之后又回滚到老代码的场景。
- * 它**不是**「加载失败」：重试一万次也一样，必须让用户更新应用 —— 所以文案单独一条，
- * 不许复用「加载失败请重试」（那会把用户引进死循环）。
- */
-export class StorageVersionTooNewError extends Error {
-  readonly initFailure = 'version' as const
-
-  constructor(message = 'The stored database version is newer than this app expects') {
-    super(message)
-    this.name = 'StorageVersionTooNewError'
-  }
-}
-
-/** `blocked` 之后等多久判「对方不配合」：5s 足够让一次正常升级跑完，又不至于让用户盯着转圈 */
-export const BLOCKED_TIMEOUT_MS = 5000
-
-/** 启动期读库失败的两种「换文案」情形（其余仍走「加载失败请重试」） */
-export type StorageInitFailure = 'blocked' | 'version'
-
-/** 运行期能力探测：宿主有没有 IndexedDB。每次调用都问一遍，成本可忽略 */
-export const isIndexedDBAvailable = (): boolean => typeof indexedDB !== 'undefined'
-
-/**
- * 打开库，并给 `blocked` 补上**超时兜底**：`blocked` 触发后开始计时，超时就以
- * `StorageBlockedError` 失败（而不是让调用方永远 pending）。
- *
- * 超时判负之后底层请求可能还会成功 —— 那时连接已经没人要了，必须 `close()` 掉，
- * 否则它会一直占着升级锁，把**下一个**标签页也堵死。
- */
-const openWithBlockedGuard = (onTerminated: () => void): Promise<IDBPDatabase<ChatDB>> => {
-  let armBlocked = () => {}
-  const raw = openDB<ChatDB>(DB_NAME, DB_VERSION, {
-    upgrade: upgradeChatDB,
-    // 连接被浏览器单方面关掉（`terminated`）时必须忘掉缓存，否则后续每次读写都拿到死连接。
-    // 注意：忘掉的是 `getChatDB()` **缓存的那个** promise（由调用方传入），不是这里的包装 promise ——
-    // 两者不是同一个对象，用错一个就会「terminated 之后仍然重开不了」。
-    terminated: () => onTerminated(),
-    blocked: () => armBlocked(),
-  })
-  let opening: Promise<IDBPDatabase<ChatDB>>
-  opening = new Promise<IDBPDatabase<ChatDB>>((resolve, reject) => {
-    let settled = false
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const closeQuietly = (db: IDBPDatabase<ChatDB>) => {
-      try {
-        db.close()
-      } catch {
-        // 已经关掉 / 已被 terminated：没有可做的
-      }
-    }
-    armBlocked = () => {
-      if (settled || timer !== undefined) {
-        return
-      }
-      timer = setTimeout(() => {
-        if (settled) {
-          return
-        }
-        settled = true
-        void raw.then(closeQuietly, () => {})
-        reject(new StorageBlockedError())
-      }, BLOCKED_TIMEOUT_MS)
-    }
-    raw.then(
-      (db) => {
-        if (timer !== undefined) {
-          clearTimeout(timer)
-        }
-        if (settled) {
-          closeQuietly(db)
-          return
-        }
-        settled = true
-        resolve(db)
-      },
-      (error: unknown) => {
-        if (timer !== undefined) {
-          clearTimeout(timer)
-        }
-        if (settled) {
-          return
-        }
-        settled = true
-        reject(
-          errorNameOf(error) === 'VersionError' ? new StorageVersionTooNewError(errorMessageOf(error)) : error
-        )
-      }
-    )
-  })
-  return opening
-}
-
-export const getChatDB = (): Promise<IDBPDatabase<ChatDB>> => {
-  // 缺能力时**不**写进 `dbPromise`：能力是环境属性、不是瞬时故障，
-  // 缓存一个 rejected promise 只会让这里变成永久的坑，而每次新建一个
-  // rejected promise 既不尝试打开、也不会被后来的消费者误当成"可用连接"。
-  if (!isIndexedDBAvailable()) {
-    return Promise.reject(new StorageUnavailableError())
-  }
-  if (dbPromise) {
-    return dbPromise
-  }
-  // P0：真要碰库之前先申请「持久化存储」。放在这里而不是某个组件的 useEffect 里，是因为
-  // **任何**读库路径（首屏、诊断、导入）都会经过这里 —— 申请一次就够，且绝不阻塞（`void` 掉）。
-  // 幂等：`ensurePersistentStorage()` 内部只问一次，重复调用返回同一个 promise。
-  void ensurePersistentStorage()
-  let opening: Promise<IDBPDatabase<ChatDB>>
-  opening = openWithBlockedGuard(() => forgetConnection(opening)).catch((error: unknown) => {
-    forgetConnection(opening)
-    throw error
-  })
-  dbPromise = opening
-  return opening
-}
-
-// 显式 close() 没有 terminated 事件。只在创建事务时重连，已经开始的业务事务不会重放。
-export const openChatTransaction = async <
-  const Names extends readonly StoreNames<ChatDB>[],
-  Mode extends 'readonly' | 'readwrite' = 'readonly',
->(stores: Names, mode?: Mode) => {
-  for (let attempt = 0; ; attempt++) {
-    const opening = getChatDB()
-    const db = await opening
-    try {
-      return db.transaction(stores, mode)
-    } catch (error) {
-      if (!(error instanceof DOMException && error.name === 'InvalidStateError')) {
-        throw error
-      }
-      forgetConnection(opening)
-      if (attempt === 1) {
-        throw error
-      }
-    }
-  }
-}
-
-/** 单表请求也走同一事务入口，并把提交失败传给调用方。 */
-export const runChatStoreRequest = async <
-  Name extends StoreNames<ChatDB>,
-  Mode extends 'readonly' | 'readwrite',
-  Result,
->(
-  name: Name,
-  mode: Mode,
-  request: (store: IDBPObjectStore<ChatDB, readonly [Name], Name, Mode>) => Promise<Result>
-): Promise<Result> => {
-  const tx = await openChatTransaction([name], mode)
-  const [result] = await Promise.all([request(tx.store), tx.done])
-  return result
-}
-
-export const loadSessionSummaries = async (): Promise<SessionSummary[]> => {
-  const rows = await runChatStoreRequest('sessionSummaries', 'readonly', (store) => store.getAll())
-  return rows.map(toSessionSummary)
-}
-
-export const loadSession = async (id: string): Promise<Session | undefined> =>
-  runChatStoreRequest('sessions', 'readonly', (store) => store.get(id))
-
-/** 会话记录（事务 A）涉及的 store */
-const STORES_SESSION = 'sessions,sessionSummaries'
-/** 附件原件（事务 B）涉及的 store */
-const STORES_FILES = 'files'
-
-/**
- * 会话记录（事务 A）写失败：带上分类与「兜底剔掉了哪些字段」。
- *
- * **不导出**：失败一律通过 `saveSession()` 的返回值（`outcome.failure`）交给调用方 ——
- * 抛异常会让「catch 里忘了标红」重新变成静默丢数据的老路（这正是本单要治的病）。
- */
-class SessionWriteError extends Error {
-  readonly failure: StorageFailure
-  readonly strippedFields: readonly string[]
-
-  constructor(failure: StorageFailure, strippedFields: readonly string[] = []) {
-    super(failure.message ?? failure.name ?? failure.kind)
-    this.name = 'SessionWriteError'
-    this.failure = failure
-    this.strippedFields = strippedFields
-  }
-}
-
-/** 单个附件的降级结论：只有 id / 字节数 / 分类，**不读正文、不读文件名**。 */
-export type FileDegradation = { id: string; bytes: number; failure: StorageFailure }
-
-export type SaveSessionOutcome = {
-  /** 事务 A 的结论：`null` = 会话与摘要**已提交** */
-  failure: StorageFailure | null
-  /** 事务 B 的结论：只有这些附件没写进去（会话本身已经落盘） */
-  degradedFiles: FileDegradation[]
-  /** `DataCloneError` 兜底剔除的字段路径（不含任何正文） */
-  strippedFields: string[]
-}
-
-export type SaveSessionOptions = {
-  /**
-   * 清理孤儿 blob 时要**避开**的原件 id：调用方手上「刚排队、还没写进去」的附件。
-   * 不清的话会把用户刚发的附件当成孤儿删掉，等于用腾空间的动作制造新的丢数据。
-   */
-  keepFileIds?: readonly string[]
-}
-
-/** 备注型留痕（配额预判这类「不是错误、但要能查」的事实），与 `reportStorageError` 分开 */
-const reportStorageNote = (action: string, detail: string) => {
-  // eslint-disable-next-line no-console
-  console.info(`[storage] ${action}: ${detail}`)
-}
-
-const blobBytesOf = (file: StoredFile): number =>
-  typeof file.blob === 'object' && file.blob !== null && typeof file.blob.size === 'number'
-    ? file.blob.size
-    : 0
-
-const putFilesOnce = async (files: StoredFile[]): Promise<void> => {
-  const tx = await openChatTransaction(['files'], 'readwrite')
-  await Promise.all([
-    (async () => {
-      try {
-        for (const file of files) {
-          await tx.store.put(file)
-        }
-      } catch (error) {
-        abortTransaction(tx)
-        throw error
-      }
-    })(),
-    tx.done,
-  ])
-}
-
-/**
- * 清掉**没有任何会话引用**的孤儿 blob，返回腾出的字节数（尽力而为，失败不抛）。
- *
- * 为什么只清孤儿、且必须避开 `keep`：
- *  · 被 `sessionSummaries.fileIds` 索引引用的原件不能动（那是在用的图 / 文件）；
- *  · `attachment-<sha256>` 前缀的文档附件原件不在 `fileIds` 里（引用关系在 `attachments` 表，
- *    见 #531），所以按前缀整类跳过；
- *  · `keep` 是调用方**还没写进去**的原件 id —— 它们是「孤儿」只是暂时的，删了就是丢数据。
- */
-const sweepOrphanFiles = async (keep: ReadonlySet<string>): Promise<number> => {
-  const tx = await openChatTransaction(['sessionSummaries', 'files'], 'readwrite')
-  let freed = 0
-  try {
-    const referenced = new Set<string>()
-    for (
-      let cursor = await tx.objectStore('sessionSummaries').openCursor();
-      cursor;
-      cursor = await cursor.continue()
-    ) {
-      for (const id of cursor.value.fileIds ?? []) {
-        referenced.add(id)
-      }
-    }
-    const files = tx.objectStore('files')
-    const doomed: string[] = []
-    for (let cursor = await files.openCursor(); cursor; cursor = await cursor.continue()) {
-      const key = String(cursor.key)
-      if (referenced.has(key) || keep.has(key) || isAttachmentBlobKey(key)) {
-        continue
-      }
-      doomed.push(key)
-      freed += blobBytesOf(cursor.value)
-    }
-    // 先收齐再删：边删边 continue 的游标语义依赖实现细节
-    for (const key of doomed) {
-      await files.delete(key)
-    }
-  } catch (error) {
-    abortTransaction(tx)
-    throw error
-  }
-  await tx.done
-  return freed
-}
-
-/**
- * 配额失败的兜底：**先 `estimate()` 预判，再清孤儿 blob**，最后由调用方重试一次。
- * 预判结果只用于留痕与「连该腾多少都算不出来」的判断，不拿它当写不写得进去的判据
- * （`estimate` 的 usage 含已排队但还没提交的数据，永远只能当参考）。
- */
-const reclaimQuotaSpace = async (keepFileIds: readonly string[] = []): Promise<number> => {
-  const before = await estimateStorage()
-  const freed = await sweepOrphanFiles(new Set(keepFileIds)).catch(() => 0)
-  const after = await estimateStorage()
-  reportStorageNote(
-    'quota reclaim',
-    `usage ${before?.usage ?? '?'}→${after?.usage ?? '?'} / quota ${after?.quota ?? before?.quota ?? '?'} / freed ${freed}`
-  )
-  return freed
-}
-
-const writeSessionRecordOnce = async (session: Session): Promise<void> => {
-  const summary = storedSummary(session)
-  const tx = await openChatTransaction(['sessions', 'sessionSummaries'], 'readwrite')
-  await Promise.all([
-    (async () => {
-      try {
-        await tx.objectStore('sessions').put(session)
-        await tx.objectStore('sessionSummaries').put(summary)
-      } catch (error) {
-        abortTransaction(tx)
-        throw error
-      }
-    })(),
-    tx.done,
-  ])
-}
-
-/**
- * **事务 A（必须成功）**：只写 `sessions` + `sessionSummaries`（几 KB）。
- *
- * 两条自愈各只做**一次**（重试爆炸比失败更糟）：
- *  · `DataCloneError` → 剔掉不可克隆字段后重写（返回剔掉了哪些路径）；
- *  · `QuotaExceededError` → 清孤儿 blob 后重写。
- * 其余分类直接抛：这类失败重试也是同一个结果。
- */
-const writeSessionRecord = async (session: Session): Promise<string[]> => {
-  try {
-    await writeSessionRecordOnce(session)
-    return []
-  } catch (error) {
-    const kind = classifyStorageFailure(error)
-    if (kind === 'clone') {
-      const { value, removed } = stripNonCloneableFields(session)
-      if (removed.length > 0) {
-        try {
-          await writeSessionRecordOnce(value)
-          return removed
-        } catch (retryError) {
-          throw new SessionWriteError(storageFailureOf(retryError, STORES_SESSION), removed)
-        }
-      }
-    }
-    if (kind === 'quota') {
-      await reclaimQuotaSpace()
-      try {
-        await writeSessionRecordOnce(session)
-        return []
-      } catch (retryError) {
-        throw new SessionWriteError(storageFailureOf(retryError, STORES_SESSION))
-      }
-    }
-    throw new SessionWriteError(storageFailureOf(error, STORES_SESSION))
-  }
-}
-
-/**
- * **事务 B（可以失败）**：只写 `files` 里的附件 blob。失败**只降级这些附件**，
- * 已经提交的会话一个字都不动 —— 这是本单止血的核心：几 KB 的会话不该被几 MB 的 blob 拖下水。
- */
-const writeAttachmentBlobs = async (
-  files: StoredFile[],
-  keepFileIds: readonly string[]
-): Promise<FileDegradation[]> => {
-  if (files.length === 0) {
-    return []
-  }
-  let failure: StorageFailure
-  try {
-    await putFilesOnce(files)
-    return []
-  } catch (error) {
-    failure = storageFailureOf(error, STORES_FILES)
-    if (failure.kind === 'quota') {
-      await reclaimQuotaSpace(keepFileIds)
-      try {
-        await putFilesOnce(files)
-        return []
-      } catch (retryError) {
-        failure = storageFailureOf(retryError, STORES_FILES)
-      }
-    }
-  }
-  // 批量失败后**逐个**再试一次：一个坏附件不该让同一轮的其它附件一起降级。
-  // 配额不足是全局条件，逐个试只是把同一个失败重复 N 次，跳过。
-  if (files.length > 1 && failure.kind !== 'quota') {
-    const degraded: FileDegradation[] = []
-    for (const file of files) {
-      try {
-        await putFilesOnce([file])
-      } catch (error) {
-        degraded.push({ id: file.id, bytes: blobBytesOf(file), failure: storageFailureOf(error, STORES_FILES) })
-      }
-    }
-    return degraded
-  }
-  return files.map((file) => ({ id: file.id, bytes: blobBytesOf(file), failure }))
-}
-
-/**
- * 保存一条会话 + 它的附件原件。**两个事务，不再是一个原子事务**（P0）。
- *
- * 改造前：`sessions + sessionSummaries + files` 放在**同一个** readwrite 事务里，
- * 于是任意一个 store 写失败（`DataCloneError` / `QuotaExceededError` / WebKit 写 blob 的
- * `UnknownError`）= **整条会话一个字都不落盘**，而内存里照常可用 → 用户清后台重开就回到上次状态，
- * 表现成「聊天记录少了几轮」（实测配额注入下：界面 3 轮、盘上 1 轮）。
- *
- * 现在：事务 A 落了就是落了；事务 B 失败只把**这一批附件**记成不可用（返回 `degradedFiles`），
- * 调用方保留原件引用以便重试。失败分类与自愈见 `classifyStorageFailure` / `writeSessionRecord`。
- */
-export const saveSession = async (
-  session: Session,
-  files: StoredFile[] = [],
-  options: SaveSessionOptions = {}
-): Promise<SaveSessionOutcome> => {
-  let strippedFields: string[] = []
-  try {
-    strippedFields = await writeSessionRecord(session)
-  } catch (error) {
-    const failure = error instanceof SessionWriteError ? error.failure : storageFailureOf(error, STORES_SESSION)
-    const stripped = error instanceof SessionWriteError ? [...error.strippedFields] : []
-    return { failure, degradedFiles: [], strippedFields: stripped }
-  }
-  const degradedFiles = await writeAttachmentBlobs(files, options.keepFileIds ?? [])
-  return { failure: null, degradedFiles, strippedFields }
-}
-
-/** 未打开的会话也可重命名，只读取该会话，原子更新详情和列表。 */
 export const pinSession = async (id: string, pinnedAt: number | undefined): Promise<void> => {
-  const tx = await openChatTransaction(['sessions', 'sessionSummaries'], 'readwrite')
-  await Promise.all([
-    (async () => {
-      try {
-        const sessions = tx.objectStore('sessions')
-        const session = await sessions.get(id)
-        if (session) {
-          if (pinnedAt === undefined) {
-            delete session.pinnedAt
-          } else {
-            session.pinnedAt = pinnedAt
-          }
-          await sessions.put(session)
-          await tx.objectStore('sessionSummaries').put(storedSummary(session))
-        }
-      } catch (error) { abortTransaction(tx); throw error }
-    })(),
-    tx.done,
-  ])
-}
-
-export const renameSession = async (id: string, title: string): Promise<void> => {
-  const tx = await openChatTransaction(['sessions', 'sessionSummaries'], 'readwrite')
-  await Promise.all([
-    (async () => {
-      try {
-        const sessions = tx.objectStore('sessions')
-        const session = await sessions.get(id)
-        if (session) {
-          session.title = title
-          await sessions.put(session)
-          await tx.objectStore('sessionSummaries').put(storedSummary(session))
-        }
-      } catch (error) {
-        abortTransaction(tx)
-        throw error
-      }
-    })(),
-    tx.done,
-  ])
-}
-
-/**
- * 删除会话，仅清理已无会话引用的本地原件；远端文件不删。
- *
- * #399：该会话的**窗口记忆在同一个事务里一起清掉** —— 用的是与聊天图片原件同一套思路
- * （先按索引数出「还有谁引用」，再决定删不删），记忆这边更简单：`sessionId` 索引就是「本会话的
- * 全部记忆」，删完即 0，孤儿不可能留下（事务失败则整体回滚，不会出现「会话没了、记忆还在」）。
- * **只删本会话的键**：别的会话的记忆一条都不碰，这条由
- * `tests/unit/memory-session-scope-399.test.mjs` 的 T5 钉住。
- */
-export const deleteSession = async (sessionId: string): Promise<void> => {
-  const tx = await openChatTransaction(
-    ['sessions', 'sessionSummaries', 'files', 'sessionMemory'],
-    'readwrite'
-  )
-  await Promise.all([
-    (async () => {
-      try {
-        const summaries = tx.objectStore('sessionSummaries')
-        const summary = await summaries.get(sessionId)
-        await tx.objectStore('sessions').delete(sessionId)
-        await summaries.delete(sessionId)
-        for (const id of summary?.fileIds ?? []) {
-          if ((await summaries.index('fileIds').count(id)) === 0) {
-            await tx.objectStore('files').delete(id)
-          }
-        }
-        // #399：先收齐键再删（边删边 continue 的游标语义依赖实现细节）
-        const memory = tx.objectStore('sessionMemory')
-        const memoryKeys: string[] = []
-        for (
-          let cursor = await memory.index('sessionId').openKeyCursor(sessionId);
-          cursor;
-          cursor = await cursor.continue()
-        ) {
-          memoryKeys.push(String(cursor.primaryKey))
-        }
-        for (const key of memoryKeys) {
-          await memory.delete(key)
-        }
-      } catch (error) {
-        abortTransaction(tx)
-        throw error
-      }
-    })(),
-    tx.done,
-  ])
+  if (pinnedAt !== undefined) {
+    requireIntegerTimestamp(pinnedAt, 'pinSession 的 pinnedAt')
+  }
+  await idbRepository.pinSession(id, pinnedAt)
 }
 
 const putFiles = async (store: 'files' | 'filesStaging', files: StoredFile[]) => {
-  const tx = await openChatTransaction([store], 'readwrite')
+  const tx = (await getDB()).transaction(store, 'readwrite')
   await Promise.all([...files.map((file) => tx.store.put(file)), tx.done])
 }
 
 export const saveFiles = (files: StoredFile[]): Promise<void> => putFiles('files', files)
 
-export const loadFile = async (id: string): Promise<Blob | undefined> =>
-  (await runChatStoreRequest('files', 'readonly', (store) => store.get(id)))?.blob
-
 /** 清空导入暂存：开始导入前清除上次中断（如关闭页面）遗留的数据，导入失败后清除本次写入。 */
 export const clearStaging = async (): Promise<void> => {
-  const tx = await openChatTransaction(['sessionsStaging', 'filesStaging'], 'readwrite')
+  const tx = (await getDB()).transaction(['sessionsStaging', 'filesStaging'], 'readwrite')
   await Promise.all([
     tx.objectStore('sessionsStaging').clear(),
     tx.objectStore('filesStaging').clear(),
@@ -1135,7 +172,7 @@ export const clearStaging = async (): Promise<void> => {
 }
 
 export const addStagingSession = async (session: Session): Promise<void> => {
-  await runChatStoreRequest('sessionsStaging', 'readwrite', (store) => store.add(session))
+  await (await getDB()).add('sessionsStaging', session)
 }
 
 export const saveStagingFiles = (files: StoredFile[]): Promise<void> =>
@@ -1143,7 +180,7 @@ export const saveStagingFiles = (files: StoredFile[]): Promise<void> =>
 
 /** 图片位于会话 JSON 之后；全部读完后回填具体 MIME，保留归档给出的 isImage 标识。 */
 export const updateStagingFileTypes = async (types: ReadonlyMap<string, string>): Promise<void> => {
-  const tx = await openChatTransaction(['sessionsStaging'], 'readwrite')
+  const tx = (await getDB()).transaction('sessionsStaging', 'readwrite')
   await Promise.all([
     (async () => {
       for (let cursor = await tx.store.openCursor(); cursor; cursor = await cursor.continue()) {
@@ -1173,65 +210,30 @@ export const updateStagingFileTypes = async (types: ReadonlyMap<string, string>)
 /**
  * 导入完成后用暂存替换正式数据：同一事务中替换会话、摘要和原件，并清空暂存。
  * 逐条游标复制，同一时间只读取一条记录；事务失败时整体回滚，正式数据不变。
- *
- * **附件原件不在替换范围内**（#531）：`files` 里 `attachment-<sha256>` 前缀的 blob 在替换后仍然留着，
- * 见下面 `clearFilesKeepingAttachmentBlobs()`。
  */
 export const commitStaging = async (): Promise<SessionSummary[]> => {
   const summaries: SessionSummary[] = []
-  const tx = await openChatTransaction(
-    // #399：整包替换会换掉**全部**会话（连 id 一起换），旧会话的记忆全部失去归属，
-    // 所以在同一个事务里一起清空 `sessionMemory` —— 这是「不留孤儿」的另一半：
-    // 删单个会话走 `deleteSession`，整包替换走这里，两条路都清在同一事务里，不另造清扫机制。
-    // 增量导入（`mergeStaging`）不删任何会话，因此**不**碰记忆。
-    ['sessions', 'sessionSummaries', 'files', 'sessionsStaging', 'filesStaging', 'sessionMemory'],
+  const tx = (await getDB()).transaction(
+    ['sessions', 'sessionSummaries', 'files', 'sessionsStaging', 'filesStaging'],
     'readwrite'
   )
-  /**
-   * 清空 `files`，但**保留**附件原件（#531）。附件原件是用户上传的原始文件，与「聊天历史包」
-   * 是两个生命周期：整包导入只该换聊天数据，不该让用户之前的附件变成「无法解析」且无法重试。
-   *
-   * 为什么逐键删除而不是「挑出来 → clear() → 写回」：写回要把每条 blob **整份读进内存**再写一遍，
-   * 几 MB 的 PDF 在替换事务里白白搬一次；逐键删除只读键（`openKeyCursor`），原件原地不动。
-   *
-   * 为什么只按前缀、不判引用：没被任何附件元数据引用的 `attachment-` 键在这里**不清理** ——
-   * 分不清「导入前刚加、还没来得及引用」与「真孤儿」，而清孤儿是 `attachments/store.ts`
-   * 的 `sweepOrphans()` 的职责（它按索引实时数引用数）。两件事不许混在一个事务里。
-   */
-  const clearFilesKeepingAttachmentBlobs = async () => {
-    const files = tx.objectStore('files')
-    const doomed: string[] = []
-    for (let cursor = await files.openKeyCursor(); cursor; cursor = await cursor.continue()) {
-      if (typeof cursor.key === 'string' && isAttachmentBlobKey(cursor.key)) {
-        continue
-      }
-      doomed.push(cursor.key)
-    }
-    // 先收齐再删：边删边 continue 的游标语义依赖实现细节，两遍扫描没有这个前提
-    for (const key of doomed) {
-      await files.delete(key)
-    }
-  }
   const move = async (from: 'sessionsStaging' | 'filesStaging', to: 'sessions' | 'files') => {
     try {
       const target = tx.objectStore(to)
-      if (to === 'files') {
-        // #531：聊天图片照常被替换，附件原件留下
-        await clearFilesKeepingAttachmentBlobs()
-      } else {
-        await target.clear()
+      await target.clear()
+      if (to === 'sessions') {
         await tx.objectStore('sessionSummaries').clear()
-        // #399：会话整批被替换 = 旧会话全部没了，它们（按 sessionId 存的）记忆一并清掉
-        await tx.objectStore('sessionMemory').clear()
       }
       for (
         let cursor = await tx.objectStore(from).openCursor();
         cursor;
         cursor = await cursor.continue()
       ) {
-        await target.put(cursor.value)
+        // 暂存里的会话搬进正式库同样走落盘归一化（同一套口径，避免「导入回来的数据形状不一样」）。
+        const value = to === 'sessions' ? storableSession(cursor.value as Session) : cursor.value
+        await target.put(value)
         if (to === 'sessions') {
-          const summary = storedSummary(cursor.value as Session)
+          const summary = storedSummary(value as Session)
           await tx.objectStore('sessionSummaries').put(summary)
           summaries.push(toSessionSummary(summary))
         }
@@ -1259,7 +261,7 @@ type StagedRef = SessionRef & { files: string[] }
  * 会话、摘要、原件仍然在同一个事务里写，中途失败整体回滚，本地数据保持导入前的样子。
  */
 export const mergeStaging = async (policy: MergePolicy): Promise<MergePlan> => {
-  const tx = await openChatTransaction(
+  const tx = (await getDB()).transaction(
     ['sessions', 'sessionSummaries', 'files', 'sessionsStaging', 'filesStaging'],
     'readwrite'
   )
@@ -1336,15 +338,302 @@ export const reportStorageError = (action: string) => (error: unknown) => {
 
 /** 读取应用素材（如聊天背景）：未设置时返回 undefined。 */
 export const loadAppAsset = async (key: string): Promise<StoredAsset | undefined> =>
-  runChatStoreRequest('appAssets', 'readonly', (store) => store.get(key))
+  (await getDB()).get('appAssets', key)
 
 /** 写入/覆盖应用素材；固定 key 保证全局只有一份背景图。 */
 export const saveAppAsset = async (key: string, blob: Blob): Promise<void> => {
-  await runChatStoreRequest('appAssets', 'readwrite', (store) =>
-    store.put({ key, blob, updatedAt: Date.now() })
-  )
+  await (await getDB()).put('appAssets', { key, blob, updatedAt: Date.now() })
 }
 
 export const deleteAppAsset = async (key: string): Promise<void> => {
-  await runChatStoreRequest('appAssets', 'readwrite', (store) => store.delete(key))
+  await (await getDB()).delete('appAssets', key)
+}
+
+// ───────────────── 启动迁移 journal 与 F15 四态检查（P3-i / W5-3） ─────────────────
+//
+// 为什么只接在这一个点上：启动初始化是**唯一**「还什么都没碰」的时机。四态判定必须早于任何
+// 建库 / 写数据；而 journal 的「开始记录」又必须先于数据改动落盘（08 §5.2 第 1 步），
+// 「meta 先于状态文件」是同一条顺序的另一半（窗口方向：先有结果见证，再改进度见证）。
+// 本段之外 db.ts 不写 journal、不读状态文件 —— saveSession / loadSession / 附件逻辑不属于本 WP，
+// 一行没动。
+
+/** 库名的唯一来源是基础设施包的 `CHAT_DB_NAME`（连接与只读探查必须指向同一个库）。 */
+const APP_DB_NAME = CHAT_DB_NAME
+
+/** 旧库概况只看这三张表：staging 是导入中间态、appAssets 是素材，都不算「用户创作」。 */
+const LEGACY_DATA_STORES = ['sessions', 'sessionSummaries', 'files'] as const
+
+/** journal / 状态文件在 localStorage 的前缀（单键 setItem 是原子替换，符合 TextStore 合同）。 */
+const MIGRATION_KEY_PREFIX = 'chat-demo:migration:'
+
+/**
+ * 结果见证（meta）的两个键，写在 `chat-demo.appAssets` 里。
+ *
+ * 为什么不新建一个 `meta` store：那要动 DB_VERSION，而 v12 升级路径与既有快照按任务书必须
+ * 原样保留（W13-01 之前 db.ts 一直是 v12；dp2 曾有一条「DB_VERSION = 12」的静态钉，
+ * W13-01 已随 DB_VERSION 一起改成 15）；appAssets 是现成的 key-value store，
+ * 往它写两个固定键既不动结构，也不碰会话 / 摘要 / 原件。
+ */
+const WITNESS_KEYS = {
+  committedAt: 'migration.committed_at',
+  migratedFrom: 'migration.migrated_from',
+} as const
+
+const messageOf = (error: unknown): string =>
+  error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+
+/** FNV-1a 32 位（十六进制）：WebCrypto 不可用时的确定性弱校验和。 */
+const fnv1a32 = (text: string): string => {
+  let hash = 0x811c9dc5
+  for (const byte of utf8(text)) {
+    hash ^= byte
+    hash = Math.imul(hash, 0x01000193) >>> 0
+  }
+  return hash.toString(16).padStart(8, '0')
+}
+
+/**
+ * 校验和端口：优先 WebCrypto SHA-256（复用 protection/canonical.ts 的同一实现）。
+ *
+ * 极旧内核 / 非安全上下文没有 `crypto.subtle` 时退化成 FNV-1a —— 它的用途是「发现截断、
+ * 半截写入、旧值被覆盖」，不是抗篡改。宁可弱一点也不让首启因为拿不到哈希而永远停在恢复入口。
+ */
+const bootChecksum: Checksum = {
+  sha256: async (text) => {
+    if (globalThis.crypto?.subtle === undefined) {
+      return `fnv1a32:${fnv1a32(text)}`
+    }
+    return `sha256:${await webCryptoSha256(utf8(text))}`
+  },
+}
+
+/** journal / 状态文件的真实存储：localStorage 单键覆盖（读回 undefined = 从没写过）。 */
+const migrationTextStore = (prefix: string): TextStore => ({
+  read: async (key) => {
+    const value = globalThis.localStorage.getItem(prefix + key)
+    return value === null ? undefined : value
+  },
+  write: async (key, text) => {
+    globalThis.localStorage.setItem(prefix + key, text)
+  },
+})
+
+/** 启动判定用到的事实（一次只读探查同时给「旧库概况」与「结果见证」）。 */
+type AppDataFacts = {
+  readonly exists: boolean
+  readonly version?: number
+  readonly recordCount: number
+  readonly witness: StorageWitness
+}
+
+/** 见证值（字符串）：空串按「没有」处理 —— `writeCommitWitness` 从不写空串。 */
+/** 域类型收窄后的连接类型（原 `ChatDB` 的等价物；schema 真源在基础设施包）。 */
+type ChatIdbAdapter = ChatIdb<Session, SessionSummary, StoredFile>
+
+const readWitnessValue = async (db: ChatIdbAdapter, key: string): Promise<string | undefined> => {
+  const row = await db.get('appAssets', key)
+  if (row === undefined) {
+    return undefined
+  }
+  const text = await row.blob.text()
+  return text.length === 0 ? undefined : text
+}
+
+/**
+ * 只读探查 chat-demo：**不升级 schema、不建 store、不写任何东西**。
+ *
+ * 三种结论要分清（launch.ts 的判定全靠它）：
+ *  · 库不存在 → `exists:false`：这才是「首次安装」的机器事实；
+ *  · 库在但打不开 / 读不了 → `witness.unavailable`：按「读不了 ≠ 没提交」拒启动；
+ *  · 库在且读得出 → 版本 + 业务记录数 + 结果见证。
+ */
+const probeAppDatabase = async (): Promise<AppDataFacts> => {
+  const factory = globalThis.indexedDB
+  if (factory === undefined || factory === null) {
+    return { exists: false, recordCount: 0, witness: { unavailable: true, unavailableReason: 'indexedDB-unavailable' } }
+  }
+  try {
+    const known = await databaseExists(factory, APP_DB_NAME)
+    if (known === false) {
+      return { exists: false, recordCount: 0, witness: { absent: true } }
+    }
+    // 不带版本号打开 = 不触发 upgrade，不会就地建 schema。
+    // （`IDBFactory.databases()` 不可用的内核上，这一步会建出一个空库；空库的存在不影响判定，
+    //   因为下面按「有没有 store」把空库当不存在处理。）
+    const db = await openChatIdbWithoutVersion<Session, SessionSummary, StoredFile>()
+    try {
+      const storeNames = [...db.objectStoreNames]
+      if (storeNames.length === 0) {
+        return { exists: false, recordCount: 0, witness: { absent: true } }
+      }
+      let recordCount = 0
+      for (const name of LEGACY_DATA_STORES) {
+        if (storeNames.includes(name)) {
+          recordCount += await db.count(name)
+        }
+      }
+      const hasWitnessStore = storeNames.includes('appAssets')
+      const committedAt = hasWitnessStore ? await readWitnessValue(db, WITNESS_KEYS.committedAt) : undefined
+      const migratedFrom = hasWitnessStore ? await readWitnessValue(db, WITNESS_KEYS.migratedFrom) : undefined
+      // 刻意**不上报** `hasData`：本 WP 里源库与「目标库」是同一个 chat-demo（v15 迁移执行不在本 WP），
+      // 所以「库里有会话」只能证明有旧数据，不能像 w4-b 设想的那样当「已提交」的更强证据用。
+      // 报了它，一台有数据、从来没有 journal 的旧机器就会被判成 `migrated`（见 launch.ts 第 7 条）。
+      return {
+        exists: true,
+        version: db.version,
+        recordCount,
+        witness: {
+          ...(committedAt === undefined ? {} : { committedAt }),
+          ...(migratedFrom === undefined ? {} : { migratedFrom }),
+        },
+      }
+    } finally {
+      db.close()
+    }
+  } catch (error) {
+    return { exists: false, recordCount: 0, witness: { unavailable: true, unavailableReason: messageOf(error) } }
+  }
+}
+
+/** 提交见证（meta）：写进 chat-demo.appAssets 的两个固定键。**必须在写状态文件之前。** */
+const writeCommitWitness = async (input: { fromVersion: number; toVersion: number; at: number }): Promise<void> => {
+  const db = await getDB()
+  const tx = db.transaction('appAssets', 'readwrite')
+  await Promise.all([
+    tx.store.put({ key: WITNESS_KEYS.committedAt, blob: new Blob([String(input.at)]), updatedAt: input.at }),
+    tx.store.put({ key: WITNESS_KEYS.migratedFrom, blob: new Blob([String(input.fromVersion)]), updatedAt: input.at }),
+    tx.done,
+  ])
+}
+
+/** 用例可以从外面换掉端口（时钟 / id / 校验和 / 存储 / 「碰数据」那一步），真实启动一个都不传。 */
+export type ChatBootOverrides = {
+  readonly clock?: BootPorts['clock']
+  readonly ids?: BootPorts['ids']
+  readonly checksum?: BootPorts['checksum']
+  readonly journalStore?: BootPorts['journalStore']
+  readonly stateStore?: BootPorts['stateStore']
+  /** 「碰数据」那一步（缺省 = `getDB`，即建立 / 打开 chat-demo 的当前结构）。 */
+  readonly openDatabase?: () => Promise<unknown>
+}
+
+/** 启动闸门的结果：判定 + 是否真的初始化了空库 + 往哪走。 */
+export type ChatBootOutcome = {
+  readonly decision: LaunchDecision
+  readonly initialized: boolean
+  readonly continuation: BootContinuation
+}
+
+/**
+ * 启动闸门：**先判定四态，再决定是否继续启动**（`src/main.tsx` 唯一的启动入口）。
+ *
+ * 只有 `fresh-install` 会走到初始化，且顺序被钉死（08 §5.2 第 1 步 / §5.1）：
+ *   ① 写 journal 开始记录（running 落盘）→ ② 才碰数据（建 / 开库）→ ③ 写 meta（结果见证）
+ *   → ④ journal 记结果 → ⑤ 最后写状态文件。
+ * 其余状态一律不建库、不清库、不改写任何文件：`legacy-data-found` 落回既有 v12 启动路径，
+ * `state-unknown` / `migration-failed` 由调用方渲染只读恢复入口。
+ */
+export const runChatBoot = async (overrides: ChatBootOverrides = {}): Promise<ChatBootOutcome> => {
+  let probed: Promise<AppDataFacts> | undefined
+  const appFacts = async (): Promise<AppDataFacts> => (probed ??= probeAppDatabase())
+  const ports: BootPorts = {
+    clock: overrides.clock ?? { now: () => Date.now() },
+    ids: overrides.ids ?? { next: () => createId() },
+    checksum: overrides.checksum ?? bootChecksum,
+    journalStore: overrides.journalStore ?? migrationTextStore(MIGRATION_KEY_PREFIX),
+    stateStore: overrides.stateStore ?? migrationTextStore(MIGRATION_KEY_PREFIX),
+    witness: async () => (await appFacts()).witness,
+    source: async () => {
+      const facts = await appFacts()
+      if (facts.witness.unavailable === true) {
+        return { available: false, recordCount: 0, unavailableReason: facts.witness.unavailableReason ?? 'chat-demo-unreadable' }
+      }
+      return facts.version === undefined
+        ? { available: true, recordCount: facts.recordCount }
+        : { available: true, version: facts.version, recordCount: facts.recordCount }
+    },
+  }
+
+  let decision: LaunchDecision
+  try {
+    decision = await decideBoot(ports)
+  } catch (error) {
+    // 事实都读不出来就不能猜：拒启动，落只读恢复入口（不建库、不清库、不重试）。
+    const failed = refuseBoot(`boot-facts-unreadable:${messageOf(error)}`)
+    return { decision: failed, initialized: false, continuation: bootContinuation(failed) }
+  }
+
+  // 唯一的初始化分支。`mayInitializeEmptyDatabase()` 同时要求 state === 'fresh-install'，
+  // 所以这里不是「按一个布尔开关初始化」，而是「只有首次安装才可能初始化」。
+  if (!mayInitializeEmptyDatabase(decision)) {
+    return { decision, initialized: false, continuation: bootContinuation(decision) }
+  }
+
+  const started = beginAttempt(emptyJournal(), {
+    attemptId: ports.ids.next(),
+    fromVersion: 0, // 0 = 还没有库（首启没有源 schema）
+    toVersion: DB_VERSION, // 真实建立的 schema 版本（v15）；数据搬运不属于本 WP
+    at: ports.clock.now(),
+  })
+  try {
+    await writeJournal(ports.journalStore, started.journal) // ① 先记开始
+    await (overrides.openDatabase ?? getDB)() // ② 再碰数据
+    const committedAt = ports.clock.now()
+    await writeCommitWitness({
+      fromVersion: started.entry.fromVersion,
+      toVersion: started.entry.toVersion,
+      at: committedAt,
+    }) // ③ meta（结果见证）先于状态文件
+    const finished = finishAttempt(started.journal, started.entry.attemptId, {
+      outcome: 'succeeded',
+      phase: 'committed',
+      at: committedAt,
+    })
+    await writeJournal(ports.journalStore, finished) // ④ journal 记结果
+    await writeStateFile(ports.stateStore, ports.checksum, {
+      phase: 'committed',
+      seq: 1,
+      attemptId: started.entry.attemptId,
+      fromVersion: started.entry.fromVersion,
+      toVersion: started.entry.toVersion,
+      updatedAt: committedAt,
+    }) // ⑤ 状态文件最后
+    return { decision, initialized: true, continuation: bootContinuation(decision) }
+  } catch (error) {
+    // 初始化失败：如实补一条 failed（写不进去也照样报错，不吞），然后按补记后的事实重新判定 ——
+    // 下次启动会看到这条记录，本此启动也落只读恢复入口。绝不清库、绝不「重来一次」。
+    const at = ports.clock.now()
+    const failure: MigrationFailure = { code: 'unknown', message: messageOf(error), at }
+    try {
+      const failedJournal = finishAttempt(started.journal, started.entry.attemptId, {
+        outcome: 'failed',
+        phase: 'failed',
+        at,
+        failure,
+      })
+      await writeJournal(ports.journalStore, failedJournal)
+      await writeStateFile(ports.stateStore, ports.checksum, {
+        phase: 'failed',
+        seq: 1,
+        attemptId: started.entry.attemptId,
+        fromVersion: started.entry.fromVersion,
+        toVersion: started.entry.toVersion,
+        updatedAt: at,
+        failure,
+      })
+    } catch (recordError) {
+      const unrecorded = refuseBoot(
+        `boot-initialization-failed:${messageOf(error)};journal-record-failed:${messageOf(recordError)}`,
+      )
+      return { decision: unrecorded, initialized: false, continuation: bootContinuation(unrecorded) }
+    }
+    probed = undefined // 事实可能已经变了（库可能建了一半），重新只读探查
+    try {
+      const after = await decideBoot(ports)
+      return { decision: after, initialized: false, continuation: bootContinuation(after) }
+    } catch (recheckError) {
+      const unverified = refuseBoot(`boot-initialization-failed:${messageOf(error)};recheck:${messageOf(recheckError)}`)
+      return { decision: unverified, initialized: false, continuation: bootContinuation(unverified) }
+    }
+  }
 }

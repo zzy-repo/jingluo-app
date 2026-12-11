@@ -7,31 +7,15 @@
 //   2) 客户端 parseManifest 对非法 buildType 仍抛 INVALID_RELEASE（fail-closed 不许软化）；
 //   3) fetchManifest 解析失败也要试下一台 base，并把**首个解析错误**抛出；
 //   4) 发布脚本 --build-type release 直接退出 2，且枚举只有 shared/build-types.mjs 一处定义。
+import { installTsResolve } from '../helpers/dom-env.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
-import { registerHooks } from 'node:module'
 import path from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-// 构建期注入值（`__ENDPOINTS__`）的兜底：直接复用 --import 预加载那一份（tests/helpers/injected.mjs）。
-// updateManifest.ts 顶层就读 `__ENDPOINTS__.dlPrimaryBase`，少了这一行，直跑 `node --test`
-// 会在断言之前 `ReferenceError` 退出（exit 1、零条 `not ok`）—— 只有走 runner 才是绿的（#487）。
-import '../helpers/injected.mjs'
-
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    try {
-      return nextResolve(specifier, context)
-    } catch (error) {
-      if (specifier.startsWith('.') && specifier.endsWith('.js')) {
-        return nextResolve(specifier.slice(0, -3) + '.ts', context)
-      }
-      throw error
-    }
-  },
-})
+installTsResolve()
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const FIXTURES = path.join(ROOT, 'deploy/dl-release/fixtures')
@@ -58,18 +42,11 @@ test('事故清单（12 条 / 11 条 buildType:"release"）校验器必须 FAIL 
   assert.match(r.stdout, /11 error/, r.stdout)
 })
 
-test('合法清单不被误杀（公网 live / 私有 private-valid 各自 PASS）', () => {
-  // #609 起口径分开：公网清单不再接受 internal 条目（原来那两条 proposed-*-internal 已改成
-  // invalid-internal-in-public-*.json 的反例），私有清单用 `--private` 单独校验。
-  const r = runValidator('live-2026-11-18.json')
-  assert.equal(r.status, 0, `live-2026-11-18.json\n${r.stdout}`)
-
-  const priv = spawnSync(
-    process.execPath,
-    [path.join(ROOT, 'scripts/validate-releases-manifest.mjs'), path.join(FIXTURES, 'private-valid-internal.json'), '--private'],
-    { encoding: 'utf8' },
-  )
-  assert.equal(priv.status, 0, `private-valid-internal.json（--private）\n${priv.stdout}`)
+test('合法清单不被误杀（live-2026-11-18.json / proposed-beta4-internal.json 必须 PASS）', () => {
+  for (const file of ['live-2026-11-18.json', 'proposed-beta4-internal.json']) {
+    const r = runValidator(file)
+    assert.equal(r.status, 0, `${file}\n${r.stdout}`)
+  }
 })
 
 test('清洗动作本身有效：把 11 条 release 全改成 stable 后校验器转 PASS', () => {

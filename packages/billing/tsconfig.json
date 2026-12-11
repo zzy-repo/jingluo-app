@@ -1,0 +1,17 @@
+{
+  "extends": "@jingluo/build-config/tsconfig/package.json",
+  "compilerOptions": {
+    "lib": ["ESNext"],
+    "types": [],
+    // 仓库没有 pnpm workspace 链接（不许 install），`@jingluo/contracts/*` 裸包名只能靠 paths 给 tsc 解析。
+    // 本包 node_modules 里只有 `@jingluo/account` 的链接、没有 contracts 的，所以必须在这里补。
+    // 口径与根 tsconfig.json / packages/account 的同一条（`packages/contracts/src/*.ts`），按本目录相对写。
+    // 注：本包 `src/ports.ts`、`gateway/*.ts` 里 `import type ... from '@jingluo/account'` 走的是
+    // `packages/billing/node_modules/@jingluo/account` 链接，不是 paths —— 那条不在这里重复声明。
+    "paths": {
+      "@jingluo/contracts/*": ["../../packages/contracts/src/*.ts"]
+    }
+  },
+  "include": ["src/**/*.ts"],
+  "exclude": ["src/**/*.test.ts"]
+}

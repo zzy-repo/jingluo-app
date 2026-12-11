@@ -11,34 +11,17 @@
 //   [6] 正例回归：manifest 在首位且版本合法时照旧通过
 //
 //   node tests/unit/import-archive-manifest.test.mjs
-// #507：`__ENDPOINTS__` 全局兜底 —— 装载即挂（幂等）。单跑本文件（不经 run-layer 的 `--import` 预加载）也不会
-// `ReferenceError: __ENDPOINTS__ is not defined`；走门禁时与预加载是同一份模块，无副作用叠加。
-import '../helpers/injected.mjs'
-
+import { installTsResolve } from '../helpers/dom-env.mjs'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { registerHooks } from 'node:module'
 
 // 与打包器一致：源码内部用 .js 说明符指向 .ts 文件。
 // errors.ts 用 TS 参数属性，node 的 strip-only 模式不支持，按仓库既有做法换成等价替身
 // （key / params / message 三条语义一致，message 用真实 zh 文案渲染）。
 const errorsStub = new URL('../fixtures/import-archive-stubs/errors.mjs', import.meta.url).href
 
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === './errors.js') {
-      return { url: errorsStub, shortCircuit: true }
-    }
-    try {
-      return nextResolve(specifier, context)
-    } catch (error) {
-      if (specifier.startsWith('.') && specifier.endsWith('.js')) {
-        return nextResolve(specifier.slice(0, -3) + '.ts', context)
-      }
-      throw error
-    }
-  },
-})
+// `./errors.js` → 替身（静态 stubs：值就是原来那个 file URL）
+installTsResolve({ stubs: { './errors.js': errorsStub } })
 
 const { zipSync, strToU8 } = await import('fflate')
 const { checkArchiveFormat } = await import('../../src/services/chat/history/importArchive.ts')

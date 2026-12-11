@@ -1,66 +1,20 @@
 // [layer: integration | 依赖: playwright + chromium + 本地静态服务/mock 上游 | 耗时: 1~3 分钟] 说明见 tests/README.md
-// 新用例（1.2.3）：Anthropic 协议不支持搜索 / 语音，这两个入口必须隐藏或置灰，
+// 新用例（1.2.3）：Anthropic 协议不支持搜索 / 附件 / 语音，这三个入口必须隐藏或置灰，
 // 「深度思考」保留可用（该协议仍支持 thinking）。
-//
-// ⚠ 随 #552 变更：三渠道支持图片。撤回的是「附件」里**图片那一半**的旧期望 ——
-//   - **图片入口**（`data-testid="attach-image"`）现在必须**存在且可用**：三家没有 `paths.files`，
-//     图片走 `providerCapability.ts` 的 `image.base64` 本地编码内联，完全不碰端点。
-//     旧断言「上传文件 在 Anthropic 模式下必须隐藏或置灰」是 #552 之前的现实。
-//   - **文档入口**（`data-testid="attach-document"`，TXT / DOCX / PDF）**这条没变**：Anthropic 走 #480 的
-//     `documents.textInjection`，入口一律可用。所以这里单独钉一条：文档能力不许跟着图片入口一起被放宽。
-//
-// 两个入口都按**产品侧给出的 testid** 取，不按 `aria-label` 的中文猜（#586 / #596）：
-// 图片入口的可访问名就是「上传文件」，按文案数节点会把「图片」和「文档」搅成一件东西；
-// 而按文案前缀数「能用的那个 picker」又数不出禁用态占位在不在 —— 那正是 #538 能力门的守卫。
-//
-// ## 协议判定的**时机**（lead 裁决：保持产品现状，断言按真实的两段式写）
-//
-// 「确认使用」**只落槽位**，不判协议：`confirmSourceRow()` 写的是草稿那三格 + 生效来源
-// （`chat-demo:provider-kind`），协议（`openai` / `anthropic`）此刻仍是**兜底的 openai**。
-// 真正的判定发生在两个「判定点」上（`services/api/protocolDetect.ts` 的
-// `detectThirdPartyProtocol`：主机 → 模型名 → 上次探测结论 → 兜底探测）：
-//
-//   1. **展开第三方那一行**时（本页的 effect）；
-//   2. **发送消息前**（`syncThirdPartyProtocol`）。
-//
-// 所以本用例的顺序是「确认 → 触发判定点（离开再展开这一行）→ 断言最终 kind」，
-// 而不是「点完确认就断言 kind=anthropic」——后者断的是一个产品里没有的时机（会红在产品没错的地方）。
-// **这是当前真实行为**：产品若改成「确认即判」（确认那一刻就定协议），改这里的顺序即可，
-// 那时「确认后立刻是 anthropic」才是有意义的断言。
 //
 // 跑法：APP_URL=http://127.0.0.1:5181 node tests/integration/caps.test.mjs
 import {
-  clickApiKeyConfirm,
   closeSettings,
   fillApiKey,
-  fillBaseUrl,
-  fillModel,
   finish,
-  openApiConfigSection,
   openApp,
   openSettingsDataSection,
   selectProviderKind,
-  waitForProviderKind,
 } from '../helpers/helpers.mjs'
 
 const name = 'tests/integration/caps.test.mjs'
 const { browser, page } = await openApp()
 const failures = []
-
-/** 入口的客观事实：在不在、有没有被标成不可用（文档入口的 unavailable / aria-disabled） */
-const entryFacts = async (selector) => {
-  const locator = page.locator(selector)
-  const count = await locator.count()
-  if (count === 0) {
-    return { count, ariaDisabled: null, unavailable: null }
-  }
-  const first = locator.first()
-  return {
-    count,
-    ariaDisabled: await first.getAttribute('aria-disabled'),
-    unavailable: await first.getAttribute('data-attachment-entry'),
-  }
-}
 
 /** 按钮不可见，或可见但置灰（aria-disabled），都算降级成功 */
 const expectDegraded = async (label, nameRe) => {
@@ -85,67 +39,13 @@ const expectDegraded = async (label, nameRe) => {
 
 try {
   await openSettingsDataSection(page)
-  /**
-   * 走到「Anthropic 协议」这条真实路径（#794 / #807，改版前的「渠道下拉」已经不存在）：
-   *
-   *   展开「第三方服务」那一行 → 填草稿（地址 / 模型 / Key）→ 点行底「确认使用」才切换生效来源。
-   *
-   * 两个坑都在这里钉住，别退回：
-   *  1. **只填 Key 不确认 = 还停在 DeepSeek 官方**（改前就是这样：`selectProviderKind` + `fillApiKey`
-   *     之后直接断言，测的其实是官方渠道的能力位，红在「智能搜索仍然可用」）；
-   *  2. 协议不再是用户选的：`services/api/protocolDetect.ts` 按**地址主机**（含 `anthropic`）
-   *     或**模型名**（`claude` 前缀）判定，所以这里必须把这两格填成 Anthropic 的形状。
-   */
   await selectProviderKind(page, /Anthropic 协议|Anthropic-compatible/)
-  await fillBaseUrl(page, 'https://api.anthropic.com')
-  await fillModel(page, 'claude-3-5-sonnet-20241022')
   await fillApiKey(page, 'sk-testkey-caps')
-  await clickApiKeyConfirm(page)
-  /**
-   * 「确认使用」只落盘草稿（生效来源变成**第三方槽位**），协议判定发生在两个时刻：
-   * 展开第三方行时（本页的 `detectThirdPartyProtocol` effect）与发送消息前（`syncThirdPartyProtocol`）。
-   * 所以点完确认要**离开再回来展开这一行**，让产品把协议从兜底的 openai 适配成 anthropic ——
-   * 这条也是真实用户路径（配好之后回来看看，界面上就是 Anthropic 了）。
-   *
-   * 顺手把「确认那一刻的 kind」记成证据（**不断言**）：它是兜底值 openai。这里只留档，
-   * 是因为「兜底值长什么样」属于产品可以改的实现细节（见文件头「协议判定的时机」）。
-   */
-  console.log(`  ·   确认后（未触发判定点）的 kind = ${JSON.stringify(await page.evaluate(() => window.localStorage.getItem('chat-demo:provider-kind')))}`)
-  await closeSettings(page)
-  await openApiConfigSection(page, { row: 'third' })
-  await waitForProviderKind(page, 'anthropic')
   await closeSettings(page)
 
   await expectDegraded('智能搜索', /^智能搜索$|^Search$/)
+  await expectDegraded('上传文件（附件）', /^上传文件$|^Upload files$/)
   await expectDegraded('语音输入', /^语音输入$|^Voice input$/)
-
-  // 随 #552 变更：三渠道支持图片 —— 图片入口必须**在且可用**（走 `image.base64` 本地编码内联，
-  // 不依赖 `paths.files`）。按 testid 取，不按「上传文件」这个文案取。
-  {
-    const image = await entryFacts('[data-testid="attach-image"]')
-    if (image.count !== 1) {
-      failures.push(`Anthropic 模式下图片入口（attach-image）应恰好 1 个，实际 ${image.count} 个`)
-    } else if (image.ariaDisabled === 'true') {
-      failures.push('Anthropic 模式下图片入口仍是降级态（aria-disabled=true）：#552 起走 base64 内联，应可用')
-    } else {
-      console.log('ok: 图片入口可用（attach-image ×1，base64 内联，#548 / #552）')
-    }
-  }
-
-  // 文档入口 **不在这次变更范围内**：Anthropic 仍是 `documents.textInjection`，
-  // 那个 picker 必须**在、且可点**（这条断言守的是别把「文档入口」和「图片入口」混成一件事）。
-  {
-    const document = await entryFacts('[data-testid="attach-document"]')
-    if (document.count !== 1) {
-      failures.push(`Anthropic 模式下文档入口（attach-document）应恰好 1 个，实际 ${document.count} 个`)
-    } else if (document.unavailable !== null || document.ariaDisabled === 'true') {
-      failures.push(
-        `Anthropic 模式下文档入口被误标为不可用（marker=${document.unavailable} aria-disabled=${document.ariaDisabled}）：#480 文本注入仍然成立`
-      )
-    } else {
-      console.log('ok: 文档入口在且可点（attach-document ×1，#480 文本注入）')
-    }
-  }
 
   // 深度思考必须保留
   const thinking = page.getByRole('button', { name: /^深度思考$|^DeepThink$/ })

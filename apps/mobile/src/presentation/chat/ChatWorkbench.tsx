@@ -1,0 +1,1318 @@
+import type { ReactElement, ReactNode } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { LayoutAnimation, Platform, StyleSheet, Text, View, useWindowDimensions } from 'react-native'
+import { GestureDetector } from 'react-native-gesture-handler'
+import { useReducedMotion } from 'react-native-reanimated'
+import { FlashList, type FlashListRef, type ListRenderItemInfo } from '@shopify/flash-list'
+import {
+  AppText,
+  AssistantActionRow,
+  AssistantNotice,
+  AssistantSourceSummary,
+  AssistantWait,
+  ChatBubble,
+  ChatModeSwitch,
+  CopyActionButton,
+  IconButton,
+  IconEditOutline16,
+  ReplyArea,
+  ScrollToBottomButton,
+  TEST_IDS,
+  isDomHost,
+  pickTokens,
+  testId,
+  useChatPreferences,
+  useTokens,
+  type ChatBubbleProps,
+  type ChatMode,
+  type ChatPreferences,
+  type ErrorStateAction,
+  type ErrorStateUpstream,
+  type ReplyAreaStep,
+  type ReplyAreaTitle,
+  type ReplyNoticeAction,
+  type ReplyNoticeTone,
+} from '@jingluo/ui-native'
+import { Toast } from '@jingluo/ui-native/components'
+import { DEFAULT_CONTEXT_ENHANCEMENT_MODE, type ContextEnhancementMode } from '@jingluo/contracts/contextMode'
+import { translateUntrusted } from './chatI18n.js'
+import { createMessageScrollFollow } from './messageScrollFollow.js'
+import { recentBugDiagnostics } from '../../shell/recentBugDiagnostics.js'
+import type { AttachmentTrayProps } from './AttachmentTray.js'
+import { BranchFromHereDialog, BranchFromHereEntry, type BranchCreationResult } from './BranchFromHereDialog.js'
+import { BranchSwitcher } from './BranchSwitcher.js'
+import { ChatCompactionBarHost } from './ChatCompactionBarHost.js'
+import { ChatComposer, type ChatComposerAttachmentPanelProps, type ChatComposerProps } from './ChatComposer.js'
+import { ChatKeyboardViewport } from './ChatKeyboardViewport.js'
+import { ContextTrimNotice, type ContextTrimNoticeProps } from './ContextTrimNotice.js'
+import { MessageTokenUsageEntry } from './MessageTokenUsageEntry.js'
+import { RichMessageBody, type RichCopyPayload } from './RichMessageBody.js'
+import { SessionLoadingIndicator } from './SessionLoadingIndicator.js'
+import { ChatErrorLine, StructuredErrorBanner, type ChatWorkbenchStructuredError } from './StructuredErrorBanner.js'
+import { ThinkingPreview } from './ThinkingPreview.js'
+import { WhaleFallRichBody } from './WhaleFallRichBody.js'
+import { copyChatTextWithoutPort } from './chatClipboard.js'
+import { humanizeChatError, type ChatErrorText, type ChatErrorTier } from './chatErrorText.js'
+import { caveatBottomPadding } from './chatKeyboardInset.js'
+import { dismissKeyboard, isSoftwareKeyboardVisible, listKeyboardDismissMode, supportsNativeDrawerSwipe, usesWebChatRenderer } from './chatPlatformAdapter.js'
+import type { ChatScreenActions, ChatScreenCore } from './chatScreenCore.js'
+import { branchChipOf, type ChatSession, type ComposerBlockedReason, type WorkbenchView } from './chatScreenModel.js'
+import { CHAT_WORKBENCH_IDS, chatInterruptedRowId } from '@jingluo/ui-native/testIDs'
+import type { MessageItemView } from './chatViewModel.js'
+import { useVoiceEntryVisible } from './chatVoiceEntry.js'
+import { interruptedCharsOf } from './checkpointRecovery.js'
+import { computeEditingEnsureVisibleOffset } from './editingViewportAnchor.js'
+import { createKeyboardViewportFollow } from './keyboardViewportFollow.js'
+import type { useChatDrawerTransition } from './useChatDrawerTransition.js'
+import { useAvailableChatHeight, useChatHistoryWindow } from './useChatHistoryWindow.js'
+import { useInitialBottomReady, useSessionListResetKey } from './useInitialBottomReady.js'
+import { useChatReplyExtras, type UseChatReplyExtrasInput } from './useChatReplyExtras.js'
+import type { CompactionBarPorts } from './useCompactionBar.js'
+import { V1_UI_COPY } from './v1UiCopy.js'
+import { isWhaleFallRendererEnabled } from './whalefall/rendererFeatureFlag.js'
+
+const WHALEFALL_VIEWABILITY_CONFIG = {
+  itemVisiblePercentThreshold: 1,
+  minimumViewTime: 0,
+} as const
+const metrics = pickTokens('light')
+
+const SEND_BLOCK_TOAST_MS = 3000
+const SEND_BLOCK_TOAST_ACTION_MS = 8000
+
+const toastDurationOf = (message: string, hasAction: boolean): number => {
+  if (hasAction) return SEND_BLOCK_TOAST_ACTION_MS
+  const byLength = Math.max(SEND_BLOCK_TOAST_MS, message.trim().length * 90)
+  return Math.min(SEND_BLOCK_TOAST_ACTION_MS, byLength)
+}
+
+export interface ChatWorkbenchLabels {
+  readonly placeholder: string
+  readonly send: string
+  readonly stop: string
+  readonly streaming: string
+  readonly empty: string
+  readonly emptyHint: string
+  readonly jumpToBottom: string
+  readonly scrollToBottomHasNew?: string
+  readonly blockedIme: string
+  readonly blockedStreaming: string
+  readonly blockedEmpty: string
+  readonly blockedAssembly: string
+  readonly blockedSession: string
+  readonly errorTitle: string
+  readonly retry: string
+  readonly branchPrev: string
+  readonly branchNext: string
+  readonly failed: string
+  readonly interruptedPrefix: string
+  readonly interruptedSuffix: string
+  readonly tokenUsage?: string
+  readonly tokenUsageUnavailable?: string
+  readonly tokenUsagePending?: string
+  readonly tokenUsageInput?: string
+  readonly tokenUsageOutput?: string
+  readonly tokenUsageTotal?: string
+  readonly tokenUsageCacheRead?: string
+  readonly tokenUsageCacheWrite?: string
+  readonly tokenUsageClose?: string
+  readonly greeting?: string
+  readonly caveat?: string
+  readonly modeFast?: string
+  readonly modeExpert?: string
+  readonly modeSwitchLabel?: string
+  readonly thinking?: string
+  readonly search?: string
+  readonly attachLabel?: string
+  readonly voiceLabel?: string
+  readonly attachUnavailable?: string
+  readonly voiceUnavailable?: string
+  readonly thinkingHint?: string
+  readonly searchHint?: string
+  readonly copyMessage?: string
+  readonly editMessage?: string
+  readonly regenerate?: string
+  readonly continueGenerating?: string
+  readonly cancelEdit?: string
+}
+
+export interface ChatWorkbenchBranchDialogProps {
+  readonly visible: boolean
+  readonly session: ChatSession
+  readonly atMessageId: string
+  readonly createBranch: (input: { readonly sessionId: string; readonly atMessageId: string }) => Promise<BranchCreationResult>
+  readonly onCreated: (sessionId: string) => void
+  readonly onCancel: () => void
+}
+
+const ChatDrawerDragRegion = ({ pan, children, onHeightChange }: {
+  pan: ReturnType<ReturnType<typeof useChatDrawerTransition>['makePan']> | undefined
+  children: ReactNode
+  onHeightChange: (height: number) => void
+}) => {
+  const surface = <View collapsable={false} style={styles.listWrap} onLayout={(event) => onHeightChange(event.nativeEvent.layout.height)}>{children}</View>
+  return pan === undefined || !supportsNativeDrawerSwipe() ? surface : <GestureDetector gesture={pan}>{surface}</GestureDetector>
+}
+
+export interface ChatErrorFeedbackContext {
+  readonly messageId?: string | null
+  readonly requestId: string | null
+  readonly errorTier: ChatErrorTier | null
+  readonly errorCode?: string | null
+  readonly upstreamSummary?: string | null
+}
+
+export interface ChatWorkbenchProps {
+  readonly core?: ChatScreenCore
+  readonly liveReplyOptions?: Pick<UseChatReplyExtrasInput, 'thinkingDisplay' | 'noticeHandlers'>
+  readonly availableWidth?: number
+  readonly enterKeyMode?: ChatComposerProps['enterKeyMode']
+  readonly drawerPan?: ReturnType<typeof useChatDrawerTransition>['makePan']
+  readonly drawerSwipeEnabled?: boolean
+  readonly view: WorkbenchView
+  readonly historySessionId?: string | null
+  readonly loadOlderHistoryPage?: () => Promise<readonly MessageItemView[]>
+  readonly historyTargetMessageId?: string | null
+  readonly readRecordedUsage?: import('./MessageTokenUsageEntry.js').MessageTokenUsageEntryProps['readRecordedUsage']
+  readonly usagePricingFor?: (messageId: string) => import('./MessageTokenUsageEntry.js').MessageTokenUsageEntryProps['pricing']
+  readonly labels: ChatWorkbenchLabels
+  readonly insets: { readonly top: number; readonly bottom: number }
+  readonly keyboardVisible?: boolean
+  readonly actions: ChatScreenActions
+  readonly richText?: boolean
+  readonly onCopyText?: (payload: RichCopyPayload) => void
+  readonly onCopyMessage?: (text: string) => void
+  readonly onCopyDiagnostics?: (text: string) => void
+  readonly preferences?: ChatPreferences
+  readonly onDownloadCode?: (payload: { readonly fileName: string; readonly text: string }) => void
+  readonly onRequestBranchFromHere?: (messageId: string) => void
+  readonly branchDialog?: ChatWorkbenchBranchDialogProps | null
+  readonly attachmentTray?: AttachmentTrayProps
+  readonly modelPicker?: ReactNode
+  readonly resolveImagePreview?: ChatBubbleProps['resolveImagePreview']
+  readonly attachmentPanel?: ChatComposerAttachmentPanelProps
+  readonly replyExtras?: (messageId: string) => ChatWorkbenchReplyExtras | null
+  readonly onToggleReplyExpanded?: (messageId: string, next: boolean) => void
+  readonly transparentBackground?: boolean
+  readonly renderReadAloud?: (messageId: string, text: string) => ReactNode
+  readonly voice?: ChatWorkbenchVoiceProps | null
+  readonly onOpenSettingsAccount?: () => void
+  readonly onOpenModels?: () => void
+  readonly onOpenModelPicker?: () => void
+  readonly onOpenSettingsData?: () => void
+  readonly onOpenWallet?: () => void
+  readonly onOpenFeedback?: (context: ChatErrorFeedbackContext) => void
+  readonly managedBillingChannel?: boolean
+  readonly onTelemetry?: (event: string, detail: Readonly<Record<string, unknown>>) => void
+  readonly scrollToFirstToken?: number
+  readonly compaction?: CompactionBarPorts | null
+  readonly enhancementMode?: ContextEnhancementMode
+  readonly contextTrim?: ContextTrimNoticeProps | null
+  readonly structuredError?: ChatWorkbenchStructuredError | null
+}
+
+export type { ChatWorkbenchStructuredError } from './StructuredErrorBanner.js'
+
+export interface ChatWorkbenchReplyExtras {
+  readonly title?: ReplyAreaTitle | null
+  readonly steps?: readonly ReplyAreaStep[] | null
+  readonly wait?: {
+    readonly phaseLabel?: string
+    readonly startedAtMs?: number
+    readonly formatElapsed?: (seconds: number) => string
+    readonly tierLabel?: string
+  } | null
+  readonly notice?: {
+    readonly tone: ReplyNoticeTone
+    readonly text: string
+    readonly actions?: readonly ReplyNoticeAction[]
+    readonly upstreamLabel?: string
+    readonly upstream?: string
+  } | null
+  readonly sources?: {
+    readonly label: string
+    readonly thumbs?: ReactNode
+    readonly active?: boolean
+    readonly onPress?: () => void
+  } | null
+  readonly expanded?: boolean
+}
+
+export interface ChatWorkbenchVoiceProps {
+  readonly status: 'idle' | 'recording' | 'transcribing'
+  readonly seconds?: number
+  readonly timerLabel?: string
+  readonly stopLabel?: string
+  readonly transcribingLabel?: string
+  readonly unavailableHint?: string
+  readonly onToggle: () => void
+  readonly getLevel?: () => number
+}
+
+const NO_REPLY_STEPS: readonly ReplyAreaStep[] = Object.freeze([])
+
+const WELCOME_DESKTOP_MIN_WIDTH = 768
+const WELCOME_MAX_WIDTH = 840
+const WELCOME_MAX_WIDTH_NARROW = 712
+const WELCOME_NARROW_MAX_WIDTH = 1023
+const GREETING_COMPACT_MAX_WIDTH = 440
+const CAVEAT_TYPE = { fontSize: 11, lineHeight: 16, fontWeight: '400' as const }
+const CAVEAT_PADDING_VERTICAL = 6
+const CAVEAT_BOTTOM_PADDING = CAVEAT_PADDING_VERTICAL
+const INPUT_COLUMN_MAX_WIDTH = 840 - 64
+const INPUT_COLUMN_MAX_WIDTH_NARROW = 712 - 64
+const INPUT_COLUMN_VIEWPORT_GUTTER = 16
+
+const MODE_OPTION_IDS: Readonly<Record<ChatMode, string>> = Object.freeze({
+  fast: testId('chat', 'modeFast'),
+  expert: testId('chat', 'modeExpert'),
+})
+const modeOptionTestID = (mode: ChatMode): string => MODE_OPTION_IDS[mode]
+
+const COPY_ID = testId('chat', 'messageCopy')
+const EDIT_ID = testId('chat', 'messageEdit')
+const REGENERATE_ID = testId('chat', 'messageRegenerate')
+const FEEDBACK_ID = TEST_IDS.chat.messageFeedback
+const CONTINUE_ID = testId('chat', 'messageContinue')
+
+const NOTICE_SETTINGS_ID = testId('chat', 'noticeSettings')
+const NOTICE_MODELS_ID = testId('chat', 'noticeModels')
+const NOTICE_TOP_UP_ID = testId('chat', 'noticeTopUp')
+const NOTICE_QUOTA_ID = testId('chat', 'noticeQuota')
+const NOTICE_UPSTREAM_ID = testId('chat', 'noticeUpstream')
+
+const extractRequestIdFromText = (text: string | undefined): string | null => {
+  if (typeof text !== 'string' || text === '') return null
+  const match = /(?:请求\s*ID|请求编号|requestId)[：:\s]+([A-Za-z0-9._-]+)/i.exec(text)
+  return match?.[1] ?? null
+}
+
+interface ChatErrorExitHandlers {
+  readonly openModels?: () => void
+  readonly openModelPicker?: () => void
+  readonly openSettingsData?: () => void
+  readonly openWallet?: () => void
+}
+
+const chatErrorActionsOf = (card: ChatErrorText, handlers: ChatErrorExitHandlers): readonly ErrorStateAction[] => {
+  if (card.action === 'modelPicker' && handlers.openModelPicker !== undefined) {
+    return [{ label: '选择其他模型', testID: 'chat-error-select-model', onPress: handlers.openModelPicker }]
+  }
+  const primary: ErrorStateAction | null =
+    card.action === 'models' && handlers.openModels !== undefined
+      ? { label: translateUntrusted('openModelsEntry'), testID: NOTICE_MODELS_ID, onPress: handlers.openModels }
+      : card.action === 'settings' && handlers.openSettingsData !== undefined
+        ? { label: translateUntrusted('openSettingsEntry'), testID: NOTICE_SETTINGS_ID, onPress: handlers.openSettingsData }
+        : card.action === 'wallet' && handlers.openWallet !== undefined
+          ? { label: translateUntrusted('quotaTopUpEntry'), testID: NOTICE_TOP_UP_ID, onPress: handlers.openWallet }
+          : null
+  if (primary !== null) return [primary]
+  if (card.quotaAction === true && handlers.openWallet !== undefined) {
+    return [{ label: translateUntrusted('openQuotaPanel'), testID: NOTICE_QUOTA_ID, onPress: handlers.openWallet }]
+  }
+  return []
+}
+
+const chatErrorUpstreamOf = (card: ChatErrorText): ErrorStateUpstream | undefined => {
+  const text = card.upstream ?? card.diagnostics
+  if (!text) return undefined
+  return { label: V1_UI_COPY.error.technicalToggle, text, testID: NOTICE_UPSTREAM_ID }
+}
+
+const blockedLabelOf = (view: WorkbenchView, labels: ChatWorkbenchLabels): string | undefined => {
+  const reason: ComposerBlockedReason | null = view.blockedReason
+  switch (reason) {
+    case 'ime-composing': return labels.blockedIme
+    case 'streaming': return labels.blockedStreaming
+    case 'empty': return labels.blockedEmpty
+    case 'assembly-missing': return labels.blockedAssembly
+    case 'session-missing': return view.error === null ? undefined : labels.blockedSession
+    default: return undefined
+  }
+}
+
+const statusLabelOf = (item: MessageItemView, labels: ChatWorkbenchLabels): string | null => {
+  if (item.statusLabel === null || item.status === 'stopped') return null
+  return item.status === 'error' ? labels.failed : null
+}
+
+const ActiveReplyRow = ({ core, item, view, options, render }: {
+  core: ChatScreenCore
+  item: MessageItemView
+  view: WorkbenchView
+  options: ChatWorkbenchProps['liveReplyOptions']
+  render: (item: MessageItemView, extras: (ChatWorkbenchReplyExtras & { onToggleLiveExpanded?: (next: boolean) => void }) | null) => ReactElement
+}): ReactElement => {
+  const live = useSyncExternalStore(core.subscribeLiveMessage, core.getLiveMessage, core.getLiveMessage)
+  const reasoning = useSyncExternalStore(core.subscribeLiveMessage, core.getLiveReasoning, core.getLiveReasoning)
+  const message = live?.id === item.id ? live : item
+  const messages = useMemo(() => [message], [message])
+  const { replyExtras, onToggleExpanded } = useChatReplyExtras({
+    session: view.session,
+    streamingMessageId: item.id,
+    messages,
+    liveReasoning: reasoning,
+    ...options,
+  })
+  const extras = replyExtras(item.id)
+  const prevExpandedRef = useRef<boolean | undefined>(extras?.expanded)
+  useLayoutEffect(() => {
+    if (prevExpandedRef.current !== undefined && extras?.expanded !== undefined && prevExpandedRef.current !== extras.expanded && Platform.OS !== 'web') {
+      LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut)
+    }
+    prevExpandedRef.current = extras?.expanded
+  }, [extras?.expanded])
+  return render(message, extras === null ? null : { ...extras, onToggleLiveExpanded: (next: boolean) => onToggleExpanded(item.id, next) })
+}
+
+export function ChatWorkbench(props: ChatWorkbenchProps): ReactNode {
+  const { onCopyText, onDownloadCode } = props
+  const richActions = useRef({ onCopyText, onDownloadCode })
+  useLayoutEffect(() => {
+    richActions.current = { onCopyText, onDownloadCode }
+  }, [onCopyText, onDownloadCode])
+  const copyRichText = useCallback((payload: RichCopyPayload) => {
+    richActions.current.onCopyText?.(payload)
+  }, [])
+  const downloadRichCode = useCallback((payload: { readonly fileName: string; readonly text: string }) => {
+    richActions.current.onDownloadCode?.(payload)
+  }, [])
+  const tokens = useTokens()
+  const view = props.view
+  const labels = props.labels
+  const listRef = useRef<FlashListRef<MessageItemView> | null>(null)
+  const pinned = view.scroll.pinnedToBottom
+  const messageCount = view.messages.length
+  const editingId = view.editing.messageId
+  const editing = editingId !== null
+  const editingRef = useRef(editing)
+  editingRef.current = editing
+  const editingIdRef = useRef<string | null>(editingId)
+  editingIdRef.current = editingId
+  const { historyStart, visibleMessages, loadOlderHistory, revealAllHistory, revealingAll } = useChatHistoryWindow(
+    view.messages,
+    props.historySessionId,
+    props.loadOlderHistoryPage,
+    !view.historyPreview,
+  )
+  const visibleMessagesRef = useRef(visibleMessages)
+  visibleMessagesRef.current = visibleMessages
+  const listKey = useSessionListResetKey(props.historySessionId, messageCount)
+  const { visible: bottomReady, notifyBottomSettled } = useInitialBottomReady(
+    listKey,
+    pinned && !revealingAll,
+    visibleMessages.length,
+  )
+  const visibleReplies = useRef(new Map<string, {
+    read: () => string
+    wait: (canonicalText: string) => Promise<void>
+  }>())
+  const registerVisibleReply = useCallback((
+    messageId: string,
+    read: () => string,
+    _isDraining: () => boolean,
+    wait: (canonicalText: string) => Promise<void>,
+  ) => {
+    const entry = { read, wait }
+    visibleReplies.current.set(messageId, entry)
+    return () => {
+      if (visibleReplies.current.get(messageId) === entry) visibleReplies.current.delete(messageId)
+    }
+  }, [])
+  const setPresentationWaiter = props.actions.setPresentationWaiter
+  const streamingMessageId = view.streamingMessageId
+  const activePresentationMessageId = useRef<string | null>(streamingMessageId)
+  activePresentationMessageId.current = streamingMessageId
+  useLayoutEffect(() => {
+    if (streamingMessageId === null || setPresentationWaiter === undefined) return
+    setPresentationWaiter((canonicalText) =>
+      visibleReplies.current.get(streamingMessageId)?.wait(canonicalText) ?? Promise.resolve(),
+    )
+    return () => {
+      if (activePresentationMessageId.current === streamingMessageId) setPresentationWaiter(null)
+    }
+  }, [setPresentationWaiter, streamingMessageId])
+  const stop = () => {
+    const visible = streamingMessageId === null ? undefined : visibleReplies.current.get(streamingMessageId)
+    if (visible === undefined) props.actions.stop()
+    else props.actions.stop(visible.read())
+  }
+  const draggingRef = useRef(false)
+  const momentumRef = useRef(false)
+  const scrollNativeEnd = useCallback(() => {
+    const scroller = listRef.current?.getNativeScrollRef() as
+      | { readonly scrollToEnd?: (params?: { readonly animated?: boolean }) => void }
+      | null
+      | undefined
+    scroller?.scrollToEnd?.({ animated: false })
+  }, [])
+  const scrollToBottomImmediate = useCallback(() => {
+    scrollNativeEnd()
+    listRef.current?.scrollToEnd({ animated: false })
+  }, [scrollNativeEnd])
+  const messageFollow = useMemo(() => createMessageScrollFollow(
+    (callback) => requestAnimationFrame(callback),
+    (frame) => cancelAnimationFrame(frame),
+    () => {
+      if (!editingRef.current && !draggingRef.current && !momentumRef.current && !scrollingToFirstRef.current) {
+        scrollToBottomImmediate()
+      }
+    },
+  ), [scrollToBottomImmediate])
+  useLayoutEffect(() => messageFollow.cancel, [messageFollow])
+  useLayoutEffect(() => {
+    messageFollow.syncPinned(pinned && !editing)
+    if (!editing) messageFollow.request()
+  }, [messageFollow, pinned, editing, messageCount])
+  const keyboardFollow = useMemo(() => createKeyboardViewportFollow(() => {
+    listRef.current?.scrollToEnd({ animated: false })
+  }), [])
+  useLayoutEffect(() => keyboardFollow.cancel, [keyboardFollow, props.historySessionId])
+  useEffect(() => {
+    if (messageCount === 0) keyboardFollow.cancel()
+  }, [keyboardFollow, messageCount])
+  const onInputActivate = () => {
+    if (editingRef.current) return
+    if (messageCount > 0 && !isSoftwareKeyboardVisible()) keyboardFollow.request(pinned)
+  }
+  const { width: windowWidth, height: windowHeight } = useWindowDimensions()
+  const width = props.availableWidth ?? windowWidth
+  const reducedMotion = useReducedMotion() === true
+  const fallbackChatHeight = Math.max(300, windowHeight - (props.insets?.top ?? 0) - (props.insets?.bottom ?? 0) - 120)
+  const { availableChatHeight, onRegionHeightChange } = useAvailableChatHeight(fallbackChatHeight)
+  const regionHeightRef = useRef(0)
+  const ensureEditingFrameRef = useRef<number | null>(null)
+  const lastComposerHeightRef = useRef<number>(0)
+  const pinnedRef = useRef(pinned)
+  pinnedRef.current = pinned
+  const ensureEditingVisible = useCallback(() => {
+    const targetId = editingIdRef.current
+    if (targetId === null || draggingRef.current || momentumRef.current) return
+    const list = listRef.current
+    if (list === null || list === undefined) return
+    const index = visibleMessagesRef.current.findIndex((item) => item.id === targetId)
+    if (index < 0) return
+    const layout = list.getLayout(index)
+    if (layout === undefined) return
+    const windowHeight = list.getWindowSize().height
+    const viewportHeight = regionHeightRef.current > 0 ? Math.min(windowHeight, regionHeightRef.current) : windowHeight
+    const nextOffset = computeEditingEnsureVisibleOffset({
+      itemTop: layout.y + list.getFirstItemOffset(),
+      itemHeight: layout.height,
+      scrollOffset: list.getAbsoluteLastScrollOffset(),
+      viewportHeight,
+    })
+    if (nextOffset !== null) {
+      list.scrollToOffset({ offset: nextOffset, animated: false })
+    }
+  }, [])
+  const scheduleEnsureEditingVisible = useCallback(() => {
+    if (editingIdRef.current === null) return
+    if (ensureEditingFrameRef.current !== null) cancelAnimationFrame(ensureEditingFrameRef.current)
+    ensureEditingFrameRef.current = requestAnimationFrame(() => {
+      ensureEditingFrameRef.current = null
+      ensureEditingVisible()
+    })
+  }, [ensureEditingVisible])
+  useEffect(() => () => {
+    if (ensureEditingFrameRef.current !== null) {
+      cancelAnimationFrame(ensureEditingFrameRef.current)
+      ensureEditingFrameRef.current = null
+    }
+  }, [])
+  useEffect(() => {
+    if (editing) {
+      keyboardFollow.cancel()
+      scheduleEnsureEditingVisible()
+    } else if (ensureEditingFrameRef.current !== null) {
+      cancelAnimationFrame(ensureEditingFrameRef.current)
+      ensureEditingFrameRef.current = null
+    }
+  }, [editing, keyboardFollow, scheduleEnsureEditingVisible])
+  useEffect(() => {
+    if (editing && props.keyboardVisible === true) scheduleEnsureEditingVisible()
+  }, [editing, props.keyboardVisible, scheduleEnsureEditingVisible])
+  const handleDragRegionHeightChange = (height: number) => {
+    regionHeightRef.current = height
+    onRegionHeightChange(height)
+    if (editingRef.current) {
+      keyboardFollow.cancel()
+      scheduleEnsureEditingVisible()
+      return
+    }
+    keyboardFollow.layout(height)
+  }
+  const handleListContentSizeChange = (_width: number, height: number): void => {
+    if (editingRef.current) {
+      notifyBottomSettled()
+      scheduleEnsureEditingVisible()
+      return
+    }
+    if (pinnedRef.current && !draggingRef.current && !momentumRef.current && !scrollingToFirstRef.current) {
+      scrollNativeEnd()
+      notifyBottomSettled()
+    }
+    messageFollow.contentSizeChanged(height)
+  }
+  const handleComposerHeightChange = (height: number) => {
+    const grew = height > lastComposerHeightRef.current
+    lastComposerHeightRef.current = height
+    if (grew && !editingRef.current && pinnedRef.current && !draggingRef.current && !momentumRef.current) {
+      requestAnimationFrame(() => {
+        if (!editingRef.current && pinnedRef.current && !draggingRef.current && !momentumRef.current) {
+          listRef.current?.scrollToEnd({ animated: false })
+        }
+      })
+    }
+  }
+  const caveatSafeArea = caveatBottomPadding(props.keyboardVisible === true, props.insets.bottom)
+  const canDragDrawer = props.drawerSwipeEnabled === true && view.editing.messageId === null
+  const pan = useMemo(() => props.drawerPan?.(1, canDragDrawer), [props.drawerPan, canDragDrawer])
+  const voiceEntry = useVoiceEntryVisible()
+
+  const sendBlock = view.sendBlock
+  const dismissSendBlock = props.actions.dismissSendBlock
+  const submitComposer = (): void => {
+    props.actions.submit(() => { dismissKeyboard() })
+  }
+  useEffect(() => {
+    if (sendBlock === null) return
+    const ms = toastDurationOf(sendBlock.message, sendBlock.actionLabel !== null)
+    const timer = setTimeout(dismissSendBlock, ms)
+    return () => clearTimeout(timer)
+  }, [sendBlock, dismissSendBlock])
+
+  const messageRowPadding =
+    width <= tokens.layout.messageListNarrowMaxWidth
+      ? tokens.layout.messageListPaddingHorizontalNarrow
+      : tokens.layout.messageListPaddingHorizontal
+  const ownPreferences = useChatPreferences()
+  const prefs = props.preferences ?? ownPreferences
+
+  const copyMessage = (text: string): void => {
+    if (props.onCopyMessage !== undefined) {
+      props.onCopyMessage(text)
+      return
+    }
+    void copyChatTextWithoutPort(text)
+  }
+  const copyDiagnosticDetail = (text: string): void => {
+    if (props.onCopyDiagnostics !== undefined) {
+      props.onCopyDiagnostics(text)
+      return
+    }
+    if (props.onCopyMessage !== undefined) {
+      props.onCopyMessage(text)
+      prefs.showNotice(translateUntrusted('copied'))
+      return
+    }
+    void copyChatTextWithoutPort(text).then((copied) => {
+      if (copied) prefs.showNotice(translateUntrusted('copied'))
+    })
+  }
+
+  const inputColumnMaxWidth = width <= tokens.layout.messageListNarrowMaxWidth ? INPUT_COLUMN_MAX_WIDTH_NARROW : INPUT_COLUMN_MAX_WIDTH
+  const enhancementMode: ContextEnhancementMode = props.enhancementMode ?? DEFAULT_CONTEXT_ENHANCEMENT_MODE
+  const contextTrim = props.contextTrim ?? null
+  const structuredError = view.streaming ? null : (props.structuredError ?? null)
+
+  useLayoutEffect(() => {
+    if (!editingRef.current && pinned && !draggingRef.current && !momentumRef.current && visibleMessages.length > 0) {
+      scrollToBottomImmediate()
+    }
+  }, [pinned, messageCount, props.historySessionId, visibleMessages.length, scrollToBottomImmediate])
+
+  const handledScrollToFirst = useRef(0)
+  const scrollingToFirstRef = useRef(false)
+  useEffect(() => {
+    const token = props.scrollToFirstToken ?? 0
+    if (token <= handledScrollToFirst.current) return
+    handledScrollToFirst.current = token
+    let cancelled = false
+    let frame1: number | undefined
+    let frame2: number | undefined
+    let releaseTimer: ReturnType<typeof setTimeout> | undefined
+    scrollingToFirstRef.current = true
+    void Promise.resolve(revealAllHistory()).finally(() => {
+      if (cancelled) return
+      frame1 = requestAnimationFrame(() => {
+        frame2 = requestAnimationFrame(() => {
+          if (cancelled) return
+          listRef.current?.scrollToOffset({ offset: 0, animated: !reducedMotion })
+          releaseTimer = setTimeout(() => { scrollingToFirstRef.current = false }, 300)
+        })
+      })
+    })
+    return () => {
+      cancelled = true
+      scrollingToFirstRef.current = false
+      if (frame1 !== undefined) cancelAnimationFrame(frame1)
+      if (frame2 !== undefined) cancelAnimationFrame(frame2)
+      if (releaseTimer !== undefined) clearTimeout(releaseTimer)
+    }
+  }, [props.scrollToFirstToken, revealAllHistory])
+
+  const assemblyReady = view.assembly.ready
+  const recoveryKind = view.recovery.kind
+  useEffect(() => {
+    if (!assemblyReady) recentBugDiagnostics.record('chatAssemblyUnavailable')
+  }, [assemblyReady])
+  useEffect(() => {
+    if (recoveryKind === 'failed') recentBugDiagnostics.record('chatCheckpointReadFailed')
+  }, [recoveryKind])
+
+  const isEmpty = view.empty
+  const failedMessageId = (() => {
+    for (let index = view.messages.length - 1; index >= 0; index -= 1) {
+      const message = view.messages[index]
+      if (message?.role === 'assistant') {
+        return message.status === 'error' ? message.id : null
+      }
+    }
+    return null
+  })()
+  const failedError = view.streaming ? null : (
+    view.error ?? (failedMessageId === null ? null : (view.messages.find((message) => message.id === failedMessageId)?.error ?? null))
+  )
+  const errorBelongsToMessage = failedMessageId !== null && (failedError !== null || structuredError !== null)
+  const errorCard = failedError === null ? null : humanizeChatError(failedError)
+  const errorRetryable = failedError?.retryable ?? false
+  let activeErrorMessageId: string | null = failedMessageId
+  const errorActions = (card: ChatErrorText | null): readonly ErrorStateAction[] => {
+    const targetMessageId = activeErrorMessageId ?? failedMessageId ?? null
+    const base = card === null
+      ? []
+      : chatErrorActionsOf(card, {
+          ...(props.onOpenModels === undefined ? {} : { openModels: props.onOpenModels }),
+          ...(props.onOpenModelPicker === undefined ? {} : { openModelPicker: props.onOpenModelPicker }),
+          ...(props.onOpenSettingsData === undefined ? {} : { openSettingsData: props.onOpenSettingsData }),
+          ...(props.onOpenWallet === undefined ? {} : { openWallet: props.onOpenWallet }),
+        })
+    if (props.onOpenFeedback === undefined) return base
+    const feedbackHandler = props.onOpenFeedback
+    const requestId =
+      structuredError?.requestId ??
+      extractRequestIdFromText(card?.upstream ?? card?.diagnostics ?? failedError?.detail)
+    const feedbackAction: ErrorStateAction = {
+      label: translateUntrusted('wallet.reportProblem'),
+      testID: CHAT_WORKBENCH_IDS.errorFeedback,
+      onPress: () =>
+        feedbackHandler({
+          messageId: targetMessageId,
+          requestId,
+          errorTier: card?.tier ?? structuredError?.errorTier ?? null,
+          errorCode: failedError?.code ?? null,
+          upstreamSummary: structuredError?.upstreamSummary ?? card?.upstream ?? card?.diagnostics ?? null,
+        }),
+    }
+    return [...base, feedbackAction]
+  }
+  const renderChatError = (messageId?: string, card = errorCard, retryable = errorRetryable, useStructured = true): ReactNode => {
+    const previousTargetId = activeErrorMessageId
+    activeErrorMessageId = messageId ?? failedMessageId ?? null
+    try {
+      const onRetry = () => props.actions.retry(messageId)
+      const resumable = messageId !== undefined && view.canContinueMessageId === messageId
+      const retryLabel = resumable ? (labels.continueGenerating ?? translateUntrusted('continueGenerating')) : labels.retry
+      if (useStructured && structuredError !== null) {
+        return <StructuredErrorBanner error={structuredError} title={labels.errorTitle} retryLabel={retryLabel} onRetry={onRetry} actions={errorActions(card)} onCopyDetail={copyDiagnosticDetail} />
+      }
+      if (card === null) return null
+      const upstream = chatErrorUpstreamOf(card)
+      return (
+        <ChatErrorLine
+          key={upstream?.text}
+          title={card.title}
+          description={card.description}
+          retryable={resumable || retryable}
+          retryLabel={retryLabel}
+          onRetry={onRetry}
+          actions={errorActions(card)}
+          upstream={upstream}
+          onCopyDetail={copyDiagnosticDetail}
+        />
+      )
+    } finally {
+      activeErrorMessageId = previousTargetId
+    }
+  }
+
+  const greetingType = width < GREETING_COMPACT_MAX_WIDTH ? tokens.type.greetingCompact : tokens.type.greeting
+  const welcomeFrame =
+    width >= WELCOME_DESKTOP_MIN_WIDTH
+      ? { maxWidth: width <= WELCOME_NARROW_MAX_WIDTH ? WELCOME_MAX_WIDTH_NARROW : WELCOME_MAX_WIDTH, paddingHorizontal: metrics.space.xxl, paddingBottom: 64 }
+      : { paddingHorizontal: metrics.space.lg, paddingBottom: 0, paddingTop: metrics.space.sm }
+  const greetingGap = width >= WELCOME_DESKTOP_MIN_WIDTH ? tokens.space.lg : tokens.space.tight
+  const greeting = labels.greeting ?? labels.empty
+  const caveat = labels.caveat ?? labels.emptyHint
+  const copyLabel = labels.copyMessage ?? translateUntrusted('copy')
+  const editLabel = labels.editMessage ?? translateUntrusted('editMessage')
+  const cancelLabel = labels.cancelEdit ?? translateUntrusted('cancel')
+  const regenerateLabel = labels.regenerate ?? translateUntrusted('regenerate')
+  const feedbackLabel = translateUntrusted('chat.modelFeedback.actionLabel')
+  const continueLabel = labels.continueGenerating ?? translateUntrusted('continueGenerating')
+
+  const useRichBody =
+    props.richText === true || props.onCopyText !== undefined || props.onDownloadCode !== undefined
+  const useWhaleFall = useRichBody && isWhaleFallRendererEnabled()
+  const [viewableIds, setViewableIds] = useState<ReadonlySet<string>>(() => new Set())
+  const handleViewableItemsChanged = useCallback(
+    ({ viewableItems }: { readonly viewableItems: readonly { readonly item?: MessageItemView | null }[] }) => {
+      const next = new Set<string>()
+      for (const entry of viewableItems) {
+        if (entry.item?.id !== undefined) {
+          next.add(entry.item.id)
+        }
+      }
+      setViewableIds((prev) => {
+        if (prev.size === next.size) {
+          let same = true
+          for (const id of next) {
+            if (!prev.has(id)) {
+              same = false
+              break
+            }
+          }
+          if (same) return prev
+        }
+        return next
+      })
+    },
+    [],
+  )
+
+  const rowExtraData = useMemo(() => ({
+    branches: view.branches,
+    recovery: view.recovery,
+    connectivity: view.connectivity,
+    streaming: view.streaming,
+    streamingMessageId: view.streamingMessageId,
+    canContinueMessageId: view.canContinueMessageId,
+    editingMessageId: view.editing.messageId,
+    editingDraft: view.editing.draft,
+    editingCanSend: view.editing.canSend,
+    failedMessageId,
+    failedError,
+    structuredError,
+    replyExtras: props.replyExtras,
+  }), [
+    view.branches, view.recovery, view.connectivity, view.streaming, view.streamingMessageId, view.canContinueMessageId,
+    view.editing.messageId, view.editing.draft, view.editing.canSend, failedMessageId, failedError, structuredError, props.replyExtras,
+  ])
+  const anchorOptions = useMemo(() => {
+    if (revealingAll) return { disabled: true }
+    if (pinned) return { startRenderingFromBottom: true }
+    return undefined
+  }, [pinned, revealingAll])
+
+  const renderItem = (info: ListRenderItemInfo<MessageItemView>): ReactElement =>
+    props.core !== undefined && info.item.id === view.streamingMessageId
+      ? <ActiveReplyRow core={props.core} item={info.item} view={view} options={props.liveReplyOptions} render={(item, extras) => renderItemContent({ ...info, item }, extras)} />
+      : renderItemContent(info)
+
+  const renderItemContent = (info: ListRenderItemInfo<MessageItemView>, liveExtras?: (ChatWorkbenchReplyExtras & { onToggleLiveExpanded?: (next: boolean) => void }) | null): ReactElement => {
+    const item = info.item
+    const editingThis = item.role === 'user' && view.editing.messageId === item.id
+    const chip = branchChipOf(view, item.id)
+    const savedChars = interruptedCharsOf(view.recovery, item.id)
+    const showBranchFromHere = props.onRequestBranchFromHere !== undefined
+    const extras = liveExtras !== undefined ? liveExtras : props.replyExtras === undefined ? null : props.replyExtras(item.id)
+    const replyTitle: ReplyAreaTitle | null = extras?.title ?? null
+    const replySteps: readonly ReplyAreaStep[] = extras?.steps ?? NO_REPLY_STEPS
+    const errorCardOwnsFailure = errorBelongsToMessage && item.id === failedMessageId
+    const savedError = !errorCardOwnsFailure && item.role === 'assistant' && item.status === 'error' ? item.error : null
+    const failureNotice = errorCardOwnsFailure
+      ? renderChatError(item.id)
+      : savedError === null ? null : renderChatError(item.id, humanizeChatError(savedError), savedError.retryable && !view.streaming, false)
+    const replyNotice = failureNotice === null ? (extras?.notice ?? null) : null
+    const replySources = extras?.sources ?? null
+    const waiting =
+      item.role === 'assistant' &&
+      item.status !== 'error' &&
+      item.id === view.streamingMessageId &&
+      item.text === '' &&
+      replySteps.length === 0
+    return (
+      <View collapsable={Platform.OS !== 'android'} style={styles.messageRow}>
+        {item.role !== 'assistant' || (replyTitle === null && replySteps.length === 0) ? null : (
+          <View style={[styles.rowBlock, { paddingHorizontal: messageRowPadding }]}>
+            <ReplyArea
+              title={replyTitle}
+              steps={replySteps}
+              renderThinking={(thinkingText) => (
+                <ThinkingPreview text={thinkingText} active={item.id === view.streamingMessageId && item.text === ''} />
+              )}
+              {...(extras?.expanded === undefined ? {} : { expanded: extras.expanded })}
+              {...(props.onToggleReplyExpanded === undefined
+                ? {}
+                : {
+                    onToggleExpanded: (next: boolean) => {
+                      if (!reducedMotion && !usesWebChatRenderer()) {
+                        LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut)
+                      }
+                      if (liveExtras?.onToggleLiveExpanded) liveExtras.onToggleLiveExpanded(next)
+                      else props.onToggleReplyExpanded?.(item.id, next)
+                    },
+                  })}
+            />
+          </View>
+        )}
+        <ChatBubble
+          id={item.id}
+          role={item.role}
+          text={item.text}
+          status={item.status}
+          statusLabel={failureNotice === null ? statusLabelOf(item, labels) : null}
+          streamingLabel={labels.streaming}
+          externalWaitIndicator
+          files={item.files}
+          resolveImagePreview={info.target === 'Cell' ? props.resolveImagePreview : undefined}
+          topInset={props.insets.top}
+          editing={
+            view.editing.messageId === item.id
+              ? {
+                  draft: view.editing.draft,
+                  canSend: view.editing.canSend,
+                  disabled: view.streaming,
+                  labels: { edit: editLabel, cancel: cancelLabel, send: labels.send },
+                  onSubmit: (text: string) => props.actions.commitEdit(item.id, text),
+                  onCancel: props.actions.cancelEdit,
+                  onEditorFocus: scheduleEnsureEditingVisible,
+                  onEditorSizeChange: scheduleEnsureEditingVisible,
+                }
+              : undefined
+          }
+          isFirst={historyStart === 0 && info.index === 0}
+          renderText={
+            useRichBody
+              ? (markdown: string) =>
+                  useWhaleFall && item.role === 'assistant' ? (
+                    <WhaleFallRichBody
+                      messageId={item.id}
+                      sessionId={view.session?.id}
+                      text={markdown}
+                      streaming={view.streamingMessageId === item.id}
+                      visible={
+                        viewableIds.size === 0 ||
+                        viewableIds.has(item.id) ||
+                        item.id === view.streamingMessageId ||
+                        view.messages.length <= 4 ||
+                        (view.scroll.pinnedToBottom && info.index >= view.messages.length - 2)
+                      }
+                      onCopy={copyRichText}
+                      onDownloadCode={downloadRichCode}
+                    />
+                  ) : (
+                    <RichMessageBody
+                      key={item.id}
+                      text={markdown}
+                      streaming={view.streamingMessageId === item.id}
+                      streamingLabel={labels.streaming}
+                      messageId={item.id}
+                      interrupted={item.status === 'stopped' || item.status === 'error' || savedChars !== null}
+                      pacing={info.target === 'Cell'}
+                      registerVisibleReply={info.target === 'Cell' ? registerVisibleReply : undefined}
+                      onCopy={copyRichText}
+                      onDownloadCode={downloadRichCode}
+                    />
+                  )
+              : undefined
+          }
+        />
+        {failureNotice === null ? null : (
+          <View style={[styles.rowBlock, { paddingHorizontal: messageRowPadding }]}>{failureNotice}</View>
+        )}
+        {savedChars === null ? null : (
+          <View style={[styles.meta, { paddingHorizontal: messageRowPadding }]}>
+            <AppText variant="caption" tone="warning" testID={chatInterruptedRowId(item.id)}>
+              {`${labels.interruptedPrefix}${savedChars}${labels.interruptedSuffix}`}
+            </AppText>
+          </View>
+        )}
+        {item.role === 'user' ? (
+          editingThis ? null : (
+            <View style={[styles.userBottom, { paddingHorizontal: messageRowPadding }]}>
+              <View style={[styles.actions, { gap: tokens.space.gap }]}>
+                {item.text === '' ? null : (
+                  <CopyActionButton testID={COPY_ID} label={copyLabel} onPress={() => copyMessage(item.text)} />
+                )}
+                <IconButton
+                  testID={EDIT_ID}
+                  size="xs"
+                  disabled={view.streaming}
+                  accessibilityLabel={editLabel}
+                  onPress={() => props.actions.beginEdit(item.id)}
+                >
+                  <IconEditOutline16 color={tokens.color.textMuted} />
+                </IconButton>
+              </View>
+              {chip === null ? null : (
+                <BranchSwitcher
+                  chip={chip}
+                  previousLabel={labels.branchPrev}
+                  nextLabel={labels.branchNext}
+                  disabled={view.streaming}
+                  onSelect={props.actions.switchVersion}
+                />
+              )}
+            </View>
+          )
+        ) : (
+          <>
+            {waiting ? (
+              <View style={[styles.rowBlock, { paddingHorizontal: messageRowPadding }]}>
+                <AssistantWait
+                  indicatorLabel={labels.streaming}
+                  phaseLabel={extras?.wait?.phaseLabel ?? translateUntrusted(prefs.thinkingOn ? 'waitStageThinking' : 'waitStageConnecting')}
+                  startedAtMs={extras?.wait?.startedAtMs ?? item.optimisticStartedAtMs}
+                  formatElapsed={extras?.wait?.formatElapsed ?? ((seconds: number): string => translateUntrusted('waitElapsed', { seconds }))}
+                  tierLabel={extras?.wait?.tierLabel}
+                />
+              </View>
+            ) : null}
+            {replyNotice === null ? null : (
+              <View style={[styles.rowBlock, { paddingHorizontal: messageRowPadding }]}>
+                <AssistantNotice
+                  tone={replyNotice.tone}
+                  text={replyNotice.text}
+                  actions={replyNotice.actions}
+                  upstreamLabel={replyNotice.upstreamLabel}
+                  upstream={replyNotice.upstream}
+                />
+              </View>
+            )}
+            {replySources === null ? null : (
+              <View style={[styles.rowBlock, { paddingHorizontal: messageRowPadding }]}>
+                <AssistantSourceSummary
+                  label={replySources.label}
+                  thumbs={replySources.thumbs}
+                  active={replySources.active}
+                  onPress={replySources.onPress}
+                />
+              </View>
+            )}
+            <View style={[styles.rowBlock, { paddingHorizontal: messageRowPadding }]}>
+              <AssistantActionRow
+                leading={
+                  <>
+                    {chip === null ? null : (
+                      <BranchSwitcher
+                        chip={chip}
+                        previousLabel={labels.branchPrev}
+                        nextLabel={labels.branchNext}
+                        disabled={view.streaming}
+                        onSelect={props.actions.switchVersion}
+                      />
+                    )}
+                    {showBranchFromHere ? (
+                      <BranchFromHereEntry disabled={view.streaming} onPress={() => props.onRequestBranchFromHere?.(item.id)} />
+                    ) : null}
+                  </>
+                }
+                copy={item.text === '' ? undefined : { label: copyLabel, testID: COPY_ID, onPress: () => copyMessage(item.text) }}
+                readAloud={item.text === '' || props.renderReadAloud === undefined ? undefined : props.renderReadAloud(item.id, item.text)}
+                usage={
+                  <MessageTokenUsageEntry
+                    messageId={item.id}
+                    status={item.status}
+                    usage={item.usage}
+                    managedBillingChannel={props.managedBillingChannel}
+                    onTelemetry={props.onTelemetry}
+                    readRecordedUsage={props.readRecordedUsage}
+                    pricing={props.usagePricingFor?.(item.id)}
+                    labels={labels}
+                  />
+                }
+                regenerate={
+                  item.status === 'error' || (savedChars !== null && view.canContinueMessageId === item.id)
+                    ? undefined
+                    : {
+                        label: regenerateLabel,
+                        testID: REGENERATE_ID,
+                        disabled: view.streaming,
+                        onPress: () => props.actions.retry(item.id),
+                      }
+                }
+                feedback={
+                  (item.status === 'done' || item.status === 'stopped' || item.status === 'error') &&
+                  !(view.streaming && view.streamingMessageId === item.id) &&
+                  props.onOpenFeedback !== undefined
+                    ? {
+                        label: feedbackLabel,
+                        testID: FEEDBACK_ID,
+                        onPress: () => {
+                          const itemCard = item.error == null ? null : humanizeChatError(item.error)
+                          props.onOpenFeedback?.({
+                            messageId: item.id,
+                            requestId: extractRequestIdFromText(
+                              itemCard?.upstream ?? itemCard?.diagnostics ?? item.error?.detail,
+                            ),
+                            errorTier: itemCard?.tier ?? null,
+                            errorCode: item.error?.code ?? null,
+                            upstreamSummary: itemCard?.upstream ?? itemCard?.diagnostics ?? null,
+                          })
+                        },
+                      }
+                    : undefined
+                }
+                continueButton={
+                  view.canContinueMessageId === item.id && failureNotice === null
+                    ? {
+                        label: continueLabel,
+                        testID: CONTINUE_ID,
+                        disabled: view.streaming || view.connectivity === 'offline',
+                        onPress: () => props.actions.continueGeneration(item.id),
+                      }
+                    : undefined
+                }
+              />
+            </View>
+          </>
+        )}
+      </View>
+    )
+  }
+
+  if (view.blockedReason === 'session-missing' && !view.historyPreview) {
+    return (
+      <SessionLoadingIndicator
+        label={labels.blockedSession}
+        errorTitle={labels.errorTitle}
+        hasError={view.error !== null}
+        textColor={tokens.color.text}
+      />
+    )
+  }
+
+  return (
+    <ChatKeyboardViewport
+      testID={TEST_IDS.chat.screen}
+      style={[styles.wrap, { backgroundColor: props.transparentBackground === true ? 'transparent' : tokens.color.bg }]}
+    >
+      {sendBlock === null ? null : (
+        <Toast
+          message={sendBlock.message}
+          topInset={props.insets.top}
+          {...(sendBlock.actionLabel === null
+            ? {}
+            : {
+                actionLabel: sendBlock.actionLabel,
+                onAction: () => {
+                  switch (sendBlock.action) {
+                    case 'models': (props.onOpenModels ?? props.onOpenSettingsAccount)?.(); break
+                    case 'settings': (props.onOpenSettingsData ?? props.onOpenSettingsAccount)?.(); break
+                    case 'wallet': (props.onOpenWallet ?? props.onOpenSettingsAccount)?.(); break
+                    default: props.onOpenSettingsAccount?.()
+                  }
+                  props.actions.dismissSendBlock()
+                },
+              })}
+        />
+      )}
+      {contextTrim === null ? null : <ContextTrimNotice droppedRounds={contextTrim.droppedRounds} reason={contextTrim.reason} />}
+      {enhancementMode === 'window-only' ? null : <ChatCompactionBarHost ports={props.compaction ?? null} />}
+
+      <ChatDrawerDragRegion pan={pan} onHeightChange={handleDragRegionHeightChange}>
+        {view.historyPreview && visibleMessages.length === 0 && view.error === null ? (
+          <SessionLoadingIndicator
+            compact
+            label={labels.blockedSession}
+            errorTitle={labels.errorTitle}
+            hasError={false}
+            textColor={tokens.color.text}
+          />
+        ) : null}
+        <View style={[styles.listWrap, bottomReady ? null : styles.listHidden]}>
+          <FlashList
+          key={listKey}
+          ref={listRef}
+          testID={TEST_IDS.chat.messageList}
+          data={visibleMessages}
+          initialScrollIndex={pinned && visibleMessages.length > 0 ? visibleMessages.length - 1 : undefined}
+          onLoad={() => {
+            if (!editingRef.current && pinnedRef.current && !draggingRef.current && !momentumRef.current && !scrollingToFirstRef.current) {
+              scrollToBottomImmediate()
+            }
+            notifyBottomSettled()
+          }}
+          onStartReached={() => { if (!scrollingToFirstRef.current) void loadOlderHistory() }}
+          onStartReachedThreshold={0.15}
+          keyExtractor={(item: MessageItemView) => view.messageRenderKeys?.get(item.id) ?? item.id}
+          renderItem={renderItem}
+          onContentSizeChange={handleListContentSizeChange}
+          extraData={rowExtraData}
+          maintainVisibleContentPosition={anchorOptions}
+          ListFooterComponent={
+            !errorBelongsToMessage && (structuredError !== null || errorCard !== null) ? (
+              <View style={[styles.errorFooter, { paddingHorizontal: messageRowPadding }]}>{renderChatError()}</View>
+            ) : null
+          }
+          ListEmptyComponent={
+            isEmpty ? (
+              <View testID={CHAT_WORKBENCH_IDS.emptyState} style={[styles.welcome, welcomeFrame]}>
+                <View style={styles.welcomeHero}>
+                  <Text style={[greetingType, styles.greeting, { color: tokens.color.text, marginBottom: greetingGap }]}>
+                    {greeting}
+                  </Text>
+                  <View style={styles.modeSwitchBlock}>
+                    <ChatModeSwitch
+                      value={prefs.mode}
+                      onChange={prefs.setMode}
+                      fastLabel={labels.modeFast ?? translateUntrusted('modeFast')}
+                      expertLabel={labels.modeExpert ?? translateUntrusted('modeExpert')}
+                      accessibilityLabel={labels.modeSwitchLabel}
+                      optionTestID={modeOptionTestID}
+                    />
+                  </View>
+                </View>
+              </View>
+            ) : null
+          }
+          contentContainerStyle={{ flexGrow: 1, paddingTop: isEmpty ? 0 : tokens.space.xs, paddingBottom: isEmpty ? 0 : tokens.space.xl }}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode={listKeyboardDismissMode()}
+          viewabilityConfig={WHALEFALL_VIEWABILITY_CONFIG}
+          onViewableItemsChanged={handleViewableItemsChanged}
+          onScrollBeginDrag={() => {
+            draggingRef.current = true
+            keyboardFollow.cancel()
+            messageFollow.cancel()
+          }}
+          onScrollEndDrag={() => {
+            draggingRef.current = false
+          }}
+          onMomentumScrollBegin={() => {
+            momentumRef.current = true
+          }}
+          onMomentumScrollEnd={() => {
+            draggingRef.current = false
+            momentumRef.current = false
+          }}
+          scrollEventThrottle={16}
+          onScroll={(event) => {
+            const offsetY = event.nativeEvent.contentOffset.y
+            if (!scrollingToFirstRef.current && offsetY <= 80) void loadOlderHistory()
+            if (!messageFollow.shouldDispatchScroll(offsetY)) return
+            props.actions.scroll({
+              offsetY,
+              contentHeight: event.nativeEvent.contentSize.height,
+              viewportHeight: event.nativeEvent.layoutMeasurement.height,
+            })
+          }}
+          />
+        </View>
+      </ChatDrawerDragRegion>
+
+      <View style={[styles.inputGutter, view.editing.messageId !== null ? styles.inputGutterHidden : null]}>
+        <View style={[styles.composerAnchor, { maxWidth: inputColumnMaxWidth }]}>
+          <View pointerEvents="none" style={[styles.composerFade, { backgroundColor: props.transparentBackground === true ? 'transparent' : tokens.color.bg }]} />
+          <ScrollToBottomButton
+            testID={TEST_IDS.chat.jumpToBottom}
+            visible={view.scroll.showJumpToBottom}
+            hasNew={view.streaming}
+            accessibilityLabel={labels.jumpToBottom}
+            accessibilityLabelHasNew={labels.scrollToBottomHasNew ?? translateUntrusted('scrollToBottomHasNew')}
+            onPress={() => {
+              props.actions.jumpToBottom()
+              listRef.current?.scrollToEnd({ animated: !reducedMotion })
+            }}
+          />
+          {view.connectivity === 'offline' ? (
+            <View accessibilityLiveRegion="polite" style={{ alignItems: 'center' }}>
+              <AppText variant="caption" tone="warning">{translateUntrusted('waitingForNetwork')}</AppText>
+            </View>
+          ) : null}
+          <ChatComposer
+            availableChatHeight={availableChatHeight}
+            onComposerHeightChange={handleComposerHeightChange}
+            enterKeyMode={props.enterKeyMode}
+            modelPicker={props.modelPicker}
+            onInputActivate={onInputActivate}
+            onInputBlur={keyboardFollow.cancel}
+            draft={view.composer.draft}
+            composing={view.composer.composing}
+            streaming={view.streaming}
+            guardChecking={view.guardChecking}
+            blockedReason={view.blockedReason}
+            blockedLabel={blockedLabelOf(view, labels)}
+            placeholder={labels.placeholder}
+            sendLabel={labels.send}
+            stopLabel={labels.stop}
+            insetsBottom={0}
+            homeMode={isEmpty}
+            onSubmit={submitComposer}
+            onStop={stop}
+            onChangeDraft={props.actions.draftChange}
+            onCompositionStart={props.actions.compositionStart}
+            onCompositionEnd={props.actions.compositionEnd}
+            attachmentTray={props.attachmentTray}
+            attachmentPanel={props.attachmentPanel}
+            thinkingOn={prefs.thinkingOn}
+            onToggleThinking={prefs.setThinkingOn}
+            searchOn={prefs.searchOn}
+            onToggleSearch={prefs.setSearchOn}
+            thinkingLabel={labels.thinking}
+            searchLabel={labels.search}
+            thinkingHint={labels.thinkingHint ?? translateUntrusted('deactivatedThinkTooltip')}
+            searchHint={labels.searchHint ?? translateUntrusted('deactivatedSearchTooltip')}
+            attachLabel={labels.attachLabel}
+            voiceLabel={labels.voiceLabel}
+            attachUnavailableHint={labels.attachUnavailable}
+            voiceEnabled={voiceEntry}
+            voiceStatus={props.voice?.status ?? 'idle'}
+            voiceSeconds={props.voice?.seconds}
+            voiceTimerLabel={props.voice?.timerLabel}
+            voiceStopLabel={props.voice?.stopLabel ?? labels.stop}
+            voiceTranscribingLabel={props.voice?.transcribingLabel}
+            onVoiceToggle={props.voice?.onToggle}
+            getVoiceLevel={props.voice?.getLevel}
+            voiceUnavailableHint={props.voice == null ? labels.voiceUnavailable : props.voice.unavailableHint}
+            notice={prefs.notice}
+            onNotice={prefs.showNotice}
+            onDismissNotice={() => prefs.showNotice(null)}
+          />
+        </View>
+      </View>
+
+      <View style={[styles.caveat, { paddingBottom: CAVEAT_BOTTOM_PADDING + (isDomHost() ? 0 : caveatSafeArea) }]}>
+        <Text style={[CAVEAT_TYPE, styles.caveatText, { color: tokens.color.groupTitle }]}>{caveat}</Text>
+      </View>
+
+      {props.branchDialog == null ? null : (
+        <BranchFromHereDialog
+          visible={props.branchDialog.visible}
+          session={props.branchDialog.session}
+          atMessageId={props.branchDialog.atMessageId}
+          createBranch={props.branchDialog.createBranch}
+          onCreated={props.branchDialog.onCreated}
+          onCancel={props.branchDialog.onCancel}
+        />
+      )}
+    </ChatKeyboardViewport>
+  )
+}
+
+const styles = StyleSheet.create({
+  wrap: { flex: 1, flexDirection: 'column', minWidth: 0, minHeight: 0 },
+  listWrap: { flex: 1, minHeight: 0 },
+  listHidden: { opacity: 0 },
+  inputGutterHidden: { display: 'none' },
+  inputGutter: { width: '100%', paddingHorizontal: INPUT_COLUMN_VIEWPORT_GUTTER, flexShrink: 0 },
+  composerAnchor: { position: 'relative', zIndex: 10, flexShrink: 0, width: '100%', alignSelf: 'center', flexDirection: 'column', alignItems: 'center' },
+  errorFooter: { marginTop: metrics.space.sm },
+  welcome: { flex: 1, width: '100%', alignSelf: 'center', alignItems: 'center', justifyContent: 'center' },
+  greeting: { textAlign: 'center' },
+  modeSwitchBlock: { marginBottom: metrics.space.roomy, alignSelf: 'center' },
+  caveat: { flexShrink: 0, width: '100%', paddingTop: CAVEAT_PADDING_VERTICAL, paddingHorizontal: INPUT_COLUMN_VIEWPORT_GUTTER },
+  caveatText: { textAlign: 'center' },
+  meta: { paddingBottom: metrics.space.xs },
+  userBottom: { flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 10, height: 28, marginTop: metrics.space.half },
+  actions: { flexDirection: 'row', alignItems: 'center', opacity: 1 },
+  branchRow: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap' },
+  messageRow: { flexDirection: 'column' },
+  rowBlock: { width: '100%' },
+  welcomeHero: { width: '100%', alignItems: 'center' },
+  composerFade: { position: 'absolute', left: 0, right: 0, top: '30%', bottom: 0 },
+})
+
+export const ZERO_INSETS = Object.freeze({ top: 0, bottom: 0 })

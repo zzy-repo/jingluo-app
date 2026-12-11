@@ -1,0 +1,52 @@
+{
+  "name": "@jingluo/infrastructure",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "基础设施实现包：文件系统（Web / IDB / 原生）、内容寻址原件仓、解析器与存储驱动。只依赖 @jingluo/contracts，不依赖业务域。",
+  "exports": {
+    "./filesystem/web": "./src/filesystem/web.ts",
+    "./filesystem/idb": "./src/filesystem/idb.ts",
+    "./filesystem/native": "./src/filesystem/native.ts",
+    "./filesystem/content-store": "./src/filesystem/content-store.ts",
+    "./filesystem/external-import": "./src/filesystem/external-import.ts",
+    "./security/native": "./src/security/native.ts",
+    "./crypto/canonical": "./src/crypto/canonical.ts",
+    "./crypto/sha256": "./src/crypto/sha256.ts",
+    "./crypto/native": "./src/crypto/native/index.ts",
+    "./parsers": "./src/parsers/index.ts",
+    "./migration": "./src/migration/index.ts",
+    "./storage/outbox": "./src/storage/outbox/index.ts",
+    "./storage/outbox/operationLogJournal": "./src/storage/outbox/operationLogJournal.ts",
+    "./storage/outbox/backupSchedulerExecutor": "./src/storage/outbox/backupSchedulerExecutor.ts",
+    "./storage/sqlite/migrateFileObjects": "./src/storage/sqlite/migrateFileObjects.ts",
+    "./storage/sqlite": "./src/storage/sqlite/index.ts",
+    "./storage/sqlite/compaction": "./src/storage/sqlite/compactionStore.ts",
+    "./storage/sqlite/repository": "./src/storage/sqlite/repository.ts",
+    "./storage/sqlite/dbSchema": "./src/storage/sqlite/dbSchema.ts",
+    "./storage/sqlite/expoSqliteDriver": "./src/storage/sqlite/expoSqliteDriver.ts",
+    "./storage/sqlite/persistentDriver": "./src/storage/sqlite/persistentDriver.ts",
+    "./storage/keyValue/keyValueStore": "./src/storage/keyValue/keyValueStore.ts",
+    "./storage/keyValue/keyValueStoreSqlite": "./src/storage/keyValue/keyValueStoreSqlite.ts",
+    "./storage/keyValue/keyValueStoreWeb": "./src/storage/keyValue/keyValueStoreWeb.ts",
+    "./storage/idb": "./src/storage/idb/index.ts",
+    "./storage/idb/compaction": "./src/storage/idb/compactionStore.ts",
+    "./storage/tombstone": "./src/storage/tombstone/index.ts",
+    "./backup/private-dir": "./src/backup/private-dir-adapter.ts",
+    "./backup/crypto": "./src/backup/crypto.ts",
+    "./backup/key-store": "./src/backup/key-store.ts",
+    "./archive": "./src/archive/index.ts",
+    "./providers/compaction": "./src/providers/compaction/index.ts"
+  },
+  "dependencies": {
+    "fflate": "0.8.3",
+    "idb": "8.0.3"
+  },
+  "peerDependencies": {
+    "expo-file-system": "~58.0.15",
+    "expo-secure-store": "~58.0.3",
+    "expo-sqlite": "~58.0.18"
+  },
+  "sideEffects": false,
+  "matrixNote": "平台库（expo-file-system / idb / expo-sqlite / expo-secure-store）只允许出现在约定的 isolation 文件里：expo-file-system 只在 src/filesystem/native.ts，expo-secure-store 只在 src/security/native.ts，idb 只在 src/filesystem/idb.ts 与 src/storage/idb/*，见 scripts/check-mono-boundaries.mjs 的 PLATFORM_ISOLATION。exports 只开放已落地的子路径，不写 \"./*\"，避免外部直接穿透到内部文件。providers/compaction（C3，M1 起是**目录入口** src/providers/compaction/index.ts，原来直接指向 904 行的上帝文件）同样需要 apps/mobile/tsconfig.json 的 paths 一条显式映射 —— 仓库没有 workspace 链接，没有 node_modules 解析链，目录入口也不例外。"
+}

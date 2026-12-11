@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "kind": "module-boundaries",
+  "updatedAt": "2026-12-01",
+  "owner": "ui-mainline",
+  "note": "模块边界门禁（scripts/check-module-boundaries.mjs，含 BND-* 依赖矩阵与 MOD-* feature 规则）的**棘轮基线**：登记当前已知的存量违规，让 CI 从 --report 切成阻断而不误伤存量。命中基线 = 通过；基线外的新条目 = 失败；基线里已经修掉的条目 = 报「基线过期」，请删掉。新增条目必须同时写 reason（为什么允许）、owner（谁负责清）、issue（关联单号）。详见 docs/GATE-BASELINE.md。",
+  "matchKey": "rule + file + spec（不含行号：UI 主线在该文件里插入/删除行时行号会漂移，按行号匹配会把「挪了一行」误判成新增违规）；count = 该文件里这条规则允许的命中处数，多一处即失败；lines 仅供参考。",
+  "entries": []
+}

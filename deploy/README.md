@@ -28,15 +28,10 @@ curl -sS -o /tmp/aapt2.jar \
 python3 -c 'import zipfile;zipfile.ZipFile("/tmp/aapt2.jar").extract("aapt2","/tmp")'
 install -m 755 /tmp/aapt2 /opt/dl-release/bin/aapt2 && /opt/dl-release/bin/aapt2 version
 
-# 2) 两枚令牌（600，root）—— #641：读令牌与发布令牌分开，互不包含
+# 2) 令牌（600，root）
 install -d -m 700 /etc/dl-release
-#    读令牌：内测包里的那一枚（#622 构建期 DL_PRIVATE_TOKEN 取的就是它），只能读清单/下私有包
 head -c 32 /dev/urandom | base64 | tr -d '\n=+/' | cut -c1-48 > /etc/dl-release/token
-#    发布令牌：写端点专用，只在发布主机/脚本手里，绝不进客户端产物
-openssl rand -hex 32 > /etc/dl-release/publish-token
-chmod 600 /etc/dl-release/token /etc/dl-release/publish-token
-chown root:root /etc/dl-release/token /etc/dl-release/publish-token
-#    两枚必须不同值：同值 = 拆了等于没拆，服务会按「发布令牌未配置」处理（写端点全 401）
+chmod 600 /etc/dl-release/token
 
 # 3) 变体白名单（可选，只给没标记的历史包用）
 install -m 600 deploy/dl-release/artifact-variants.json.example /etc/dl-release/artifact-variants.json
@@ -45,63 +40,33 @@ install -m 600 deploy/dl-release/artifact-variants.json.example /etc/dl-release/
 ## 部署代码
 
 ```bash
-# 私有（internal）分发目录：webroot 之外，Caddy 的 file_server 够不着
-#   #637 收敛：私有根**唯一** = /opt/dl-private（webroot 外），由 DL_PRIVATE_ROOT 覆盖
-#   包在 /opt/dl-private/apk（DL_PRIVATE_APK_DIR）；清单在 /opt/dl-private/releases.internal.json（DL_PRIVATE_RELEASES_JSON）
-ssh aliyun 'install -d -m 755 /opt/dl-private /opt/dl-private/apk'
-scp deploy/dl-release/server.mjs deploy/dl-release/variant.mjs deploy/dl-release/apk-manifest.mjs \
-    deploy/dl-release/release-target.mjs aliyun:/opt/dl-release/
-# #836：产物文件名前缀的唯一来源。服务端不写死前缀，启动时按下面的顺序找这份配置：
-#   env DL_APP_IDENTITY_FILE → <server.mjs>/../../config/appIdentity.json（整仓布局）→ /etc/dl-release/appIdentity.json
-# 这台机器只有 4 个文件的部署布局，所以线上必须把配置放成 /etc/dl-release/appIdentity.json。
-# 读不到 → 服务**不启动**（fatal_artifact_prefix），这是有意的：宁可接口缺席，也不要它自己猜个前缀
-# 把新包写成老名字（那种错没人发现，直到有人按名字对账）。
-scp config/appIdentity.json aliyun:/etc/dl-release/appIdentity.json
-ssh aliyun 'chmod 644 /etc/dl-release/appIdentity.json'
+scp deploy/dl-release/server.mjs deploy/dl-release/variant.mjs aliyun:/opt/dl-release/
 scp deploy/dl-release/dl-release.service aliyun:/etc/systemd/system/dl-release.service
 ssh aliyun 'node --check /opt/dl-release/server.mjs && systemctl daemon-reload && systemctl restart dl-release'
 ssh aliyun 'systemctl is-active dl-release; journalctl -u dl-release -n 5 --no-pager'
 ```
 
-> `server.mjs` 依赖同目录的 `variant.mjs` / `apk-manifest.mjs` / `release-target.mjs`，**四个文件一起传**
-> （`release-target.mjs` 是 #620 的接口层变体闸），否则服务起不来。另外还依赖 `shared/build-types.mjs`
-> 与 `shared/artifact-name.mjs`（线上在 `/shared/`，随首次部署一起放好的那两个文件）——
-> 少任何一个都是**启动失败**而不是「跑起来但少个功能」。
-> 服务启动时会核「私有根不在 webroot 内」，配错（比如把 `DL_PRIVATE_ROOT` 指到 `/var/www/dl/private`）
-> 会直接拒绝启动并打 `fatal_private_root_in_webroot`。
-> Caddy 片段见 `caddy-dl-api.conf`（粘进已有 `handle @dl` 内，validate → reload，禁止 restart）；
-> 它反代 `/api/v1/release`（公网写）、`/api/v1/version`（#441）与 `/api/v1/releases/*`（#621 私有读）。
-> **`/api/v1/release/private`（#620 私有写）不反代**：私有包发布走 `scripts/publish-private-apk.mjs` + `ssh`/`scp`
-> 直接落盘，不出公网（线上实测公网发它 = 404）；只有本机 `127.0.0.1:8799` 能发。理由见 `docs/RELEASE-MANUAL.md` §14.1b。
+> `server.mjs` 依赖同目录的 `variant.mjs`，**两个文件一起传**，否则服务起不来。
+> Caddy 片段见 `caddy-dl-api.conf`（粘进已有 `handle @dl` 内，validate → reload，禁止 restart）。
 
 ## 本地验证（不碰线上）
 
 ```bash
 node --check deploy/dl-release/server.mjs
-# 54 条用例（变体解析 / APK debuggable / 服务端 buildType / 上传契约矩阵 / 版本端点 #441 /
-# 接口层变体闸 #620），两种跑法等价：
+# 37 条用例（变体解析 / APK debuggable / 服务端 buildType / 上传契约矩阵 / 版本端点 #441），两种跑法等价：
 node --test deploy/dl-release/test/*.test.mjs     # 或 pnpm run test:dl-release
 node tests/run-layer.mjs server                   # 统一 runner（CI 的布局门禁就是实跑它的 --list 判孤儿）
 
 # 清单结构 / 新字段契约
-node scripts/validate-releases-manifest.mjs deploy/dl-release/fixtures/live-2026-11-18.json   # 公网口径
-node scripts/validate-releases-manifest.mjs deploy/dl-release/fixtures/invalid-*.json          # 期望全 FAIL
-# #609：私有清单是另一份文件、另一条口径（webroot 之外）——公网口径下 internal 条目必须 FAIL
-node scripts/validate-releases-manifest.mjs --private deploy/dl-release/fixtures/private-valid-internal.json    # 期望 PASS
-node scripts/validate-releases-manifest.mjs --private deploy/dl-release/fixtures/private-invalid-*.json         # 期望 FAIL
-
-# webroot 卫生门禁（#609；R4 = 公网清单 internal 条目数必须为 0，#620）
-node scripts/check-webroot-hygiene.mjs                       # 本机没有 /var/www/dl 时自动跑内置演练
-DL_WEBROOT=/var/www/dl node scripts/check-webroot-hygiene.mjs  # 分发机上扫真 webroot
+node scripts/validate-releases-manifest.mjs deploy/dl-release/fixtures/live-2026-11-18.json
+node scripts/validate-releases-manifest.mjs deploy/dl-release/fixtures/proposed-beta4-internal.json
+node scripts/validate-releases-manifest.mjs deploy/dl-release/fixtures/invalid-*.json   # 期望全 FAIL
 
 # 端到端（需要 aapt2 + 真 APK，会在 /tmp 起临时实例，不写线上任何文件）
-# 样本要求：APK_STANDARD / APK_INTERNAL 必须**非 debuggable**（debuggable 包会被 Issue #60 的闸先拒，
-# 用它验变体闸等于什么都没验）；APK_NO_MARKER 同理，缺合格样本时脚本打印 SKIP 原因而不是假绿。
 AAPT2=/path/aapt2 \
-APK_STANDARD=/path/jingluo-chat-1.4.0.apk \
-APK_INTERNAL=/path/jingluo-chat-1.4.0-beta.10.apk \
-APK_NO_MARKER=/path/no-marker-history.apk \
-APK_DEBUGGABLE=/path/jingluo-chat-1.4.0-beta.8.apk \
+APK_NO_MARKER=/path/deepseek-chat-1.4.0-beta.4.apk \
+APK_NO_MARKER_OLD=/path/deepseek-chat-1.4.0-beta.3.apk \
+APK_WITH_MARKER=/path/marker.apk \
 bash deploy/dl-release/test/offline-check.sh
 ```
 

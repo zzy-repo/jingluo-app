@@ -1,0 +1,15 @@
+{
+  "extends": "@jingluo/build-config/tsconfig/package.json",
+  "compilerOptions": {
+    "lib": ["ESNext"],
+    "types": [],
+    // 仓库没有 pnpm workspace 链接（不许 install），`@jingluo/contracts/*` 裸包名只能靠 paths 给 tsc 解析。
+    // 口径与根 tsconfig.json 同一条（`./packages/contracts/src/*.ts`），这里按本目录相对写。
+    // 运行期由本包的 test-loader.mjs 提供同口径映射（两条必须同步）。
+    "paths": {
+      "@jingluo/contracts/*": ["../../packages/contracts/src/*.ts"]
+    }
+  },
+  "include": ["src/**/*.ts"],
+  "exclude": ["src/**/*.test.ts"]
+}

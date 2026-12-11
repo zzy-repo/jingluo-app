@@ -15,7 +15,6 @@ import {
   FAKE_KEY,
   captureProbeRequests,
   clickTest,
-  fillApiKey,
   finish,
   openApp,
   openSettingsDataSection,
@@ -23,33 +22,13 @@ import {
 } from '../helpers/helpers.mjs'
 
 const name = 'tests/integration/probe-auth.test.mjs'
-const { browser, page, guard } = await openApp()
+const { browser, page } = await openApp()
 const failures = []
 try {
-  /**
-   * #673：探针本身就是一次真出站 —— 改前这条用例真的 `GET https://api.deepseek.com/models`
-   * 打了生产（实测 1 次 CONNECT api.deepseek.com:443）。用例只断言**请求头**，
-   * 不需要真连一次生产，所以按 host + path 打桩（401 + authentication_error，与线上同形），
-   * 出站由总闸兜住：漏一条就红。
-   */
-  guard.stub({
-    name: 'deepseek-models',
-    host: 'api.deepseek.com',
-    path: '/models',
-    method: 'GET',
-    respond: () => ({
-      status: 401,
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ error: { type: 'authentication_error', message: 'invalid api key' } }),
-    }),
-  })
   await openSettingsDataSection(page)
 
-  // 只往**当前展开的那一行**的 Key 输入框里打字，不点「确认使用」——store 里依旧是空的。
-  // 不能再用裸 `input[type="password"]`：来源页三行手风琴里第三方/官方两份面板各有一个 Key 输入框
-  // （`settings-source-draft-apiKey`），`.first()` 取到的是 DOM 里靠前、但当前 `hidden` 的那一个
-  // ——实测直接 30s 超时（element is not visible），红在「点不到」而不是「鉴权头不对」。
-  await fillApiKey(page, FAKE_KEY)
+  // 只往输入框里打字，不点「确定」——store 里依旧是空的
+  await page.locator('input[type="password"]').first().fill(FAKE_KEY)
 
   const captured = captureProbeRequests(page)
   await clickTest(page)

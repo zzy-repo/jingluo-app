@@ -10,26 +10,11 @@
 //   B 取值收紧：越界/非法一律不写（NaN、负数、0 次尝试、700 的状态码…），不许写「猜的值」
 //   C 采集层清洗（负向用例）：超长字符串 / 带密钥的 URL / 对象数组 / 键名像密钥 → 截断或丢弃且不抛
 //   D 端点键：只认 config/endpoints.json 的键，认不出来给 other（绝不写完整 URL）
-// #507：`__ENDPOINTS__` 全局兜底 —— 装载即挂（幂等）。单跑本文件（不经 run-layer 的 `--import` 预加载）也不会
-// `ReferenceError: __ENDPOINTS__ is not defined`；走门禁时与预加载是同一份模块，无副作用叠加。
-import '../helpers/injected.mjs'
-
+import { installTsResolve } from '../helpers/dom-env.mjs'
 import assert from 'node:assert/strict'
-import { registerHooks } from 'node:module'
 import { test } from 'node:test'
 
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    try {
-      return nextResolve(specifier, context)
-    } catch (error) {
-      if (specifier.startsWith('.') && specifier.endsWith('.js')) {
-        return nextResolve(specifier.slice(0, -3) + '.ts', context)
-      }
-      throw error
-    }
-  },
-})
+installTsResolve()
 
 const fields = await import('../../src/services/diagnostics/fields.ts')
 const {
@@ -204,20 +189,28 @@ test('C 负向用例：超长 / 带密钥的 URL / 非原始类型 → 截断或
   assert.ok(Object.keys(sanitizeMeta(manyAllowed)).length <= MAX_META_KEYS, '键数受上限约束')
 })
 
-test('D 端点键：只写 config/endpoints.json 的键，认不出来给 other', async () => {
-  const { consume, feedbackUrl } = globalThis.__ENDPOINTS__
-  const gateway = consume.baseUrl
-  assert.equal(endpointKeyFromUrl(`${gateway}/v1/messages`), 'chatBaseUrl', '统一网关（consume.baseUrl 的 origin）= 对话端点')
-  assert.equal(endpointKeyFromUrl(`${feedbackUrl}?x=1`), 'feedbackUrl')
-  assert.equal(endpointKeyFromUrl('http://invite.test.invalid/api'), 'other', '已删除的 inviteBaseUrl 地址认不出来 → other')
-  assert.equal(endpointKeyFromUrl('https://api.deepseek.com/v1/messages'), 'other', '自填地址 → other')
-  assert.equal(endpointKeyFromUrl('/v1/messages'), 'other', '相对路径认不出来 → other')
-  assert.equal(endpointKeyFromUrl(''), 'other', '空地址不抛，给 other')
-  // 端点表缺失（老版本 / 非打包环境）也不能抛
+test('D 端点键：只写 config/endpoints.json 的键，认不出来给 other', () => {
   const saved = globalThis.__ENDPOINTS__
-  globalThis.__ENDPOINTS__ = undefined
+  const origin = 'https://gateway.example.test'
+  const feedbackUrl = `${origin}/api/v1/feedback`
   try {
-    assert.equal(endpointKeyFromUrl(`${gateway}/v1/messages`), 'other')
+    // chat 和 invite 共用根地址时，按首个根端点回退；更具体的反馈路径优先。
+    globalThis.__ENDPOINTS__ = { chatBaseUrl: origin, inviteBaseUrl: origin, feedbackUrl }
+    assert.equal(endpointKeyFromUrl(`${origin}/v1/messages`), 'chatBaseUrl')
+    assert.equal(endpointKeyFromUrl(`${origin}/api`), 'chatBaseUrl')
+    assert.equal(endpointKeyFromUrl(`${feedbackUrl}?x=1`), 'feedbackUrl')
+
+    // 邀请配置有独立路径时，可以区分端点，并按路径段匹配最长前缀。
+    globalThis.__ENDPOINTS__ = { chatBaseUrl: origin, inviteBaseUrl: `${origin}/api/v1`, feedbackUrl }
+    assert.equal(endpointKeyFromUrl(`${origin}/api/v1/invite`), 'inviteBaseUrl')
+    assert.equal(endpointKeyFromUrl(`${feedbackUrl}?x=1`), 'feedbackUrl')
+    assert.equal(endpointKeyFromUrl(`${origin}/api/v10/invite`), 'chatBaseUrl')
+    assert.equal(endpointKeyFromUrl('https://api.deepseek.com/v1/messages'), 'other', '自填地址 → other')
+    assert.equal(endpointKeyFromUrl('/v1/messages'), 'other', '相对路径认不出来 → other')
+    assert.equal(endpointKeyFromUrl(''), 'other', '空地址不抛，给 other')
+
+    globalThis.__ENDPOINTS__ = undefined
+    assert.equal(endpointKeyFromUrl(`${origin}/v1/messages`), 'other', '端点表缺失时回退')
   } finally {
     globalThis.__ENDPOINTS__ = saved
   }

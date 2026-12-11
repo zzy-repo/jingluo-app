@@ -17,62 +17,11 @@ chat_sessions/{session_id}_files/{file_id}_{file_name}  全部图片原件
 
 可选字段允许缺省；时间接受以 `Z` 结尾、带可选小数秒的 UTC 时间。校验后只保留已定义字段，未知类型或无法解析的内容片段直接丢弃；容器和元数据字段不合法仍会导致导入失败。
 
-## 会话级分支（#831）
-
-`chat_sessions/{session_id}.json` 可带一个**可选**字段 `branch_of`，描述这条会话是从哪条会话的哪条消息处分叉出来的：
-
-```json
-"branch_of": { "session_id": "父会话 id", "message_id": "父会话里最后一条被带入的消息 id", "created_at": "2026-11-22T03:00:00.000Z" }
-```
-
-- `message_id` 为 `null` = **完整分支**（整条会话复制，没有丢弃消息）；非 `null` = 节点分支的分叉点。
-- 不是分支会话就**不写这个字段**（与老归档同形，老版本读到也不会多出未知字段）。
-- 导入侧：字段缺省或形状不对 → 当普通会话导入（分支来源只是展示用元数据，坏了不连累整条会话）；
-  形状正确 → 原样还原到 `Session.branchOf`。
-- **父会话不在本机也能导入**（换设备 / 只导出了分支那一条）：导入照常成功，界面把徽标降级为
-  「来源已不在本机」，不当作导入失败。
-- 导出时附件仍按原有规则处理（图片原位，其余仅元数据）；分支与父会话**引用同一批附件 id**，
-  因此同一个包里两条会话指向同一份原件，不会各存一份。
-
 ## 导入与替换
 
-1. 用户确认导入方式后，先读取首个条目检查格式与版本；不符合时直接失败，不中止正在生成的回答。
-2. **写第一条会话之前**先做两件事（`importArchive` 的 `reading` 阶段，见 [quotaPrecheck.ts](./quotaPrecheck.ts)）：
-   - 读中央目录拿到**解压后总量**（不是归档字节数：会话 JSON 压缩比实测 3:1~10:1）；
-   - 用 `navigator.storage.estimate()` 的 `quota - usage` 与「解压后总量 × 安全系数」比，
-     不够就**现在**拒绝并报出「需要多少 / 当前可用多少 / 还差多少」，一个会话都不入库。
-     探测不到（老 WebView / 隐私模式 / `estimate` 抛错）一律**放行**，只在诊断里记一条 ——
-     不能因为估不出来就把人拦住。真正的兜底仍是 `db.ts` 的 `QuotaExceededError` 那一档。
-3. 检查通过后停止生成，导入期间禁止修改会话。逐条解析会话并写入 IndexedDB 暂存区，按 `FILE.is_image` 保留图片身份，再读取图片原件并回填 MIME。图片按文件 ID 去重；字节识别仅补充具体 MIME，无法识别时仍按图片处理。
-4. 校验索引与会话一一对应、消息树和 ZIP 完整性后，在同一个事务中用暂存内容替换全部本地会话与附件。校验或提交失败时保留原有记录；中断遗留的暂存在下次导入前清理。
-
-### 进度与取消（同一遍流）
-
-导入是**单遍流式**的：`readArchive` 逐条目解压，`importArchive` 拿到一条就立刻暂存，中间没有
-「全读完再入库」的停顿。所以进度分三段，且百分比只由**真实计数**换算，没有一个定时器：
-
-| 阶段 | 文案 | 数字来源 |
-| --- | --- | --- |
-| `reading` | 正在读取归档… | 刚读完中央目录（条目总数已知） |
-| `importing` | 正在导入… n/总数 个会话 | `n` = 已写进暂存的会话数；百分比 = 已消费条目 / 条目总数 |
-| `finalizing` | 正在收尾… 已完成 n/总数 个会话 | 回填 MIME + 完整性校验 |
-
-取消用 `AbortSignal`，在**条目边界**生效：`importArchive` 抛 `historyImportCancelled` 之前先调
-`db.clearStaging()` 清掉已写入的暂存（与 `store.importHistoryInto` 的失败清理同一个出口，幂等），
-正式数据一个字节都没被碰过 —— 这就是「暂存 + 一次性提交」的意义。
-
-### 上限（一个数字，三处跟随）
-
-| 常量 | 现值 | 说明 |
-| --- | --- | --- |
-| `importLimit.DEFAULT_MAX_IMPORT_BYTES` | 500MiB | 本地文件导入 / 直链导入 / 导出上限的唯一来源 |
-| `zipWriter.MAX_EXPORT_BYTES` | = 上一个 | 转出，不另写数字（导得出就必须导得回） |
-| `zipReader.MAX_INFLATE_TOTAL_BYTES` | 2GiB | 解压总量闸，= 导入上限的 4 倍 |
-| `zipReader.MAX_INFLATE_RATIO` | 200 | zip bomb 比值闸，**与上限无关，不随之调整** |
-| `LIMITS.importMaxTotalMs` | 60 分钟 | 直链导入的防御性总预算（500MiB ÷ 3600s ≈ 146KB/s，与 200MiB 时代的 114KB/s 同一档） |
-
-Android 侧的兜底出口 `ExportTextPlugin.MAX_BINARY_BYTES` 也是同一个数（500MB），
-由 `tests/unit/export-blob-bridge.test.mjs` 钉住：大于导入上限就会产出「导得出、导不回」的包。
+1. 用户确认覆盖后，先读取首个条目检查格式与版本；不符合时直接失败，不中止正在生成的回答。
+2. 检查通过后停止生成，导入期间禁止修改会话。逐条解析会话并写入 IndexedDB 暂存区，按 `FILE.is_image` 保留图片身份，再读取图片原件并回填 MIME。图片按文件 ID 去重；字节识别仅补充具体 MIME，无法识别时仍按图片处理。
+3. 校验索引与会话一一对应、消息树和 ZIP 完整性后，在同一个事务中用暂存内容替换全部本地会话与附件。校验或提交失败时保留原有记录；中断遗留的暂存在下次导入前清理。
 
 消息树以 `id` / `parent_id` 还原，父消息 ID 必须小于子消息 ID、角色交替、根为提问。`current_message_id` 决定当前分支；其他节点默认选中 ID 最大的子消息。缺失原件的附件保留文件名和大小，不进入后续请求；有原件的导入图片在首次用于请求时上传。
 
@@ -106,8 +55,41 @@ Android 侧的兜底出口 `ExportTextPlugin.MAX_BINARY_BYTES` 也是同一个�
 | [format.ts](./format.ts)、[schema.ts](./schema.ts)                             | 归档类型与字段校验             |
 | [toLocal.ts](./toLocal.ts)、[toArchive.ts](./toArchive.ts)                     | 归档与本地消息转换             |
 | [importArchive.ts](./importArchive.ts)、[exportArchive.ts](./exportArchive.ts) | 条目读取、暂存与归档组装       |
-| [quotaPrecheck.ts](./quotaPrecheck.ts)                                         | 导入前的剩余空间预检（能力探测可缺省） |
 | [zipReader.ts](./zipReader.ts)、[zipWriter.ts](./zipWriter.ts)                 | ZIP 读写及路径、大小、CRC 校验 |
 | [../backup.ts](../backup.ts)                                                   | 导入导出入口与串行队列         |
 
 支持单卷 ZIP32 的 STORE / DEFLATE，导出使用 STORE。ZIP64、加密、分卷及非 UTF-8 的非 ASCII 文件名不支持；条目名统一按 NFC 比较。不另设业务大小上限，但受 ZIP32 容量和浏览器资源限制，导出会生成完整下载 Blob。
+
+## 加密归档封装格式（P3-g）
+
+加密是对上面 ZIP 的一层**外壳**：输入是 `exportArchive` 产出的字节，输出是 `.jlenc` 形态的字节；解密输出逐字节等于原 ZIP，可直接交给 `importArchive`。未加密路径不变（`exportArchive` / `importArchive` / ZIP 字节均未改动）。实现见 [encryptedArchive.ts](./encryptedArchive.ts)，WebView 适配器见 [encryptedArchiveWebCrypto.ts](./encryptedArchiveWebCrypto.ts)。本期尚未接线到 backup.ts / UI。
+
+方案（ADR 裁定）：口令经 PBKDF2-HMAC-SHA256（随机盐）派生 KEK；KEK 用 AES-256-GCM 包裹随机生成的 CEK；CEK 用 AES-256-GCM 加密内容。不引入新依赖，密码学经注入的 `CryptoPort`。
+
+头部字段（大端；v1 头长 111 字节）：
+
+| 偏移 | 长度 | 字段 | 说明 |
+| --- | --- | --- | --- |
+| 0 | 8 | 魔数 | ASCII `JLENCARC`，与 ZIP 的 `PK` 不冲突；`isEncryptedArchive` 只看它 |
+| 8 | 2 | 头部版本 | 当前 1；未知版本 → `unsupported-version`，且不跑 KDF |
+| 10 | 2 | 头长 | v1 = 31 + KDF 参数长 + 12 + 48 |
+| 12 | 1 | 加密算法 | 1 = AES-256-GCM |
+| 13 | 12 | 内容 nonce | 随机 |
+| 25 | 4 | 明文长度 | 用于区分截断与篡改 |
+| 29 | 1 | KDF 标识 | 1 = PBKDF2-HMAC-SHA256 |
+| 30 | 1 | KDF 参数长 | PBKDF2：4 + 盐长（16–64，写入固定 16） |
+| 31 | 4 | 迭代次数 | 下限 100000（代码强制，低于即拒绝），默认 600000，上限 10000000 |
+| 35 | 16 | 盐 | 随机 |
+| 51 | 12 | 包裹 nonce | 随机 |
+| 63 | 48 | 包裹后的 CEK | AES-256-GCM(KEK, CEK)，含 16 字节 tag |
+| 111 | 明文长度 + 16 | 内容密文 ‖ tag | AES-256-GCM(CEK) |
+
+认证（AAD）：内容 GCM 的 AAD = 魔数、版本、算法、内容 nonce、明文长度（不含 KDF 与包裹字段，所以轮换不必重加密）；包裹 GCM 的 AAD = 头部中除包裹后 CEK 外的全部字节 + 内容 tag。因此头部任一字节、密文任一字节被改，都会在包裹或内容认证处失败。口令按 NFKC 归一后以 UTF-8 编码（跨平台输入法组合形式不同也能互通）。
+
+错误类别（`EncryptedArchiveError.kind`）：`wrong-passphrase-or-corrupt`（口令错、空口令、魔数错、任何篡改，统一一个类别与文案，不当判别口令的预言机）、`unsupported-version`（未知头部版本 / 算法 / KDF，或迭代次数超上限）、`weak-params`（迭代次数低于下限，即使认证通过也拒绝，防降级）、`truncated`（长度不足）、`invalid-input`（调用方参数错误，只出现在加密 / 轮换的参数检查和非字节输入）。校验全部先于 KDF 执行。
+
+密钥轮换：`rewrapArchive` 只用旧口令解出 CEK、用新口令（新盐 / 新 nonce）重新包裹，密文段逐字节不变，旧口令对新文件失效。取舍：CEK 不变，所以拿着**旧文件副本**加旧口令的人仍能解出内容；需要吊销已泄露的旧副本时，应解密后重新加密（新 CEK）。轮换只校验头部与内容 tag，不解密内容主体。
+
+升级到 Argon2 的兼容路径：头部版本保持 1，新增 KDF 标识 2（Argon2id）与其参数块（内存 / 迭代 / 并行度 / 盐，头长随参数长度变化，解析按头长与 KDF 参数长，不硬编码偏移）。旧客户端读到 KDF 标识 2 返回 `unsupported-version`；新客户端继续识别标识 1，旧归档无需迁移，轮换时可顺带升级到新 KDF。内容算法升级同理使用新的算法标识。若头部布局本身需要变化，则提升头部版本。
+
+已知答案：固定随机序列（CEK 01–20、盐 21–30、包裹 nonce 31–3c、内容 nonce 3d–48，十六进制）下的输出字节写死在 `tests/unit/p3g-encrypted-archive.test.mjs`，并由 `tests/helpers/p3g-reference.mjs` 独立实现对账。

@@ -371,40 +371,44 @@ export const getTotalThinkingSeconds = (steps: Step[], now: number) => {
  * 折叠区标题。
  * @param startedAt 本轮开始的时刻（点发送）；思考期标题带上「已等待 Ns」（#328），
  *   不传就退化成原来的纯文案，历史会话/非流式调用不受影响。
+ * @param t 文案注入（P2-8，照 `pureSessions.ts` 的 `groupSessionsPure` 模式）：
+ *   默认值在**调用时**求值为模块级 `translate`，所以仍随当前语言取词；
+ *   调用方可传入别的 translate 实现（测试 / 未来的纯函数化）。
  */
 export const getAreaTitle = (
   view: ReplyView,
   streaming: boolean,
   now: number,
   hasResponse = view.answer !== null,
-  startedAt?: number
+  startedAt?: number,
+  t: typeof translate = translate
 ) => {
   if (hasResponse) {
     const count = getTotalThinkingSeconds(view.steps, now)
     if (count === null) {
-      return translate('thinkingSwitch')
+      return t('thinkingSwitch')
     }
-    return translate(count === 1 ? 'messageThinkDuration' : 'messageThinkDurationPlural', { count })
+    return t(count === 1 ? 'messageThinkDuration' : 'messageThinkDurationPlural', { count })
   }
   if (!streaming) {
-    return translate('messageThinkStopped')
+    return t('messageThinkIncomplete')
   }
   const last = view.steps.at(-1)
   if (last?.type === 'search' && last.status === 'wip') {
-    return translate(isImageSearchKind(last.kind) ? 'imageSearching' : 'deepSearchSearching')
+    return t(isImageSearchKind(last.kind) ? 'imageSearching' : 'deepSearchSearching')
   }
   if (
     (last?.type === 'open' && last.pages.some((page) => page.status === 'wip')) ||
     (last?.type === 'find' && last.patterns.some((item) => item.status === 'wip'))
   ) {
-    return translate('groupTitleToolOpen')
+    return t('groupTitleToolOpen')
   }
   if (last?.type === 'read_link' && last.links.some((link) => link.status === 'wip')) {
-    return translate('readingLink')
+    return t('readingLink')
   }
   // 思考期：标题带已等待秒数，用户不用猜「到底还动不动」（#328 G5）
   if (startedAt !== undefined) {
-    return `${translate('messageThinking')} · ${translate('waitElapsed', { seconds: waitSeconds(startedAt, now) })}`
+    return `${t('messageThinking')} · ${t('waitElapsed', { seconds: waitSeconds(startedAt, now) })}`
   }
-  return translate('messageThinking')
+  return t('messageThinking')
 }

@@ -1,0 +1,33 @@
+{
+  "name": "@jingluo/design-tokens",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "跨平台设计令牌真源（平台无关 TS 值 + Web CSS 变量生成器）。零运行时依赖、不 import React / DOM，两类消费者（Web 壳、RN RN 侧）共用一份数值。",
+  "types": "./index.ts",
+  "exports": {
+    ".": "./index.ts",
+    "./tokens": "./tokens.ts",
+    "./palette": "./palette.ts",
+    "./presentation": "./presentation.ts",
+    "./webVars": "./webVars.ts",
+    "./package.json": "./package.json"
+  },
+  "typesNote": "`types` / `exports` 一律直指 `.ts`：本仓不预编译包，消费方是 tsc（apps/mobile 的 tsconfig paths）与 RN 打包器（读 TS 源码），与 `@jingluo/ui-native` 同口径。写成 `./index.d.ts` 会让「包里有类型、没实现」—— 那是第二份真源。",
+  "sideEffects": false,
+  "files": [
+    "index.ts",
+    "tokens.ts",
+    "palette.ts",
+    "presentation.ts",
+    "webVars.ts",
+    "README.md"
+  ],
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test exports.test.ts"
+  },
+  "devDependencies": {
+    "@jingluo/build-config": "workspace:*"
+  }
+}

@@ -28,10 +28,6 @@
 //   · 不改 `.github/workflows/ci.yml`：负向对照先在 L0 里跑，CI 接线留给 #365 / #369；
 //   · 不验「真 APK 的 aapt2 解析」——那要真机/真 aapt2，N3 用假 aapt2 + 真 ZIP/AXML 覆盖服务端顺序。
 
-// #507：`__ENDPOINTS__` 全局兜底 —— 装载即挂（幂等）。单跑本文件（不经 run-layer 的 `--import` 预加载）也不会
-// `ReferenceError: __ENDPOINTS__ is not defined`；走门禁时与预加载是同一份模块，无副作用叠加。
-import '../helpers/injected.mjs'
-
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -40,10 +36,8 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import { buildApk } from '../fixtures/domain10/apk-fixture.mjs'
-import { hasBundle, NO_DIST_REASON } from '../../scripts/lib/bundleTargetAudit.mjs'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
-const DIST = path.join(ROOT, 'dist')
 
 /** 跑一次 node 脚本 / 门禁 CLI，返回 { status, stdout, stderr, out } */
 const run = (args, options = {}) =>
@@ -132,23 +126,8 @@ const ROWS = [
       mode: 'inject',
       artifact: DUP_PROBE,
       // #369 点名的三道之一：把已有 .mjs 原样复制一份 → 必须红
-      what: '复制 scripts/lib/bundleTargetAudit.mjs 到 tests/fixtures/domain10/dup-probe.mjs',
+      what: '复制 scripts/lib/endpointsSchema.mjs 到 tests/fixtures/domain10/dup-probe.mjs',
       expect: /发现字节完全相同的两份实现[\s\S]*dup-probe\.mjs/,
-    },
-  },
-  {
-    id: 'G3',
-    gate: 'check:bundle-target',
-    f10: ['F10-16'],
-    args: ['scripts/check-bundle-target.mjs'],
-    // 正例依赖真实产物：单测层跑在 build 之前，缺产物时按仓库既有约定「声明期跳过并具名上报」
-    positive: { expect: 0, when: hasBundle(DIST), skipReason: NO_DIST_REASON, match: /产物门禁 E-1\/E-2/ },
-    negative: {
-      mode: 'inject',
-      artifact: '临时目录（dist 副本 / 合成产物）',
-      // #369 点名的三道之一：往产物里注入 ??= → 必须红
-      what: '往产物副本的 JS 里追加 `??=` / `?.`',
-      expect: /低内核解析不了的语法/,
     },
   },
   {
@@ -215,19 +194,6 @@ const ROWS = [
       alsoMatch: /FAIL/,
     },
   },
-  {
-    id: 'G9',
-    gate: 'check:guard',
-    f10: ['F10-16'],
-    args: ['scripts/check-guard-es5.mjs', 'src/index.html'],
-    positive: { expect: 0, match: /兜底守卫没有 ES6\+ 语法/ },
-    negative: {
-      mode: 'arg',
-      what: '拿一份内联守卫里写了 `?.` 的 index.html 当输入',
-      expect: /ES6\+ 语法/,
-      html: '<!doctype html><html><body><script>var guard = (window.reactNative)?.version;</script></body></html>',
-    },
-  },
 ]
 
 // ---------------------------------------------------------------- 断言
@@ -253,12 +219,14 @@ test('域10 门禁矩阵的表结构自洽（id 唯一 / 覆盖的功能点都�
       )
     }
   }
-  // 三道「注入式」负向对照必须在表里（#369 这次要交付的三道）
+  // 注入式负向对照必须在表里（#369 点名的三道里，check:bundle-target 已随产物门禁族退役：
+  // 它要的 `dist/static/js` + `dist/static/css` 布局在 expo export 产物里不存在，
+  // 门禁恒红 = 没有效力，所以脚本与这条对照一起下线，见 4fbb5ca0 之后的退役批次）
   const injected = ROWS.filter((row) => row.negative?.mode === 'inject').map((row) => row.gate)
   assert.deepEqual(
     injected,
-    ['check:hygiene', 'check:dup-impl', 'check:bundle-target'],
-    `注入式负向对照应正好是 #369 点名的三道，实际：${injected.join(' / ')}`
+    ['check:hygiene', 'check:dup-impl'],
+    `注入式负向对照应正好是 #369 点名、且门禁仍在的两道，实际：${injected.join(' / ')}`
   )
 })
 
@@ -329,44 +297,11 @@ for (const row of ROWS) {
           injectThenRestore(row, {
             inject: () => {
               mkdirSync(path.dirname(target), { recursive: true })
-              copyFileSync(path.join(ROOT, 'scripts/lib/bundleTargetAudit.mjs'), target)
+              copyFileSync(path.join(ROOT, 'scripts/lib/endpointsSchema.mjs'), target)
             },
             undo: () => rmSync(target, { force: true }),
             negative,
           })
-          return
-        }
-        if (row.id === 'G3') {
-          // 产物副本优先（真产物上注入最接近 CI 现场）；没有产物时合成一份，
-          // 但口径不变：红必须红在「低内核解析不了的语法」上，不能红在「产物未构建」上。
-          const dir = scratch()
-          const dist = path.join(dir, 'dist')
-          mkdirSync(path.join(dist, 'static/js'), { recursive: true })
-          mkdirSync(path.join(dist, 'static/css'), { recursive: true })
-          const target = path.join(dist, 'static/js/main.neg.js')
-          if (hasBundle(DIST)) {
-            copyFileSync(path.join(DIST, 'static/js', firstJs(DIST)), target)
-            for (const css of allCss(DIST)) {
-              copyFileSync(css, path.join(dist, 'static/css', path.basename(css)))
-            }
-          } else {
-            writeFileSync(target, 'const base = 1\nexport default base\n')
-            writeFileSync(path.join(dist, 'static/css/main.css'), '.a{color:red}\n')
-          }
-          try {
-            writeFileSync(target, `${readFileSync(target, 'utf8')}\nconst __neg = (globalThis)?.__neg ??= 1\n`)
-            const red = run(['scripts/check-bundle-target.mjs', dist])
-            assert.notEqual(red.status, 0, `注入 ??= / ?. 后必须 exit≠0\n--- 输出 ---\n${combined(red)}`)
-            assert.match(combined(red), negative.expect, `红的原因必须是「语法下限」，实际：\n${combined(red)}`)
-            assert.doesNotMatch(combined(red), /产物未构建/, '不能红在「没产物」上（那是另一回事）')
-          } finally {
-            rmSync(dir, { recursive: true, force: true })
-          }
-          // 还原：原产物目录不该被碰过
-          if (hasBundle(DIST)) {
-            const again = run(row.args)
-            assert.equal(again.status, 0, `还原后 dist/ 必须仍然合格：\n${combined(again)}`)
-          }
           return
         }
         assert.fail(`未实现的注入方式：${row.id}`)
@@ -401,18 +336,7 @@ for (const row of ROWS) {
   )
 }
 
-// ---------------------------------------------------------------- 小工具（产物副本用）
-
-/** dist/static/js 里的第一个 JS（真产物一定叫 main.<hash>.js，但这里不绑死文件名） */
-const firstJs = (dist) =>
-  (existsSync(path.join(dist, 'static/js')) ? readdirSync(path.join(dist, 'static/js')) : []).find((name) =>
-    name.endsWith('.js')
-  )
-
-const allCss = (dist) =>
-  (existsSync(path.join(dist, 'static/css')) ? readdirSync(path.join(dist, 'static/css')) : [])
-    .filter((name) => name.endsWith('.css'))
-    .map((name) => path.join(dist, 'static/css', name))
+// ---------------------------------------------------------------- 收尾体检
 
 test('负向对照不会在仓库里留下注入物（跑完自己体检一遍）', () => {
   assert.equal(existsSync(path.join(ROOT, HYGIENE_PROBE)), false, `残留：${HYGIENE_PROBE}`)

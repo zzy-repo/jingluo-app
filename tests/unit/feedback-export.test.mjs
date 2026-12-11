@@ -1,18 +1,11 @@
 // [layer: unit | real export source + injected snapshot/save mocks, zero network]
-// #507：`__ENDPOINTS__` 全局兜底 —— 装载即挂（幂等）。单跑本文件（不经 run-layer 的 `--import` 预加载）也不会
-// `ReferenceError: __ENDPOINTS__ is not defined`；走门禁时与预加载是同一份模块，无副作用叠加。
-import '../helpers/injected.mjs'
-
-import { registerHooks } from 'node:module'
+import { installTsResolve } from '../helpers/dom-env.mjs'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-registerHooks({ resolve(specifier, context, nextResolve) {
-  if (specifier === '@capacitor/core') return { url: 'data:text/javascript,export const Capacitor = {}; export const CapacitorHttp = {};', shortCircuit: true }
-  try { return nextResolve(specifier, context) } catch (error) {
-    if (specifier.startsWith('.') && specifier.endsWith('.js')) return nextResolve(specifier.slice(0, -3) + '.ts', context)
-    throw error
-  }
-} })
+installTsResolve({
+  // 内联 data URL 原样保留（installTsResolve 认得出 `data:` 是 URL，不会再按仓库相对路径转一遍）
+  stubs: { '@capacitor/core': 'data:text/javascript,export const Capacitor = {}; export const CapacitorHttp = {};' },
+})
 const { buildFeedbackExport, prepareFeedbackExport, saveFeedbackExport, MAX_EXPORT_BYTES } = await import('../../src/services/diagnostics/export.ts')
 const snapshot = (logs = []) => ({ schemaVersion: 1,
   app: { version: '1.4.0-beta.6', versionCode: 104006, platform: 'android', buildType: 'standard' },

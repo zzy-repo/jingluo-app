@@ -1,11 +1,14 @@
 import { Capacitor, CapacitorHttp } from '@capacitor/core'
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb'
-import { MAX_LOG_ENTRIES, MAX_LOG_MESSAGE_LENGTH } from './config.js'
+import { getAppConfig } from '@jingluo/app-config'
+import { gzipSync } from 'fflate'
+import { FEEDBACK_PATH, MAX_LOG_ENTRIES, MAX_LOG_MESSAGE_LENGTH } from './config.js'
 import {
   FEEDBACK_SCHEMA_VERSION,
   type AppInfo,
   type DeviceInfo,
   type EventKind,
+  type FeedbackCategory,
   type LogEntry,
   type LogLevel,
   type LogMeta,
@@ -17,7 +20,6 @@ import { endpointKeyFromUrl, sanitizeMeta } from './fields.js'
 import { bytesPerSecond } from './timing.js'
 import { readCapabilityTruth } from './capabilityTruth.js'
 import { isFetchPatched } from '../../utils/capabilities.js'
-import { normalizeStorageEstimate } from '../storage.js'
 
 /**
  * 采集层：只负责「记什么」。
@@ -71,7 +73,7 @@ export const UNKNOWN_HOST = 'unknown'
 /**
  * 只取 host（**不含端口、不含 query/fragment、不含 userinfo**），用于区分「直连官方」还是「自建中转」。
  *
- * - 绝对地址：取 URL.hostname —— 它是 IP 就照实记 IP（本仓只出现过一处旧池域），排查必需；
+ * - 绝对地址：取 URL.hostname —— 它是 IP 就照实记 IP（如 203.0.113.7，此处只是示例，不指任何线上机器），排查必需；
  * - 相对地址（/v1/messages）：真实目标是当前页面的 origin，取 location.hostname；
  * - 解析失败：正则兜底，剥协议头、userinfo、端口，再走一遍脱敏规则，确保 host 不会绕过脱敏。
  */
@@ -251,6 +253,7 @@ export const record = (
   }
   push(entry)
   maybeProbeUiNotice(kind, entry.meta)
+  maybeEnqueueTelemetryFromRecord(entry)
   return entry
 }
 
@@ -330,11 +333,12 @@ const restore = async (): Promise<void> => {
 
 const UNKNOWN = 'unknown'
 
-/** 构建期注入的应用版本（rspack DefinePlugin），取不到时读 html meta */
+/** 构建期注入的应用版本（来源见 @jingluo/app-config），取不到时读 html meta */
 const readAppVersion = (): string => {
   try {
-    if (typeof __APP_VERSION__ !== 'undefined' && __APP_VERSION__) {
-      return String(__APP_VERSION__)
+    const injected = getAppConfig().version.version
+    if (injected) {
+      return String(injected)
     }
   } catch {
     // 非打包环境（node 直接 import 源码）
@@ -353,9 +357,7 @@ const readAppVersion = (): string => {
 /** 构建期注入的 versionCode（来自 android/app/build.gradle） */
 const readVersionCode = (): number => {
   try {
-    if (typeof __APP_VERSION_CODE__ !== 'undefined') {
-      return Number(__APP_VERSION_CODE__) || 0
-    }
+    return Number(getAppConfig().version.versionCode) || 0
   } catch {
     // 非打包环境
   }
@@ -364,7 +366,7 @@ const readVersionCode = (): number => {
 
 const readBuildType = (): string => {
   try {
-    return typeof __INTERNAL_BUILD__ !== 'undefined' && __INTERNAL_BUILD__ ? 'internal' : 'standard'
+    return getAppConfig().build.internalBuild ? 'internal' : 'standard'
   } catch {
     return 'standard'
   }
@@ -609,33 +611,10 @@ const defaultFacts: SnapshotFacts = {
   configured: false,
 }
 
-/**
- * 快照里的「已占用字节」。收口规则见 `services/storage.ts`：脏值（设备实测 `usage ≈ UINT64_MAX`）
- * 当**未知**（`undefined`），不把读不懂的数写进诊断包 —— 否则下游会把 1.8e19 当真实占用算。
- */
 const readStorageBytes = async (): Promise<number | undefined> => {
   try {
-    const space = normalizeStorageEstimate(await navigator.storage.estimate())
-    return space?.usage
-  } catch {
-    return undefined
-  }
-}
-
-/**
- * `navigator.storage.persisted()`：整库有没有被批准「持久化」。
- *
- * 为什么必须进诊断包：`false` 表示这份数据只是 best-effort —— 系统可以随时把整库淘汰掉，
- * 而应用侧一条错都不会有（界面表现是「清后台再打开，列表空的、连横幅都没有」）。
- * 有了这个布尔，「用户说记录没了但我们查不到任何写失败」就有了一条可验证的解释。
- */
-const readStoragePersisted = async (): Promise<boolean | undefined> => {
-  try {
-    const storage = (navigator as Navigator & { storage?: StorageManager }).storage
-    if (!storage || typeof storage.persisted !== 'function') {
-      return undefined
-    }
-    return await storage.persisted()
+    const estimate = await navigator.storage.estimate()
+    return typeof estimate.usage === 'number' ? estimate.usage : undefined
   } catch {
     return undefined
   }
@@ -652,7 +631,6 @@ export const captureStateSnapshot = async (reason: string): Promise<LogEntry> =>
     // 拿不到就用默认值，快照本身仍然要写
   }
   const storageBytes = await readStorageBytes()
-  const storagePersisted = await readStoragePersisted()
   return record('state_snapshot', 'info', `state: sessions=${facts.sessions} files=${facts.files} ${facts.provider}/${facts.model} view=${facts.view}`, {
     reason,
     sessions: facts.sessions,
@@ -662,47 +640,8 @@ export const captureStateSnapshot = async (reason: string): Promise<LogEntry> =>
     view: facts.view,
     configured: facts.configured,
     ...(storageBytes === undefined ? {} : { storageBytes }),
-    ...(storagePersisted === undefined ? {} : { 'storage.persisted': storagePersisted }),
   })
 }
-
-/**
- * 本机保存失败（P0「清后台后聊天记录不见了」）：**必须留下证据**。
- *
- * 改造前这条信息只活在内存里（`sessionSaveErrors`），进程一结束就没了 —— 用户重启后
- * 既丢数据又不知道自己丢了，我们也拿不到任何线索。现在每次失败都写一条 error 级日志，
- * 带 `kind` / `error.name` / 涉及的 store / 该会话消息条数 / 附件字节数。
- *
- * **只记元数据**：会话正文、附件正文、文件名一个都不进这条（`strippedFields` 只有字段路径）。
- */
-export type StorageSaveFailureReport = {
-  /** `classifyStorageFailure()` 的四类取值 */
-  kind: string
-  /** 失败涉及的 object store（逗号分隔） */
-  stores: string
-  /** 该会话的消息条数（体积感：几 KB 的会话不该被几 MB 的 blob 拖下水） */
-  messages: number
-  /** 同一轮要写的附件字节数 */
-  attachmentBytes: number
-  /** 兜底剔除掉的字段路径（不含值） */
-  strippedFields?: readonly string[]
-  /** 哪个调用点报的（`save session` / `retry save` …），写进 msg，便于按它筛 */
-  step: string
-}
-
-export const reportStorageSaveFailure = (
-  report: StorageSaveFailureReport,
-  error?: unknown
-): LogEntry =>
-  recordError(`storage.saveFailure: ${report.kind} @ ${report.step}`, {
-    ...(report.strippedFields === undefined || report.strippedFields.length === 0
-      ? {}
-      : { 'storage.stripped': report.strippedFields.join(',') }),
-    'storage.kind': report.kind,
-    'storage.stores': report.stores,
-    'storage.messages': report.messages,
-    'storage.attachmentBytes': report.attachmentBytes,
-  }, error)
 
 export type ActionRecord = { t: number; action: string }
 
@@ -1041,17 +980,8 @@ const installConsoleHook = (): void => {
     const original = console[level].bind(console)
     console[level] = (...args: unknown[]) => {
       try {
-        /**
-         * meta 不能只有一个 `stage`（#301 表 3 / `check-log-coverage` R3）：这条埋点记的是**别人**的
-         * console 输出，光有「来自 console hook」切不出维度；且 `console.error(err)` 这种最常见写法里
-         * `safeString(err)` 只留 `Error: xxx`，**栈在这一步就没了**。故补实参个数，并在首个实参是
-         * `Error` 时并入 `errorMeta`（`error.name` / `error.stack` / `http.status`，与 window.onerror /
-         * unhandledrejection 同一套字段）。
-         */
         record(level === 'warn' ? 'warning' : 'error', level, args.map((arg) => safeString(arg)).join(' '), {
           stage: 'console',
-          'console.args': args.length,
-          ...(args[0] instanceof Error ? errorMeta(args[0]) : {}),
         })
       } catch {
         // 采集异常不能影响业务日志输出
@@ -1131,6 +1061,7 @@ const installFetchHook = (): void => {
     return
   }
   const original = window.fetch.bind(window)
+  unhookedFetch = original
   // @types/node 的 undici fetch 与 DOM 的 fetch 重载不同，这里按 DOM 的签名接管
   const patched = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const startedAt = Date.now()
@@ -1463,6 +1394,8 @@ const installVisibilityHook = (): void => {
     })
     if (!hidden) {
       void captureStateSnapshot('resume')
+    } else {
+      void flushTelemetryBatch('background')
     }
   })
 }
@@ -1637,6 +1570,7 @@ export const initCollector = async (options: CollectorOptions = {}): Promise<voi
   // 渲染进程死过一次的话，这里把它补回诊断日志（原生侧落盘 -> JS 缓冲）。
   await drainNativeRenderProcessEvents()
   await restore()
+  await restoreTelemetryQueue()
   void captureStateSnapshot('launch')
   snapshotTimer ??= setInterval(() => {
     void captureStateSnapshot('interval')
@@ -1659,4 +1593,758 @@ export const getSnapshot = (): LogSnapshot => {
 export const getLogCount = (): number => {
   prune()
   return entries.length
+}
+
+// ---------------------------------------------------------------- 脱敏埋点聚合队列 & 透明反馈服务
+
+export const TELEMETRY_QUEUE_MAX = 200
+export const TELEMETRY_BATCH_SIZE = 20
+export const TELEMETRY_SAMPLE_RATE = 0.1
+export const FEEDBACK_BREADCRUMB_LIMIT = 30
+
+const TELEMETRY_REDACTED = '[REDACTED]'
+const SENSITIVE_TELEMETRY_KEY =
+  /(?:password|passwd|token|secret|api[_-]?key|authorization|card|content|prompt|android[_-]?id|device[_-]?id|phone|cookie|signature|credential)/i
+const TEXT_TELEMETRY_KEY = /(?:^|[._-])text$|text$/i
+const CODE_TELEMETRY_KEY = /(?:^|[._-])code$|code$/i
+const WHITELISTED_ENUM_CODE_KEYS = new Set([
+  'errorcode',
+  'statuscode',
+  'upstreamcode',
+  'billing.quota.code',
+  'error.code',
+])
+const ERROR_ENUM_CODE_VALUE = /^[a-z][a-z0-9_.-]{1,63}$/i
+const CARD_DASHED_CODE_VALUE = /^[A-Z0-9]{4}(?:-[A-Z0-9]{4}){2,4}$/i
+const DIGITS_ONLY_VALUE = /^\d+$/
+
+const EMAIL_FILE_TLD = /^(?:png|jpe?g|gif|webp|svg|ico|avif|js|mjs|cjs|ts|tsx|jsx|css|json|txt|log|md|html|map)$/i
+const TELEMETRY_EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z][A-Za-z0-9-]*(?:\.[A-Za-z0-9-]+)*\.([A-Za-z]{2,})/g
+const TELEMETRY_SK_RE = /sk-[A-Za-z0-9_-]+/g
+const TELEMETRY_BEARER_RE = /Bearer\s+\S+/gi
+const TELEMETRY_DEVICE_RE = /(^|[^0-9A-Za-z-])(d-[0-9a-f]{32})(?![0-9A-Za-z-])/gi
+const TELEMETRY_CARD_DASH_RE = /(^|[^0-9A-Za-z-])([A-Z0-9]{4}(?:-[A-Z0-9]{4}){3,4})(?![0-9A-Za-z-])/g
+
+let unhookedFetch: typeof fetch | null = null
+
+const scrubTelemetryString = (value: string): string =>
+  value
+    .replace(TELEMETRY_SK_RE, TELEMETRY_REDACTED)
+    .replace(TELEMETRY_BEARER_RE, TELEMETRY_REDACTED)
+    .replace(TELEMETRY_EMAIL_RE, (match: string, tld: string) =>
+      EMAIL_FILE_TLD.test(tld) ? match : TELEMETRY_REDACTED
+    )
+    .replace(TELEMETRY_DEVICE_RE, (_m: string, lead: string) => `${lead}${TELEMETRY_REDACTED}`)
+    .replace(TELEMETRY_CARD_DASH_RE, (_m: string, lead: string) => `${lead}${TELEMETRY_REDACTED}`)
+
+const isSensitiveTelemetryKey = (key: string, value: unknown): boolean => {
+  const lower = key.toLowerCase()
+  if (WHITELISTED_ENUM_CODE_KEYS.has(lower)) {
+    return false
+  }
+  if (SENSITIVE_TELEMETRY_KEY.test(key) || TEXT_TELEMETRY_KEY.test(key)) {
+    return true
+  }
+  if (CODE_TELEMETRY_KEY.test(key)) {
+    if (lower !== 'code') {
+      // cardCode / verifyCode / smsCode / redeemCode / inviteCode 等敏感码键名一律脱敏
+      return true
+    }
+    // 键名恰好是 `code`：仅当取值是数字或短错误枚举串（非卡密、非纯数字验证码）时放行
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      return false
+    }
+    if (typeof value === 'string') {
+      const trimmed = value.trim()
+      if (
+        ERROR_ENUM_CODE_VALUE.test(trimmed) &&
+        !CARD_DASHED_CODE_VALUE.test(trimmed) &&
+        !DIGITS_ONLY_VALUE.test(trimmed)
+      ) {
+        return false
+      }
+    }
+    return true
+  }
+  return false
+}
+
+/**
+ * 严格隐私脱敏器（遥测入口）：
+ * 敏感键名或命中 `sk-*` / `Bearer *` / 邮箱 / 设备码 / 卡密的字符串值一律替换为 `[REDACTED]`；
+ * 对白名单错误枚举码（`errorCode` / `statusCode` / `upstreamCode` 或错误枚举型 `code`）保留原值，同时不放过卡密与验证码。
+ */
+export const scrubTelemetryPayload = <T>(payload: T): T => {
+  const seen = new WeakSet<object>()
+  const visit = (value: unknown): unknown => {
+    if (typeof value === 'string') {
+      return scrubTelemetryString(value)
+    }
+    if (value === null || typeof value !== 'object') {
+      return value
+    }
+    if (seen.has(value)) {
+      return '[Circular]'
+    }
+    seen.add(value)
+    if (Array.isArray(value)) {
+      return value.map((item) => visit(item))
+    }
+    const out: Record<string, unknown> = {}
+    let entriesList: [string, unknown][]
+    try {
+      entriesList = Object.entries(value as Record<string, unknown>)
+    } catch {
+      return out
+    }
+    for (const [key, item] of entriesList) {
+      if (isSensitiveTelemetryKey(key, item)) {
+        out[key] = TELEMETRY_REDACTED
+      } else {
+        out[key] = visit(item)
+      }
+    }
+    return out
+  }
+  return visit(payload) as T
+}
+
+export type TelemetryPriority = 'critical' | 'normal'
+
+export type TelemetryEvent = {
+  readonly id: string
+  readonly t: number
+  readonly event: string
+  readonly level: LogLevel
+  readonly priority: TelemetryPriority
+  readonly payload: Record<string, unknown>
+}
+
+export type TelemetryStoragePort = {
+  read(): Promise<TelemetryEvent[]> | TelemetryEvent[]
+  write(events: readonly TelemetryEvent[]): Promise<void> | void
+  clear?(): Promise<void> | void
+}
+
+export type TelemetryFlushRequest = {
+  readonly url: string
+  readonly reason: string
+  readonly count: number
+  readonly compressedBody: Uint8Array
+  readonly headers: Record<string, string>
+}
+
+export type TelemetryTransport = (
+  request: TelemetryFlushRequest
+) => Promise<{ ok: boolean; status?: number }>
+
+export type TelemetryConfig = {
+  storage?: TelemetryStoragePort | null
+  transport?: TelemetryTransport | null
+  endpointUrl?: string | null
+  random?: () => number
+  now?: () => number
+  getAccessToken?: () => string | null | undefined
+}
+
+export type TelemetryFlushResult = {
+  readonly ok: boolean
+  readonly sent: number
+  readonly reason: string
+  readonly status?: number
+  readonly error?: string
+}
+
+let telemetryQueue: TelemetryEvent[] = []
+let telemetryConfig: TelemetryConfig = {}
+let telemetryFlushInFlight: Promise<TelemetryFlushResult> | null = null
+const recentBillingFailureIds = new Set<string>()
+
+const telemetryRandom = (): number => (telemetryConfig.random ? telemetryConfig.random() : Math.random())
+const telemetryNow = (): number => (telemetryConfig.now ? telemetryConfig.now() : Date.now())
+
+const persistTelemetryQueue = (): void => {
+  const storage = telemetryConfig.storage
+  if (!storage) {
+    return
+  }
+  try {
+    void Promise.resolve(storage.write(telemetryQueue.slice())).catch(() => undefined)
+  } catch {
+    // 持久化失败不影响内存队列与主业务
+  }
+}
+
+const isProtectedTelemetryEvent = (item: TelemetryEvent): boolean =>
+  item.event.startsWith('billing.') || item.event.includes('crash')
+
+const isCriticalTelemetryEvent = (
+  eventName: string,
+  level: LogLevel,
+  payload: Record<string, unknown>
+): boolean => {
+  if (level === 'error') {
+    return true
+  }
+  const lower = eventName.toLowerCase()
+  if (
+    lower.startsWith('billing.') ||
+    lower.includes('error') ||
+    lower.includes('blocked') ||
+    lower.includes('crash') ||
+    lower === 'render_process_gone'
+  ) {
+    return true
+  }
+  const status = payload['status']
+  const reason = payload['reason']
+  return (
+    status === 'error' ||
+    status === 'blocked' ||
+    reason === 'blocked' ||
+    payload['crash'] === true ||
+    payload['didCrash'] === true
+  )
+}
+
+const insertTelemetryEvent = (item: TelemetryEvent): boolean => {
+  if (telemetryQueue.length >= TELEMETRY_QUEUE_MAX) {
+    const normalIdx = telemetryQueue.findIndex((entry) => entry.priority === 'normal')
+    if (normalIdx >= 0) {
+      telemetryQueue.splice(normalIdx, 1)
+    } else if (item.priority === 'normal') {
+      return false
+    } else {
+      const nonProtectedIdx = telemetryQueue.findIndex((entry) => !isProtectedTelemetryEvent(entry))
+      if (nonProtectedIdx >= 0) {
+        telemetryQueue.splice(nonProtectedIdx, 1)
+      } else if (!isProtectedTelemetryEvent(item)) {
+        return false
+      } else {
+        telemetryQueue.shift()
+      }
+    }
+  }
+  telemetryQueue.push(item)
+  persistTelemetryQueue()
+  return true
+}
+
+const resolveBuiltinGatewayBase = (): string | null => {
+  try {
+    const config = getAppConfig()
+    const candidate = config.endpoints.consume?.baseUrl || config.endpoints.chatBaseUrl || ''
+    const trimmed = candidate.trim().replace(/\/+$/, '')
+    return trimmed === '' ? null : trimmed
+  } catch {
+    return null
+  }
+}
+
+const resolveTelemetryBatchPath = (): string => {
+  try {
+    const prefix = getAppConfig().endpoints.consume?.apiV1Prefix?.trim().replace(/\/+$/, '')
+    if (prefix) {
+      return `${prefix}/telemetry/batch`
+    }
+  } catch {
+    // 裸单测环境未注入端点表
+  }
+  const feedbackPrefix = FEEDBACK_PATH.slice(0, FEEDBACK_PATH.lastIndexOf('/'))
+  return `${feedbackPrefix}/telemetry/batch`
+}
+
+const resolveTelemetryBatchUrl = (): string | null => {
+  if (typeof telemetryConfig.endpointUrl === 'string' && telemetryConfig.endpointUrl.trim() !== '') {
+    return telemetryConfig.endpointUrl.trim()
+  }
+  const base = resolveBuiltinGatewayBase()
+  return base === null ? null : `${base}${resolveTelemetryBatchPath()}`
+}
+
+const resolveFeedbackSubmitUrl = (explicitBaseUrl?: string): string | null => {
+  if (typeof explicitBaseUrl === 'string' && explicitBaseUrl.trim() !== '') {
+    const normalized = explicitBaseUrl.trim().replace(/\/+$/, '')
+    return normalized.endsWith(FEEDBACK_PATH) ? normalized : `${normalized}${FEEDBACK_PATH}`
+  }
+  try {
+    const feedbackUrl = getAppConfig().endpoints.feedbackUrl?.trim()
+    if (feedbackUrl) {
+      return feedbackUrl
+    }
+  } catch {
+    // 裸单测环境未注入端点表
+  }
+  const base = resolveBuiltinGatewayBase()
+  return base === null ? null : `${base}${FEEDBACK_PATH}`
+}
+
+const canAutoFlushTelemetry = (): boolean => {
+  if (typeof telemetryConfig.transport === 'function') {
+    return true
+  }
+  if (typeof telemetryConfig.endpointUrl === 'string' && telemetryConfig.endpointUrl.trim() !== '') {
+    return typeof fetch === 'function'
+  }
+  return typeof window !== 'undefined' && resolveTelemetryBatchUrl() !== null
+}
+
+/** 注入遥测存储、传输端口或采样随机源（生产接线与单测共用） */
+export const configureTelemetry = (config: TelemetryConfig): void => {
+  telemetryConfig = { ...telemetryConfig, ...config }
+}
+
+/** 重置遥测队列与配置（仅供单测隔离使用） */
+export const resetTelemetryForTest = (): void => {
+  telemetryQueue = []
+  telemetryConfig = {}
+  telemetryFlushInFlight = null
+  recentBillingFailureIds.clear()
+}
+
+export const getTelemetryQueue = (): readonly TelemetryEvent[] => telemetryQueue.slice()
+
+/** 从可注入持久化存储恢复未上报事件 */
+export const restoreTelemetryQueue = async (): Promise<void> => {
+  const storage = telemetryConfig.storage
+  if (!storage) {
+    return
+  }
+  try {
+    const loaded = await storage.read()
+    if (!Array.isArray(loaded) || loaded.length === 0) {
+      return
+    }
+    const existingIds = new Set(telemetryQueue.map((item) => item.id))
+    for (const raw of loaded) {
+      if (!raw || typeof raw !== 'object' || typeof raw.id !== 'string' || existingIds.has(raw.id)) {
+        continue
+      }
+      const scrubbedPayload = scrubTelemetryPayload(
+        raw.payload && typeof raw.payload === 'object' ? raw.payload : {}
+      )
+      const priority: TelemetryPriority =
+        raw.priority === 'critical' || isCriticalTelemetryEvent(String(raw.event ?? ''), raw.level ?? 'info', scrubbedPayload)
+          ? 'critical'
+          : 'normal'
+      insertTelemetryEvent({
+        id: raw.id,
+        t: typeof raw.t === 'number' && Number.isFinite(raw.t) ? raw.t : telemetryNow(),
+        event: scrubTelemetryString(String(raw.event ?? 'unknown')),
+        level: raw.level === 'error' || raw.level === 'warn' || raw.level === 'info' ? raw.level : 'info',
+        priority,
+        payload: scrubbedPayload,
+      })
+      existingIds.add(raw.id)
+    }
+  } catch {
+    // 持久化恢复失败静默跳过
+  }
+}
+
+/**
+ * 遥测事件入队：
+ * - `error` / `blocked` / `crash` / `billing.*` 计费异常 100% 入队；
+ * - 常规 `ok` 性能指标按 10% 采样；
+ * - 环形缓冲上限 200 条，满载优先淘汰普通采样事件；
+ * - 满 20 条且可用时自动触发 Gzip 批量上报。
+ */
+export const enqueueTelemetry = (
+  eventName: string,
+  payload: Record<string, unknown> = {},
+  options: { level?: LogLevel; forceCritical?: boolean } = {}
+): TelemetryEvent | null => {
+  const level = options.level ?? 'info'
+  const critical = options.forceCritical === true || isCriticalTelemetryEvent(eventName, level, payload)
+  if (!critical && telemetryRandom() >= TELEMETRY_SAMPLE_RATE) {
+    return null
+  }
+  const scrubbedPayload = scrubTelemetryPayload(payload)
+  const item: TelemetryEvent = {
+    id: createId(),
+    t: telemetryNow(),
+    event: scrubTelemetryString(eventName),
+    level,
+    priority: critical ? 'critical' : 'normal',
+    payload: scrubbedPayload,
+  }
+  const inserted = insertTelemetryEvent(item)
+  if (!inserted) {
+    return null
+  }
+  if (telemetryQueue.length >= TELEMETRY_BATCH_SIZE && canAutoFlushTelemetry()) {
+    void flushTelemetryBatch('batch_full')
+  }
+  return item
+}
+
+function maybeEnqueueTelemetryFromRecord(entry: LogEntry): void {
+  if (entry.msg === 'billing.delivery.failed') {
+    return
+  }
+  const meta = (entry.meta ?? {}) as Record<string, unknown>
+  const critical =
+    entry.level === 'error' ||
+    entry.kind === 'error' ||
+    entry.kind === 'net_error' ||
+    entry.kind === 'import_error' ||
+    meta['reason'] === 'blocked' ||
+    meta['status'] === 'blocked' ||
+    meta['didCrash'] === true ||
+    entry.msg.includes('blocked') ||
+    entry.msg.includes('crash')
+  const perfMetric =
+    entry.kind === 'net_response' ||
+    entry.kind === 'chat_done' ||
+    entry.kind === 'longtask' ||
+    meta['status'] === 'ok' ||
+    typeof meta['durationMs'] === 'number'
+  if (!critical && !perfMetric) {
+    return
+  }
+  enqueueTelemetry(entry.kind, { msg: entry.msg, ...meta }, { level: entry.level, forceCritical: critical })
+}
+
+export type BillingDeliveryFailedInput = {
+  readonly clientRequestId?: string
+  readonly billingRoundId?: string
+  readonly errorCode?: string
+  readonly receivedAnswerChars: number
+  readonly detail?: string
+}
+
+/**
+ * 写入高优先级 `billing.delivery.failed` 事件（100% 入队，受淘汰保护），
+ * 供客户端批量回传内置网关执行自动冲正免单（VOID）。
+ */
+export const recordBillingDeliveryFailed = (input: BillingDeliveryFailedInput): LogEntry | null => {
+  const dedupKey = `${input.clientRequestId ?? ''}\u0000${input.billingRoundId ?? ''}\u0000${input.errorCode ?? ''}`
+  if (dedupKey !== '\u0000\u0000' && recentBillingFailureIds.has(dedupKey)) {
+    return null
+  }
+  if (dedupKey !== '\u0000\u0000') {
+    recentBillingFailureIds.add(dedupKey)
+    if (recentBillingFailureIds.size > 64) {
+      const oldest = recentBillingFailureIds.values().next().value
+      if (oldest !== undefined) {
+        recentBillingFailureIds.delete(oldest)
+      }
+    }
+  }
+  const meta: LogMeta = {
+    ...(input.clientRequestId ? { clientRequestId: input.clientRequestId } : {}),
+    ...(input.billingRoundId ? { billingRoundId: input.billingRoundId } : {}),
+    ...(input.errorCode ? { errorCode: input.errorCode } : {}),
+    receivedAnswerChars: input.receivedAnswerChars,
+    'billing.verdict': 'undelivered',
+  }
+  const entry = record('error', 'error', 'billing.delivery.failed', meta)
+  enqueueTelemetry(
+    'billing.delivery.failed',
+    {
+      ...meta,
+      ...(input.detail ? { detail: input.detail } : {}),
+    },
+    { level: 'error', forceCritical: true }
+  )
+  return entry
+}
+
+/**
+ * 使用 `fflate.gzipSync` 压缩遥测批次并发往内置网关 `POST /api/v1/telemetry/batch`。
+ * 仅在网关返回 2xx 时从离线队列移除已发送条目；失败保留在队列中等待下次补传。
+ */
+export const flushTelemetryBatch = (reason = 'manual'): Promise<TelemetryFlushResult> => {
+  if (telemetryFlushInFlight !== null) {
+    return telemetryFlushInFlight
+  }
+  telemetryFlushInFlight = (async (): Promise<TelemetryFlushResult> => {
+    if (telemetryQueue.length === 0) {
+      return { ok: true, sent: 0, reason }
+    }
+    const url = resolveTelemetryBatchUrl()
+    const transport = telemetryConfig.transport
+    if (url === null && typeof transport !== 'function') {
+      return { ok: false, sent: 0, reason, error: 'telemetry-endpoint-unavailable' }
+    }
+    const batchSize = reason === 'background' ? Math.max(TELEMETRY_BATCH_SIZE, 50) : TELEMETRY_BATCH_SIZE
+    const batch = telemetryQueue.slice(0, batchSize)
+    const scrubbedEvents = batch.map((item) => ({
+      ...item,
+      event: scrubTelemetryString(item.event),
+      payload: scrubTelemetryPayload(item.payload),
+    }))
+    const bodyObject = scrubTelemetryPayload({
+      schemaVersion: 1,
+      reason,
+      sentAt: telemetryNow(),
+      app: readAppInfo(),
+      client: { clientId: readClientId(), sessionId: readSessionId() },
+      events: scrubbedEvents,
+    })
+    const compressedBody = gzipSync(new TextEncoder().encode(JSON.stringify(bodyObject)))
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'Content-Encoding': 'gzip',
+      'X-Client-Request-Id': createId(),
+      'X-Jingluo-Feature': 'telemetry',
+      'X-Client-Version': readAppVersion(),
+    }
+    const accessToken = telemetryConfig.getAccessToken?.()?.trim()
+    if (accessToken) {
+      headers['Authorization'] = `Bearer ${accessToken}`
+    }
+    try {
+      let ok = false
+      let status: number | undefined
+      if (typeof transport === 'function') {
+        const res = await transport({
+          url: url ?? resolveTelemetryBatchPath(),
+          reason,
+          count: batch.length,
+          compressedBody,
+          headers,
+        })
+        ok = res.ok
+        status = res.status
+      } else {
+        const fetchImpl = unhookedFetch ?? (typeof fetch === 'function' ? fetch : null)
+        if (fetchImpl === null || url === null) {
+          return { ok: false, sent: 0, reason, error: 'fetch-unavailable' }
+        }
+        const response = await fetchImpl(url, {
+          method: 'POST',
+          headers,
+          body: compressedBody as unknown as BodyInit,
+        })
+        status = response.status
+        ok = response.ok
+      }
+      if (!ok) {
+        return { ok: false, sent: 0, reason, ...(status === undefined ? {} : { status }) }
+      }
+      const sentIds = new Set(batch.map((item) => item.id))
+      telemetryQueue = telemetryQueue.filter((item) => !sentIds.has(item.id))
+      persistTelemetryQueue()
+      return { ok: true, sent: batch.length, reason, ...(status === undefined ? {} : { status }) }
+    } catch (error) {
+      return {
+        ok: false,
+        sent: 0,
+        reason,
+        error: error instanceof Error ? error.message : String(error),
+      }
+    }
+  })().finally(() => {
+    telemetryFlushInFlight = null
+  })
+  return telemetryFlushInFlight
+}
+
+// ---------------------------------------------------------------- 两步透明反馈服务
+
+export type FeedbackDiagnosticContext = {
+  readonly requestId?: string
+  readonly clientRequestId?: string
+  readonly serverRequestId?: string
+  readonly errorTier?: string
+  readonly errorCode?: string
+  readonly category?: FeedbackCategory
+  readonly contact?: string
+}
+
+export type FeedbackDiagnosticPreview = {
+  readonly schemaVersion: typeof FEEDBACK_SCHEMA_VERSION
+  readonly generatedAt: number
+  readonly app: AppInfo
+  readonly device: Pick<DeviceInfo, 'model' | 'androidVersion' | 'webviewVersion' | 'screen' | 'locale'>
+  readonly requestId: string | null
+  readonly clientRequestId: string | null
+  readonly serverRequestId: string | null
+  readonly errorTier: string | null
+  readonly errorCode: string | null
+  readonly category: FeedbackCategory
+  readonly breadcrumbs: readonly LogEntry[]
+  readonly summaryText: string
+}
+
+const findLastRequestId = (logs: readonly LogEntry[]): string | null => {
+  for (let i = logs.length - 1; i >= 0; i -= 1) {
+    const meta = logs[i]?.meta
+    if (!meta) {
+      continue
+    }
+    const candidate =
+      meta['serverRequestId'] ??
+      meta['request.id.echoed'] ??
+      meta['clientRequestId'] ??
+      meta['requestId'] ??
+      meta['request.id']
+    if (typeof candidate === 'string' && candidate.trim() !== '') {
+      return candidate.trim()
+    }
+  }
+  return null
+}
+
+const inferErrorTier = (logs: readonly LogEntry[]): string | null => {
+  for (let i = logs.length - 1; i >= 0; i -= 1) {
+    const entry = logs[i]
+    if (!entry || entry.level !== 'error') {
+      continue
+    }
+    const condition = entry.meta?.['ui.condition'] ?? entry.meta?.['reason'] ?? entry.meta?.['errorCode']
+    if (typeof condition === 'string' && condition.trim() !== '') {
+      return condition.trim()
+    }
+    return entry.kind
+  }
+  return null
+}
+
+/**
+ * 第一步：生成用户可读的结构化脱敏快照（最近 30 条面包屑、当前失败 requestId、错误档位、版本与平台）。
+ */
+export const createFeedbackDiagnosticPreview = (
+  context: FeedbackDiagnosticContext = {}
+): FeedbackDiagnosticPreview => {
+  const snapshot = getSnapshot()
+  const breadcrumbs = snapshot.logs.slice(-FEEDBACK_BREADCRUMB_LIMIT).map((entry) => ({
+    t: entry.t,
+    kind: entry.kind,
+    level: entry.level,
+    msg: scrubTelemetryString(truncate(redact(entry.msg), MAX_MSG_LENGTH)),
+    ...(entry.meta ? { meta: scrubTelemetryPayload(entry.meta) } : {}),
+  }))
+  const clientRequestId = context.clientRequestId?.trim() || null
+  const serverRequestId = context.serverRequestId?.trim() || null
+  const requestId =
+    context.requestId?.trim() || serverRequestId || clientRequestId || findLastRequestId(breadcrumbs)
+  const errorTier = context.errorTier?.trim() || inferErrorTier(breadcrumbs)
+  const errorCode = context.errorCode?.trim() || null
+  const app = scrubTelemetryPayload(snapshot.app)
+  const device = scrubTelemetryPayload({
+    model: snapshot.device.model,
+    androidVersion: snapshot.device.androidVersion,
+    webviewVersion: snapshot.device.webviewVersion,
+    screen: snapshot.device.screen,
+    locale: snapshot.device.locale,
+  })
+  const lines = [
+    `版本: ${app.version} (${app.versionCode}) [${app.buildType}]`,
+    `平台: ${app.platform} / ${device.model}`,
+    `请求 ID: ${requestId ?? 'none'}`,
+    `错误档位: ${errorTier ?? 'none'}${errorCode ? ` (${errorCode})` : ''}`,
+    `最近面包屑 (${breadcrumbs.length} 条):`,
+    ...breadcrumbs.map(
+      (entry) => `[${new Date(entry.t).toISOString()}] ${entry.level}/${entry.kind}: ${entry.msg}`
+    ),
+  ]
+  return {
+    schemaVersion: FEEDBACK_SCHEMA_VERSION,
+    generatedAt: telemetryNow(),
+    app,
+    device,
+    requestId,
+    clientRequestId,
+    serverRequestId,
+    errorTier,
+    errorCode,
+    category: context.category ?? 'bug',
+    breadcrumbs,
+    summaryText: scrubTelemetryString(lines.join('\n')),
+  }
+}
+
+export type SubmitFeedbackOptions = {
+  readonly contact?: string
+  readonly category?: FeedbackCategory
+  readonly baseUrl?: string
+  readonly endpointUrl?: string
+  readonly accessToken?: string
+  readonly fetchImpl?: typeof fetch
+  readonly signal?: AbortSignal
+}
+
+export type SubmitFeedbackResult =
+  | { readonly ok: true; readonly id: string; readonly status: number }
+  | { readonly ok: false; readonly error: string; readonly status?: number }
+
+/**
+ * 第二步：将用户确认过的脱敏快照与附言提交至内置网关 `POST /api/v1/feedback`。
+ */
+export const submitFeedbackToGateway = async (
+  preview: FeedbackDiagnosticPreview,
+  userNote: string,
+  options: SubmitFeedbackOptions = {}
+): Promise<SubmitFeedbackResult> => {
+  const url = options.endpointUrl ?? resolveFeedbackSubmitUrl(options.baseUrl)
+  if (!url) {
+    return { ok: false, error: 'feedback-endpoint-unavailable' }
+  }
+  const fetchImpl = options.fetchImpl ?? unhookedFetch ?? (typeof fetch === 'function' ? fetch : null)
+  if (!fetchImpl) {
+    return { ok: false, error: 'fetch-unavailable' }
+  }
+  const scrubbedPreview = scrubTelemetryPayload(preview)
+  const cleanNote = scrubTelemetryString(redact(typeof userNote === 'string' ? userNote : ''))
+  const cleanContact = scrubTelemetryString(redact(typeof options.contact === 'string' ? options.contact : ''))
+  const category = options.category ?? preview.category ?? 'bug'
+  const body = {
+    schemaVersion: scrubbedPreview.schemaVersion,
+    app: scrubbedPreview.app,
+    device: scrubbedPreview.device,
+    requestId: scrubbedPreview.requestId,
+    clientRequestId: scrubbedPreview.clientRequestId,
+    serverRequestId: scrubbedPreview.serverRequestId,
+    errorTier: scrubbedPreview.errorTier,
+    errorCode: scrubbedPreview.errorCode,
+    feedback: {
+      category,
+      description: cleanNote,
+      contact: cleanContact,
+    },
+    logs: scrubbedPreview.breadcrumbs,
+    summaryText: scrubbedPreview.summaryText,
+  }
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+    'X-Client-Request-Id': createId(),
+    'X-Jingluo-Feature': 'telemetry',
+    'X-Client-Version': readAppVersion(),
+  }
+  const token = options.accessToken?.trim() ?? telemetryConfig.getAccessToken?.()?.trim()
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`
+  }
+  try {
+    const response = await fetchImpl(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      ...(options.signal ? { signal: options.signal } : {}),
+    })
+    let parsed: unknown = null
+    try {
+      parsed = await response.json()
+    } catch {
+      parsed = null
+    }
+    if (!response.ok) {
+      return { ok: false, status: response.status, error: `HTTP ${response.status}` }
+    }
+    const recordObj = parsed !== null && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {}
+    const nested =
+      recordObj['data'] !== null && typeof recordObj['data'] === 'object'
+        ? (recordObj['data'] as Record<string, unknown>)
+        : {}
+    const id =
+      [recordObj['id'], recordObj['feedbackId'], nested['id'], nested['feedbackId']].find(
+        (v): v is string => typeof v === 'string' && v.trim() !== ''
+      ) ?? ''
+    return id ? { ok: true, id: id.trim(), status: response.status } : { ok: false, status: response.status, error: 'missing-feedback-id' }
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
+  }
 }

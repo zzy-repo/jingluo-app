@@ -1,5 +1,6 @@
 import { Capacitor, CapacitorHttp } from '@capacitor/core'
 import { translate, type TranslationMessage } from '../../i18n/index.js'
+import type { ContextSyncCallOption } from '../../../packages/core/src/contextSync/index.js'
 import {
   getBaseUrl,
   getCurrentSpec,
@@ -9,20 +10,37 @@ import {
   normalizeBaseUrl,
 } from './apiConfig.js'
 import { markKeyRejected } from './keyRejection.js'
-import { syncThirdPartyProtocol } from './protocolDetect.js'
-import { OpenAIStreamError, toOpenAIRequest, translateOpenAIStream } from './openaiAdapter.js'
-import { timeoutsFor, type ProviderSpec } from './providers.js'
-import { sessionIdHeaders } from './sessionId.js'
-import { parseModelPayload } from './modelPayload.js'
+import type { BillingDeliveryFailedInput } from '../diagnostics/collector.js'
+import { isNetworkError } from '../net/port.js'
+import type {
+  NetworkError,
+  NetworkErrorKind,
+  NetworkRequest,
+  NetworkRequestFeature,
+  NetworkStreamResponse,
+} from '../net/port.js'
+import { createWebNetworkPort } from '../net/web.js'
+import { resolveNetProbe } from '../net/probe.js'
+import type { NetProbeResult } from '../net/probe.js'
+import type { ProviderKind, ProviderSpec } from './providers.js'
+import type { BillingReceipt } from './sse.js'
 export { parseModelPayload, pickModelIds } from './modelPayload.js'
-import { readMessageEvent } from './parseEvent.js'
 import {
-  StreamFirstTokenTimeoutError,
-  StreamIdleTimeoutError,
-  readServerSentEvents,
-  type StreamBudgets,
-} from './sse.js'
-import { LIMITS } from '../limits.js'
+  LIMITS,
+  STREAM_FIRST_TOKEN_MS,
+  STREAM_FIRST_TOKEN_THINKING_MS,
+  STREAM_TOTAL_MS,
+} from '../limits.js'
+
+/**
+ * 三段流式预算从本模块转出（2026-12）。
+ *
+ * 为什么在 `client.ts` 再导出一次、而不是让移动壳直接 import `services/limits.ts`：
+ * `check:mobile-imports` 的棘轮按**跨层边**记账，多一条深引就多一条债。移动端的
+ * `chatDeps.ts` 本来就要从这里取 `apiErrorFromThrown` / `streamTimedOut`，同一模块
+ * 加命名导出不新增边；而超时阈值与这两个工厂本就是同一件事的两面，放在一起也更好找。
+ */
+export { STREAM_FIRST_TOKEN_MS, STREAM_FIRST_TOKEN_THINKING_MS, STREAM_TOTAL_MS }
 import type {
   ApiErrorBody,
   CreateMessageRequest,
@@ -48,11 +66,14 @@ export type ApiErrorCode =
   | 'stream_interrupted'
   /** 响应头说是 SSE，但一个数据帧都没收到（#324） */
   | 'stream_empty'
+  | 'request_timed_out'
+  | 'stream_idle'
   /**
-   * #568：三段超时各有自己的 code。上层据此决定「能不能自动重试」：
-   * - `connect_timeout` / `first_token_timeout`：还没向用户输出任何内容 → 重发安全；
-   * - `idle_timeout`：可能已经吐了半句 → 只有没出过字时才重发（见 chat/timeoutPolicy.ts）。
-   * 改名前分别是 `request_timed_out` / `stream_idle`。
+   * 「建连 / 首字 / 正文空闲」三段超时（2026-12，基准 `zzy/main` 的 #568 同一个口径）。
+   *
+   * 三个码必须分开，因为它们决定「能不能自动重试」：前两段一定还没出过字，
+   * 重发不会重复内容也不会重复计费；第三段可能已经吐了半句，重发就是重复输出。
+   * 界面的错误文案表（`chatErrorText.ts` 的 `pickTier`）也按这三个码分档。
    */
   | 'connect_timeout'
   | 'first_token_timeout'
@@ -91,6 +112,10 @@ export class ApiError extends Error {
    * 用来认「额度用完」这一类各家写法不统一的情况（#299）。
    */
   readonly upstreamCode?: string
+  /** 本次物理请求的客户端追踪 ID */
+  readonly clientRequestId?: string
+  /** 服务端回显的请求 ID（x-request-id / x-client-request-id） */
+  readonly serverRequestId?: string
 
   constructor(
     kind: ApiErrorKind,
@@ -98,7 +123,8 @@ export class ApiError extends Error {
     status?: number,
     code?: ApiErrorCode,
     detail?: string,
-    upstreamCode?: string
+    upstreamCode?: string,
+    requestMeta?: { clientRequestId?: string; serverRequestId?: string }
   ) {
     // 字段逐个赋值（不用 TS 参数属性）：单测直接在 Node 里 import 这个模块跑真代码。
     super(typeof message === 'string' ? message : translate(message.key, message.params))
@@ -108,9 +134,40 @@ export class ApiError extends Error {
     this.code = code
     this.detail = detail
     this.upstreamCode = upstreamCode
+    this.clientRequestId = requestMeta?.clientRequestId
+    this.serverRequestId = requestMeta?.serverRequestId
     this.localMessage = typeof message === 'string' ? undefined : message
   }
 }
+
+/**
+ * **映射表（G5）**：NetworkPort 的五档错误 → ApiError.kind。
+ *
+ * 为什么要有这张表（T4 链路 5 实测的三个缺口）：
+ * - `stream`（上游 SSE 错误帧）、`interrupted`（流没走到 message_stop）、`idle`（正文阶段空闲超时）
+ *   在端口里**没有也不该有**落点：它们是 SSE 语义，端口只管字节。这三项由本层/SSE 层定 kind，
+ *   见下面的 `UPPER_LAYER_API_KINDS`；
+ * - 反向上端口有 `aborted` 而 ApiError 没有这个 kind —— 这里取 `null`：**取消不进 ApiError**。
+ *   用户点停止不是「接口失败」，上层（store.ts）按 `signal.aborted` 判定 `stopped`，
+ *   `request()` 则把调用方自己的取消原因（AbortError）原样抛出去，与走端口之前一致；
+ * - `http` 那格是压平的：端口只给 status / headers / bodyText，401/402/413/429 的分档仍在
+ *   `api/errors.ts` 的 `classifyStatus`，401 → `markKeyRejected` 的副作用在本层（见 `httpStatusError`）。
+ */
+export const NETWORK_ERROR_KINDS: Record<NetworkErrorKind, ApiErrorKind | null> = {
+  network: 'network',
+  timeout: 'timeout',
+  'http-status': 'http',
+  protocol: 'protocol',
+  aborted: null,
+}
+
+/**
+ * 反方向：这 3 个 ApiError.kind 在端口里没有落点，由上层定（端口只管字节，不懂 SSE 语义）。
+ * - `stream`：上游在流里回的错误帧，`streamMessage` / `streamOpenAIMessage` 判定后直接抛；
+ * - `interrupted`：流没走到 message_stop（含 `stream_empty` 的 0 帧），`frames` 计数与收尾逻辑判定；
+ * - `idle`：正文阶段连续没有新数据，接 `sse.ts` 的 `StreamIdleTimeoutError`（#150）。
+ */
+export const UPPER_LAYER_API_KINDS: readonly ApiErrorKind[] = ['stream', 'interrupted', 'idle']
 
 /**
  * 断流：流在 message_start 之后、message_stop 之前结束，或被读到一半掐断。
@@ -174,12 +231,12 @@ const readUpstreamCode = (body: unknown): string | undefined => {
   return typeof top === 'string' && top.trim() !== '' ? top.trim() : undefined
 }
 
-const readErrorResponse = async (
-  response: Response,
-  kind: 'http' | 'protocol' = 'http',
-  fallback = response.statusText
-): Promise<ApiError> => {
-  const text = await response.text().catch(() => '')
+/**
+ * 错误响应正文 → 展示文案 + 上游机器可读 code。
+ * HTTP（端口给的 bodyText 预览）与 protocol（接线层读到的正文）两条路共用同一口径，
+ * 免得「端口报的 http 错误」与「协议错误」对同一份上游报错给出两种文案。
+ */
+const readErrorText = (text: string, fallback = ''): { message: string; upstreamCode?: string } => {
   let message = text || fallback
   let upstreamCode: string | undefined
   try {
@@ -191,6 +248,16 @@ const readErrorResponse = async (
   } catch {
     // 非 JSON 响应体直接展示原文
   }
+  return { message, upstreamCode }
+}
+
+const readErrorResponse = async (
+  response: Response,
+  kind: 'http' | 'protocol' = 'http',
+  fallback = response.statusText
+): Promise<ApiError> => {
+  const text = await response.text().catch(() => '')
+  const { message, upstreamCode } = readErrorText(text, fallback)
   return new ApiError(kind, message, response.status, undefined, undefined, upstreamCode)
 }
 
@@ -210,118 +277,318 @@ const isHtmlResponse = (response: Response): boolean =>
  * 既能让用户主动展开核对，又不会把一屏 HTML 糊到界面上。
  */
 const HTML_SNIPPET_CHARS = 200
-const htmlResponseDetail = async (response: Response): Promise<string> => {
-  const contentType = (response.headers.get('Content-Type') ?? '').trim() || '（上游未给出）'
-  const body = await response.text().catch(() => '')
+/** 摘要本体：content-type + 正文前 200 字（换行 / 连续空白折叠成单空格） */
+const htmlSnippetDetail = (rawContentType: string, body: string): string => {
+  const contentType = rawContentType.trim() || '（上游未给出）'
   // 换行 / 连续空白折叠成单空格：HTML 源码里的缩进会把 200 字预算全吃掉
   const head = body.replace(/\s+/g, ' ').trim().slice(0, HTML_SNIPPET_CHARS)
   return head ? `content-type: ${contentType}\n${head}` : `content-type: ${contentType}`
 }
+const htmlResponseDetail = async (response: Response): Promise<string> =>
+  htmlSnippetDetail(response.headers.get('Content-Type') ?? '', await response.text().catch(() => ''))
 
 /**
- * 三段超时的**默认值**（#568）：连接 / 首字 / 空闲，各自独立（数字只在 limits.ts 写一次）。
- *
- * 为什么必须分成三段而不是一个总超时：一个数字管到底时，
- * 「连不上」（重发安全）、「连上了但一直不出字」（重发安全）、「吐了半句后卡住」
- * （重发会重复输出 / 重复计费）三种失败只能用同一句话收场，也就没法分别对待。
- * 深度思考还会让「首字」这一段明显变长，见 `LIMITS.requestTimeouts.channels` 的渠道表。
+ * 请求默认超时：与 probeProvider 的连通性探测同一口径（15 秒）—— 探测的默认预算就是这个数，
+ * 由 `net/probe.ts` 的 NetProbe 端口计时（与 request() 走的是同一份 `call.ts` 预算实现）。
+ * 只约束「拿到响应头」这一段——流式回答可能合法地持续很久，不在这里掐；
+ * 正文读到一半断掉仍由 stream_interrupted 那条路负责（#41）。
  */
-export const DEFAULT_REQUEST_TIMEOUT_MS = LIMITS.requestTimeouts.connectMs
-/** 首字预算默认值（响应头 → 第一个 SSE 事件）；渠道表可覆盖，深度思考档另有更长的一列 */
-export const FIRST_TOKEN_TIMEOUT_MS = LIMITS.requestTimeouts.firstTokenMs
-export const STREAM_IDLE_TIMEOUT_MS = LIMITS.requestTimeouts.idleMs
+export const DEFAULT_REQUEST_TIMEOUT_MS = LIMITS.requestTimeoutMs
 
-/**
- * 三个「覆盖值」都是 `null` = 走当前渠道的默认值（`timeoutsFor(getCurrentSpec())`）。
- *
- * 为什么是覆盖而不是直接存值：首字预算按渠道/思考态查表（`LIMITS.requestTimeouts.channels`），
- * 存一个全局数值就把表废掉了。覆盖入口只给测试与将来的「弱网模式」用（#568 的 follow-up），
- * 传非法值一律清成 null，不做成「永不超时」。
- */
-let requestTimeoutOverride: number | null = null
-let firstTokenTimeoutOverride: number | null = null
-let streamIdleTimeoutOverride: number | null = null
+let requestTimeoutMs: number = DEFAULT_REQUEST_TIMEOUT_MS
 
-const overrideOf = (ms: number): number | null =>
-  Number.isFinite(ms) && ms > 0 ? Math.round(ms) : null
-
-/** 连接段预算（毫秒）；不传覆盖值就用当前渠道的默认值 */
+/** 全局超时（毫秒）：合法正数生效，0 / NaN / 非数字一律回到默认，不做成「永不超时」 */
 export const setRequestTimeout = (ms: number): void => {
-  requestTimeoutOverride = overrideOf(ms)
+  requestTimeoutMs = Number.isFinite(ms) && ms > 0 ? Math.round(ms) : DEFAULT_REQUEST_TIMEOUT_MS
 }
 
-export const getRequestTimeout = (): number =>
-  requestTimeoutOverride ?? timeoutsFor(getCurrentSpec()).connectMs
-
-/** 首字段预算（毫秒，响应头 → 第一个 SSE 事件） */
-export const setFirstTokenTimeout = (ms: number): void => {
-  firstTokenTimeoutOverride = overrideOf(ms)
-}
+export const getRequestTimeout = (): number => requestTimeoutMs
 
 /**
- * 首字预算：覆盖值 > 渠道表 > 默认值。**深度思考时用表里的 `thinkingFirstTokenMs`**，
- * 因为「模型先想一大段再出字」是常态，用普通档会误杀（#568 第 3 条）。
- */
-export const getFirstTokenTimeout = (thinking = false): number =>
-  firstTokenTimeoutOverride ?? timeoutsFor(getCurrentSpec(), { thinking }).firstTokenMs
-
-/** 空闲段预算（毫秒，相邻两次数据之间；#150 的口径不变） */
-export const setStreamIdleTimeout = (ms: number): void => {
-  streamIdleTimeoutOverride = overrideOf(ms)
-}
-
-export const getStreamIdleTimeout = (): number =>
-  streamIdleTimeoutOverride ?? timeoutsFor(getCurrentSpec()).idleMs
-
-/**
- * 空闲超时（#568 起 code = `idle_timeout`，之前叫 `stream_idle`）：上游连上了、正文也开始了，
- * 但连续一段时间没有新数据。
+ * 流式正文的空闲超时（#150）：响应头到手之后，到「读到下一段数据」之间最多允许多久没动静。
  *
- * 文案 replyIdleTimeout（「等待时间过长：连续 {seconds} 秒没有收到新内容，可以停止后重新生成」）：
- * 语义是「等了太久、还能重来」，与「连不上」（requestTimeout）分开说；秒数注入的是本段实际阈值。
- * 注意它和 60s 档的等待提示（streamNotice 的 replyWaitingStalled）不是同一个 key：
- * 那个是「还在等，要不要停」，这个是「已经判死，怎么收场」。
+ * 为什么是 45 秒：
+ * - 15 秒（DEFAULT_REQUEST_TIMEOUT_MS）是建连预算，直接套到正文上太紧：弱网下长回答
+ *   几十秒才吐下一个分片是常事（#133 的 S3 就是每 3 秒来 1 个字节），照这个数会误杀正常回答；
+ * - 仓库里已有「连续 40 秒没有新字节就判死」的口径（history/urlImport.ts 的
+ *   DOWNLOAD_STALL_MS），同为弱网下载场景，取同一个量级，不另立一套判据；
+ * - 界面 60 秒会提示「等待时间较长，请稍后重试」（streamNotice 的 stalled 档），
+ *   超时要在那之前落地，否则用户只看到一句「要不要停」却永远等不到结论；
+ * - 这是「空闲」口径不是总时长：每读到一段新数据就重新计时，长回答持续出字永远不会被杀。
+ */
+export const STREAM_IDLE_TIMEOUT_MS = LIMITS.streamIdleTimeoutMs
+
+let streamIdleTimeoutMs: number = STREAM_IDLE_TIMEOUT_MS
+
+/** 空闲超时（毫秒）：合法正数生效，0 / NaN / 非数字一律回到默认，不做成「永不超时」 */
+export const setStreamIdleTimeout = (ms: number): void => {
+  streamIdleTimeoutMs = Number.isFinite(ms) && ms > 0 ? Math.round(ms) : STREAM_IDLE_TIMEOUT_MS
+}
+
+export const getStreamIdleTimeout = (): number => streamIdleTimeoutMs
+
+/**
+ * 空闲超时错误：独立的 kind + code，上层可以（也应该）与「请求超时」「断流」分开处理。
+ * 文案复用 replyWaitingStalled（「等待时间较长，请稍后重试」）——语义是
+ * 「等了太久、还能重来」，不是 requestTimeout 的「没有响应」；新增 i18n key 会和并行
+ * 分支抢同一批文件，这一单先复用，等文案统一时再换专用 key（见 PR 说明）。
  */
 const streamIdleTimedOut = (idleMs: number, detail?: string): ApiError =>
   new ApiError(
     'idle',
-    { key: 'replyIdleTimeout', params: { seconds: Math.max(1, Math.round(idleMs / 1000)) } },
+    { key: 'replyWaitingStalled' },
     undefined,
-    'idle_timeout',
+    'stream_idle',
     detail ?? `no data for ${idleMs}ms`
   )
 
 /**
- * 首字超时（#568）：响应头到手了、连接是通的，但**第一个 SSE 事件**没来。
- * 与空闲超时分开的理由只有一个，但足够：这一段里用户还什么都没看到，重发是安全的。
+ * 毫秒 → 文案里的整秒数（下限 1 秒，避免「0 秒没有响应」这种读不通的话）。
+ *
+ * 抽出来是为了两件事：`requestTimedOut` 与 `streamTimedOut` 共用同一处 `/ 1000`，
+ * 以及 `check:limits` 只登记一份换算豁免（它扫的是**字面量出现次数**）。
  */
-const firstTokenTimedOut = (firstTokenMs: number, detail?: string): ApiError =>
-  new ApiError(
-    'timeout',
-    { key: 'replyFirstTokenTimeout', params: { seconds: Math.max(1, Math.round(firstTokenMs / 1000)) } },
-    undefined,
-    'first_token_timeout',
-    detail ?? `no sse event within ${firstTokenMs}ms`
-  )
+const secondsOf = (ms: number): number => Math.max(1, Math.round(ms / 1000))
 
-/** 连接段超时（发起到响应头）：与「没到达服务端」「4xx/5xx」分开，它有自己的 code / 文案 */
+/** 超时与「没到达服务端」「4xx/5xx」分开：它有自己的 kind / code / 文案 */
 const requestTimedOut = (timeoutMs: number, detail?: string): ApiError =>
   new ApiError(
     'timeout',
-    { key: 'requestTimeout', params: { seconds: Math.max(1, Math.round(timeoutMs / 1000)) } },
+    { key: 'requestTimeout', params: { seconds: secondsOf(timeoutMs) } },
     undefined,
-    'connect_timeout',
+    'request_timed_out',
     detail
   )
+
+/** 一段流式预算卡在哪（`connect` / `first_token` / `idle` / `total`），决定错误码与 kind */
+export type StreamTimeoutStage = 'connect' | 'first_token' | 'idle' | 'total'
+
+/**
+ * 流式回答某一段预算耗尽的领域错误（2026-12「等 1000+ 秒」）。
+ *
+ * 为什么要有这个导出、而不是各处自己 `new ApiError`：`code` 与 `kind` 的搭配是有讲究的，
+ * 写错一格就会让「零字自动重试」判不出可重试、或者让界面落到兜底档（"未知错误"）：
+ * - `connect`（预算内没拿到响应头）→ `kind: 'timeout'` + `connect_timeout`，
+ *   与 `requestTimedOut` 同一个语义（请求没发到服务端那一层）；
+ * - `first_token` / `idle` / `total`（响应头到手之后的等待）→ `kind: 'idle'`，
+ *   这正是 `classifyApiError` 判 `'idle'`、`isRetryableApiError` 判可重试的那一支。
+ *
+ * 文案复用 `replyWaitingStalled`（「等待时间较长，请稍后重试」）与
+ * `requestTimeout`：语义分别是「等了太久、还能重来」和「多少秒没有响应」，
+ * 与三段的实际处境一致；新增 i18n key 会与并行分支抢同一批词典文件，这一单先复用。
+ */
+export const streamTimedOut = (
+  stage: StreamTimeoutStage,
+  budgetMs: number,
+  detail?: string
+): ApiError => {
+  if (stage === 'connect') {
+    return new ApiError(
+      'timeout',
+      { key: 'requestTimeout', params: { seconds: secondsOf(budgetMs) } },
+      undefined,
+      'connect_timeout',
+      detail ?? `no response headers within ${budgetMs}ms`
+    )
+  }
+  const code: ApiErrorCode = stage === 'first_token' ? 'first_token_timeout' : 'idle_timeout'
+  return new ApiError(
+    'idle',
+    { key: 'replyWaitingStalled' },
+    undefined,
+    code,
+    detail ?? (stage === 'total' ? `stream exceeded total budget ${budgetMs}ms` : `no first token within ${budgetMs}ms`)
+  )
+}
 
 export type RequestOptions = {
   /** 覆盖本次请求的预算（毫秒）；不传用 getRequestTimeout()。0 / 负数按默认值处理 */
   timeoutMs?: number
+  /** V1 热态增量同步：原样透传给 NetworkPort（不传 = 与改动前逐字节相同） */
+  contextSync?: ContextSyncCallOption
+  /** 客户端追踪 ID（未传时由网络层每次物理请求自动生成） */
+  clientRequestId?: string
+  /** 计费轮次幂等键 */
+  billingRoundId?: string
+  /** 重试次数（1 起） */
+  attempt?: number
+  /** 调用所属业务来源 */
+  feature?: NetworkRequestFeature
+  /** 渠道类型（用于决定是否注入内置网关私有协议头） */
+  providerKind?: ProviderKind
+  /** 是否开启上行 Gzip 压缩 */
+  compressBody?: boolean
+  /** 是否协商紧凑流式帧（compact-v1） */
+  streamWire?: boolean
+}
+
+type ResponseRequestMeta = {
+  readonly clientRequestId?: string
+  readonly serverRequestId?: string
+}
+
+const responseRequestMetaMap = new WeakMap<Response, ResponseRequestMeta>()
+
+export const readResponseRequestMeta = (response: Response): ResponseRequestMeta => {
+  const stored = responseRequestMetaMap.get(response)
+  const headerServerId = (
+    response.headers.get('x-request-id') ??
+    response.headers.get('x-client-request-id') ??
+    ''
+  ).trim()
+  return {
+    ...(stored?.clientRequestId ? { clientRequestId: stored.clientRequestId } : {}),
+    ...(stored?.serverRequestId
+      ? { serverRequestId: stored.serverRequestId }
+      : headerServerId
+        ? { serverRequestId: headerServerId }
+        : {}),
+  }
+}
+
+const networkMetaOf = (error: NetworkError): { clientRequestId?: string; serverRequestId?: string } => {
+  const headerId = (
+    error.headers?.['x-request-id'] ??
+    error.headers?.['x-client-request-id'] ??
+    ''
+  ).trim()
+  const serverRequestId = error.serverRequestId ?? (headerId || undefined)
+  return {
+    ...(error.clientRequestId ? { clientRequestId: error.clientRequestId } : {}),
+    ...(serverRequestId ? { serverRequestId } : {}),
+  }
+}
+
+const attachRequestMetaToError = (error: ApiError, meta: ResponseRequestMeta): ApiError => {
+  const clientRequestId = error.clientRequestId ?? meta.clientRequestId
+  const serverRequestId = error.serverRequestId ?? meta.serverRequestId
+  if (clientRequestId === error.clientRequestId && serverRequestId === error.serverRequestId) {
+    return error
+  }
+  return new ApiError(
+    error.kind,
+    error.localMessage ?? error.message,
+    error.status,
+    error.code,
+    error.detail,
+    error.upstreamCode,
+    { clientRequestId, serverRequestId }
+  )
 }
 
 /**
- * 所有接口请求的唯一出口：统一带超时。
- * 超时用内部 controller 中断 fetch，与调用方自己的取消分开——
+ * 生产环境用的网络端口：Web 适配器包装全局 fetch。
+ *
+ * `createWebNetworkPort()` 内部的 fetch 是**调用时**才解析的（`web.ts` 里 `(input, init) => fetch(...)`），
+ * 所以单测直接换 `globalThis.fetch` 依然生效，不需要给这里加注入开关。
+ */
+const networkPort = createWebNetworkPort()
+
+/** 调用方取消时的原样错误（与 fetch 的 AbortError 同形）：取消不是接口失败，不包装成 ApiError */
+const abortError = (): DOMException => new DOMException('The operation was aborted.', 'AbortError')
+
+/**
+ * 端口响应 → `Response` 形状。
+ *
+ * 为什么还原成 Response、而不是让调用点改用端口自己的类型：上传 / 删除附件 / 语音 / 嵌入 /
+ * 自动标题 / 两条流式路径一共 6 个调用点全部按 `Response` 用（`.ok` / `.text()` / `.json()` / `.body`）。
+ * 接线只该换「谁去发请求」，不该顺带改掉每个调用点的协议。
+ *
+ * `hadBody` 决定 body 是否为 null：端口把「底层没有正文」归一成空流（G4），这里用 hadBody
+ * 把它还原成 null —— 下游那两处 `!response.body` 守卫（网页 / 非 SSE 落 protocol）才不是死代码。
+ */
+const toResponse = (response: NetworkStreamResponse): Response =>
+  new Response(response.hadBody ? response.body : null, {
+    status: response.status,
+    headers: response.headers,
+  })
+
+/**
+ * 非 2xx 的归一：先认「上游返回的是网页」（#434），再认 401 的 Key 记账（#303 问题 3），
+ * 最后按状态码成档（401/402/413/429 的分档留给 `api/errors.ts` 的 classifyStatus）。
+ *
+ * 顺序与走端口之前一致：html 判定在 401 之前，所以网关那张 401 HTML 报错页不会被当成「Key 失效」。
+ */
+const httpStatusError = (error: NetworkError): ApiError => {
+  const rawContentType = error.headers?.['content-type'] ?? ''
+  const bodyText = error.bodyText ?? ''
+  const reqMeta = networkMetaOf(error)
+  if (rawContentType.toLowerCase().includes('text/html')) {
+    return new ApiError(
+      'protocol',
+      { key: 'upstreamReturnedHtml' },
+      error.status,
+      'upstream_returned_html',
+      // 折叠区的响应摘要（#434）：content-type + 正文前 200 字（端口给的是有上限的预览）
+      htmlSnippetDetail(rawContentType, bodyText),
+      undefined,
+      reqMeta
+    )
+  }
+  if (error.status === 401) {
+    // 401 = 上游明确说这把 Key 不行：所有请求都走这里，所以在这里统一记一次，模型列表的
+    // 自动探测随即停止。端口刻意无副作用（见 net/port.ts 的分层约定），记账只能落在这一层。
+    markKeyRejected('request')
+  }
+  const { message, upstreamCode } = readErrorText(bodyText)
+  return new ApiError('http', message, error.status, undefined, undefined, upstreamCode, reqMeta)
+}
+
+/**
+ * 按 `NETWORK_ERROR_KINDS` 把端口错误翻成 ApiError（只收端口契约里的 NetworkError）。
+ * `aborted` 那一格是 null：取消不进 ApiError，原样上抛（`request()` 已先把它换成调用方的原因）。
+ */
+const apiErrorFromNetwork = (error: NetworkError, timeoutMs: number): ApiError => {
+  const apiKind = NETWORK_ERROR_KINDS[error.kind]
+  const reqMeta = networkMetaOf(error)
+  if (apiKind === null) {
+    // 取消：不是接口失败，不包装
+    throw error
+  }
+  if (error.kind === 'timeout') {
+    // 文案要带预算秒数（「{seconds} 秒内没有响应」），端口的 message 只进 detail
+    return attachRequestMetaToError(requestTimedOut(timeoutMs, error.message), reqMeta)
+  }
+  if (error.kind === 'http-status') {
+    return httpStatusError(error)
+  }
+  if (error.kind === 'protocol') {
+    return new ApiError('protocol', error.message, error.status, undefined, undefined, undefined, reqMeta)
+  }
+  return new ApiError(apiKind, error.message, undefined, undefined, undefined, undefined, reqMeta)
+}
+
+/**
+ * 端口抛上来的**原始**错误 → ApiError（`NETWORK_ERROR_KINDS` 的第二处入口）。
+ *
+ * 为什么需要它：`request()` 是映射的常规入口，但移动端的对话传输自己开 SSE
+ * （`apps/mobile/src/shell/adapters/chatDeps.ts` 直接调 `networkPort.fetchStream`），
+ * 端口抛的 `NetworkError` 会原样冒到用例层。而 `toReplyError` 只认 `ApiError.kind`
+ * （`API_ERROR_KINDS`），端口的 `kind: 'http-status'` 不在那张表里 —— 整条错误就被压成
+ * `{ kind: 'stream', message: 'HTTP 401' }`：**状态码、上游 code、响应摘要全部消失**，
+ * 「错误码 → 人话」那张表只能落进兜底档（四种 HTTP 失败一律显示「未知错误」）。
+ *
+ * 所以这里把 `apiErrorFromNetwork` 摊开成可复用的出口：两处入口共用同一张映射表，
+ * 不各自维护一份（`httpStatusError` 里的 401 记账、HTML 判死、`readErrorText` 也就都跟着复用）。
+ * 不是端口错误（已经是 ApiError / 业务自己的 ReplyError / 调用方取消）时返回 null，由调用方原样上抛。
+ */
+export const apiErrorFromThrown = (error: unknown, timeoutMs: number = requestTimeoutMs): ApiError | null => {
+  if (error instanceof ApiError || !isNetworkError(error)) {
+    return null
+  }
+  try {
+    return apiErrorFromNetwork(error, timeoutMs)
+  } catch {
+    // `NETWORK_ERROR_KINDS['aborted'] === null`：取消不是接口失败，原样上抛（与 request() 同口径）
+    return null
+  }
+}
+
+/**
+ * 所有接口请求的唯一出口：统一带超时，统一走 NetworkPort（P3-i 接线）。
+ *
+ * 分层：端口只管传输（预算 / abort / 字节流 / http-status，**无副作用**）；本层负责
+ * ① 错误映射（`NETWORK_ERROR_KINDS`）② 401 的 Key 记账 ③ 把端口响应还原成 `Response` 形状。
  * 调用方取消仍抛原始 abort（不是接口错误），超时抛 kind='timeout' 的 ApiError。
  */
 export const request = async (
@@ -330,39 +597,51 @@ export const request = async (
   options: RequestOptions = {}
 ): Promise<Response> => {
   const timeoutMs =
-    options.timeoutMs !== undefined && options.timeoutMs > 0 ? options.timeoutMs : getRequestTimeout()
-  const callerSignal = init.signal ?? null
-  const controller = new AbortController()
-  let timedOut = false
-  const abortFromCaller = () => controller.abort()
-  if (callerSignal) {
-    if (callerSignal.aborted) {
-      controller.abort()
-    } else {
-      callerSignal.addEventListener('abort', abortFromCaller, { once: true })
-    }
-  }
-  const timer = setTimeout(() => {
-    timedOut = true
-    controller.abort()
-  }, timeoutMs)
-  let response: Response
+    options.timeoutMs !== undefined && options.timeoutMs > 0 ? options.timeoutMs : requestTimeoutMs
+  const callerSignal = init.signal ?? undefined
+  let portResponse: NetworkStreamResponse
   try {
-    response = await fetch(url, { ...init, signal: controller.signal })
-  } catch (error) {
-    if (timedOut) {
-      throw requestTimedOut(timeoutMs, error instanceof Error ? error.message : String(error))
-    }
+    portResponse = await networkPort.fetchStream(
+      {
+        url,
+        method: (init.method as NetworkRequest['method'] | undefined) ?? 'GET',
+        headers: init.headers as Record<string, string> | undefined,
+        body: init.body as NetworkRequest['body'],
+        timeoutMs,
+        ...(options.clientRequestId === undefined ? {} : { clientRequestId: options.clientRequestId }),
+        ...(options.billingRoundId === undefined ? {} : { billingRoundId: options.billingRoundId }),
+        ...(options.attempt === undefined ? {} : { attempt: options.attempt }),
+        ...(options.feature === undefined ? {} : { feature: options.feature }),
+        ...(options.providerKind === undefined ? {} : { providerKind: options.providerKind }),
+        ...(options.compressBody === undefined ? {} : { compressBody: options.compressBody }),
+        ...(options.streamWire === undefined ? {} : { streamWire: options.streamWire }),
+      },
+      {
+        signal: callerSignal,
+        ...(options.contextSync === undefined ? {} : { contextSync: options.contextSync }),
+      }
+    )
+  } catch (caught) {
+    // 取消不进 ApiError（G5）：端口把「调用方取消」归一成 NetworkError('aborted')，
+    // 这一支换回调用方自己的取消原因（AbortError），上层按 signal.aborted 认「用户主动停止」。
+    const error = callerSignal?.aborted ? (callerSignal.reason ?? abortError()) : caught
     if (callerSignal?.aborted) {
       throw error
     }
-    throw new ApiError('network', error instanceof Error ? error.message : String(error))
-  } finally {
-    // 响应头已到：立刻撤掉预算，长回答的正文读取不受影响。
-    // 调用方自己的 abort 监听要留着——它得继续管正文读取（用户点停止要能真的断开），
-    // 所以这里只清计时器。
-    clearTimeout(timer)
+    if (!isNetworkError(error)) {
+      // 不是端口契约里的错误（例如响应对象本身畸形、读 headers 时炸的 TypeError）：
+      // 原样上抛，不伪装成 network —— 上层按「未知故障」处理，与接线前一致。
+      throw error
+    }
+    throw apiErrorFromNetwork(error, timeoutMs)
   }
+  const response = toResponse(portResponse)
+  const reqMeta: ResponseRequestMeta = {
+    ...(portResponse.clientRequestId === undefined ? {} : { clientRequestId: portResponse.clientRequestId }),
+    ...(portResponse.serverRequestId === undefined ? {} : { serverRequestId: portResponse.serverRequestId }),
+  }
+  responseRequestMetaMap.set(response, reqMeta)
+  // 上游把网页当接口数据返回（路径不匹配、网关报错页）：判定留在接线层，端口不做 content-type 语义
   if (isHtmlResponse(response)) {
     throw new ApiError(
       'protocol',
@@ -370,16 +649,10 @@ export const request = async (
       response.status,
       'upstream_returned_html',
       // 折叠区的响应摘要（#434）：content-type + 正文前 200 字
-      await htmlResponseDetail(response)
+      await htmlResponseDetail(response),
+      undefined,
+      reqMeta
     )
-  }
-  if (!response.ok) {
-    // 401 = 上游明确说这把 Key 不行（#303 问题 3）：所有请求都走这里，所以在这里统一记一次，
-    // 模型列表的自动探测随即停止，界面换成可读文案。其它状态码不改变「Key 是否有效」的判断。
-    if (response.status === 401) {
-      markKeyRejected('request')
-    }
-    throw await readErrorResponse(response)
   }
   return response
 }
@@ -514,21 +787,11 @@ export const deleteFile = async (apiKey: string, fileId: string): Promise<void> 
   })
 }
 
-/**
- * 请求里是否有**引用服务端文件**的块（`source.type === 'file'`）—— 只有这种请求才需要
- * `anthropic-beta: files-api-…` 这个头。
- *
- * #551 起图片多了一种内联形态（`source.type === 'base64'`）：它不碰 Files API，
- * 带上 files-api beta 头纯属多余（部分中转的 CORS / 参数白名单会因此 400）。
- */
 const hasFile = (body: CreateMessageRequest) =>
   body.messages.some(
     (message) =>
       typeof message.content !== 'string' &&
-      message.content.some(
-        (block) =>
-          (block.type === 'image' || block.type === 'document') && block.source.type === 'file'
-      )
+      message.content.some((block) => block.type === 'image' || block.type === 'document')
   )
 
 /**
@@ -545,28 +808,109 @@ export type StreamTimingHook = {
   onEvent?: () => void
 }
 
-/**
- * 生成请求的可选参数：计时钩子 + 本轮所属会话（#576）。
- *
- * `sessionId` 只用来**追加一个请求头**（`X-Session-Id`，见 `api/sessionId.ts`）：
- * 服务端据此把用量归到这段对话上。它**不进请求体、不进 URL**（请求体现在逐字节等于
- * 改造前，DeepSeek 官方渠道零影响），也不由这里生成 —— id 由会话创建处生成一次、全程复用。
- */
-export type StreamOptions = StreamTimingHook & {
-  /** 本轮所属会话 id；有会话上下文就带（首轮也有），没有就不发这个头 */
-  sessionId?: string
+export type StreamDeliveryVerdict = 'delivered' | 'partial' | 'undelivered'
+
+export type StreamCallOptions = {
+  readonly billingRoundId?: string
+  readonly attempt?: number
+  readonly clientRequestId?: string
+  readonly feature?: NetworkRequestFeature
+  readonly compressBody?: boolean
+  readonly cancelNotifyUrl?: string
+  readonly onReceipt?: (receipt: BillingReceipt) => void
+  readonly onDeliveryVerdict?: (verdict: {
+    readonly deliveryVerdict: StreamDeliveryVerdict
+    readonly receivedAnswerChars: number
+    readonly clientRequestId?: string
+    readonly serverRequestId?: string
+    readonly billingRoundId?: string
+    readonly receipt?: BillingReceipt
+    readonly stopReason?: 'user_stop'
+  }) => void
 }
 
-/**
- * 响应体阶段的两段预算（#568）：查当前渠道的表，而不是全局一个数。
- *
- * 深度思考时用渠道表的 `thinkingFirstTokenMs` 一列 —— 模型先想一大段再出字是常态，
- * 拿普通档去卡它就是把「正常在思考」判成「卡住了」。
- */
-const streamBudgets = (body: CreateMessageRequest): StreamBudgets => ({
-  firstEventMs: getFirstTokenTimeout(body.thinking?.type === 'enabled'),
-  idleMs: getStreamIdleTimeout(),
-})
+const errorCodeForBilling = (error: ApiError): string =>
+  error.code ?? error.upstreamCode ?? (error.status !== undefined ? `http_${error.status}` : error.kind)
+
+const notifyCancelBestEffort = (
+  url: string | undefined,
+  apiKey: string,
+  spec: ProviderSpec,
+  payload: { clientRequestId?: string; billingRoundId?: string; stopReason: 'user_stop'; receivedAnswerChars: number }
+): void => {
+  if (!url) {
+    return
+  }
+  void networkPort
+    .fetchJson({
+      url,
+      method: 'POST',
+      headers: {
+        ...authHeaders(apiKey, { spec }),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+      timeoutMs: 3_000,
+      providerKind: spec.kind,
+      feature: 'chat',
+      ...(payload.clientRequestId ? { clientRequestId: payload.clientRequestId } : {}),
+      ...(payload.billingRoundId ? { billingRoundId: payload.billingRoundId } : {}),
+    })
+    .catch(() => undefined)
+}
+
+let billingDeliveryFailedRecorder: ((input: BillingDeliveryFailedInput) => unknown) | null = null
+let billingRecorderReady: Promise<void> | null = null
+
+const whenBillingRecorderReady = (): Promise<void> => {
+  billingRecorderReady ??= import('../diagnostics/collector.js')
+    .then((mod) => {
+      const candidate = (mod as { recordBillingDeliveryFailed?: unknown }).recordBillingDeliveryFailed
+      if (typeof candidate === 'function') {
+        billingDeliveryFailedRecorder = candidate as (input: BillingDeliveryFailedInput) => unknown
+      }
+    })
+    .catch(() => undefined)
+  return billingRecorderReady
+}
+
+const reportStreamOutcome = async (
+  isBuiltinBilling: boolean,
+  streamOptions: StreamCallOptions | undefined,
+  outcome: {
+    deliveryVerdict: StreamDeliveryVerdict
+    receivedAnswerChars: number
+    clientRequestId?: string
+    serverRequestId?: string
+    receipt?: BillingReceipt
+    error?: ApiError
+    stopReason?: 'user_stop'
+  }
+): Promise<void> => {
+  streamOptions?.onDeliveryVerdict?.({
+    deliveryVerdict: outcome.deliveryVerdict,
+    receivedAnswerChars: outcome.receivedAnswerChars,
+    ...(outcome.clientRequestId === undefined ? {} : { clientRequestId: outcome.clientRequestId }),
+    ...(outcome.serverRequestId === undefined ? {} : { serverRequestId: outcome.serverRequestId }),
+    ...(streamOptions?.billingRoundId === undefined ? {} : { billingRoundId: streamOptions.billingRoundId }),
+    ...(outcome.receipt === undefined ? {} : { receipt: outcome.receipt }),
+    ...(outcome.stopReason === undefined ? {} : { stopReason: outcome.stopReason }),
+  })
+  if (
+    outcome.deliveryVerdict === 'undelivered' &&
+    outcome.stopReason !== 'user_stop' &&
+    isBuiltinBilling
+  ) {
+    await whenBillingRecorderReady()
+    billingDeliveryFailedRecorder?.({
+      ...(outcome.clientRequestId === undefined ? {} : { clientRequestId: outcome.clientRequestId }),
+      ...(streamOptions?.billingRoundId === undefined ? {} : { billingRoundId: streamOptions.billingRoundId }),
+      ...(outcome.error ? { errorCode: errorCodeForBilling(outcome.error) } : {}),
+      receivedAnswerChars: outcome.receivedAnswerChars,
+      ...(outcome.error?.message ? { detail: outcome.error.message } : {}),
+    })
+  }
+}
 
 /**
  * OpenAI 兼容上游（spec.protocol = 'openai'）：POST {paths.messages}（通常 /v1/chat/completions）。
@@ -577,71 +921,216 @@ async function* streamOpenAIMessage(
   apiKey: string,
   body: CreateMessageRequest,
   signal: AbortSignal,
-  options?: StreamOptions
+  timing?: StreamTimingHook,
+  contextSync?: ContextSyncCallOption,
+  streamOptions?: StreamCallOptions
 ): AsyncGenerator<MessageStreamEvent> {
   ensureBaseUrl()
   // spec 与地址/鉴权头来自同一份当前 spec：思考参数按它翻译（#297）
   const spec = getCurrentSpec()
-  const response = await request(getMessagesUrl(), {
-    method: 'POST',
-    headers: {
-      ...authHeaders(apiKey, { spec }),
-      // 会话标识（#576）：渠道能力表说了算；不发时是空对象，请求头与改造前一致
-      ...sessionIdHeaders(spec.kind, options?.sessionId),
-      'Content-Type': 'application/json',
-      Accept: 'text/event-stream',
-    },
-    body: JSON.stringify(toOpenAIRequest(body, spec)),
-    signal,
-  })
-  options?.onHeaders?.()
+  const isBuiltinBilling = spec.kind === 'ours' || Boolean(streamOptions?.billingRoundId)
+  const messagesUrl = getMessagesUrl()
+  const { OpenAIStreamError, toOpenAIRequest, translateOpenAIStream } = await import('./openaiAdapter.js')
+  const { StreamIdleTimeoutError, readServerSentEvents } = await import('./sse.js')
+  let response: Response
+  try {
+    response = await request(
+      messagesUrl,
+      {
+        method: 'POST',
+        headers: {
+          ...authHeaders(apiKey, { spec }),
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+        },
+        body: JSON.stringify(toOpenAIRequest(body, spec)),
+        signal,
+      },
+      {
+        ...(contextSync === undefined ? {} : { contextSync }),
+        feature: streamOptions?.feature ?? 'chat',
+        providerKind: spec.kind,
+        streamWire: spec.kind === 'ours',
+        ...(streamOptions?.compressBody !== undefined
+          ? { compressBody: streamOptions.compressBody }
+          : spec.kind === 'ours'
+            ? { compressBody: true }
+            : {}),
+        ...(streamOptions?.clientRequestId === undefined ? {} : { clientRequestId: streamOptions.clientRequestId }),
+        ...(streamOptions?.billingRoundId === undefined ? {} : { billingRoundId: streamOptions.billingRoundId }),
+        ...(streamOptions?.attempt === undefined ? {} : { attempt: streamOptions.attempt }),
+      }
+    )
+  } catch (error) {
+    if (signal.aborted) {
+      notifyCancelBestEffort(streamOptions?.cancelNotifyUrl, apiKey, spec, {
+        clientRequestId: streamOptions?.clientRequestId,
+        billingRoundId: streamOptions?.billingRoundId,
+        stopReason: 'user_stop',
+        receivedAnswerChars: 0,
+      })
+      await reportStreamOutcome(isBuiltinBilling, streamOptions, {
+        deliveryVerdict: 'undelivered',
+        receivedAnswerChars: 0,
+        clientRequestId: streamOptions?.clientRequestId,
+        stopReason: 'user_stop',
+      })
+    } else if (error instanceof ApiError) {
+      await reportStreamOutcome(isBuiltinBilling, streamOptions, {
+        deliveryVerdict: 'undelivered',
+        receivedAnswerChars: 0,
+        clientRequestId: error.clientRequestId ?? streamOptions?.clientRequestId,
+        serverRequestId: error.serverRequestId,
+        error,
+      })
+    }
+    throw error
+  }
+  const reqMeta = readResponseRequestMeta(response)
+  const clientRequestId = reqMeta.clientRequestId ?? streamOptions?.clientRequestId
+  const serverRequestId = reqMeta.serverRequestId
+  timing?.onHeaders?.()
   const contentType = response.headers.get('Content-Type') ?? ''
   if (!response.body || !contentType.includes('text/event-stream')) {
-    throw await readErrorResponse(response, 'protocol', '')
+    const err = attachRequestMetaToError(await readErrorResponse(response, 'protocol', ''), {
+      clientRequestId,
+      serverRequestId,
+    })
+    await reportStreamOutcome(isBuiltinBilling, streamOptions, {
+      deliveryVerdict: 'undelivered',
+      receivedAnswerChars: 0,
+      clientRequestId,
+      serverRequestId,
+      error: err,
+    })
+    throw err
   }
+  let receivedAnswerChars = 0
+  let hasThinking = false
+  let sawMessageStop = false
+  let latestReceipt: BillingReceipt | undefined
+  let incompleteInfo: { frames: number; sawTerminal: boolean } = { frames: 0, sawTerminal: false }
   try {
     for await (const event of translateOpenAIStream(
-      readServerSentEvents(response.body, signal, streamBudgets(body)),
+      readServerSentEvents(response.body, signal, getStreamIdleTimeout()),
       {
         model: body.model,
+        strictTerminal: true,
+        onReceipt: (receipt) => {
+          latestReceipt = receipt
+          streamOptions?.onReceipt?.(receipt)
+        },
+        onIncomplete: (info) => {
+          incompleteInfo = info
+        },
       }
     )) {
-      options?.onEvent?.()
+      if (event.type === 'content_block_start') {
+        if (event.content_block.type === 'text') {
+          receivedAnswerChars += event.content_block.text.length
+        } else if (event.content_block.type === 'thinking') {
+          hasThinking = true
+        }
+      } else if (event.type === 'content_block_delta') {
+        if (event.delta.type === 'text_delta') {
+          receivedAnswerChars += event.delta.text.length
+        } else if (event.delta.type === 'thinking_delta') {
+          hasThinking = true
+        }
+      } else if (event.type === 'message_stop') {
+        sawMessageStop = true
+      }
+      timing?.onEvent?.()
       yield event
       if (event.type === 'message_stop') {
+        if (hasThinking && receivedAnswerChars === 0 && !signal.aborted) {
+          throw attachRequestMetaToError(streamInterrupted('only thinking received without answer text'), {
+            clientRequestId,
+            serverRequestId,
+          })
+        }
+        await reportStreamOutcome(isBuiltinBilling, streamOptions, {
+          deliveryVerdict: 'delivered',
+          receivedAnswerChars,
+          clientRequestId,
+          serverRequestId,
+          receipt: latestReceipt,
+        })
         return
       }
     }
   } catch (error) {
-    // 首字 / 正文空闲两段超时先认：它们各有自己的 code 与重试口径，别并进「断流」
-    if (error instanceof StreamFirstTokenTimeoutError) {
-      throw firstTokenTimedOut(error.firstTokenMs, error.message)
-    }
-    if (error instanceof StreamIdleTimeoutError) {
-      throw streamIdleTimedOut(error.idleMs, error.message)
-    }
-    if (error instanceof OpenAIStreamError) {
-      /**
-       * #929：错误帧里的上游短码与原文**必须带上**（改前这里只传 message）。
-       * 少了 `upstreamCode`，`classifyErrorSignature` / `errorNotice.ts` 就没有任何证据，
-       * 一条「上游明确拒绝（附件类型不支持 / 附件过大 / 额度用完…）」只能显示成「未知错误」。
-       * 口径与上面 Anthropic 分支的 `readUpstreamCode(payload)` 完全一致：
-       * 没有 code 时仍是 undefined，不自造。
-       */
-      throw new ApiError(
-        'stream',
-        error.message,
-        undefined,
-        undefined,
-        error.detail,
-        error.upstreamCode
-      )
-    }
-    if (error instanceof ApiError || signal.aborted) {
+    if (signal.aborted) {
+      notifyCancelBestEffort(streamOptions?.cancelNotifyUrl, apiKey, spec, {
+        clientRequestId,
+        billingRoundId: streamOptions?.billingRoundId,
+        stopReason: 'user_stop',
+        receivedAnswerChars,
+      })
+      await reportStreamOutcome(isBuiltinBilling, streamOptions, {
+        deliveryVerdict: receivedAnswerChars > 0 ? 'partial' : 'undelivered',
+        receivedAnswerChars,
+        clientRequestId,
+        serverRequestId,
+        receipt: latestReceipt,
+        stopReason: 'user_stop',
+      })
       throw error
     }
-    // 与 Anthropic 路径一致：读到一半断掉也是断流，原文只进日志。
-    throw streamInterrupted(error instanceof Error ? error.message : String(error))
+    let mapped: ApiError
+    // 正文阶段长时间没有新数据（#150）：先认它，别并进「断流」
+    if (error instanceof StreamIdleTimeoutError) {
+      mapped = streamIdleTimedOut(error.idleMs, error.message)
+    } else if (error instanceof OpenAIStreamError) {
+      mapped = new ApiError('stream', error.message)
+    } else if (error instanceof ApiError) {
+      mapped = error
+    } else {
+      // 与 Anthropic 路径一致：读到一半断掉也是断流，原文只进日志。
+      mapped = streamInterrupted(error instanceof Error ? error.message : String(error))
+    }
+    const enriched = attachRequestMetaToError(mapped, { clientRequestId, serverRequestId })
+    await reportStreamOutcome(isBuiltinBilling, streamOptions, {
+      deliveryVerdict: 'undelivered',
+      receivedAnswerChars,
+      clientRequestId,
+      serverRequestId,
+      receipt: latestReceipt,
+      error: enriched,
+    })
+    throw enriched
+  }
+  if (signal.aborted) {
+    notifyCancelBestEffort(streamOptions?.cancelNotifyUrl, apiKey, spec, {
+      clientRequestId,
+      billingRoundId: streamOptions?.billingRoundId,
+      stopReason: 'user_stop',
+      receivedAnswerChars,
+    })
+    await reportStreamOutcome(isBuiltinBilling, streamOptions, {
+      deliveryVerdict: receivedAnswerChars > 0 ? 'partial' : 'undelivered',
+      receivedAnswerChars,
+      clientRequestId,
+      serverRequestId,
+      receipt: latestReceipt,
+      stopReason: 'user_stop',
+    })
+    throw signal.reason ?? abortError()
+  }
+  if (!sawMessageStop) {
+    const err = attachRequestMetaToError(
+      incompleteInfo.frames === 0 ? streamEmpty() : streamInterrupted(),
+      { clientRequestId, serverRequestId }
+    )
+    await reportStreamOutcome(isBuiltinBilling, streamOptions, {
+      deliveryVerdict: 'undelivered',
+      receivedAnswerChars,
+      clientRequestId,
+      serverRequestId,
+      receipt: latestReceipt,
+      error: err,
+    })
+    throw err
   }
 }
 
@@ -654,51 +1143,96 @@ export async function* streamMessage(
   apiKey: string,
   body: CreateMessageRequest,
   signal: AbortSignal,
-  options?: StreamOptions
+  timing?: StreamTimingHook,
+  contextSync?: ContextSyncCallOption,
+  streamOptions?: StreamCallOptions
 ): AsyncGenerator<MessageStreamEvent> {
-  /**
-   * #794：第三方服务的协议由地址 / 模型自动判定，用户不再选。对齐**必须发生在
-   * `getCurrentSpec()` 之前** —— 路径与鉴权头分两次读 spec 时，中途换协议会拼出
-   * 「A 的路径 + B 的鉴权头」那种请求（`authHeaders` 的注释写着同一条纪律）。
-   *
-   * 这一步是**纯本地同步**的（主机 / 模型 / 判定缓存 / 既有协议字段），一个网络请求都不发、
-   * 也不等任何东西，所以对首条消息零延迟；网络兜底探测在设置页那边后台跑（见 `protocolDetect.ts`）。
-   */
-  syncThirdPartyProtocol()
   ensureBaseUrl()
   const spec = getCurrentSpec()
   if (spec.protocol === 'openai') {
-    yield* streamOpenAIMessage(apiKey, body, signal, options)
+    yield* streamOpenAIMessage(apiKey, body, signal, timing, contextSync, streamOptions)
     return
   }
-  const response = await request(getMessagesUrl(), {
-    method: 'POST',
-    headers: {
-      ...authHeaders(apiKey, { beta: hasFile(body) }),
-      // 会话标识（#576）：同上，只加一个头，请求体一字不改
-      ...sessionIdHeaders(spec.kind, options?.sessionId),
-      'Content-Type': 'application/json',
-      Accept: 'text/event-stream',
-    },
-    body: JSON.stringify({ ...body, stream: true }),
-    signal,
-  })
+  const isBuiltinBilling = Boolean(streamOptions?.billingRoundId)
+  const messagesUrl = getMessagesUrl()
+  const { readMessageEvent } = await import('./parseEvent.js')
+  const { StreamIdleTimeoutError, parseBillingReceipt, readServerSentEvents } = await import('./sse.js')
+  let response: Response
+  try {
+    response = await request(
+      messagesUrl,
+      {
+        method: 'POST',
+        headers: {
+          ...authHeaders(apiKey, { beta: hasFile(body) }),
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+        },
+        body: JSON.stringify({ ...body, stream: true }),
+        signal,
+      },
+      {
+        ...(contextSync === undefined ? {} : { contextSync }),
+        feature: streamOptions?.feature ?? 'chat',
+        providerKind: spec.kind,
+        ...(streamOptions?.compressBody === undefined ? {} : { compressBody: streamOptions.compressBody }),
+        ...(streamOptions?.clientRequestId === undefined ? {} : { clientRequestId: streamOptions.clientRequestId }),
+        ...(streamOptions?.billingRoundId === undefined ? {} : { billingRoundId: streamOptions.billingRoundId }),
+        ...(streamOptions?.attempt === undefined ? {} : { attempt: streamOptions.attempt }),
+      }
+    )
+  } catch (error) {
+    if (signal.aborted) {
+      await reportStreamOutcome(isBuiltinBilling, streamOptions, {
+        deliveryVerdict: 'undelivered',
+        receivedAnswerChars: 0,
+        clientRequestId: streamOptions?.clientRequestId,
+        stopReason: 'user_stop',
+      })
+    } else if (error instanceof ApiError) {
+      await reportStreamOutcome(isBuiltinBilling, streamOptions, {
+        deliveryVerdict: 'undelivered',
+        receivedAnswerChars: 0,
+        clientRequestId: error.clientRequestId ?? streamOptions?.clientRequestId,
+        serverRequestId: error.serverRequestId,
+        error,
+      })
+    }
+    throw error
+  }
+  const reqMeta = readResponseRequestMeta(response)
+  const clientRequestId = reqMeta.clientRequestId ?? streamOptions?.clientRequestId
+  const serverRequestId = reqMeta.serverRequestId
   // 响应头到手：TTFB 到此为止（此后每一次读数据的间隔才是「吐字」）
-  options?.onHeaders?.()
+  timing?.onHeaders?.()
   const contentType = response.headers.get('Content-Type') ?? ''
   if (!response.body || !contentType.includes('text/event-stream')) {
-    throw await readErrorResponse(response, 'protocol', '')
+    const err = attachRequestMetaToError(await readErrorResponse(response, 'protocol', ''), {
+      clientRequestId,
+      serverRequestId,
+    })
+    await reportStreamOutcome(isBuiltinBilling, streamOptions, {
+      deliveryVerdict: 'undelivered',
+      receivedAnswerChars: 0,
+      clientRequestId,
+      serverRequestId,
+      error: err,
+    })
+    throw err
   }
   /**
    * 收到的 SSE 数据帧数（#324）：只用来在流结束时区分「一个帧都没来（空流）」
    * 与「说到一半断了」。ping / 无法解析的帧也算数——它们证明上游确实在说话。
    */
   let frames = 0
+  let receivedAnswerChars = 0
+  let hasThinking = false
+  let latestReceipt: BillingReceipt | undefined
   try {
     for await (const { event: eventName, data } of readServerSentEvents(
       response.body,
       signal,
-      streamBudgets(body)
+      getStreamIdleTimeout()
     )) {
       frames += 1
       let payload: unknown
@@ -723,166 +1257,167 @@ export async function* streamMessage(
       if (eventName === 'error') {
         throw new ApiError('stream', data)
       }
+      if (payload !== null && typeof payload === 'object') {
+        const rawObj = payload as Record<string, unknown>
+        const receipt = parseBillingReceipt(rawObj.billing_receipt ?? rawObj.receipt ?? rawObj.br)
+        if (receipt !== undefined) {
+          latestReceipt = receipt
+          streamOptions?.onReceipt?.(receipt)
+        }
+      }
       const event = readMessageEvent(payload)
       if (!event) {
         continue
       }
-      options?.onEvent?.()
+      if (event.billing_receipt !== undefined) {
+        latestReceipt = event.billing_receipt
+        streamOptions?.onReceipt?.(event.billing_receipt)
+      }
+      if (event.type === 'content_block_start') {
+        if (event.content_block.type === 'text') {
+          receivedAnswerChars += event.content_block.text.length
+        } else if (event.content_block.type === 'thinking') {
+          hasThinking = true
+        }
+      } else if (event.type === 'content_block_delta') {
+        if (event.delta.type === 'text_delta') {
+          receivedAnswerChars += event.delta.text.length
+        } else if (event.delta.type === 'thinking_delta') {
+          hasThinking = true
+        }
+      }
+      timing?.onEvent?.()
       yield event
       if (event.type === 'message_stop') {
+        if (hasThinking && receivedAnswerChars === 0 && !signal.aborted) {
+          throw streamInterrupted('only thinking received without answer text')
+        }
+        await reportStreamOutcome(isBuiltinBilling, streamOptions, {
+          deliveryVerdict: 'delivered',
+          receivedAnswerChars,
+          clientRequestId,
+          serverRequestId,
+          receipt: latestReceipt,
+        })
         return
       }
     }
   } catch (error) {
-    // 首字超时 / 正文空闲超时：各自一类错误，保留已收内容；
-    // 不能落到下面的 streamInterrupted，那会把「不动」说成「断了」。
-    if (error instanceof StreamFirstTokenTimeoutError) {
-      throw firstTokenTimedOut(error.firstTokenMs, error.message)
-    }
-    if (error instanceof StreamIdleTimeoutError) {
-      throw streamIdleTimedOut(error.idleMs, error.message)
-    }
-    // 上面的错误帧与中止请求已经有明确分类，原样上抛
-    if (error instanceof ApiError || signal.aborted) {
+    if (signal.aborted) {
+      await reportStreamOutcome(isBuiltinBilling, streamOptions, {
+        deliveryVerdict: receivedAnswerChars > 0 ? 'partial' : 'undelivered',
+        receivedAnswerChars,
+        clientRequestId,
+        serverRequestId,
+        receipt: latestReceipt,
+        stopReason: 'user_stop',
+      })
       throw error
     }
-    // 响应体读到一半报错（连接被掐断、代理超时）：和「缺 message_stop」一样是断流，
-    // 原文只进 detail 给日志，界面用固定文案。
-    throw streamInterrupted(error instanceof Error ? error.message : String(error))
+    let mapped: ApiError
+    // 正文阶段长时间没有新数据（#150）：单独一类错误，保留已收内容并允许重试；
+    // 不能落到下面的 streamInterrupted，那会把「不动」说成「断了」。
+    if (error instanceof StreamIdleTimeoutError) {
+      mapped = streamIdleTimedOut(error.idleMs, error.message)
+    } else if (error instanceof ApiError) {
+      // 上面的错误帧与中止请求已经有明确分类，原样上抛
+      mapped = error
+    } else {
+      // 响应体读到一半报错（连接被掐断、代理超时）：和「缺 message_stop」一样是断流，
+      // 原文只进 detail 给日志，界面用固定文案。
+      mapped = streamInterrupted(error instanceof Error ? error.message : String(error))
+    }
+    const enriched = attachRequestMetaToError(mapped, { clientRequestId, serverRequestId })
+    await reportStreamOutcome(isBuiltinBilling, streamOptions, {
+      deliveryVerdict: 'undelivered',
+      receivedAnswerChars,
+      clientRequestId,
+      serverRequestId,
+      receipt: latestReceipt,
+      error: enriched,
+    })
+    throw enriched
   }
   // 流在 message_stop 之前结束了。用户主动停止不算断流，先看 signal。
   if (signal.aborted) {
+    await reportStreamOutcome(isBuiltinBilling, streamOptions, {
+      deliveryVerdict: receivedAnswerChars > 0 ? 'partial' : 'undelivered',
+      receivedAnswerChars,
+      clientRequestId,
+      serverRequestId,
+      receipt: latestReceipt,
+      stopReason: 'user_stop',
+    })
     throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
   }
   // 一帧都没收到 = 空流（#324）：上游给了 200 + SSE 头却什么都没说。
   // 与「说到一半断了」分开说：那种是连接问题，这种是上游这次没给内容，两者都该重试，但文案不能一样。
-  if (frames === 0) {
-    throw streamEmpty()
-  }
-  // 不推测原因，只明确告诉用户是断流。
-  throw streamInterrupted()
+  const err = attachRequestMetaToError(frames === 0 ? streamEmpty() : streamInterrupted(), {
+    clientRequestId,
+    serverRequestId,
+  })
+  await reportStreamOutcome(isBuiltinBilling, streamOptions, {
+    deliveryVerdict: 'undelivered',
+    receivedAnswerChars,
+    clientRequestId,
+    serverRequestId,
+    receipt: latestReceipt,
+    error: err,
+  })
+  throw err
 }
 
 /** 连通性测试结果；失败时 reason 区分非法地址、超时、网络（含跨域）、HTTP 错误、非 JSON */
-export type ProviderProbeResult = {
-  ok: boolean
-  /** HTTP 状态码，未收到响应时缺省 */
-  status?: number
-  /** 解析出的模型 id；空数组表示接口通但没给列表 */
-  models: string[]
-  reason?: 'invalid' | 'timeout' | 'network' | 'http' | 'json' | 'html'
-  /** 原始错误信息（HTTP 与 JSON 情形） */
-  message?: string
-}
+export type ProviderProbeResult = NetProbeResult
 
 /**
  * 连通性测试：GET {baseUrl}{paths.models}，鉴权头按当前 spec。
  * 超时、断网/跨域、非 2xx、返回网页、非 JSON 分别给出可读原因，不抛异常。
  *
- * 超时**默认用 `LIMITS.probeTimeoutMs`（#771），不再跟 connectMs 走**：探测是「这个地址通不通」
- * 的即时反馈，connectMs 放宽到 60s 之后若继续共用，点一下「测试连接」就要转一分钟。
- * 调用方仍可显式覆盖（测试与将来按渠道分档都用这个参数）。
+ * **传输走 `NetProbe` 端口（W6-c）**：探测在原生端必须走原生桥（WebView 里 fetch 跨域会被拦），
+ * 这条平台分叉现在是 `net/probe.ts` 里的两个适配器（web / native），本函数不再自己拼请求、
+ * 不再自己判平台做传输 —— 它只把平台的两个零件（`isNativePlatform()` 与原生 HTTP 桥）**注入**给端口。
+ * 本层剩下的还是那三件「端口外侧」的事：① 地址规范化与非法地址；② 路径与鉴权头**同源解析一次 spec**；
+ * ③ 401 的 `markKeyRejected('probe')` 副作用（端口无副作用，见 net/port.ts 的分层约定）。
+ *
+ * 失败分类与 `request()` 同口径：端口把传输失败归一成 `NetworkErrorKind` 五档，探测的 `reason`
+ * 是同一套五档的投影（`net/probe.ts` 的 `PROBE_REASON_OF_NETWORK_KIND`），不是另一套错误词汇。
  */
-export const PROBE_TIMEOUT_MS = LIMITS.probeTimeoutMs
-
 export const probeProvider = async (
   config: { baseUrl: string; apiKey: string },
-  timeoutMs = PROBE_TIMEOUT_MS
+  timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS
 ): Promise<ProviderProbeResult> => {
   const baseUrl = normalizeBaseUrl(config.baseUrl)
   if (!baseUrl) {
     return { ok: false, models: [], reason: 'invalid' }
   }
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
   // 路径与鉴权头只解析一次 spec：两者必须同源，不能各读一遍当前渠道
   const spec = getCurrentSpec()
-  const headers = authHeaders(config.apiKey, { baseUrl, spec })
+  const probe = resolveNetProbe({
+    modelsPath: spec.paths.models,
+    headers: (input) => authHeaders(input.apiKey, { baseUrl: input.baseUrl, spec }),
+    // 平台的两个零件在这里注入（组合根知道宿主，net/ 不知道）：判定「是不是原生」+ 原生 HTTP 桥。
+    // 传输本身在 net/probe.ts 的适配器里，本函数不再直接调 fetch / 原生桥。
+    isNative: () => Capacitor.isNativePlatform(),
+    http: CapacitorHttp,
+  })
+  let result: ProviderProbeResult
   try {
-    const url = `${baseUrl}${spec.paths.models}`
-    let status: number
-    let text: string
-    let statusText = ''
-    let contentType = ''
-    if (Capacitor.isNativePlatform()) {
-      const response = await Promise.race([
-        CapacitorHttp.get({ url, headers }),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new DOMException('Timed out', 'AbortError')), timeoutMs)
-        ),
-      ])
-      status = response.status
-      text = typeof response.data === 'string' ? response.data : JSON.stringify(response.data ?? '')
-      statusText = response.status.toString()
-      contentType = 'application/json'
-    } else {
-      const response = await fetch(url, {
-        method: 'GET',
-        headers,
-        signal: controller.signal,
-      })
-      status = response.status
-      statusText = response.statusText
-      contentType = response.headers.get('content-type') ?? ''
-      text = await response.text().catch(() => '')
-      if (isHtmlResponse(response)) {
-        return { ok: false, status, models: [], reason: 'html' }
-      }
-    }
-    const responseLike = {
-      status,
-      statusText,
-      headers: {
-        get: (name: string) => (name.toLowerCase() === 'content-type' ? contentType : null),
-      },
-    }
-    if (isHtmlResponse(responseLike as Response)) {
-      return { ok: false, status, models: [], reason: 'html' }
-    }
-    if (status < 200 || status >= 300) {
-      // 探测走的是这条独立的小路（原生用 CapacitorHttp），401 同样要记一次「Key 判死」：
-      // 否则「打开设置页 → 自动探测」会永远打下去（#303 问题 3）
-      if (status === 401) {
-        markKeyRejected('probe')
-      }
-      let message = text || statusText
-      try {
-        const body: unknown = JSON.parse(text)
-        if (isErrorBody(body)) {
-          message = body.error.message
-        }
-      } catch {
-        // 非 JSON 错误体直接展示原文
-      }
-      return { ok: false, status, models: [], reason: 'http', message }
-    }
-    let body: unknown
-    try {
-      body = text
-      if (typeof body === 'string') {
-        body = JSON.parse(body)
-      }
-    } catch {
-      return {
-        ok: false,
-        status,
-        models: [],
-        reason: 'json',
-        message: text.slice(0, 200),
-      }
-    }
-    return { ok: true, status, models: parseModelPayload(body) }
+    result = await probe.probe({ baseUrl, apiKey: config.apiKey, timeoutMs })
   } catch (error) {
-    if (controller.signal.aborted) {
-      return { ok: false, models: [], reason: 'timeout' }
-    }
+    // 端口契约里失败都以结果返回；这里只兜「端口自己炸了」（与接线前 probeProvider 的 catch 同档）
     return {
       ok: false,
       models: [],
       reason: 'network',
       message: error instanceof Error ? error.message : String(error),
     }
-  } finally {
-    clearTimeout(timer)
   }
+  // 401 = 上游明确说这把 Key 不行：探测与 request() 的 401 记账同属「端口外层」，
+  // 否则「打开设置页 → 自动探测」会永远打下去（#303 问题 3）。
+  // 注意只有 reason 落在 http 档才记：401 + HTML 报错页说的是「地址配错了」，不算 Key 失效（#434）。
+  if (result.reason === 'http' && result.status === 401) {
+    markKeyRejected('probe')
+  }
+  return result
 }

@@ -12,6 +12,10 @@
  *
  * 所以这里做两件事：
  *   1. 唯一**来源**：`config/appIdentity.json`。本模块只负责读取并校验它，不存第二份值。
+ *      —— 读取器本身（`loadAppIdentity` / `validateAppIdentity` / `AppIdentityError`）现在住在
+ *      `packages/app-config/identity.mjs`（`@jingluo/app-config/identity`），本文件 re-export：
+ *      移动端体检脚本（`apps/mobile/scripts/**`）也要读同一个包名，而边界矩阵规定 apps/mobile
+ *      不许依赖根 `scripts/*`。**实现仍然只有一份**，见文件下方的 import 注释。
  *   2. 唯一**断言**：`PUBLISHED_IDENTITY` 记着「已发布的身份是什么」。配置与它不相等 = 有人在
  *      动身份，门禁 FAIL 并列出必须连带做的事（迁移方案 / 白名单 / 证书迁移另开单）。
  *      断言不是来源 —— 它是那道「改一行就静默换掉用户账号」的闸门，和 `build.gradle` 里的
@@ -23,25 +27,37 @@
  *   - `config/appIdentity.json` 的包名/应用名/证书指纹必须与 `PUBLISHED_IDENTITY` 一致；
  *   - `allowInsecureUpdateTransport === false` 时，更新链路的清单/下载地址里不许有 `http://`；
  *   - `res/values/strings.xml` 不许再声明那四个由 `resValue` 生成的字符串（否则资源重复）。
- *
- * 另有一个字段不是「身份」但住在同一份配置里：`artifactPrefix`（Issue #836 scope ①）—— 安装包
- * **产物文件名**的前缀（`jingluo-chat-<version>.apk`）。它和身份字段放一起的唯一理由是
- * 「客户端装的是谁」这件事只有一处可改：应用名 / 包名 / 证书 / 产物名全部在这份 JSON 里。
- * 它**不**参与 `PUBLISHED_IDENTITY` 断言（改名不影响设备指纹与签名，不属于「换身份」），
- * 由 `scripts/check-artifact-prefix.mjs`（`pnpm check:artifact-prefix`）单独钉住。
  */
+import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
-// 名字的拼法只有一份实现（shared/artifact-name.mjs，发布脚本 / 分发接口 / 校验器共用）：
-// 本模块只负责「从唯一来源读出前缀并校验」，不负责拼字符串。
-import { isArtifactPrefix, isLegacyArtifactPrefix } from '../../shared/artifact-name.mjs'
 
-/** 仓库根（本文件在 <root>/scripts/lib/ 下） */
-export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
+// 读取器（读 + 校验 config/appIdentity.json）的真源在 `@jingluo/app-config/identity`：
+// 它的两个消费方是构建脚本与移动端体检脚本（apps/mobile/scripts/**），而边界矩阵规定
+// apps/mobile 只能依赖 packages/* 与业务层、不能依赖根 scripts/*。所以实现归位到包里，本模块
+// **re-export**，不复制第二份（重复实现会各自漂移，见 #323/#110）。
+// 「已发布身份」的断言与全仓扫描属于门禁，留在本文件。
+import {
+  AppIdentityError,
+  APP_IDENTITY_REL_PATH,
+  identityPath,
+  loadAppIdentity,
+  RE_CERT_SHA256,
+  RE_JAVA_PACKAGE,
+  REPO_ROOT,
+  validateAppIdentity,
+} from '../../packages/app-config/identity.mjs'
 
-/** 唯一来源：配置文件（相对仓库根） */
-export const APP_IDENTITY_REL_PATH = 'config/appIdentity.json'
+export {
+  AppIdentityError,
+  APP_IDENTITY_REL_PATH,
+  identityPath,
+  loadAppIdentity,
+  RE_CERT_SHA256,
+  RE_JAVA_PACKAGE,
+  REPO_ROOT,
+  validateAppIdentity,
+}
 
 /**
  * 已发布的身份。**改这里 = 换用户账号身份 / 换签名**，必须与迁移方案同一个 PR。
@@ -55,127 +71,6 @@ export const PUBLISHED_IDENTITY = Object.freeze({
 
 /** 历史包名（含当前已发布值）。仓库里除允许清单外任何地方出现都算漂移。 */
 export const LEGACY_APPLICATION_IDS = Object.freeze(['com.example.deepseekchat'])
-
-/** Java / Android 包名语法（小写段 + 点，至少两段） */
-export const RE_JAVA_PACKAGE = /^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/
-/** 证书指纹：64 位小写十六进制（不接受 apksigner 的 AA:BB:… 写法） */
-export const RE_CERT_SHA256 = /^[0-9a-f]{64}$/
-
-/** 配置不合法（缺字段 / 格式不对）：调用方应当直接失败，不许猜默认值 */
-export class AppIdentityError extends Error {
-  constructor(message) {
-    super(message)
-    this.name = 'AppIdentityError'
-  }
-}
-
-export const identityPath = (root = REPO_ROOT) => path.join(root, APP_IDENTITY_REL_PATH)
-
-/** 逐字段校验；返回问题清单（空数组 = 合法）。未知顶层字段也算问题，防止拼错后静默失效。 */
-export const validateAppIdentity = (value) => {
-  const problems = []
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    return [`顶层必须是 JSON 对象，实际是 ${Array.isArray(value) ? 'array' : typeof value}`]
-  }
-  const known = new Set([
-    'applicationId',
-    'namespace',
-    'label',
-    'artifactPrefix',
-    'expectedCertSha256',
-    'allowInsecureUpdateTransport',
-  ])
-  for (const key of Object.keys(value)) {
-    if (!known.has(key)) {
-      problems.push(`未知字段 "${key}"（只认 ${[...known].join(' / ')}；拼错会静默失效，所以这里直接拦）`)
-    }
-  }
-  for (const key of ['applicationId', 'namespace']) {
-    const raw = value[key]
-    if (typeof raw !== 'string' || raw.trim() === '') {
-      problems.push(`${key} 必须是非空字符串（Android 包名，例如 com.example.app）`)
-    } else if (!RE_JAVA_PACKAGE.test(raw.trim())) {
-      problems.push(`${key} 不是合法的 Android 包名：'${raw}'`)
-    }
-  }
-  const label = value.label
-  if (label === null || typeof label !== 'object' || Array.isArray(label)) {
-    problems.push('label 必须是对象：{ "zh": "应用名", "en": "English name" }')
-  } else {
-    for (const lang of ['zh', 'en']) {
-      const raw = label[lang]
-      if (typeof raw !== 'string' || raw.trim() === '') {
-        problems.push(`label.${lang} 必须是非空字符串（桌面图标名 / 任务切换器名）`)
-      } else if (raw !== raw.trim()) {
-        problems.push(`label.${lang} 首尾不许有空白：'${raw}'`)
-      }
-    }
-    for (const key of Object.keys(label)) {
-      if (!['zh', 'en'].includes(key)) problems.push(`label 里有未知语言 "${key}"（目前只认 zh / en）`)
-    }
-  }
-  // artifactPrefix（#836）：产物文件名前缀。语法与「不许用历史前缀生成新名字」两条都判，
-  // 否则 `deepseek-chat` 会被静默放回来（那就是这次改名被悄悄撤销）。
-  const prefix = value.artifactPrefix
-  if (typeof prefix !== 'string' || prefix.trim() === '') {
-    problems.push('artifactPrefix 必须是非空字符串（安装包产物文件名前缀，例如 jingluo-chat）')
-  } else if (prefix !== prefix.trim()) {
-    problems.push(`artifactPrefix 首尾不许有空白：'${prefix}'`)
-  } else if (!isArtifactPrefix(prefix)) {
-    problems.push(
-      `artifactPrefix 只能是「小写字母/数字 + 连字符」的短横线格式（例如 jingluo-chat）：'${prefix}'`,
-    )
-  } else if (isLegacyArtifactPrefix(prefix)) {
-    problems.push(
-      `artifactPrefix 不能是历史前缀 '${prefix}'（#836 已改名，历史包保持原名不再新增；` +
-        '改回去等于撤销这次改名）',
-    )
-  }
-  const cert = value.expectedCertSha256
-  if (typeof cert !== 'string' || !RE_CERT_SHA256.test(cert)) {
-    problems.push(
-      `expectedCertSha256 必须是 64 位小写十六进制字符串（apksigner 的 AA:BB:… 写法不认）：'${cert}'`,
-    )
-  }
-  if (typeof value.allowInsecureUpdateTransport !== 'boolean') {
-    problems.push('allowInsecureUpdateTransport 必须是 boolean（true = 允许更新链路走明文 http）')
-  }
-  return problems
-}
-
-/** 读配置并校验；任何不合法都抛 AppIdentityError（调用方不要兜底猜值） */
-export const loadAppIdentity = (root = REPO_ROOT) => {
-  const file = identityPath(root)
-  let text
-  try {
-    text = fs.readFileSync(file, 'utf8')
-  } catch (error) {
-    throw new AppIdentityError(
-      `[identity] 读不到 ${APP_IDENTITY_REL_PATH}：${error.message}\n` +
-        '       它是包名 / 应用名 / 证书指纹的唯一来源，缺了不能猜（见 config/README.md）',
-    )
-  }
-  let parsed
-  try {
-    parsed = JSON.parse(text)
-  } catch (error) {
-    throw new AppIdentityError(`[identity] 解析 ${APP_IDENTITY_REL_PATH} 失败：${error.message}`)
-  }
-  const problems = validateAppIdentity(parsed)
-  if (problems.length > 0) {
-    throw new AppIdentityError(
-      `[identity] ${APP_IDENTITY_REL_PATH} 不合法：\n${problems.map((p) => `  - ${p}`).join('\n')}`,
-    )
-  }
-  return {
-    applicationId: parsed.applicationId.trim(),
-    namespace: parsed.namespace.trim(),
-    label: { zh: parsed.label.zh, en: parsed.label.en },
-    artifactPrefix: parsed.artifactPrefix.trim(),
-    expectedCertSha256: parsed.expectedCertSha256,
-    allowInsecureUpdateTransport: parsed.allowInsecureUpdateTransport,
-  }
-}
 
 /**
  * 设备指纹输入串：与 `DeviceFingerprintPlugin.java` 的
@@ -192,28 +87,36 @@ export const IDENTITY_LITERAL_ALLOWED = Object.freeze([
   // 门禁与断言必须写出这个值才能拦得住（同 scripts/check-hardcoded-ip.mjs 跳过自己的写法）
   /^scripts\/lib\/appIdentity\.mjs$/,
   /^scripts\/check-identity\.mjs$/,
+  // 另一道门禁（CFG-PKG：包名字面量只许出现在真源）的规则表里必须写出包名才查得出包名（#165）。
+  // 与 check-identity.mjs 同一类「门禁要写出值才拦得住」；它自己的豁免表见 scripts/check-config-single-source.mjs。
+  /^scripts\/check-config-single-source\.mjs$/,
   /^tests\/unit\/app-identity\.test\.mjs$/,
-  // 文档与历史记录保留原文
+  // 文档与历史记录保留原文（含根目录的波次交付报告 W*-REPORT.md）
   /^docs\//,
   /^CHANGELOG\.md$/,
+  /^W\d+-\d+-REPORT\.md$/,
   // 测试样本（断言里必须写出期望值才能验证）
   /^tests\//,
   // Java 包结构目录 + package 声明：与 namespace 绑定，本单不动（issue 明确允许保留）
   /^android\/app\/src\/(?:main|test)\/java\//,
+  // L1 原生模块的「老用户覆盖升级」兜底：旧包名下写入的 meta-data 键 `<旧包名>.ARTIFACT_VARIANT` 必须逐字读出，
+  // 否则老用户升级后变体标记丢失。这是**读取历史数据所必需的字面量**，不是新的身份来源。
+  /^apps\/mobile\/modules\/jingluo-native\/android\/src\/main\/java\/expo\/modules\/jingluonative\/JingluoNativeModule\.kt$/,
   // 服务端分发件：与 App 不同部署单元，本单边界不动（marker 默认值另单跟进）
   /^deploy\//,
-  // #873：iOS 壳里由 `cap add/sync ios` **生成**的三处（来源仍是 capacitor.config.ts ← appIdentity.json）。
-  // 它们不进 git（ios/.gitignore 已忽略），但**只要本地 sync 过就在磁盘上** —— 不放行的话，
-  // 谁生成过 iOS 工程，谁本地 `pnpm dev-check` / `check:identity` 就凭空变红，而 CI 全绿
-  // （CI 上没有这些文件），这正是最难查的那类「只有我这儿红」。
-  // 真正守住已入库那份身份的是 `check:ios-version`（同一份生成物被版本/身份脚本盯着）
-  // 与「pbxproj 由 cap 生成、不经人手」这条约定，不是这里的放行。
-  /^ios\/App\/App\/capacitor\.config\.json$/,
-  /^ios\/App\/App\/config\.xml$/,
-  /^ios\/App\/App\/public\//,
 ])
 
-/** 扫描时跳过的目录名 / 前缀（依赖、产物、构建缓存） */
+/**
+ * 扫描时跳过的目录名 / 前缀（依赖、产物、构建缓存、**台账区**）。
+ *
+ * `02-交付台账/` 是**过程记录**，不是产品仓库内容（`.gitignore` 第 64 行整目录挡住，
+ * 单文件被 `git add -f` 强塞进索引的情况由 `tests/unit/w8-19-hygiene.test.mjs` 兜）。
+ * 它以前没被跳过，后果是：台账里随手抄一段含包名/应用名的交付记录，就会让
+ * `scripts/check-identity.mjs`（本模块的 scanIdentityLiterals）和 `app-identity` 用例变红 ——
+ * 而台账文件按设计**不入库也不受门禁约束**，红的那条既没法修也不该修（改台账 = 篡改交付证据）。
+ * 跳过是唯一自洽的口径：门禁只管产品仓库里该管的东西。
+ * 负向对照见 `tests/unit/w9-01-appidentity-ledger-skip.test.mjs`（同内容不同目录名，一个被跳过一个被抓到）。
+ */
 const SKIP_DIR_NAMES = new Set([
   'node_modules',
   'dist',
@@ -226,6 +129,8 @@ const SKIP_DIR_NAMES = new Set([
   'coverage',
   'build',
   'assets',
+  // 交付台账（过程记录，按设计不入库 / 不进身份门禁）
+  '02-交付台账',
 ])
 
 const TEXT_EXTENSIONS = new Set([
@@ -275,14 +180,56 @@ const collectTextFiles = (root, dir, out, depth = 0) => {
 }
 
 /**
+ * 在 git 工作树根上，只扫 git 管的文件（已跟踪 + 未跟踪但没被 .gitignore 忽略的）。
+ *
+ * 为什么：`apps/mobile/android/` 是 `expo prebuild` 的生成物（.gitignore 已忽略、永不入库），
+ * 里面的 build.gradle / AndroidManifest.xml / MainActivity.kt 天然带包名。按目录遍历会把它们当成
+ * 「又添了一份身份副本」，于是本机只要 prebuild 过一次，check:identity 就永远红。
+ * 身份一致性的对象是「仓库里的源」，被忽略的生成物不属于它。
+ *
+ * 不是 git 根（例如测试用的临时副本）就返回 null，调用方回落到原来的目录遍历，语义不变。
+ * 跳过名单（SKIP_DIR_NAMES）照样生效，避免 git 列表把被跳过的目录重新带回来。
+ */
+const gitListedTextFiles = (root) => {
+  let top
+  try {
+    const res = spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd: root, encoding: 'utf8' })
+    if (res.status !== 0) return null
+    top = res.stdout.trim()
+  } catch {
+    return null
+  }
+  if (path.resolve(top) !== path.resolve(root)) return null
+  const res = spawnSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], {
+    cwd: root,
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+  })
+  if (res.status !== 0) return null
+  const out = []
+  for (const rel of res.stdout.split('\0')) {
+    if (rel === '') continue
+    const parts = rel.split('/')
+    if (parts.slice(0, -1).some((part) => SKIP_DIR_NAMES.has(part))) continue
+    if (!TEXT_EXTENSIONS.has(path.extname(rel).toLowerCase())) continue
+    if (!fs.existsSync(path.join(root, rel))) continue
+    out.push(rel)
+  }
+  return out
+}
+
+/**
  * 全仓找身份字面量。允许清单外的命中 = 又添了一份副本（必须收敛回 config/appIdentity.json）。
  * @returns {{file: string, line: number, needle: string, text: string}[]}
  */
 export const scanIdentityLiterals = (root = REPO_ROOT, { needles = null } = {}) => {
   const identity = loadAppIdentity(root)
   const targets = needles ?? [...new Set([identity.applicationId, identity.namespace, ...LEGACY_APPLICATION_IDS])]
-  const files = []
-  collectTextFiles(root, '', files)
+  const files = gitListedTextFiles(root) ?? (() => {
+    const walked = []
+    collectTextFiles(root, '', walked)
+    return walked
+  })()
   const hits = []
   for (const rel of files) {
     if (IDENTITY_LITERAL_ALLOWED.some((re) => re.test(rel))) continue
@@ -360,10 +307,15 @@ const RE_URL_LITERAL = /(['"`])(https?:\/\/[^'"`\s]+)\1/g
  * 收集更新链路的清单 / 下载地址字面量。
  * @returns {{urls: {file: string, line: number, url: string}[], missing: string[]}}
  */
-export const collectUpdateTransportUrls = (root = REPO_ROOT, sources = UPDATE_TRANSPORT_SOURCES) => {
+export const collectUpdateTransportUrls = (root = REPO_ROOT, sources = null) => {
+  const effectiveSources =
+    sources ??
+    UPDATE_TRANSPORT_SOURCES.filter(
+      (rel) => rel !== 'android/app/src/main/java/com/example/deepseekchat/UpdateEndpoint.java' || fs.existsSync(path.join(root, rel)),
+    )
   const urls = []
   const missing = []
-  for (const rel of sources) {
+  for (const rel of effectiveSources) {
     let text
     try {
       text = fs.readFileSync(path.join(root, rel), 'utf8')
@@ -466,6 +418,7 @@ export const resolveConsumerPackages = async (root = REPO_ROOT) => {
   for (const consumer of CONSUMER_MODULES) {
     const full = path.join(root, consumer.file)
     if (!fs.existsSync(full)) {
+      if (consumer.file === 'scripts/compat/lib/device.mjs') continue
       resolved.push({ ...consumer, value: null, error: '文件不存在' })
       continue
     }

@@ -13,8 +13,8 @@
  * **绝不**包含聊天正文与 API Key：这份文本会被用户直接贴进 Issue。
  * （服务层的日志（diagnostics）另有更细的结构化字段，见 store.ts 的失败记录。）
  */
-import { scrubReportText } from '../../app/errorReport.js'
-import { redactUpstreamText, truncate } from '../diagnostics/redact.js'
+import { scrubReportText } from '../diagnostics/redact.js'
+import { truncate } from '../diagnostics/redact.js'
 
 /** 单行最长字符数：与 #104 的 errorReport 同一量级，够看清又不刷屏 */
 const MAX_LINE_CHARS = 240
@@ -40,29 +40,6 @@ export type ReplyErrorReportInput = {
   kind: string
   /** 上游原文（只进这段诊断，不上界面主文案） */
   message?: string
-  /**
-   * 当前渠道（#353 第 2 点）：**同一个模型名在不同渠道的支持列表不一样**，
-   * 「模型名不被支持」这件事只有把渠道一起贴出来才判得清。传 `label（kind）` 形态。
-   */
-  provider?: string
-  /**
-   * 本次请求实际发出的模型名（#353 第 2 点）。
-   *
-   * 与「用户以为的模型」可能不是同一个：内置渠道的残留值、导入的历史回复都见过这种情况，
-   * 所以这里记的是**请求里那个字符串**，不是设置页显示的那个。
-   */
-  model?: string
-  /** 接口地址（#353 第 2 点）；完整 URL 由 `scrubReportText` 收敛成「协议//host/***」 */
-  endpoint?: string
-  /**
-   * 触发这次失败的**参数快照**（超时的 `{seconds}`、文件上限的 `{size}/{limit}`、
-   * 支持的 `{formats}` 等）。
-   *
-   * 为什么要塞进诊断：2026-11-24 文案定稿后界面走「软文案」，句子不再引用这些占位符，
-   * 用户看到的是「敲了好久的门都没人开」。这些数字对**排查**仍然关键（超时几秒？上限多大？），
-   * 所以从界面上撤下来，但要在诊断里留一份——界面软、排查硬。
-   */
-  params?: Record<string, unknown>
   /** 出错时间（ms），默认取当前时刻 */
   at?: number
 }
@@ -98,43 +75,8 @@ export const buildReplyErrorReport = (input: ReplyErrorReportInput): string => {
   if (requestId) {
     lines.push(`上游 request_id: ${requestId}`)
   }
-  /**
-   * 可执行的核对项（#353 第 2 点）：渠道 / 模型 / 接口。
-   *
-   * 以前这段诊断只有「上游回了什么」，没有「我们发的是什么」—— 反馈群里看到 400 原文
-   * 之后还得反问用户「你用的是哪个渠道、模型填的什么」。这三行把它们补齐，
-   * 三者的值一律来自**当次请求的真实配置**，不做二次概括。
-   */
-  const provider = input.provider?.trim()
-  const model = input.model?.trim()
-  const endpoint = input.endpoint?.trim()
-  if (provider) {
-    lines.push(`渠道: ${provider}`)
-  }
-  if (model) {
-    lines.push(`模型: ${model}`)
-  }
-  if (endpoint) {
-    lines.push(`接口: ${endpoint}`)
-  }
-  // 参数快照：只列「有值的原始标量」，不猜语义、不做单位换算（换算留给读的人）
-  const paramLine = Object.entries(input.params ?? {})
-    .filter(([, value]) => typeof value === 'string' || typeof value === 'number')
-    .map(([key, value]) => `${key}=${String(value)}`)
-    .filter((pair) => !pair.endsWith('='))
-    .sort()
-    .join(', ')
-  if (paramLine) {
-    lines.push(`参数: ${paramLine}`)
-  }
   if (detail) {
-    /**
-     * #490：「上游原文」必须是**先脱敏、后截断**。
-     * 以前是 `truncate(detail, 240)` 再靠最后那道 `scrubReportText` —— 一把跨过 240 边界的 Key
-     * 会先被截成半截，半截既不再是密钥形状（规则认不出来），又还是可用的凭证片段。
-     * 这里不换呈现（仍是 `sk-***`，与 #104 的断言一致），只把顺序摆正。
-     */
-    lines.push(`上游原文: ${truncate(scrubReportText(detail), MAX_LINE_CHARS)}`)
+    lines.push(`上游原文: ${truncate(detail, MAX_LINE_CHARS)}`)
   }
   return scrubReportText(lines.join('\n'))
 }
@@ -154,16 +96,19 @@ const MAX_SNIPPET_CHARS = 200
  *
  * 与「复制诊断信息」同一份脱敏口径（`scrubReportText`）：Key / 卡密 / 手机号 / 设备码
  * 在折叠区里也必须打码 —— 折叠内容随时会被截图发出去。
- * 没有原文（断流 / 空响应）时返回 undefined：折叠区不占版面。
+ *
+ * 折叠内容**只依赖上游自己给的东西**：状态码、上游短码、可自证的原文。
+ * 正文丢了（RN Web 真 401 那条回复落定后按盘上会话整段重灌，重灌出来的 `ChatError` 只剩
+ * `{ kind: 'http', status: 401, upstreamCode: 'INVALID_API_KEY' }`，`message` 一个字段都没有）
+ * 不属于「没有内容」——「上游回了个 401 + INVALID_API_KEY」本身就是上游原话，不许因为正文没留下
+ * 就把这条证据一起吞掉。三者一个都没有（断流 / 空响应那种上游一个字都没说的情况）才返回
+ * undefined：折叠区不占版面。
  */
 export const buildUpstreamSnippet = (
   input: Pick<ReplyErrorReportInput, 'status' | 'upstreamCode' | 'message'>
 ): string | undefined => {
   // 空白折叠成单空格：上游有的响应把整段报错塞进一行带换行的 JSON 里
   const detail = input.message?.replace(/\s+/g, ' ').trim() ?? ''
-  if (!detail) {
-    return undefined
-  }
   const head = [
     typeof input.status === 'number' && Number.isFinite(input.status)
       ? `HTTP ${Math.round(input.status)}`
@@ -172,11 +117,9 @@ export const buildUpstreamSnippet = (
   ]
     .filter(Boolean)
     .join(' · ')
-  /**
-   * 折叠区这段「上游原文」走 #490 的独立工具（`redactUpstreamText`）：
-   * 压成一行 → 脱敏（Key **留尾 6 位**，用户要能认出是哪一把被上游拒了）→ 截断。
-   * 顺序写死在工具里，调用方不再各排一遍（以前这里同样是先截断再脱敏）。
-   */
-  const body = truncate(redactUpstreamText(detail), MAX_SNIPPET_CHARS)
-  return scrubReportText(head ? `${head}\n${body}` : body)
+  if (!head && !detail) {
+    return undefined
+  }
+  const body = detail ? truncate(detail, MAX_SNIPPET_CHARS) : ''
+  return scrubReportText(head && body ? `${head}\n${body}` : head || body)
 }

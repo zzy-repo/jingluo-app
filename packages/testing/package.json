@@ -1,0 +1,15 @@
+{
+  "name": "@jingluo/testing",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "测试辅助包：内存版 FilePort / SecureStore 等测试替身（fakes）与长会话压测夹具（fixtures）的唯一存放地。只允许 tests/** 引用。",
+  "exports": {
+    "./fakes/file-port": "./src/fakes/file-port.ts",
+    "./fakes/secure-store": "./src/fakes/secure-store.ts",
+    "./fixtures/compaction-stress": "./src/fixtures/compaction-stress.ts",
+    "./fakes/compaction-store": "./src/fakes/compaction-store.ts"
+  },
+  "sideEffects": false,
+  "matrixNote": "本包严禁被 apps/** 的生产入口、packages/core、packages/infrastructure import —— 由 scripts/check-mono-boundaries.mjs 的 MONO-NO-FAKE-IN-PROD 强制（生产代码引用 @jingluo/testing / *Fake 门面即 error）。只能被 tests/** 引用，且只能出现在其它包的 devDependencies 里，绝不进 dependencies / 生产构建图。exports 只开放三个 fake 子路径（file-port / secure-store / compaction-store）+ 一个压测夹具子路径（./fixtures/compaction-stress，M2 从 apps/mobile/src/presentation/chat/compactionStressFixture.ts 搬来），不写 \"./*\"：通配会把「测试辅助包」退化成可任意深层导入的内部目录。Phase 5 收口删除 src/services/platform/*Fake.ts 过渡门面后，本包仍是测试替身与压测夹具的唯一住处。"
+}

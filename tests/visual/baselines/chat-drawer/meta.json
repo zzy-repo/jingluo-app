@@ -1,0 +1,212 @@
+{
+  "case": "chat-drawer",
+  "title": "聊天抽屉展开（点左上 ☰）",
+  "priority": "P0",
+  "generatedAt": "2026-11-30T04:10:10.080Z",
+  "gitCommit": "d304f04",
+  "gitCommitFull": "d304f041be978b82e6608c5a517d5d8dfa015b44",
+  "gitDirty": true,
+  "command": "node scripts/visual-regression.mjs --update-baseline --i-have-reviewed",
+  "appUrl": "http://127.0.0.1:8095",
+  "dpr": 1,
+  "viewportHeight": 760,
+  "pixelChannelTolerance": 8,
+  "pixelDiffLimit": 0.001,
+  "expect": {
+    "route": "/",
+    "drawerMaxWidth": 300,
+    "maskMinTapArea": 48,
+    "scrimColor": "rgba(0, 0, 0, 0.36)",
+    "menuLabels": [
+      "开启新对话",
+      "历史对话",
+      "设置"
+    ],
+    "dismissTestIds": [
+      "w8.common.modalConfirm",
+      "w8.common.modalCancel"
+    ]
+  },
+  "measured": {
+    "360": {
+      "pathname": "/",
+      "viewport": {
+        "width": 360,
+        "height": 760
+      },
+      "drawer": {
+        "x": 0,
+        "y": 0,
+        "width": 300,
+        "height": 760
+      },
+      "drawerBg": "rgb(249, 250, 251)",
+      "mask": {
+        "x": 0,
+        "y": 0,
+        "width": 360,
+        "height": 760
+      },
+      "scrimBg": "rgba(0, 0, 0, 0.36)",
+      "rightOfDrawerPaint": "rgba(0, 0, 0, 0.36)",
+      "menu": [
+        {
+          "text": "鲸落",
+          "testid": null,
+          "rect": {
+            "x": 16,
+            "y": 21.5,
+            "width": 44,
+            "height": 22
+          }
+        },
+        {
+          "text": "开启新对话",
+          "testid": null,
+          "rect": {
+            "x": 125.5,
+            "y": 80,
+            "width": 70,
+            "height": 20
+          }
+        },
+        {
+          "text": "历史对话",
+          "testid": null,
+          "rect": {
+            "x": 22,
+            "y": 129,
+            "width": 65.3,
+            "height": 24
+          }
+        },
+        {
+          "text": "选择",
+          "testid": null,
+          "rect": {
+            "x": 253,
+            "y": 130,
+            "width": 28,
+            "height": 22
+          }
+        },
+        {
+          "text": "设置",
+          "testid": null,
+          "rect": {
+            "x": 52,
+            "y": 717,
+            "width": 32,
+            "height": 22
+          }
+        },
+        {
+          "text": "1",
+          "testid": null,
+          "rect": {
+            "x": 264,
+            "y": 719,
+            "width": 7,
+            "height": 18
+          }
+        }
+      ],
+      "chatScreen": {
+        "x": 0,
+        "y": 60,
+        "width": 360,
+        "height": 700
+      }
+    },
+    "390": {
+      "pathname": "/",
+      "viewport": {
+        "width": 390,
+        "height": 760
+      },
+      "drawer": {
+        "x": 0,
+        "y": 0,
+        "width": 300,
+        "height": 760
+      },
+      "drawerBg": "rgb(249, 250, 251)",
+      "mask": {
+        "x": 0,
+        "y": 0,
+        "width": 390,
+        "height": 760
+      },
+      "scrimBg": "rgba(0, 0, 0, 0.36)",
+      "rightOfDrawerPaint": "rgba(0, 0, 0, 0.36)",
+      "menu": [
+        {
+          "text": "鲸落",
+          "testid": null,
+          "rect": {
+            "x": 16,
+            "y": 21.5,
+            "width": 44,
+            "height": 22
+          }
+        },
+        {
+          "text": "开启新对话",
+          "testid": null,
+          "rect": {
+            "x": 125.5,
+            "y": 80,
+            "width": 70,
+            "height": 20
+          }
+        },
+        {
+          "text": "历史对话",
+          "testid": null,
+          "rect": {
+            "x": 22,
+            "y": 129,
+            "width": 65.3,
+            "height": 24
+          }
+        },
+        {
+          "text": "选择",
+          "testid": null,
+          "rect": {
+            "x": 253,
+            "y": 130,
+            "width": 28,
+            "height": 22
+          }
+        },
+        {
+          "text": "设置",
+          "testid": null,
+          "rect": {
+            "x": 52,
+            "y": 717,
+            "width": 32,
+            "height": 22
+          }
+        },
+        {
+          "text": "1",
+          "testid": null,
+          "rect": {
+            "x": 264,
+            "y": 719,
+            "width": 7,
+            "height": 18
+          }
+        }
+      ],
+      "chatScreen": {
+        "x": 0,
+        "y": 60,
+        "width": 390,
+        "height": 700
+      }
+    }
+  }
+}

@@ -1,0 +1,156 @@
+{
+  "case": "models",
+  "title": "模型选择（/models）",
+  "priority": "P1",
+  "generatedAt": "2026-11-30T04:14:59.434Z",
+  "gitCommit": "d304f04",
+  "gitCommitFull": "d304f041be978b82e6608c5a517d5d8dfa015b44",
+  "gitDirty": true,
+  "command": "node scripts/visual-regression.mjs --update-baseline --i-have-reviewed",
+  "appUrl": "http://127.0.0.1:8095",
+  "dpr": 1,
+  "viewportHeight": 760,
+  "pixelChannelTolerance": 8,
+  "pixelDiffLimit": 0.001,
+  "expect": {
+    "route": "/models",
+    "rowHeight": 56,
+    "rowStep": 57,
+    "rowInset": 8,
+    "rowLabels": [
+      "内置服务",
+      "第三方服务",
+      "DeepSeek 官方服务"
+    ],
+    "dismissTestIds": [
+      "w8.common.modalConfirm",
+      "w8.common.modalCancel"
+    ]
+  },
+  "measured": {
+    "360": {
+      "pathname": "/models",
+      "viewport": {
+        "width": 360,
+        "height": 760
+      },
+      "screen": {
+        "x": 0,
+        "y": 188,
+        "width": 360,
+        "height": 572
+      },
+      "list": {
+        "x": 8,
+        "y": 188,
+        "width": 344,
+        "height": 170
+      },
+      "back": {
+        "x": 8,
+        "y": 146,
+        "width": 61,
+        "height": 36
+      },
+      "rows": [
+        {
+          "id": "w8.models.row.builtin",
+          "rect": {
+            "x": 8,
+            "y": 188,
+            "width": 344,
+            "height": 56
+          }
+        },
+        {
+          "id": "w8.models.row.thirdparty",
+          "rect": {
+            "x": 8,
+            "y": 245,
+            "width": 344,
+            "height": 56
+          }
+        },
+        {
+          "id": "w8.models.row.deepseek-official",
+          "rect": {
+            "x": 8,
+            "y": 302,
+            "width": 344,
+            "height": 56
+          }
+        }
+      ],
+      "labels": [
+        "内置服务",
+        "当前使用",
+        "第三方服务",
+        "未配置",
+        "DeepSeek 官方服务",
+        "未配置"
+      ]
+    },
+    "390": {
+      "pathname": "/models",
+      "viewport": {
+        "width": 390,
+        "height": 760
+      },
+      "screen": {
+        "x": 0,
+        "y": 188,
+        "width": 390,
+        "height": 572
+      },
+      "list": {
+        "x": 8,
+        "y": 188,
+        "width": 374,
+        "height": 170
+      },
+      "back": {
+        "x": 8,
+        "y": 146,
+        "width": 61,
+        "height": 36
+      },
+      "rows": [
+        {
+          "id": "w8.models.row.builtin",
+          "rect": {
+            "x": 8,
+            "y": 188,
+            "width": 374,
+            "height": 56
+          }
+        },
+        {
+          "id": "w8.models.row.thirdparty",
+          "rect": {
+            "x": 8,
+            "y": 245,
+            "width": 374,
+            "height": 56
+          }
+        },
+        {
+          "id": "w8.models.row.deepseek-official",
+          "rect": {
+            "x": 8,
+            "y": 302,
+            "width": 374,
+            "height": 56
+          }
+        }
+      ],
+      "labels": [
+        "内置服务",
+        "当前使用",
+        "第三方服务",
+        "未配置",
+        "DeepSeek 官方服务",
+        "未配置"
+      ]
+    }
+  }
+}

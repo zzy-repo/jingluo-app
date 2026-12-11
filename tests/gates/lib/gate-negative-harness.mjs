@@ -79,6 +79,15 @@ export function run(command, { cwd = ROOT, timeoutMs = 240_000, env = {} } = {})
     cwd,
     encoding: 'utf8',
     timeout: timeoutMs,
+    // Windows 上 `.cmd` / `.bat` **不能直接 spawn**：从 Node 18.20.2 起（CVE-2024-27980 的修复），
+    // 不带 `shell` 去执行批处理垫片会直接抛 EINVAL —— 因为批处理的命令行转义无法安全化。
+    // 而 `commandOf()` 对非 `node` 开头的 npm script（`tsc -p tsconfig.json` / `oxlint src …`）
+    // 解析出来的正是 `node_modules/.bin/<name>.cmd`，于是 N1（type）与 N2（lint）的正例
+    // 连跑都跑不起来，报「缺依赖？先 pnpm install」—— 与依赖无关，纯平台/Node 版本问题。
+    //
+    // 只对这两种后缀开 shell：`node scripts/build.mjs` 那条路（bin 是 node.exe）不受影响，
+    // 参数也不会经过 shell 二次解析；门禁命令的分词本身就在 `commandOf()` 里做完了。
+    shell: process.platform === 'win32' && /\.(cmd|bat)$/i.test(command.bin),
     // 与 unit 层同一套 locale（#179 的中文文案断言历史）
     env: { ...process.env, LANG: process.env.LANG ?? 'zh_CN.UTF-8', ...env },
   })

@@ -1,24 +1,8 @@
-// #507：`__ENDPOINTS__` 全局兜底 —— 装载即挂（幂等）。单跑本文件（不经 run-layer 的 `--import` 预加载）也不会
-// `ReferenceError: __ENDPOINTS__ is not defined`；走门禁时与预加载是同一份模块，无副作用叠加。
-import '../helpers/injected.mjs'
-
+import { installTsResolve } from '../helpers/dom-env.mjs'
 import assert from 'node:assert/strict'
-import { registerHooks } from 'node:module'
 import test from 'node:test'
 
-// 与打包器一致：源码内部 .js 说明符实际指向 .ts 文件（否则 import client.ts 会 ERR_MODULE_NOT_FOUND）
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    try {
-      return nextResolve(specifier, context)
-    } catch (error) {
-      if (specifier.startsWith('.') && specifier.endsWith('.js')) {
-        return nextResolve(specifier.slice(0, -3) + '.ts', context)
-      }
-      throw error
-    }
-  },
-})
+installTsResolve()
 
 // 打包期 DefinePlugin 常量，裸 Node 里没有
 globalThis.__API_ORIGIN__ ??= 'https://api.deepseek.com'

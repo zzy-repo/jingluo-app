@@ -31,35 +31,25 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
-import { registerHooks } from 'node:module'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { installTsResolve } from '../tests/helpers/dom-env.mjs'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const sourceUrl = (relative) => pathToFileURL(path.join(ROOT, relative)).href
 const sourceText = (relative) => fs.readFileSync(path.join(ROOT, relative), 'utf8')
 
 // 导出层（export.ts）import 了采集层（DOM + IndexedDB）：门禁只需要 `redactExportText` 这个纯函数，
-// 采集层换成域 8/9 用例共用的空替身。`.js → .ts` 的映射与单测同一套规则（NodeNext 写法）。
-const COLLECTOR_STUB = sourceUrl('tests/fixtures/domain08-09/collector-stub.mjs')
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (
-      /(?:^|\/)collector\.js$/.test(specifier) &&
-      context.parentURL?.includes('/src/services/diagnostics/')
-    ) {
-      return { url: COLLECTOR_STUB, shortCircuit: true }
-    }
-    if (specifier.startsWith('.') && specifier.endsWith('.js') && context.parentURL) {
-      const typescript = fileURLToPath(new URL(specifier, context.parentURL)).replace(
-        /\.js$/,
-        '.ts'
-      )
-      if (fs.existsSync(typescript)) {
-        return { url: pathToFileURL(typescript).href, shortCircuit: true }
-      }
-    }
-    return nextResolve(specifier, context)
-  },
+// 采集层换成域 8/9 用例共用的空替身。
+//
+// 解析与替身走 tests/helpers/dom-env.mjs 的公共入口（W8-19）：以前这里手抄了一份 `.js → .ts` 映射，
+// 与单测那一份各改各的 —— 门禁脚本读不到源码时只会报「模块不存在」，看起来像产品坏了。
+// 替身仍按「父模块在 src/services/diagnostics/ 下」判定（与改造前一致）：别处的同名导入不动。
+installTsResolve({
+  onResolve: (specifier, context) =>
+    /(?:^|\/)collector\.js$/.test(specifier) &&
+    String(context.parentURL ?? '').includes('/src/services/diagnostics/')
+      ? sourceUrl('tests/fixtures/domain08-09/collector-stub.mjs')
+      : undefined,
 })
 
 /** 必填类别：这是 #387 的「一张清单」，删任何一条都得先改这里（然后被 review 拦住） */

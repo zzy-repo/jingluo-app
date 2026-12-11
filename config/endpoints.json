@@ -1,21 +1,25 @@
 {
-  "feedbackUrl": "https://apia.ecsafe.cn/feedback",
+  "chatBaseUrl": "https://test.nekoai.com.cn:18442",
+  "inviteBaseUrl": "https://test.nekoai.com.cn:18442",
+  "feedbackUrl": "https://test.nekoai.com.cn:18442/api/v1/feedback",
   "legacyHosts": [
     "123.207.199.196",
     "62.106.70.167"
   ],
   "allowedHosts": [
+    "test.nekoai.com.cn",
     "apia.ecsafe.cn"
   ],
   "allowedPorts": [
-    443
+    443,
+    18442
   ],
   "download": {
     "primaryBase": "https://jingluo.nekoai.com.cn",
     "fallbackBase": "https://dl.rose7.cn"
   },
   "consume": {
-    "baseUrl": "https://apia.ecsafe.cn",
+    "baseUrl": "https://test.nekoai.com.cn:18442",
     "apiV1Prefix": "/api/v1",
     "gatewayPrefix": "/v1",
     "timeoutMs": {
@@ -24,8 +28,31 @@
       "redeem": 30000
     }
   },
-  "pay": {
+  "contextCompaction": {
     "baseUrl": "https://apia.ecsafe.cn",
+    "apiV1Prefix": "/api/v1",
+    "endpoint": "/context/compact",
+    "targetMaxTokens": 1200,
+    "timeoutMs": {
+      "background": 45000,
+      "sync": 12000
+    },
+    "retry": {
+      "maxAttempts": 3,
+      "baseDelayMs": 400,
+      "maxDelayMs": 8000,
+      "breakerThreshold": 3,
+      "breakerCooldownMs": 60000
+    },
+    "watermarks": {
+      "backgroundRatio": 0.7,
+      "syncRatio": 0.9
+    }
+  },
+  "pay": {
+    "checkoutAllowedHosts": ["wzyp.cn"],
+    "baseUrl": "https://test.nekoai.com.cn:18442",
+    "sharedUpstream": true,
     "timeoutMs": {
       "read": 10000,
       "write": 20000

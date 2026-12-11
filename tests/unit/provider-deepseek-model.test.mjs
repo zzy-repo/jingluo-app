@@ -14,34 +14,19 @@
 //   ④ locked 渠道（ours） → 只认 spec.defaults
 //
 //   node tests/run-layer.mjs unit --only provider-deepseek-model
-// #507：`__ENDPOINTS__` 全局兜底 —— 装载即挂（幂等）。单跑本文件（不经 run-layer 的 `--import` 预加载）也不会
-// `ReferenceError: __ENDPOINTS__ is not defined`；走门禁时与预加载是同一份模块，无副作用叠加。
-import '../helpers/injected.mjs'
-
+import { installTsResolve } from '../helpers/dom-env.mjs'
 import assert from 'node:assert/strict'
-import { registerHooks } from 'node:module'
 import { test } from 'node:test'
 
 // 端点地址唯一来源：config/endpoints.json（#274）
-import { consumeBaseUrl, legacyHosts } from '../../scripts/lib/endpoints.mjs'
+import { chatBaseUrl, legacyHosts } from '../../scripts/lib/endpoints.mjs'
 
-// 与打包器一致：源码内部用 .js 说明符指向 .ts 文件
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    try {
-      return nextResolve(specifier, context)
-    } catch (error) {
-      if (specifier.startsWith('.') && specifier.endsWith('.js')) {
-        return nextResolve(specifier.slice(0, -3) + '.ts', context)
-      }
-      throw error
-    }
-  },
-})
+installTsResolve()
 
 // 非打包环境兜底：runner 一般已经用 --import tests/helpers/injected.mjs 注入过，这里只补缺失的那份
 globalThis.__ENDPOINTS__ ??= Object.freeze({
-  consume: Object.freeze({ baseUrl: consumeBaseUrl }),
+  chatBaseUrl,
+  inviteBaseUrl: 'https://invite.test.invalid',
   feedbackUrl: 'https://feedback.test.invalid',
   legacyHosts: Object.freeze([...legacyHosts]),
   allowedHosts: Object.freeze([]),

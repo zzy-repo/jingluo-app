@@ -1,0 +1,14 @@
+{
+  "name": "@jingluo/attachment-sdk",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "独立附件解析 SDK：Xberg 1.5.5 按需 features 的原生文本抽取（PDF/Word/Excel/PPT/TXT/Markdown）+ 仓内 docx/pdf/txt 降级路径。不认识 Message/Session，也不依赖任何 Responses/网关模块。",
+  "exports": {
+    ".": "./src/index.ts",
+    "./ports": "./src/ports/index.ts"
+  },
+  "dependencies": {},
+  "sideEffects": false,
+  "matrixNote": "零第三方依赖：dependencies 为空。唯一的非 workspace 运行期依赖是 fflate（降级路径解析 docx 要解 zip），它属于 @jingluo/infrastructure，本包只引用 @jingluo/infrastructure/parsers 裸包名。workspace 内部包按本仓既有约定**不进** dependencies —— packages/infrastructure 的 dependencies 同样没有 @jingluo/contracts，解析靠 tsconfig 的 paths 与 tests/helpers/dom-env.mjs 的 resolveWorkspacePackage（两条必须同步）。禁止依赖 @jingluo/responses-sdk；禁止 import src/services/api/**。exports 只开放 \".\" 与 \"./ports\"，不写 \"./*\"，避免外部穿透内部文件。"
+}

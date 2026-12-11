@@ -41,7 +41,7 @@ const REGISTRY_FILE = 'tests/unit/gate-negative-controls.test.mjs'
 /** ci.yml 里所有 `run: pnpm run <script>` 与 `run: pnpm test` —— 动态抽取，不在测试里抄第二份 */
 const ciGates = () => {
   const gates = new Set()
-  for (const line of ci.split('\n')) {
+  for (const line of ci.split(/\r?\n/)) {
     const run = /^\s*run: (?!\|)(.+)$/.exec(line)
     if (!run) continue
     for (const matched of run[1].matchAll(/(?:pnpm|npm) run ([a-zA-Z0-9:_-]+)/g)) gates.add(matched[1])
@@ -128,7 +128,7 @@ const gateScripts = (gate) => {
  */
 const ciRunBlocks = () => {
   const blocks = []
-  const lines = ci.split('\n')
+  const lines = ci.split(/\r?\n/)
   let step = '(未命名步骤)'
   for (let i = 0; i < lines.length; i++) {
     const name = /^\s*-\s*name:\s*(.+)$/.exec(lines[i])
@@ -161,7 +161,7 @@ const ciRunBlocks = () => {
 
 /**
  * 一块 `run:` 是不是 `script` 的**负向对照**，且是**真判定**（不是只 echo）。两种合法形状，
- * 都是 ci.yml 里已有的实例：
+ * 都是 ci.yml 里已有的实例（再加 `code`：阻断档取退出码再断言，见 negativeControlShape 内注释）：
  *   · `inject`   现场注入：`if node <script> …; then … exit 1`（塞坏输入 → 门禁必须红、必须让流水线红）
  *   · `selftest` 自带反例：`node <script> --selftest`（脚本自己跑反例，失败即 exit≠0）
  * 只 echo / `|| true` / 只跑正例的步骤两种都不满足 —— 那正是 #369 的「绿灯空跑」。
@@ -174,7 +174,22 @@ const negativeControlShape = (block, script) => {
   // 这些步骤的最后一句常常是 `echo "… → exit 1，删掉 → exit 0"`，用 `/\bexit 1\b/`
   // 去判会被自己的说明文字骗过去（实测：把真对照里的 `exit 1` 删掉，它照样判绿）。
   const isRealExit = /^[ \t]*exit 1[ \t]*$/m.test(block.body)
-  return isIfThen && isRealExit ? 'inject' : null
+  if (isIfThen && isRealExit) return 'inject'
+  // 第三种合法形状（#104）：阻断档的门禁在注入坏输入后**本来就该 exit 1**，所以不能 `if node …; then`
+  // （那会把「红」当成失败），只能取退出码再断言：
+  //     set +e; out="$(node <script> …)"; code=$?; set -e
+  //     if [ "$code" -eq 1 ] && … ; then … else echo "::error::…"; exit 1; fi
+  // 它同样是真判定（注入的缺陷没被检出 → 走 else → 流水线红）。**不许退化成「块里有 node 命令就算对照」**：
+  // 三个要件缺一不可 —— ① 脚本被 `$( … )` 捕获；② 捕获了退出码（`x=$?`）并**断言它非零**
+  // （`-eq <非0>` / `-ne 0` / `-gt 0`；断言 `-eq 0` 是正例不是对照）；③ 块内有独立的 `exit 1` 行。
+  const captured = new RegExp(`\\$\\([^\\n]*${path}[^\\n]*\\)`).test(block.body)
+  const codeVar = /\b(\w+)=\$\?/.exec(block.body)?.[1]
+  const assertsNonZero =
+    codeVar !== undefined &&
+    new RegExp(
+      `\\[\\s+"?\\$\\{?${codeVar}\\}?"?\\s+(?:-eq\\s+[1-9]\\d*|-ne\\s+0|-gt\\s+0)\\s+\\]`
+    ).test(block.body)
+  return captured && assertsNonZero && isRealExit ? 'code' : null
 }
 
 /**
@@ -287,4 +302,37 @@ test('C8 可执行：登记的负向对照必须真的在某个执行入口里�
     `C8: 证据可执行 ${checked.length}/${GATES.length} —— ${checked.join(' · ')}\n` +
       `C8: 其中 ${CI_REGISTERED.length} 道登记在 ci.yml 上的由「门禁→script→真判定步骤」现场派生（无手写清单）`
   )
+})
+
+// #104：`code` 形状（取退出码再断言）是新认的合法对照，必须证明它**不是「块里有 node 命令就算对照」**。
+// 下面用同一块合法写法逐条削弱，每削一处都必须从 `code` 掉回 null；合法写法本身必须是 `code`。
+test('C8 判据自证：code 形状三个要件缺一不可（削弱任一要件 → 不再被认作负向对照）', () => {
+  const script = 'scripts/check-x.mjs'
+  const good = [
+    'set -euo pipefail',
+    'set +e',
+    'out="$(node scripts/check-x.mjs --json)"; code=$?',
+    'set -e',
+    'if [ "$code" -eq 1 ] && printf \'%s\' "$out" | grep -q \'"ok": false\'; then',
+    '  echo "负向对照通过"',
+    'else',
+    '  echo "::error::负向对照失败"',
+    '  exit 1',
+    'fi',
+  ].join('\n')
+  const shape = (body) => negativeControlShape({ step: 't', body }, script)
+  assert.equal(shape(good), 'code', '合法写法必须被认出（否则 check:boundaries:matrix 会假红）')
+  // ① 脚本没被 $( … ) 捕获（直接跑，退出码不可控）
+  assert.equal(shape(good.replace('out="$(node scripts/check-x.mjs --json)"; code=$?', 'node scripts/check-x.mjs --json; code=$?')), null)
+  // ② 没有取退出码
+  assert.equal(shape(good.replace('; code=$?', '')), null)
+  // ②' 断言的是 0（那是正例，不是对照）
+  assert.equal(shape(good.replace('-eq 1', '-eq 0')), null)
+  // ③ `exit 1` 只剩 echo 文案里的字样（没有独立 exit 1 行）
+  assert.equal(shape(good.replace('  exit 1\n', '  echo "exit 1"\n')), null)
+  // 取了退出码却不断言（只是 echo）
+  assert.equal(shape(good.replace('if [ "$code" -eq 1 ] &&', 'if')), null)
+  // 其它两种既有形状不受影响
+  assert.equal(shape('node scripts/check-x.mjs --selftest'), 'selftest')
+  assert.equal(shape('if node scripts/check-x.mjs; then\n  exit 1\nfi'), 'inject')
 })

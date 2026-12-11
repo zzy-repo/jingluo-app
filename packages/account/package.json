@@ -1,0 +1,26 @@
+{
+  "name": "@jingluo/account",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "平台无关的账号域核心包：epoch 会话状态机、UTF-8 字节上限安全会话存储与纯端口契约。",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./ports": "./src/ports.ts",
+    "./errors": "./src/errors.ts",
+    "./transport": "./src/transport/authTransport.ts"
+  },
+  "sideEffects": false,
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --experimental-strip-types --import ./test-loader.mjs --test src/__tests__/*.test.ts"
+  },
+  "devDependencies": {
+    "@jingluo/build-config": "workspace:*"
+  }
+}

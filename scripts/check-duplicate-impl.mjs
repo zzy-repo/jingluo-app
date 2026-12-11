@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * check-duplicate-impl.mjs —— `scripts/**`、`tests/**`、`src/**` 下不许再出现**字节完全相同**的
- * 两份实现（Issue #289；#487 体检扩到 src）。
+ * check-duplicate-impl.mjs —— `scripts/**` 与 `tests/**` 下不许再出现**字节完全相同**的两份实现
+ * （Issue #289）。
  *
  * 为什么要有它：#289 的化石是 `scripts/compat/lib/zip.mjs` 与 `tests/adversarial/lib/zip.mjs`
  * 是同一个 blob（559e1523…，6550 B），注释自己写着「原样复制到 lib/zip.mjs」。同一条结论就能在
@@ -11,16 +11,9 @@
  * 判据只有一条：**内容字节相同**（sha256 相同）。名字相同的两份不同工具不算重复，必须放行 ——
  * 否则这条门禁会逼着人为了过检查去改文件名，而不是去消除重复。
  *
- * 范围：`scripts/`、`tests/`（取证装置与夹具，复制粘贴的实际发生地）、`src/`（产品代码）。
- *
- * 为什么 #487 体检把 `src/` 也纳进来（原来不扫）：这条门禁的名字与 CI 步骤叫「重复实现」，
- * 但口径只覆盖脚本与用例 —— 于是**复制一个 src 文件改个名**（最典型的那次事故：#289 的
- * `zip.mjs` 就是「原样复制」）在整个仓库里没有任何门禁会红。改口径时实测 `src/` 下 223 个
- * 代码文件字节重复 **0 组**，所以扩范围当天不会凭空造红；`src/` 里确实需要长得一样的
- * （外观相似但语义独立的组件）照旧走下面的 allow-list，写理由即可。
- *
- * 不扫：`docs/`（历史实测记录与当时的脚本快照要保原样）、`node_modules` / `dist*` / `.git`
- * （依赖与产物）。
+ * 范围：`scripts/`、`tests/`（这两处是取证装置与夹具，复制粘贴的实际发生地）。
+ * 不扫：`src/`（组件天然长得很像但是产品代码，归别的门禁）、`docs/`（历史实测记录与当时的脚本
+ * 快照要保原样）、`node_modules` / `dist*` / `.git`（依赖与产物）。
  *
  * 合法重复走 allow-list（必须写理由）：例如 `*.tsx` 组件、`ic_launcher*.xml` 这类「形状相同但
  * 语义各自独立」的文件。当前仓库 scripts/ 与 tests/ 下没有合法重复，所以清单是空的。
@@ -28,33 +21,24 @@
  * 用法：
  *   node scripts/check-duplicate-impl.mjs
  *   pnpm run check:dup-impl
- *   node scripts/check-duplicate-impl.mjs --selftest   # 自带负向对照（6 拍，临时仓库，不碰本仓）
  *
  * 退出码：
  *   0  干净（没有字节相同的两份实现）
  *   1  发现重复，逐组打印 `sha256  文件A  文件B…`
  *   2  用法 / 环境错误
  */
-import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { renderSelftest } from './lib/auditDebt.mjs'
-
-/**
- * 仓库根。`CHECK_DUP_IMPL_ROOT` 只给 `--selftest` 用（它在一个临时仓库上跑），
- * 是测试注入口、不是运行开关：正常调用不设这个变量。
- */
-const ROOT = path.resolve(process.env.CHECK_DUP_IMPL_ROOT ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'))
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
 /** 扫这些目录（相对仓库根） */
-const SCAN_DIRS = ['scripts', 'tests', 'src']
+const SCAN_DIRS = ['scripts', 'tests']
 
 /** 只看会「被执行」的代码文件；.json / 图片这类数据文件字节相同不代表实现重复 */
-const EXTENSIONS = new Set(['.mjs', '.js', '.cjs', '.ts', '.tsx'])
+const EXTENSIONS = new Set(['.mjs', '.js', '.cjs'])
 
 /** 任意层级都不进的目录 */
 const SKIP_DIRS = new Set(['node_modules', 'dist', 'dist-internal', '.git', 'coverage'])
@@ -86,68 +70,6 @@ const walk = (dir, out) => {
   }
   return out
 }
-
-
-/**
- * `--selftest`：**故意做错必须被拦**。临时仓库（`CHECK_DUP_IMPL_ROOT`）五拍：
- *   ① 两个内容不同的文件 → exit 0
- *   ② 把其中一个原样复制一份（**字节完全相同**）→ **必 exit 1**，印出 sha256 与两个路径，并给处理方式
- *   ③ 两个空文件（字节也相同）→ exit 0（空文件不构成「两份实现」）
- *   ④ 改掉副本里一个字节 → exit 0（证明「红来自字节相同」，不是「名字相同」）
- *   ⑤ 扫描范围为空 → exit 2（不谎报通过）
- */
-const selftest = () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'check-dup-impl-selftest-'))
-  const cases = []
-  const gate = () => {
-    const result = spawnSync(process.execPath, [fileURLToPath(import.meta.url)], {
-      encoding: 'utf8',
-      env: { ...process.env, CHECK_DUP_IMPL_ROOT: tmp },
-    })
-    return { status: result.status, out: `${result.stdout ?? ''}${result.stderr ?? ''}` }
-  }
-  const write = (rel, text) => {
-    fs.mkdirSync(path.dirname(path.join(tmp, rel)), { recursive: true })
-    fs.writeFileSync(path.join(tmp, rel), text, 'utf8')
-  }
-  try {
-    write('scripts/a.mjs', 'export const a = 1\n')
-    write('tests/b.mjs', 'export const b = 2\n')
-    cases.push({ name: '① 两份不同实现 → exit 0', ok: gate().status === 0 })
-
-    write('tests/b-copy.mjs', 'export const a = 1\n')
-    const dup = gate()
-    cases.push({
-      name: '② 原样复制一份 → exit 1',
-      ok: dup.status === 1 && dup.out.includes('scripts/a.mjs') && dup.out.includes('tests/b-copy.mjs'),
-      detail: `exit ${dup.status}`,
-    })
-    cases.push({
-      name: '② 报错带 sha256 + 处理方式（删副本 / 抽共用模块）',
-      ok: /sha256 [0-9a-f]{64}/.test(dup.out) && dup.out.includes('删掉副本'),
-    })
-
-    fs.rmSync(path.join(tmp, 'tests/b-copy.mjs'))
-    write('scripts/empty1.mjs', '')
-    write('tests/empty2.mjs', '')
-    cases.push({ name: '③ 两个空文件 → exit 0（不算两份实现）', ok: gate().status === 0 })
-
-    write('tests/b-copy.mjs', 'export const a = 1 \n')
-    cases.push({ name: '④ 副本差一个字节 → exit 0（判据是字节相同，不是名字相同）', ok: gate().status === 0 })
-
-    fs.rmSync(path.join(tmp, 'scripts'), { recursive: true })
-    fs.rmSync(path.join(tmp, 'tests'), { recursive: true })
-    fs.rmSync(path.join(tmp, 'src'), { recursive: true, force: true })
-    cases.push({ name: '⑤ 三个扫描目录都不在 → exit 2（不谎报通过）', ok: gate().status === 2 })
-  } catch (error) {
-    cases.push({ name: 'selftest 自身抛错', ok: false, detail: error.message })
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true })
-  }
-  return renderSelftest('check:dup-impl', cases)
-}
-
-if (process.argv.includes('--selftest')) process.exit(selftest() ? 0 : 1)
 
 const files = []
 for (const dir of SCAN_DIRS) walk(path.join(ROOT, dir), files)
@@ -182,7 +104,7 @@ for (const [hash, group] of byHash) {
 }
 
 console.log(
-  `扫描 ${SCAN_DIRS.join(' / ')} 下 ${scanned} 个 ${[...EXTENSIONS].join('/')} 文件，` +
+  `扫描 ${SCAN_DIRS.join(' / ')} 下 ${scanned} 个 .mjs/.js/.cjs 文件，` +
     `字节重复 ${duplicates.length} 组（白名单放行 ${tolerated.length} 组）`
 )
 

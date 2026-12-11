@@ -1,0 +1,16 @@
+{
+  "//": "移动壳（apps/mobile）的类型检查入口（Issue #10）。根 tsconfig.json 的 include 只有 [src, rspack.config.ts]，lint 也只有 oxlint src rspack.config.ts —— apps/mobile 一直是门禁盲区。本文件只负责把 apps/mobile/app / src / web 纳入 tsc：compilerOptions 全部继承 apps/mobile/tsconfig.json（它再继承根配置），不在这里放宽任何严格性开关。",
+  "extends": "./apps/mobile/tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true
+  },
+  "include": [
+    "apps/mobile/app",
+    "apps/mobile/src",
+    "apps/mobile/web",
+    "apps/mobile/expo-env.d.ts",
+    "apps/mobile/.expo/types/**/*.ts",
+    "packages/ui-native/src",
+    "src/env.d.ts"
+  ]
+}

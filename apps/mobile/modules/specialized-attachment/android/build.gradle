@@ -1,0 +1,35 @@
+apply plugin: 'com.android.library'
+apply plugin: 'org.jetbrains.kotlin.android'
+
+def expoModulesCorePlugin = new File(project(':expo-modules-core').projectDir.absolutePath, 'ExpoModulesCorePlugin.gradle')
+apply from: expoModulesCorePlugin
+applyKotlinExpoModulesCorePlugin()
+useCoreDependencies()
+
+// Rust 引擎（docx / xlsx / pptx）的开关。**PDF 不走这里** —— API 35+ 走 Android PdfRenderer，
+// API < 35（含华为 HarmonyOS 2/3/4）走 PdfBox-Android。
+// 原来缺 JNI 产物直接 throw，等于「没放 .so 就编不了包」，把纯 Android 的 PDF 一起挡在门外；
+// 现在降级成一条警告：Rust 格式本次不可用，PDF 照常可用。
+def labEnabled = providers.environmentVariable('JINGLUO_LAB_ATTACHMENT_NATIVE').orElse('0').get() == '1'
+def jniDir = providers.environmentVariable('JINGLUO_LAB_ATTACHMENT_JNI_DIR').orNull
+def hasJni = jniDir != null && new File(jniDir, 'arm64-v8a/libjl_native.so').isFile()
+if (labEnabled && !hasJni) {
+  logger.warn('[specialized-attachment] 未提供 ARM64 JNI 产物：Rust 格式（docx/xlsx/pptx）本次不可用；PDF 仍可走系统/PdfBox 引擎。')
+}
+
+android {
+  namespace 'expo.modules.specializedattachment'
+  compileSdk rootProject.ext.compileSdkVersion
+  buildFeatures { buildConfig true }
+  defaultConfig {
+    buildConfigField 'boolean', 'ATTACHMENT_LAB_ENABLED', labEnabled.toString()
+    consumerProguardFiles 'consumer-rules.pro'
+  }
+  if (labEnabled && hasJni) {
+    sourceSets.main.jniLibs.srcDir(file(jniDir))
+  }
+}
+
+dependencies {
+  implementation 'com.tom-roush:pdfbox-android:2.0.27.0'
+}

@@ -1,0 +1,24 @@
+{
+  "name": "@jingluo/app-config",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "共享层唯一允许接触构建期配置的出口：把 rspack DefinePlugin / Metro Babel 注入的全局收敛成一个 getAppConfig()。",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "@jingluo/build-config": "workspace:*"
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "name": "jingluo-native",
+  "version": "0.1.0",
+  "private": true,
+  "description": "鲸落本地 Expo Module（L1）：设备指纹 / 收银台 / 应用内更新 / 旧库只读读取 / 旧版备份归档读取 / 迁移墓碑。",
+  "main": "src/index.ts",
+  "types": "src/index.ts"
+}

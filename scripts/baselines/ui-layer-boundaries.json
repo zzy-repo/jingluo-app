@@ -1,0 +1,94 @@
+{
+  "version": 1,
+  "kind": "ui-layer-boundaries",
+  "updatedAt": "2026-12-01",
+  "owner": "ui-mainline",
+  "note": "UI 三层职责边界门禁（scripts/check-ui-layer-boundaries.mjs，5 条规则）的**棘轮基线**：登记当前已知的存量命中，让 UI-PLATFORM-API / UI-PLATFORM-CAPABILITY 两条新规则可以从上线第一天就阻断而不误伤存量。语义是**只减不增** —— 命中基线 = 通过；基线外的新条目 = 失败；基线里已经改掉的条目 = 报「基线过期」，请删掉。新增条目必须同时写 reason（为什么允许）、owner（谁负责清）、issue（关联单号）。基线不是豁免清单：把「新写的裸调」加进来是错的，只有存量可以。做法同 scripts/baselines/undeclared-deps.json（feec1a1 的基线棘轮）。",
+  "matchKey": "rule + file + detail（不含行号：UI 主线在同一文件里上下插行时行号会漂移，按行号匹配会把「挪了一行」误判成新增）；count = 该文件该处允许的命中处数，多一处即失败；lines 仅供参考。",
+  "entries": [
+    {
+      "rule": "UI-PLATFORM-API",
+      "file": "packages/ui-native/src/components/useKeyboardInset.ts",
+      "detail": "Keyboard",
+      "count": 1,
+      "lines": [
+        15
+      ],
+      "reason": "组件库的键盘安全区 hook 直接 `import { Keyboard } from 'react-native'` 订阅键盘尺寸。收口方向：组件库不该自己订阅宿主键盘事件，改成由 app 侧 infrastructure/platform 的 keyboard inset 适配经 props/context 注入。",
+      "owner": "ui-mainline",
+      "issue": "#18"
+    },
+    {
+      "rule": "UI-PLATFORM-API",
+      "file": "packages/ui-native/src/search/SourceCard.tsx",
+      "detail": "Linking",
+      "count": 1,
+      "lines": [
+        25
+      ],
+      "reason": "搜索结果卡「打开链接」直接 `import { Linking } from 'react-native'` 并 `Linking.openURL`（import 与调用点各记一处）。收口动作是加 LinkOpenerPort，由宿主侧注入（web 宿主给 window.open 的包装）。",
+      "owner": "ui-mainline",
+      "issue": "#18"
+    },
+    {
+      "rule": "UI-PLATFORM-API",
+      "file": "packages/ui-native/src/search/SourceCard.tsx",
+      "detail": "Linking.openURL",
+      "count": 1,
+      "lines": [
+        128
+      ],
+      "reason": "同上一条（调用点）：`void Linking.openURL(source.url)`。收口动作同 LinkOpenerPort 注入。",
+      "owner": "ui-mainline",
+      "issue": "#18"
+    },
+    {
+      "rule": "UI-PLATFORM-CAPABILITY",
+      "file": "apps/mobile/src/presentation/chat/ChatSettingsSheet.tsx",
+      "detail": "Platform.OS vs 'ios'",
+      "count": 1,
+      "lines": [
+        700
+      ],
+      "reason": "`behavior={Platform.OS === 'ios' ? 'padding' : undefined}`：KeyboardAvoidingView 的取值按平台身份分支，产物是布局参数。收口动作是把键盘避让取值下沉到 theme 的 keyboard 映射表，屏幕只读映射、不再自己比 Platform.OS。本单只上锁不改业务文件。",
+      "owner": "ui-mainline",
+      "issue": "#18"
+    },
+    {
+      "rule": "UI-PLATFORM-CAPABILITY",
+      "file": "apps/mobile/src/presentation/chat/ChatWorkbench.tsx",
+      "detail": "Platform.OS vs 'ios'",
+      "count": 1,
+      "lines": [
+        706
+      ],
+      "reason": "`behavior={Platform.OS === 'ios' ? 'padding' : 'height'}`：同 ChatSettingsSheet 的键盘避让取值，收口动作同上（下沉到 theme 的 keyboard 映射）。",
+      "owner": "ui-mainline",
+      "issue": "#18"
+    },
+    {
+      "rule": "UI-PLATFORM-CAPABILITY",
+      "file": "packages/ui-native/src/theme/fontFamily.ts",
+      "detail": "Platform.OS vs 'android'",
+      "count": 1,
+      "lines": [
+        22
+      ],
+      "reason": "字体族按 `Platform.OS === 'ios' ? family.ios : ...` 选（同一行还有 `'android'` 分支，各记一处）。字体族目前没有对应的能力探测 API，属于「身份」而不是「能力」，所以登记为存量而不是判红；收口方向是把它做成 theme/tokens 里的平台映射表并在注释里写明「这是身份，不是能力」，让分支集中在 theme 层一处、不再散落在调用方。若确认为正当用法，走基线评审而不是删规则。",
+      "owner": "ui-mainline",
+      "issue": "#18"
+    },
+    {
+      "rule": "UI-PLATFORM-CAPABILITY",
+      "file": "packages/ui-native/src/theme/fontFamily.ts",
+      "detail": "Platform.OS vs 'ios'",
+      "count": 1,
+      "lines": [
+        22
+      ],
+      "reason": "字体族按 `Platform.OS === 'ios' ? family.ios : ...` 选（同一行还有 `'android'` 分支，各记一处）。字体族目前没有对应的能力探测 API，属于「身份」而不是「能力」，所以登记为存量而不是判红；收口方向是把它做成 theme/tokens 里的平台映射表并在注释里写明「这是身份，不是能力」，让分支集中在 theme 层一处、不再散落在调用方。若确认为正当用法，走基线评审而不是删规则。",
+      "owner": "ui-mainline",
+      "issue": "#18"
+    }
+  ]
+}

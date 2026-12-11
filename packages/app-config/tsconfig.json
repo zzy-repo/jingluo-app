@@ -1,0 +1,22 @@
+{
+  // 本包继承 Monorepo 公共预设（Issue #19 第 2 项）：strict 开关与产物形态统一在
+  // packages/build-config/tsconfig/package.json → base.json 里定义，这里只做两件包内的事：
+  //
+  //   1. 换 include：根 `tsconfig.json` 的 include 只有 ["src", "rspack.config.ts"]（Web 树口径），
+  //      不含 packages/ —— 不写这条，`tsc -p` 对这个包一行都不检查。
+  //   2. 排除测试文件：`src/app-config.test.ts` 跑在 `node --test` 的类型剥离下，它要
+  //      `node:module` 的 `registerHooks`（@types/node ≥ 22 才有类型，本仓锁定 20.9.2）。
+  //      生产口径（`src/index.ts` / `runtime.ts` / `schema.ts`）一条都不排除。
+  //
+  // 注意 extends 的写法：Issue #19 起用**包名**，不再走相对路径 —— 依赖已在 devDependencies
+  // 里声明成 `"@jingluo/build-config": "workspace:*"`，由 `pnpm install` 建出
+  // `packages/app-config/node_modules/@jingluo/build-config` 符号链接，`tsc` 从包的 `exports`
+  // 解析 `./tsconfig/package.json`。相对路径的隐性同级依赖从此消失：本包搬到别处不会突然多一条
+  // 指回兄弟目录的路径。
+  //
+  // 不覆盖 `lib` / `types`：base 给的 `lib: ["DOM","DOM.Iterable","ESNext"]` + `types: ["node"]`
+  // 正是本包需要的（`runtime.ts` 读 `process.env` 需要 node 类型；本包被 Web 壳消费，留 DOM 无害）。
+  "extends": "@jingluo/build-config/tsconfig/package.json",
+  "include": ["src/**/*.ts"],
+  "exclude": ["src/**/*.test.ts"]
+}

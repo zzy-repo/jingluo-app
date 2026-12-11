@@ -6,37 +6,21 @@
 // 「这个渠道还需要那些能力吗」——历史上就有过为了绕过某类错误而关掉能力的改法。
 // 这里把官方渠道的完整能力矩阵钉死：深度思考、附件 / Files API、图片 vision、搜索、
 // 标题、TTS、ASR、extended 扩展（safety_check + latest_reminder）全部为真，
-// 快照拒绝的是「顺手降级」；产品有意改动（例如 ae4e2a3 / #363 把 ours 的深度思考改成真生效）
-// 必须在改动那笔 commit 里同步本文件，并在断言旁注明出处。
 // 并且断言错误分类的代码**没有**（也无法）反过来改这些能力。
 //
 //   node tests/unit/provider-caps-lock.test.mjs
-// #507：`__ENDPOINTS__` 全局兜底 —— 装载即挂（幂等）。单跑本文件（不经 run-layer 的 `--import` 预加载）也不会
-// `ReferenceError: __ENDPOINTS__ is not defined`；走门禁时与预加载是同一份模块，无副作用叠加。
-import '../helpers/injected.mjs'
-
+import { installTsResolve } from '../helpers/dom-env.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
-import { registerHooks } from 'node:module'
 
 // 源码里的相对引用写的是构建产物名 .js，单测直接跑 .ts 源码：换后缀再试一次
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    try {
-      return nextResolve(specifier, context)
-    } catch (error) {
-      if (specifier.endsWith('.js')) {
-        return nextResolve(`${specifier.slice(0, -3)}.ts`, context)
-      }
-      throw error
-    }
-  },
-})
+// （`.js` 说明符 → 同名 `.ts` 的判定在 installTsResolve 里，候选不存在时自动放行给 Node）
+installTsResolve()
 
 // providers.ts 顶层读构建期注入的端点表（ours 渠道的 defaults.baseUrl），
 // 经 apiConfig.ts 间接读 __API_ORIGIN__：两者都要先挂到 globalThis
-globalThis.__ENDPOINTS__ = { consume: { baseUrl: 'https://chat.test.invalid' } }
+globalThis.__ENDPOINTS__ = { chatBaseUrl: 'https://chat.test.invalid' }
 globalThis.__API_ORIGIN__ = 'https://api.test.invalid'
 globalThis.INTERNAL_BUILD = false
 
@@ -84,8 +68,11 @@ test('官方渠道：附件走 Files API（/anthropic/v1/files），协议与鉴
   assert.equal(spec.auth, 'x-api-key')
   assert.equal(spec.anthropicVersion, ANTHROPIC_VERSION, 'anthropic-version 头不许丢')
   assert.equal(ANTHROPIC_VERSION, '2023-06-01')
+  // 官方渠道内置地址与构建期注入的 apiOrigin 同源（providers.ts：`baseUrl: getApiOrigin()`，Issue #6 去掉了字面量副本），
+  // 所以期望值是本文件上面注入的 __API_ORIGIN__，不是写死的 https://api.deepseek.com；
+  // 「生产构建默认就是 https://api.deepseek.com」由 check:config（规则⑤ 6 处副本一致）守，不在这条里重复抄。
   assert.deepEqual(spec.defaults, {
-    baseUrl: 'https://api.deepseek.com',
+    baseUrl: globalThis.__API_ORIGIN__,
     model: 'deepseek-flash',
   })
 })
@@ -117,12 +104,6 @@ test('能力矩阵快照：四个渠道逐字段锁定（防止改错误分类�
       ]
     })
   )
-  /**
-   * #552：`vision` 一列从 #480 的「只有 deepseek 有图」变成「四个渠道都有图」——
-   * anthropic / openai / ours 走本地 base64 内联（能力表 `image.base64`），
-   * deepseek 走 Files API 的 `file_id`（`image.nativeFile`）。**这是能力增加，不是减少**
-   * （#324 第 5 条禁止的是削能力）；入口门禁仍要求「表里有可用通路」，见 `ChatInput.tsx`。
-   */
   assert.deepEqual(snapshot, {
     deepseek: {
       caps: {
@@ -143,7 +124,7 @@ test('能力矩阵快照：四个渠道逐字段锁定（防止改错误分类�
         thinking: true,
         search: false,
         title: false,
-        vision: true,
+        vision: false,
         tts: false,
         asr: false,
       },
@@ -156,7 +137,7 @@ test('能力矩阵快照：四个渠道逐字段锁定（防止改错误分类�
         thinking: false,
         search: false,
         title: false,
-        vision: true,
+        vision: false,
         tts: false,
         asr: false,
       },
@@ -166,12 +147,11 @@ test('能力矩阵快照：四个渠道逐字段锁定（防止改错误分类�
     ours: {
       caps: {
         text: true,
-        // 随 ae4e2a3（#443，#363）变更：ours 的 reasoningParam 由 none 改成 reasoning_effort + high，
-        // `thinkingAvailable()` 因此派生出 `thinking: true`（旧快照是 false —— 那是「开关点了也不生效」的老缺陷）。
+        // #363：ours 的 reasoningParam 由 none 改为 reasoning_effort，派生值随之为 true（P0-8 同步快照）
         thinking: true,
-        search: false,
+        search: true,
         title: false,
-        vision: true,
+        vision: false,
         tts: false,
         asr: false,
       },

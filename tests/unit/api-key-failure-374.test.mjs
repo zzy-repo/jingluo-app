@@ -197,7 +197,7 @@ test('[1] 表驱动：三类 Key 失效 → 细分 / 文案 key / 是否显示�
       `${tag} 尾号显示与否不对（实际：${notice.text}）`
     )
     if (row.showsTail) {
-      assert.match(notice.text, /当前 Key 尾号 abcd/, `${tag} 尾号要是那把 Key 的后 4 位`)
+      assert.match(notice.text, /当前凭证尾号 abcd/, `${tag} 尾号要是那把 Key 的后 4 位`)
       assert.ok(!notice.text.includes(GOOD_KEY), `${tag} 整把 Key 绝不能上界面`)
     }
 

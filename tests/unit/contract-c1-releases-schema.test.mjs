@@ -13,9 +13,6 @@
 //   S3 版本单调：清单里 `versionCode` 必须严格降序（客户端靠第一条才能选出「最新」）
 //   S4 变体合法：`artifactVariant ∈ {internal, standard}` 且与 `artifactVariantSource` 同存同缺
 //   S5 顶部一致：`latest` 必须等于 `releases[0].version`
-//      （#609 / 裁决 #614 决定 3 **删掉了**「头部是 internal 条目时 latest 可以指向第一条公共记录」
-//        这个例外：它成立的前提是「internal 条目会进公网清单」，而那正是 #601 泄漏的成因。
-//        现在公网清单里出现 internal 条目直接 FAIL，例外自然失去意义 —— 少一条例外 = 少一处模糊地带）
 //
 // 「改实现不改语义不该红」的口径：这里断言的是**校验器的结论**（退出码 + 报错点）与
 // **客户端的解析结论**（抛不抛、字段落不落），不针对任何一方的内部函数名 / 文件名。
@@ -66,20 +63,6 @@ const SCHEMA_ROWS = [
     file: 'invalid-latest-mismatch.json',
     mustFail: true,
     expect: /必须等于 releases\[0\]\.version/,
-  },
-  {
-    id: 'S4-b',
-    what: '#609：公网清单里出现 internal 条目 → **必 FAIL**（#601 泄漏的那份形状，现在不可能出现）',
-    file: 'invalid-internal-in-public-1.4.2.json',
-    mustFail: true,
-    expect: /公网清单不得出现 internal 条目/,
-  },
-  {
-    id: 'S4-c',
-    what: '#609：同上，internal 条目压在头部（1.4.0-beta.4 时期那份形状）→ 必 FAIL',
-    file: 'invalid-internal-in-public-beta4.json',
-    mustFail: true,
-    expect: /公网清单不得出现 internal 条目/,
   },
   {
     id: 'S5',

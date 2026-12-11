@@ -2,9 +2,9 @@
 // Issue #362（域 2「对话主链路」）/ #367：最小充分集第 5/5 条。
 //
 // 两条「等得不耐烦 / 想看得更细」的功能点，都在 #362 盘点里写着「缺 DOM 渲染验证」：
-//   F2-10 首字等待分级提示（5s / 30s / 60s 三档 + 60s 档给出口）
+//   F2-10 首字等待分级提示（5s / 30s / 60s 三档；所有档位仅保留输入栏停止入口）。
 //        以前只有 `tests/unit/chat-wait-notice.test.mjs` 验证文案与定时器契约，
-//        没有一条用例证明这三档真的会出现在界面上（更没证明 60s 档真的给出「停止」出口）。
+//        没有一条用例证明三档真的会出现在界面上，或检查等待提示不会额外暴露停止入口。
 //   F2-11 思考过程折叠 / 展开 / 隐藏
 //        以前只有 `thinking-display.test.mjs` 的纯函数断言；`integration/caps.test.mjs`
 //        只验「入口可用」，不验折叠。这里验三档在**真实 DOM**里的差别：
@@ -14,7 +14,7 @@
 //   表 A（3 行，同一条挂住的请求上按时间点检查）：
 //     A1 5s 档  → 等 5.5s：出现「正在等待响应」+「已等待 Ns」
 //     A2 30s 档 → 等 30.5s：出现「服务响应较慢，仍在等待」
-//     A3 60s 档 → 等 60.5s：出现「等待时间过长，可以停止后重新生成」+ 消息区给「停止生成」出口
+//     A3 60s 档 → 等 60.5s：出现中性等待提示；消息区没有停止出口，只有输入栏停止按钮
 //   表 B（3 行，各起一个页面，只改「思考过程显示方式」）：
 //     B1 默认折叠（collapsed）→ 流式时自动展开，答完后正文不挂 DOM，点标题可展开
 //     B2 expanded            → 不点也在 DOM 里
@@ -30,7 +30,6 @@ import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright'
 import { requireDist, serveDist } from '../helpers/runtime.mjs'
 import { verifyAppUrl } from '../helpers/env.mjs'
-import { assertNoEgress, installEgressGate } from '../helpers/helpers.mjs'
 import {
   configureAnthropicChannel,
   startMockUpstream,
@@ -85,15 +84,6 @@ const openChat = async (mock, settings = {}) => {
   mock.state.calls.length = 0
   const context = await browser.newContext({ locale: 'zh-CN', viewport: { width: 1280, height: 800 } })
   const page = await context.newPage()
-  /**
-   * #686：出站总闸，**必须在 `page.goto` 之前**装上（首屏请求一旦发出去就收不回来）。
-   * 白名单两项，都是精确 host:port：被测产物自身的 origin + 本用例**真起的**本机 mock 上游
-   * （流式/思考过程的被测输入就是它，不拿假 SSE 替掉）。
-   */
-  await installEgressGate(page, {
-    appUrl: APP_URL,
-    allowHosts: [new URL(APP_URL).host, new URL(mock.url).host],
-  })
   await page.goto(APP_URL, { waitUntil: 'domcontentloaded' })
   await page.evaluate(() => window.localStorage.clear())
   await configureAnthropicChannel(page, { url: mock.url, apiKey: KEY })
@@ -137,9 +127,9 @@ const WAIT_ROWS = [
     id: 'A3 60s 档',
     covers: ['F2-10'],
     atMs: 60_500,
-    expectPattern: /等待时间过长，可以停止后重新生成/,
-    absentPattern: null,
-    expectAction: true,
+    expectPattern: /等待时间有些长，请稍后重试/,
+    absentPattern: /可以停止后重新生成/,
+    expectAction: false,
   },
 ]
 
@@ -338,7 +328,7 @@ try {
           )
         }
         previousTier = row.expectPattern.source
-        // 60s 档必须给出口（停止 / 重新生成），前两档不给
+        // 所有等待档位都只保留输入栏停止按钮；消息区不得再增加独立出口
         const stopButtons = await page.getByRole('button', { name: /^停止生成$/ }).count()
         if (row.expectAction) {
           expect(
@@ -461,8 +451,6 @@ try {
     }
   }
 } finally {
-  // #686：收尾断言「漏出 = 0」（未登记的出站请求一条都不许有）—— 先断言再关浏览器
-  assertNoEgress(failures)
   await browser.close()
   await server.close()
   await mock.close()

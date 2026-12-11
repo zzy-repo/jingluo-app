@@ -1,0 +1,42 @@
+{
+  "name": "@jingluo/ui-native",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "W11-05：共享 RN 组件库与 theme。类型来自 apps/mobile 的真 RN/FlashList/Reanimated（本包不 install、不钉版本）",
+  "exports": {
+    ".": "./src/index.ts",
+    "./theme": "./src/theme/tokens.ts",
+    "./theme/useTokens": "./src/theme/useTokens.ts",
+    "./theme/themePreference": "./src/theme/themePreference.ts",
+    "./components": "./src/components/index.ts",
+    "./chat": "./src/chat/index.ts",
+    "./icons": "./src/icons/index.ts",
+    "./testIDs": "./src/testIDs.ts",
+    "./settings": "./src/settings/SettingsDialogShell.tsx",
+    "./update": "./src/update/index.ts",
+    "./theme/themePreference": "./src/theme/themePreference.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "matrixNote": "react / react-native 在这里**只声明下限、不钉版本**（W10-08）：真源是 apps/mobile 的 Expo SDK 依赖矩阵（当前 SDK 58 → react 19.3.0 / react-native 0.88.1）。把版本再钉一遍等于制造第二个真源，升级 SDK 时两边必然对不上。 W11-05 补充：react-native / @shopify/flash-list / react-native-reanimated 这三个包已被 src 真的 import，但它们还没写进 peerDependencies —— 加 peer 会触发 pnpm 的 peer 解析，由 Lead 统一决定。",
+  "peerDependencies": {
+    "react": ">=18",
+    "react-native": ">=0.74",
+    "react-native-safe-area-context": ">=5"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": false
+    },
+    "react-native": {
+      "optional": true,
+      "comment": "真 RN 装在 apps/mobile/node_modules；本包不 install RN 本体，类型解析靠 packages/ui-native/tsconfig.json 里的 paths 指过去。假类型桩（src/types/react-native.d.ts）已随 W11-05 删除。"
+    }
+  },
+  "dependencies": {
+    "@jingluo/design-tokens": "workspace:*"
+  },
+  "exportsNote": "本轮（monorepo 验收标准 1/3）新增三个入口，全是 apps/mobile 实际直连 src 内部文件的收口：`./theme/themePreference`（setThemePreference，settingsStore 写偏好）、`./settings`（SettingsDialogShell + SETTINGS_CONTENT_PADDING_H，3 个屏幕在用）、`./update`（UpdateDialog / AppUpdateField / 三个文案纯函数，强制更新弹窗与设置页在用）。它们都属公开接口，故提升为 exports 而不是让消费方继续相对路径钻进来。"
+}

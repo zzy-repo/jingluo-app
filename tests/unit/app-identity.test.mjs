@@ -7,16 +7,12 @@
 // 覆盖（对应 #271 的验收清单）：
 //   [1] 配置是唯一来源且**值没变**：applicationId / label.zh / 证书指纹与已发布值逐字节相同
 //   [2] 指纹输入串不变：sha256(androidId + 包名) 与改动前同构（DeviceFingerprintPlugin 的输入）
-//   [3] 声明点都改成派生：build.gradle / AndroidManifest / strings.xml / capacitor.config.ts 里
+//   [3] 声明点都改成派生：build.gradle / AndroidManifest / strings.xml 里
 //       不再有包名字面量，应用名由 resValue 从配置生成
 //   [4] 门禁不是空跑（负向）：配置改包名 → 已发布身份规则 FAIL 且同时点名两处；
 //       配置没动但留了一个写死的副本 → 字面量规则 FAIL 并给出行号；副本改成派生 → 转 PASS
 //   [5] 明文传输闸门（负向）：allowInsecureUpdateTransport=false 而更新清单地址是 http:// → FAIL
 //   [6] 真实仓库当前状态：identityGate() 零违规（这条在 CI 里跑 = 门禁真的接在流水线上）
-// #507：`__ENDPOINTS__` 全局兜底 —— 装载即挂（幂等）。单跑本文件（不经 run-layer 的 `--import` 预加载）也不会
-// `ReferenceError: __ENDPOINTS__ is not defined`；走门禁时与预加载是同一份模块，无副作用叠加。
-import '../helpers/injected.mjs'
-
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -59,27 +55,18 @@ const read = (rel) => fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8')
 
 // 改动前的指纹输入（写死的历史值：改它等于改全网老设备的账号身份）
 const ANDROID_ID = 'a1b2c3d4e5f60718'
-// 第三方见证（tripwire），不是副本：见 [1] 顶部说明与下面的证书指纹断言（#705 裁决）。
 const PUBLISHED_PACKAGE = 'com.example.deepseekchat'
 const BEFORE_FP = createHash('sha256').update(ANDROID_ID + PUBLISHED_PACKAGE).digest('hex')
 
-console.log('\n[1] 配置是唯一来源，且值与已发布身份一致（写死的已发布值 = 第三方见证 tripwire）')
-// 这是有意保留的「第三方见证（tripwire）」，不是与 config 重复的副本。
-// 作用：若有人同时改 config/appIdentity.json 与 PUBLISHED_IDENTITY，
-// 这条 pin 会红 —— 强迫「换签名 key」是一次显式三处改动，而不是静默改配置。
-// 删除它等于拿掉这道人工减速带（见 #705 裁决），请勿以「去重」为理由删除。
-//
-// 注意：本节里写死已发布值的几条断言（包名 / 应用名 / 证书指纹）是**同一个绊线模式**——
-// 它们与 `eq(..., PUBLISHED_IDENTITY.xxx)` 那条**不是**重复：后者只保证「两份配置自洽」，
-// 前面几条才保证「没人把两份配置一起改」。改成比 PUBLISHED_IDENTITY = 拿掉减速带（#708 被否）。
+console.log('\n[1] 配置是唯一来源，且值与已发布身份一致')
 const identity = loadAppIdentity()
-eq(identity.applicationId, PUBLISHED_PACKAGE, '已发布包名（第三方见证 tripwire：换包名必须显式改三处）')
-eq(identity.namespace, PUBLISHED_PACKAGE, 'namespace 仍是已发布包名（Java 包结构目录绑定它；同一绊线）')
-eq(identity.label.zh, '鲸落', '应用名仍是「鲸落」（同一绊线：换名必须显式改三处）')
+eq(identity.applicationId, PUBLISHED_PACKAGE, 'applicationId 仍是已发布包名（改它 = 换用户账号）')
+eq(identity.namespace, PUBLISHED_PACKAGE, 'namespace 仍是已发布包名（Java 包结构目录绑定它）')
+eq(identity.label.zh, '鲸落', '应用名仍是「鲸落」')
 eq(
   identity.expectedCertSha256,
   'e7c5baee517ca2b2258950e934521f2fad448d00f72f2ff7297bdf4fa00aa8a1',
-  '已发布证书指纹（第三方见证 tripwire：换 key 必须显式改三处）',
+  '证书指纹仍是已发布证书（签名迁移必须另开单）',
 )
 eq(identity.expectedCertSha256, PUBLISHED_IDENTITY.expectedCertSha256, '配置与 PUBLISHED_IDENTITY 的证书一致')
 eq(identity.allowInsecureUpdateTransport, true, '明文更新传输 = true（#268 现状：新分发机只有 http）')
@@ -88,31 +75,10 @@ console.log('\n[2] 设备指纹输入串与改动前逐字节相同')
 eq(fingerprintInput(ANDROID_ID), ANDROID_ID + PUBLISHED_PACKAGE, '输入串 == androidId + 已发布包名')
 const afterFp = createHash('sha256').update(fingerprintInput(ANDROID_ID)).digest('hex')
 eq(afterFp, BEFORE_FP, `指纹值不变（${BEFORE_FP}）`)
-const pluginSource = read('android/app/src/main/java/com/example/deepseekchat/DeviceFingerprintPlugin.java')
-truthy(
-  pluginSource.includes('sha256Hex(androidId + getContext().getPackageName())'),
-  'DeviceFingerprintPlugin 仍按 sha256(androidId + getPackageName()) 计算（本单没动它的逻辑）',
-)
 
-console.log('\n[3] 声明点都改成从配置派生')
-const gradle = read('android/app/build.gradle')
-truthy(gradle.includes("rootProject.file('../config/appIdentity.json')"), 'build.gradle 读 config/appIdentity.json')
-truthy(gradle.includes('namespace = identityNamespace'), 'namespace 由配置派生')
-truthy(gradle.includes('applicationId identityApplicationId'), 'applicationId 由配置派生')
-truthy(gradle.includes('def EXPECTED_CERT_SHA256 = expectedCertSha256Raw'), '证书指纹由配置派生')
-for (const name of GENERATED_RES_STRINGS) {
-  truthy(
-    gradle.includes(`resValue "string", "${name}"`),
-    `build.gradle 用 resValue 生成 ${name}`,
-  )
-}
+console.log('\n[3] 全仓没有允许清单之外的身份字面量（根目录 legacy android/ 已退役）')
 eq(scanGeneratedResStrings(), [], 'res/values/strings.xml 里没有与 resValue 撞车的残留')
-const manifest = read('android/app/src/main/AndroidManifest.xml')
-truthy(
-  manifest.includes('android:name="${applicationId}.ARTIFACT_VARIANT"'),
-  '变体标记名跟着 ${applicationId} 走',
-)
-eq(scanIdentityLiterals(), [], '全仓没有允许清单之外的身份字面量（含 build.gradle / manifest / capacitor.config.ts / 脚本）')
+eq(scanIdentityLiterals(), [], '全仓没有允许清单之外的身份字面量（含 app.config / plugins / 脚本）')
 
 console.log('\n[4] 门禁不是空跑：配置漂移 / 字面量副本都会 FAIL')
 
@@ -138,9 +104,15 @@ const makeTree = ({ configPatch = {}, files = {} } = {}) => {
   // 默认给 https 版本，专测明文闸门的用例会自己覆盖它。
   fs.writeFileSync(path.join(root, 'config/endpoints.json'), JSON.stringify(ENDPOINTS_FIXTURE, null, 2))
   fs.cpSync(path.join(REPO_ROOT, 'scripts/lib/appIdentity.mjs'), path.join(root, 'scripts/lib/appIdentity.mjs'))
-  // #836：appIdentity.mjs 现在 import shared/artifact-name.mjs（产物文件名前缀的拼法），沙箱里也要有它
-  fs.mkdirSync(path.join(root, 'shared'), { recursive: true })
-  fs.cpSync(path.join(REPO_ROOT, 'shared/artifact-name.mjs'), path.join(root, 'shared/artifact-name.mjs'))
+  // 沙箱必须同时带上**读取器**：`scripts/lib/appIdentity.mjs` 现在是 re-export
+  // `../../packages/app-config/identity.mjs`（读取器归位到包：移动端体检脚本也要读同一个包名，
+  // 而边界矩阵不许 apps/mobile 依赖根 scripts/*）。少这一份，沙箱里 import 阶段就失败，
+  // 所有用例会误红成「门禁坏了」。
+  fs.mkdirSync(path.join(root, 'packages', 'app-config'), { recursive: true })
+  fs.cpSync(
+    path.join(REPO_ROOT, 'packages/app-config/identity.mjs'),
+    path.join(root, 'packages/app-config/identity.mjs'),
+  )
   // 更新链路扫描源：默认为 https，避免它干扰其它断言
   fs.writeFileSync(
     path.join(root, 'src/services/updateManifest.ts'),
@@ -313,10 +285,12 @@ console.log('\n[7] 真实仓库当前状态（CI 里这条 = 门禁接在流水�
   eq(codesOf(gate.violations), [], 'pnpm check:identity 的同一套规则：当前零违规')
   const pkg = JSON.parse(read('package.json'))
   eq(pkg.scripts['check:identity'], 'node scripts/check-identity.mjs', 'package.json 里有 check:identity')
-  truthy(
-    fs.existsSync(path.join(REPO_ROOT, 'capacitor.config.ts')),
-    'capacitor.config.ts 存在（appId/appName 也从同一份配置派生）',
-  )
+  // 这里原本还有一条 `capacitor.config.ts 存在`。它已过时并删除（不是把断言弱化）：
+  // 那个文件在 4fbb5ca0「删除老 Web 壳的构建与宿主配置」里被**有意删除** —— 它是 Capacitor 壳
+  // （rspack + `cap sync android`）的宿主配置，壳退役后 `android/RETIRED.md` 明确写着「已构建不出来、
+  // 不要再接回任何流水线」。现行移动端是 Expo：`apps/mobile/app.config.ts` 从同一份
+  // `config/appIdentity.json` 派生 applicationId / appName，`@capacitor/*` 只剩运行时桥接包在用，
+  // 不再有 `capacitor.config.ts` 这个消费方。所以「文件必须存在」这条检查本身没有对象可查。
 }
 
 console.log('')

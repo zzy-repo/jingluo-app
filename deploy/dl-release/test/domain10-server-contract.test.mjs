@@ -4,8 +4,7 @@
 //
 // 为什么必须是「起真服务端」而不是打桩：`deploy/dl-release/server.mjs` 是发布链路上唯一
 // 会把字节写进线上 releases.json 的地方，它的门禁**顺序**本身就是契约
-// （鉴权 → content-type → 体积 → 字段 → 包名 → debuggable → 回环 consume → 变体 → 防降级 →
-//  整份清单 → 落盘；回环这一道见 `loopback-consume-601.test.mjs`，#601）。
+// （鉴权 → content-type → 体积 → 字段 → 包名 → debuggable → 变体 → 防降级 → 整份清单 → 落盘）。
 // 顺序错了的后果不是「报错不好看」，而是「非法包落了一半盘」「清单被写脏」这类不可逆事故。
 //
 // 所以本文件复用 #330 的思路（`deploy/dl-release/test/server-buildtype.test.mjs`）：
@@ -40,17 +39,8 @@ import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { buildApk } from '../../../tests/fixtures/domain10/apk-fixture.mjs'
-import { artifactFileName } from '../../../shared/artifact-name.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
-
-// #836：产物文件名前缀的唯一来源是 config/appIdentity.json 的 artifactPrefix。
-// 断言「落盘成什么名字」必须**跟着配置走**，不许再写一份字面量 —— 否则改名时用例会先绿后红，
-// 或者更糟：用例永远绿，而线上名字已经换了。
-const ARTIFACT_PREFIX = JSON.parse(
-  fs.readFileSync(path.resolve(HERE, '../../../config/appIdentity.json'), 'utf8'),
-).artifactPrefix
-const apkNameOf = (version) => artifactFileName({ prefix: ARTIFACT_PREFIX, version })
 const ROOT = path.resolve(HERE, '..', '..', '..')
 const SERVER = path.join(ROOT, 'deploy/dl-release/server.mjs')
 const MARKER = 'com.example.deepseekchat.ARTIFACT_VARIANT'
@@ -112,40 +102,37 @@ const startServer = async ({
   seed = null,
   allowlist = {},
   badging = badgingOf('1.4.0', 18),
-  // #620：公网端点只收 artifactVariant="standard" —— 默认回放一个 standard 标记，
-  // 让每一行验的是它自己要验的那条契约（不再是「变体未知也照收」的老行为）。
-  xmltree = xmltreeOf('standard'),
+  xmltree = '',
 } = {}) => {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'domain10-contract-'))
   const apkDir = path.join(work, 'apk')
   fs.mkdirSync(apkDir)
   const token = `domain10-token-${process.pid}-${Date.now()}`
-  // #641：读/写两枚令牌（写端点只认 publish-token，读端点只认 token）
   const tokenFile = path.join(work, 'token')
-  fs.writeFileSync(tokenFile, `${token}-read\n`, { mode: 0o600 })
-  const publishTokenFile = path.join(work, 'publish-token')
-  fs.writeFileSync(publishTokenFile, `${token}\n`, { mode: 0o600 })
+  fs.writeFileSync(tokenFile, `${token}\n`, { mode: 0o600 })
   const releasesFile = path.join(work, 'releases.json')
   if (seed) fs.writeFileSync(releasesFile, `${JSON.stringify(seed, null, 2)}\n`)
   const variantsFile = path.join(work, 'artifact-variants.json')
   fs.writeFileSync(variantsFile, `${JSON.stringify({ apks: allowlist }, null, 2)}\n`)
 
-  // 假 aapt2：badging / xmltree 从文本回放；每次调用记一行（用来断言「不该解析的时候没解析」）
+  // 假 aapt2：badging / xmltree 从文本回放；每次调用记一行（用来断言「不该解析的时候没解析」）。
+  // **必须是 .mjs + node 跑**：`#!/bin/sh` 的可执行脚本在 Windows 上跑不起来（没有 sh、也不认
+  // shebang），而 Node 自 CVE-2024-27980 起也不允许 execFile 直接起 .cmd/.bat。
+  // server.mjs 的 aapt2 执行层对 .mjs 用 process.execPath 前缀，两边一起才跨平台。
   const stubLog = path.join(work, 'aapt2-calls.log')
   const badgingFile = path.join(work, 'badging.txt')
   const xmltreeFile = path.join(work, 'xmltree.txt')
   fs.writeFileSync(badgingFile, badging)
   fs.writeFileSync(xmltreeFile, xmltree)
-  const stub = path.join(work, 'aapt2')
+  const stub = path.join(work, 'aapt2.mjs')
   fs.writeFileSync(
     stub,
-    `#!/bin/sh
-echo "$*" >> "${stubLog}"
-if [ "$1" = "dump" ] && [ "$2" = "badging" ]; then cat "${badgingFile}"; fi
-if [ "$1" = "dump" ] && [ "$2" = "xmltree" ]; then cat "${xmltreeFile}"; fi
-exit 0
+    `import fs from 'node:fs'
+const args = process.argv.slice(2)
+fs.appendFileSync(${JSON.stringify(stubLog)}, args.join(' ') + '\\n')
+if (args[0] === 'dump' && args[1] === 'badging') fs.writeFileSync(1, fs.readFileSync(${JSON.stringify(badgingFile)}))
+if (args[0] === 'dump' && args[1] === 'xmltree') fs.writeFileSync(1, fs.readFileSync(${JSON.stringify(xmltreeFile)}))
 `,
-    { mode: 0o755 },
   )
 
   const port = await freePort()
@@ -153,7 +140,6 @@ exit 0
     env: {
       ...process.env,
       DL_TOKEN_FILE: tokenFile,
-      DL_PUBLISH_TOKEN_FILE: publishTokenFile,
       DL_APK_DIR: apkDir,
       DL_RELEASES_JSON: releasesFile,
       DL_VARIANTS_FILE: variantsFile,
@@ -457,8 +443,8 @@ const CONTRACT = [
       assert.deepEqual(manifest.releases.map((item) => item.versionCode), [18], '清单里只该剩下这一条记录')
       // 落盘的 APK 文件名由服务端解析出的 versionName 决定（不采信客户端文件名）
       assert.ok(
-        fs.readdirSync(ctx.apkDir).includes(apkNameOf('1.4.0')),
-        `APK 应落成 ${apkNameOf('1.4.0')}（前缀取自 config/appIdentity.json），实际 ${fs.readdirSync(ctx.apkDir).join(',')}`
+        fs.readdirSync(ctx.apkDir).includes('deepseek-chat-1.4.0.apk'),
+        `APK 应落成 deepseek-chat-1.4.0.apk，实际 ${fs.readdirSync(ctx.apkDir).join(',')}`
       )
     },
   },

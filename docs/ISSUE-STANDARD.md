@@ -90,9 +90,6 @@
 - UI 改动附 390 / 360 截图，并由维护者实际查看
 - 未测边界
 - 隐私检查：无 API Key、无完整带凭据 URL、无聊天/支付正文
-- **新增或修改门禁**：一句话事故 + 负向对照四拍（正例 / 注入 / 红且点名注入物 / 还原）+ 台账一行
-  （[`docs/testing/gates-ledger.md`](testing/gates-ledger.md) §3）；只加脚本不接线、或接一道恒红的门禁，
-  不算完成
 
 禁止：
 
@@ -117,4 +114,4 @@ PR 正文里的 `Closes / Fixes / Resolves #N` 由 GitHub 自动解析，**只�
 5. **合并前核对 CI 全绿，并分清"是谁红的"**（`gh pr view <n> --json statusCheckRollup`）：
    若红的是 main 上的既有问题、与你的改动无关，**先修 main，不要在红的基础上叠加 PR**。
 
-自查：`node scripts/check-issue-close-keywords.mjs --pr <n>`（未进 CI，原因见 AGENTS.md）。
+自查：检查 PR 描述时勿在追踪单中使用 closing keyword（原因见 AGENTS.md）。

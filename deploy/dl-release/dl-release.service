@@ -16,27 +16,9 @@ RestartSec=2
 Environment=NODE_ENV=production
 Environment=DL_LISTEN_HOST=127.0.0.1
 Environment=DL_LISTEN_PORT=8799
-# #641：两枚令牌，互不包含。
-#   读令牌（DL_TOKEN_FILE）内测包里的那一枚：#622 起随 internal 包分发到设备，**只能读**。
-#   发布令牌（DL_PUBLISH_TOKEN_FILE）写端点专用：只在发布主机/脚本手里，**不进任何客户端产物**。
-#   只放路径不放明文 —— unit 文件全世界可读，令牌值不许出现在这里。
 Environment=DL_TOKEN_FILE=/etc/dl-release/token
-Environment=DL_PUBLISH_TOKEN_FILE=/etc/dl-release/publish-token
 Environment=DL_APK_DIR=/var/www/dl/apk
 Environment=DL_RELEASES_JSON=/var/www/dl/releases.json
-# webroot（公网站点根）：只用来判「私有清单/私有包目录不许落在里面」（#609 G1 / #620）
-Environment=DL_WEBROOT=/var/www/dl
-# 私有清单与私有包目录（#620：POST /api/v1/release/private 写这里）—— **webroot 之外**，
-# Caddy 的 file_server 够不着。服务启动时会核一遍：落在 webroot 内就直接拒绝启动。
-# 私有（internal）分发目录（#637 方案 A 收敛：私有根**唯一** = /opt/dl-private，webroot 之外）：
-#   私有根   = /opt/dl-private                        （DL_PRIVATE_ROOT；file_server 够不着）
-#   私有包   = /opt/dl-private/apk                    （DL_PRIVATE_APK_DIR）
-#   私有清单 = /opt/dl-private/releases.internal.json （DL_PRIVATE_RELEASES_JSON；不再有第二处）
-Environment=DL_PRIVATE_ROOT=/opt/dl-private
-Environment=DL_PRIVATE_RELEASES_JSON=/opt/dl-private/releases.internal.json
-Environment=DL_PRIVATE_APK_DIR=/opt/dl-private/apk
-# 私有读端点的限流（按 IP，每分钟）：内测客户端轮询清单用，与发布的 2/min 分开计
-Environment=DL_PRIVATE_READ_RATE_LIMIT_MAX=60
 Environment=DL_PUBLIC_BASE=https://dl.rose7.cn
 Environment=DL_AAPT2=/opt/dl-release/bin/aapt2
 Environment=DL_REQUIRED_PACKAGE=com.example.deepseekchat
@@ -51,14 +33,12 @@ StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=dl-release
 
-# 轻量加固：可写仅 /var/www/dl（公网清单）与 /opt/dl-private（私有根：apk + 私有清单），以及私有 /tmp。
-# 注意 ProtectSystem=strict 下 ReadWritePaths 里的路径**必须存在**：#637 删掉旧私有清单目录
-# 之后这里也必须同步删掉，否则 unit 起不来（mount namespacing: No such file or directory）。
+# 轻量加固：可写仅 /var/www/dl 与私有 /tmp（aapt2 需要临时目录）
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/www/dl /opt/dl-private
+ReadWritePaths=/var/www/dl
 ReadOnlyPaths=/etc/dl-release /opt/dl-release
 ProtectKernelTunables=true
 ProtectControlGroups=true

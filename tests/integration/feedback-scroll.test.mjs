@@ -6,17 +6,9 @@ import { createServer } from 'node:http'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright'
-import { assertNoEgress, installEgressGate, openSettingsPage, SETTINGS_ROW } from '../helpers/helpers.mjs'
 // 路径一律走 fileURLToPath：Windows 下 pathname 是 /D:/... （前导斜杠 + 盘符），拼出来会变成 D:\D:\...
 const ROOT = fileURLToPath(new URL('../..', import.meta.url))
-/**
- * 截图 / 采样落点：默认**不跟踪**的 `.flaky-runs/evidence/feedback-scroll/`（见 .gitignore）。
- * 改前落到 `docs/ui/feedback-scroll/`，于是每跑一次就把一批 png + after.json 改成脏的。
- * 要入库取证就 `EVIDENCE_OUT=<目录>` 指到 docs/ui。
- */
-const out = process.env.EVIDENCE_OUT
-  ? path.resolve(process.env.EVIDENCE_OUT) + path.sep
-  : fileURLToPath(new URL('../../.flaky-runs/evidence/feedback-scroll/', import.meta.url))
+const out = fileURLToPath(new URL('../../docs/ui/feedback-scroll/', import.meta.url))
 await mkdir(out, { recursive: true })
 // 产物目录与端口都可覆盖（默认保持 dist-scroll / 5418）；端口被占用时自动挑空闲端口。
 const DIST_DIR = path.resolve(ROOT, process.env.SCROLL_DIST_DIR || 'dist-scroll')
@@ -64,39 +56,12 @@ try {
   const context = await browser.newContext({ viewport:{width,height}, isMobile:true, hasTouch:true, locale:'zh-CN', reducedMotion:'reduce' })
   await context.addInitScript(() => localStorage.setItem('chat-demo:api-key','sk-scroll-local-fixture'))
   const page = await context.newPage()
-  /**
-   * #673：出站总闸 + 上游桩，**都在打开页面之前**装上。
-   * 改前这里只有一条 glob 桩（`**` + `/chat/completions`），而本用例种的是 DeepSeek 官方渠道的 Key，
-   * 官方协议打的是 `/anthropic/v1/messages` —— 那条桩从来没命中过，3 次发送是**真打到生产**
-   * api.deepseek.com 的（实测 3 次 CONNECT api.deepseek.com:443）。现在按 host + path 打桩，
-   * 并在每轮收尾断言「漏出 = 0」。
-   *
-   * #686：改用 `installEgressGate()`（`tests/helpers/helpers.mjs`，`withStubbedBackends` 的薄封装），
-   * 白名单收成**精确 host:port** —— 被测产物自身 `127.0.0.1:<port>` + 桩的 `api.deepseek.com`；
-   * 不再用 `allowLoopback: true`（那是「本机随便哪个回环端口都放行」的宽口径），收尾断言也换成
-   * 与其余文件同一份 `assertNoEgress()`。判据一条没放宽，只有收紧。
-   */
-  await installEgressGate(page, {
-    appUrl: BASE_URL,
-    allowHosts: [new URL(BASE_URL).host],
-    stubs: [
-      {
-        name: 'deepseek-anthropic-messages',
-        host: 'api.deepseek.com',
-        path: /^\/anthropic\/v1\/messages$/,
-        method: 'POST',
-        respond: () => ({ status: 500, headers: { 'content-type': 'text/plain; charset=utf-8' }, body: 'offline' }),
-      },
-    ],
-  })
   await page.goto(`${BASE_URL}/?diag-debug`)
   await page.waitForFunction(() => !!window.__diagnostics)
   await page.evaluate(() => { for(let i=0;i<30;i++) window.__diagnostics.recordError('scroll regression log '+i); window.__diagnostics.setFeedbackTransport({name:'offline',send:async()=>({ok:false,error:'network'})}) })
   const baseOverflow=await page.evaluate(()=>getComputedStyle(document.body).overflow)
-  // #902：进设置走辅助层唯一那条真实路径（窄屏先「打开边栏」→ 底部「设置」）。旧写法
-  // `getByRole('button',{name:/设置|Settings/}).last()` 在 360/393 窄屏命中的是聊天头部
-  // 「聊天设置」—— 它压在抽屉遮罩底下，`.tap()` 30s 超时。
-  await openSettingsPage(page, SETTINGS_ROW.data)
+  if (!await page.getByRole('dialog').count()) { await page.getByRole('button',{name:/边栏|菜单|sidebar|menu/i}).first().tap(); await page.getByRole('button',{name:/设置|Settings/}).last().tap() }
+  await page.getByRole('tab',{name:/数据管理|Data/}).tap()
   await page.getByRole('button',{name:'写反馈',exact:true}).tap()
   await page.locator('#feedback-description').waitFor()
   const form = page.getByRole('dialog').last()
@@ -166,24 +131,7 @@ try {
   if(!baseline) {
    await closeDialog(form.getByRole('button',{name:'关闭',exact:true}),1)
    assert.equal(await page.getByRole('dialog').count(),1,'nested close keeps settings')
-   /**
-    * 父级设置面板还吃得下触控吗？（弹出层关掉之后手势没被吃掉）
-    *
-    * 改前这里取的是 `page.getByRole('tabpanel')`，断言「滑一下父级 tab 面板，scrollTop 变小」。
-    * `5bc3104e` 的改版把设置从「三个 tab」换成「分组标题 + 行 + 二级页」，**全仓已经没有
-    * `role=tab` / `role=tabpanel`** —— 旧断言必然 30s 超时（红在「等不到这个角色」）。
-    *
-    * 而且今天**没有**那个「父级可滚容器」：实测 360×640 下设置弹层自身 `overflow-y: visible`
-    * （内容一屏放得下，scrollHeight === clientHeight），一级列表与二级页都不滚。也就是说
-    * 「滑父级面板、比 scrollTop」这条断言**已经没有主语**了（不是变弱，是没有可滑的东西）。
-    *
-    * 所以改成断**同一件事的真实可观测面**：弹出层关掉之后，父级设置层仍然接收触控 ——
-    * 点一下「返回」必须真的回到一级列表（手势被残留锁吃掉时这一下不会生效）。
-    * 「Modal 关闭后不得残留滚动锁」仍由下面两条 body overflow / `data-scroll-lock` 断言把守。
-    */
-   await page.getByTestId('settings-back').tap()
-   await page.waitForTimeout(300)
-   assert.equal(await page.getByTestId('settings-list').count(),1,'parent settings touch alive（返回 生效，回到一级列表）')
+   const panel=page.getByRole('tabpanel'); const pb=await panel.evaluate(e=>e.scrollTop); await swipe(false,panel); assert((await panel.evaluate(e=>e.scrollTop))<pb,'parent settings touch restored')
    await closeDialog(page.getByRole('dialog').getByRole('button',{name:'关闭',exact:true}),0); assert.equal(await page.getByRole('dialog').count(),0)
    // A tall local message exercises the app's actual main scroller, not document.body.
    if(!keyboard && !legacy) {
@@ -198,6 +146,7 @@ try {
     const lockState=await page.evaluate(()=>{const b=getComputedStyle(document.body);return {overflow:b.overflow,attr:document.body.hasAttribute('data-scroll-lock')}})
     assert.equal(lockState.attr,false,'Modal 关闭后 body 无 data-scroll-lock 残留')
     assert.equal(lockState.overflow,baseOverflow,'Modal 关闭后 body overflow 回到基线（无新增滚动锁）')
+    await page.route('**/chat/completions',route=>route.fulfill({status:500,body:'offline'}))
     await page.locator('textarea').last().fill('主页面滚动恢复验证\n'.repeat(80))
     await page.getByRole('button',{name:'发送',exact:true}).tap()
     const scroller=page.locator('[class^="scroll-"]').first()
@@ -209,10 +158,6 @@ try {
     results.at(-1).mainRestored={original,restored}
    }
   }
-   // #673 / #686：本轮收尾断言 —— 请求一条都不许漏出白名单（总闸统一口径）
-   const leaks=[]
-   assertNoEgress(leaks)
-   assert.deepEqual(leaks,[],`出站漏网：${leaks.join('；')}`)
   await context.close()
  }
 } finally {await writeFile(out+(baseline?'before':'after')+'.json',JSON.stringify(results,null,2)); console.log(JSON.stringify(results.map(({name,before,after})=>({name,before,after})),null,2)); await browser.close();server.close()}

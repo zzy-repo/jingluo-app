@@ -3,11 +3,7 @@
   "knownGaps": [],
   "//metaDebt": "按 `文件::kind::msg 或 action 字面量#组内序号` 定位（不用行号，避免代码漂移；序号避免同组新增一条被无差别豁免）。每一条在 #301 盘点表 3 里都有对应行，整改归维度 2。",
   "metaDebt": [
-    "src/components/settings/settingsDialogState.ts::nav::close-settings#1",
-    "src/components/settings/settingsDialogState.ts::nav::open-settings#1",
-    "src/services/chat/store.ts::nav::select-session#1",
-    "src/services/chat/backup.ts::import_stage::import: write staging stores#1"
-  ],
-  "//reviewBy": "复核期限：过了这一天整本登记簿作废（FAIL），必须逐条重新认领。续期＝改这个日期，进 diff 有人看见。",
-  "reviewBy": "2027-01-31"
+    "src/services/diagnostics/collector.ts::warning::#1",
+    "src/services/diagnostics/collector.ts::error::#4"
+  ]
 }

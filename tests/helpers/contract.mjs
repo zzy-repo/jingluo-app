@@ -16,9 +16,10 @@ import './injected.mjs'
 
 import { spawnSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
-import { registerHooks } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+
+import { installTsResolve } from './dom-env.mjs'
 
 /** 仓库根（`tests/helpers/` 的上两级） */
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
@@ -37,24 +38,19 @@ export const hasFile = (relative) => existsSync(abs(relative))
 /**
  * 装上解析钩子：`.js → .ts`（NodeNext 写法）+ 诊断采集层替身桩。
  * 必须在本文件之后、`await import('../../src/...')` 之前调用一次。
+ *
+ * `.js → .ts` 这一段不再手写（W8-19）：改由 `./dom-env.mjs` 的 `installTsResolve()` 统一装，
+ * 本文件只保留「契约层自己的那一件事」——把采集层换成空替身（契约层不碰 DOM / IndexedDB）。
  */
 export const installResolveHooks = () => {
   const collectorStub = pathToFileURL(abs('tests/fixtures/domain08-09/collector-stub.mjs')).href
-  registerHooks({
-    resolve(specifier, context, nextResolve) {
-      // 只有「导出层要的采集层」被换成空替身：契约层不碰 DOM / IndexedDB（域 8 既有约定）
-      if (
-        /(?:^|\.\/)collector\.js$/.test(specifier) &&
-        context.parentURL?.includes('/src/services/diagnostics/')
-      ) {
-        return { url: collectorStub, shortCircuit: true }
-      }
-      if (specifier.endsWith('.js') && context.parentURL?.includes('/src/')) {
-        const url = new URL(specifier.slice(0, -3) + '.ts', context.parentURL)
-        if (existsSync(fileURLToPath(url))) return nextResolve(url.href, context)
-      }
-      return nextResolve(specifier, context)
-    },
+  installTsResolve({
+    // 只有「导出层要的采集层」被换成空替身，且只认 diagnostics 目录下的导入（与改造前一致）
+    onResolve: (specifier, context) =>
+      /(?:^|\.\/)collector\.js$/.test(specifier) &&
+      String(context.parentURL ?? '').includes('/src/services/diagnostics/')
+        ? collectorStub
+        : undefined,
   })
 }
 

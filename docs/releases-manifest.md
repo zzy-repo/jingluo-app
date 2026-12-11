@@ -13,45 +13,14 @@
 ```json
 {
   "latest": "1.4.0-beta.4",
-  "releases": [ /* 版本记录，versionCode 严格降序，releases[0] 恒为最新发布 */ ]
+  "releases": [ /* 版本记录，versionCode 严格降序，releases[0] 恒为 latest */ ]
 }
 ```
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `latest` | string | 最新**发布**版本号，**必须**等于 `releases[0].version`（**没有例外**，见下） |
+| `latest` | string | 最新发布版本号，**必须**等于 `releases[0].version` |
 | `releases` | array | 非空，按 `versionCode` **严格降序** |
-
-> ### 公网清单里**不可能**出现 `internal` 条目（Issue #609 / 裁决 #614 决定 3）
->
-> 这里原来是「私有 internal 条目可以排在首位、`latest` 指向第一条公共记录」——**那个形状已经废止**。
-> 它成立的前提是「internal 条目会写进公网清单」，而 #601 事故正是这么来的：
-> 清单是公开的（`GET /releases.json` → 200），`file` 字段等于把内部包直链广播出去，
-> 「文件名不可猜测」一点用都没有。
->
-> 现在的口径（校验器 **public 口径**，默认）：
->
-> - `artifactVariant: "internal"` 的条目 → **FAIL**（不是 warning，是 exit 1）；
-> - 公网清单只允许 `artifactVariant: "standard"` 的文字值；缺 `artifactVariant` 的历史条目仍是 warning；
-> - `latest` **必须**等于 `releases[0].version`，唯一的例外被删掉了；
-> - 私有包改走**独立私有清单** `<private-root>/releases.internal.json`（webroot 之外），
->   用 `--private` 口径校验（只收 internal 条目，且 sha256 / buildType / 来源必须齐全）。
->
-> 两份样例：公网 `deploy/dl-release/fixtures/live-2026-11-18.json`（PASS）、
-> 私有 `deploy/dl-release/fixtures/private-valid-internal.json`（`--private` PASS）；
-> 反例是 `invalid-internal-in-public-*.json`（#601 泄漏的那份形状，公网口径必 FAIL）。
-> 发布入口是 `scripts/publish-private-apk.mjs`（手册 §14）。
->
-> **同一份口径有四道门，判据必须同值（Issue #620）**：
-> 1. 接口层（写之前）：`POST /api/v1/release` 只收 `standard`+`stable`，否则 `400`；
->    合并后的清单里出现 internal → `409 MANIFEST_INTERNAL_ENTRY`（`deploy/dl-release/release-target.mjs`）；
-> 2. 发布脚本（写之前）：`scripts/publish-private-apk.mjs` 的 G1；
-> 3. 校验器（离线）：本文件描述的 public / private 双口径；
-> 4. 卫生门禁（写完之后的巡检）：`scripts/check-webroot-hygiene.mjs` 的 R4 —— 真 webroot 的
->    `releases.json` 里 internal 条目数必须为 0，读不出来也判红。
-> 5. 默认根守卫（#601）：`scripts/check-private-publish-root.mjs` —— 发布脚本的默认站点根
->    必须是私有根 `/opt/dl-private`；改回 `/var/www/dl`（或任何 webroot 形态）就红。
->    理由：事故那晚命令里**一个根参数都没有**，靠的是默认值，所以默认值本身也得被门禁钉住。
 
 ## 2. 单条版本记录
 
@@ -60,7 +29,7 @@
 | `version` | string | ✅ | `^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$`（例 `1.4.0-beta.4`），全表唯一 |
 | `versionCode` | integer | ✅ | 正整数，严格降序 |
 | `releasedAt` | string | ✅ | ISO8601 带 `+08:00`，例 `2026-11-18T10:29:05+08:00` |
-| `file` | string | ✅ | **仓库相对路径** `apk/<name>.apk`，全表唯一；绝对 URL = `https://dl.rose7.cn/` + `file`。历史记录与 `version` 同构；私有包的文件名多带 `<variant>-<随机段>`（见手册 §14.5 —— 随机段**不是**安全边界，只是同版本重发不撞名），校验器对这种情况只给 warning |
+| `file` | string | ✅ | **仓库相对路径** `apk/<name>.apk`，全表唯一；绝对 URL = `https://dl.rose7.cn/` + `file` |
 | `size` | integer | ✅ | 字节数，正整数 |
 | `md5` | string | ✅ | 32 位小写 hex（服务端自己算） |
 | `sha256` | string | ➕ 新版本必须 | 64 位小写 hex，针对 `file` 指向的完整文件字节（服务端自己算） |
@@ -69,49 +38,11 @@
 | `artifactVariant` | `"internal"` \| `"standard"` | ➕ 可选 | 构建变体：内测包 / 对外包。**缺失 = 未知，不等于 standard** |
 | `artifactVariantSource` | `"apk-manifest"` \| `"sha256-allowlist"` | ⚠️ 与 `artifactVariant` 同存同缺 | 变体判定来源，留痕用 |
 | `breaking` | boolean | 可选 | 是否有不兼容变更 |
-| `releasedAt` | string | 可选（历史记录多缺） | ISO8601；App 的更新弹窗拿它显示「发布时间」，解析不出来就显示「未提供」（Issue #517）。别名 `publishedAt` 也认 |
-| `updatePolicy` | object | 可选 | 这次更新该怎么提示（强制 / 软性 / 普通），见 §2.1。**没下发 = App 沿用设置面板里的结果**，不弹策略弹窗 |
 
 > ⚠️ `buildType` 与 `artifactVariant` 是**两个不同维度**，不要混用：
 > `buildType` 表达「稳定版还是预发布版」（由版本号决定）；
 > `artifactVariant` 表达「这个包是内测构建还是对外构建」（由构建方式决定）。
 > 两者可以任意组合，例如 `1.4.0-beta.4` + `internal`。
-
-### 2.1 更新策略 `updatePolicy`（Issue #517）
-
-服务端在**单条记录**上下发「这次更新是不是必须装」，客户端据此决定弹窗形态：
-
-```jsonc
-{
-  "versionCode": 14040,
-  "version": "1.4.4",
-  "releasedAt": "2026-11-20T10:00:00+08:00",
-  "updatePolicy": {
-    "mode": "normal",              // normal | soft | forced（别名：none→normal、hard/force→forced）
-    "minSupportedVersionCode": 0,  // 低于此值一律强制；0/缺省 = 没设下限
-    "snoozeHours": 24,             // soft 的「稍后提醒」时长，夹到 [1, 720] 小时
-    "reason": "当前版本存在严重缺陷，请更新后继续使用", // forced 时展示给用户（可选，>500 字符丢弃）
-    "expiresAt": "2026-12-31T23:59:59+08:00"           // 策略过期即整体失效（可选）
-  }
-}
-```
-
-客户端判定顺序（唯一实现：`src/services/updatePolicy.ts` 的 `resolveUpdatePolicy()`，表驱动用例
-`tests/unit/update-policy-517.test.mjs`）：
-
-1. `expiresAt` 已过期 → **normal**（陈旧缓存 / 误配不许把用户永久锁在强制弹窗里，连下限一起失效）；
-2. `versionCode < minSupportedVersionCode` → **forced**，**优先于** `mode`；
-3. 否则按 `mode`；
-4. `mode` 缺失 / 非法 / 整份策略不像对象 → **normal**（判定失败一律站用户这边）。
-
-| 档位 | 弹窗行为 |
-| --- | --- |
-| `forced` | 不渲染关闭按钮、点遮罩无效、`Esc` 无效、返回键无效；只保留下载出口（不能把用户困在点不动的界面里） |
-| `soft` | 「稍后提醒」按 `snoozeHours` 写入本地设置 `chat-demo:update-snooze-until`，期内同一版本不再弹；`X` / `Esc` / 遮罩 / 返回键等同于「稍后提醒」 |
-| `normal` | 随时可关（关闭 / `Esc` / 遮罩 / 返回键），**不写** snooze |
-
-> 没下发 `updatePolicy` 的记录**不弹策略弹窗**：老服务端（以及现有 L1 契约）行为一个字不变，
-> 结果仍在「设置 → 应用更新」面板里展示（渠道切换 / 诊断 / 缓存兜底都还在那里）。
 
 ## 3. 读取侧（App）必须遵守的语义
 
@@ -196,22 +127,16 @@ android {
 ## 6. 离线校验
 
 ```bash
-# 结构 + 新字段契约（默认公网口径）
+# 结构 + 新字段契约
 node scripts/validate-releases-manifest.mjs deploy/dl-release/fixtures/live-2026-11-18.json
+node scripts/validate-releases-manifest.mjs deploy/dl-release/fixtures/proposed-beta4-internal.json
 node scripts/validate-releases-manifest.mjs deploy/dl-release/fixtures/invalid-*.json   # 应全部 FAIL
-# 私有清单口径（#609：webroot 之外那份）
-node scripts/validate-releases-manifest.mjs --private deploy/dl-release/fixtures/private-valid-internal.json
-node scripts/validate-releases-manifest.mjs --private deploy/dl-release/fixtures/private-invalid-*.json  # 应全部 FAIL
-
-# 公网清单 internal 条目数 = 0（真 webroot；本机没有 /var/www/dl 时自动跑内置演练）
-DL_WEBROOT=/var/www/dl node scripts/check-webroot-hygiene.mjs
 
 # 服务端行为（真 APK 打真服务端，临时目录，不碰线上）
 node --test deploy/dl-release/test/*.test.mjs
 AAPT2=/path/to/aapt2 \
-APK_STANDARD=/path/jingluo-chat-1.4.0.apk \
-APK_INTERNAL=/path/jingluo-chat-1.4.0-beta.10.apk \
-APK_NO_MARKER=/path/no-marker-history.apk \
-APK_DEBUGGABLE=/path/jingluo-chat-1.4.0-beta.8.apk \
+APK_NO_MARKER=/path/deepseek-chat-1.4.0-beta.4.apk \
+APK_NO_MARKER_OLD=/path/deepseek-chat-1.4.0-beta.3.apk \
+APK_WITH_MARKER=/path/marker.apk \
 bash deploy/dl-release/test/offline-check.sh
 ```

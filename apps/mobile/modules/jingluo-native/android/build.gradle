@@ -1,0 +1,23 @@
+// Uses `expo-module-gradle-plugin` so Expo autolinking emits the module registry entry.
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'expo.modules.jingluonative'
+version = '0.1.0'
+
+android {
+  compileSdk rootProject.hasProperty('compileSdkVersion') ? rootProject.compileSdkVersion : 36
+  namespace 'expo.modules.jingluonative'
+  defaultConfig {
+    versionCode 1
+    versionName '0.1.0'
+  }
+  lintOptions { abortOnError false }
+}
+
+dependencies {
+  implementation 'androidx.browser:browser:1.8.0'
+  implementation 'androidx.core:core-ktx:1.13.1'
+}

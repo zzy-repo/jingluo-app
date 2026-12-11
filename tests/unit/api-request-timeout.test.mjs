@@ -7,32 +7,15 @@
 //
 // 本层的断言全部围绕 request()：把全局 fetch 换成一个「永不 settle、只认 abort」的桩
 // （真实卡死的形态），用短超时（40ms）在有限时间内拿到结论，不靠真的等待。
-// #507：`__ENDPOINTS__` 全局兜底 —— 装载即挂（幂等）。单跑本文件（不经 run-layer 的 `--import` 预加载）也不会
-// `ReferenceError: __ENDPOINTS__ is not defined`；走门禁时与预加载是同一份模块，无副作用叠加。
-import '../helpers/injected.mjs'
-
+import { installTsResolve } from '../helpers/dom-env.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { registerHooks } from 'node:module'
 
 const stub = (name) => new URL(`../fixtures/chat-stubs/${name}`, import.meta.url).href
 
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === '@capacitor/core') {
-      return { url: stub('capacitor.mjs'), shortCircuit: true }
-    }
-    try {
-      return nextResolve(specifier, context)
-    } catch (error) {
-      // 与打包器一致：源码内部用 .js 说明符指向 .ts 文件
-      if (specifier.startsWith('.') && specifier.endsWith('.js')) {
-        return nextResolve(`${specifier.slice(0, -3)}.ts`, context)
-      }
-      throw error
-    }
-  },
-})
+// `@capacitor/core` → 本地替身（静态 stubs，值就是原来 stub() 返回的同一个 file URL）；
+// 其余照旧：`.js` 说明符回落 `.ts`、`@jingluo/*` 走 workspace 解析，全在 installTsResolve 里。
+installTsResolve({ stubs: { '@capacitor/core': stub('capacitor.mjs') } })
 
 // 构建期注入的常量：单测没有 rspack 的 DefinePlugin，先挂到全局再 import。
 globalThis.__API_ORIGIN__ = 'https://api.test.invalid'
@@ -149,8 +132,7 @@ test('永不 resolve 的请求：超时后必须拒绝，错误可与网络失�
   assert.ok(outcome.error, '超时必须 reject，不能 resolve 出空响应')
   assert.ok(outcome.error instanceof ApiError, `超时应抛 ApiError，实际 ${outcome.error?.name}`)
   assert.equal(outcome.error.kind, 'timeout', '超时的 kind 必须是 timeout，不能并进 network')
-  // #568：这一段只覆盖「发起到拿到响应头」，错误码随之改名为 connect_timeout（三段之一）
-  assert.equal(outcome.error.code, 'connect_timeout', '超时要有机器可读的错误码')
+  assert.equal(outcome.error.code, 'request_timed_out', '超时要有机器可读的错误码')
   assert.equal(outcome.error.status, undefined, '超时没有 HTTP 状态码')
   assert.equal(outcome.error.localMessage?.key, 'requestTimeout', '超时要有自己的界面文案 key')
   assert.ok(
@@ -202,23 +184,20 @@ test('三类失败互不混淆：超时 / 网络失败 / 4xx / 5xx', async () =>
   assert.equal(isRetryableApiError(busy), true, '5xx 可重试')
 })
 
-test('默认超时（#771 起 connect 段 60s）可配置；探测另有独立的 15s', async () => {
-  assert.equal(client.DEFAULT_REQUEST_TIMEOUT_MS, 60000, 'connect 段默认 60s（#771）')
-  // #771：探测与 connect 段**解耦** —— 「测试连接」不能被拖成转圈一分钟
-  assert.equal(client.PROBE_TIMEOUT_MS, 15000, '探测仍是 15s 级别')
-  assert.notEqual(client.PROBE_TIMEOUT_MS, client.DEFAULT_REQUEST_TIMEOUT_MS, '两者不再同一个数')
-  assert.equal(client.getRequestTimeout(), 60000, '未配置时用默认值')
+test('默认超时与 probeProvider 同口径（15s），且可配置；非法值回到默认', async () => {
+  assert.equal(client.DEFAULT_REQUEST_TIMEOUT_MS, 15000, '默认值必须与 probeProvider 的 15s 一致')
+  assert.equal(client.getRequestTimeout(), 15000, '未配置时用默认值')
   try {
     client.setRequestTimeout(1234)
     assert.equal(client.getRequestTimeout(), 1234, '可配置')
     client.setRequestTimeout(Number.NaN)
-    assert.equal(client.getRequestTimeout(), 60000, '非法值回到默认，不能变成「永不超时」')
+    assert.equal(client.getRequestTimeout(), 15000, '非法值回到默认，不能变成「永不超时」')
     client.setRequestTimeout(0)
-    assert.equal(client.getRequestTimeout(), 60000, '0 不是有效超时，回到默认')
+    assert.equal(client.getRequestTimeout(), 15000, '0 不是有效超时，回到默认')
   } finally {
     client.setRequestTimeout(client.DEFAULT_REQUEST_TIMEOUT_MS)
   }
-  assert.equal(client.getRequestTimeout(), 60000, '用例结束恢复默认（connect 段 60s）')
+  assert.equal(client.getRequestTimeout(), 15000, '用例结束恢复默认')
 })
 
 test('调用方传入的超时优先于全局配置', async () => {
@@ -276,19 +255,12 @@ test('超时只约束响应头：流式正文读得久也不被误杀', async ()
   assert.equal(aborted, false, '响应头到了之后不能再按请求预算中断连接')
 })
 
-test('超时文案 zh / en 都有（定稿文案不嵌秒数）', () => {
+test('超时文案 zh / en 都有且带秒数占位符', () => {
   assert.equal(typeof zh.requestTimeout, 'string')
   assert.equal(typeof en.requestTimeout, 'string')
-  assert.ok(zh.requestTimeout.trim() !== '' && en.requestTimeout.trim() !== '', '中英都要有文案')
-  /**
-   * 2026-11-24 文案定稿（产品给的「人话 / 人格化」版本）：连接段超时那句换成
-   * 「敲了好久的门都没人开 (っ °Д °;)っ 再试一次嘛」，不再把 {seconds} 嵌进句子。
-   * **行为口径没变**：connect_timeout 仍由 `errorNotice` 表命中同一行、仍可重试、
-   * 阈值仍来自 `LIMITS.requestTimeouts.connectMs`（`{seconds}` 参数照传，只是文案不再引用它）。
-   * 所以这里改成断言「两份文案真的存在且不是同一串」，秒数占位符的断言随文案一起撤掉。
-   */
-  assert.doesNotMatch(zh.requestTimeout, /\{seconds\}/)
-  assert.doesNotMatch(en.requestTimeout, /\{seconds\}/)
-  assert.notEqual(zh.requestTimeout, en.requestTimeout, '英文必须是另一份文案')
+  assert.match(zh.requestTimeout, /\{seconds\}/)
+  assert.match(en.requestTimeout, /\{seconds\}/)
+  assert.match(zh.requestTimeout, /超时/)
+  assert.match(en.requestTimeout, /timed out/i)
   assert.deepEqual(Object.keys(en).sort(), Object.keys(zh).sort(), 'zh/en 的 key 必须一一对应')
 })

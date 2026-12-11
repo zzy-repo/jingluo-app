@@ -1,0 +1,82 @@
+# pnpm workspace（W10-08）
+#
+# 只声明两个**新增**的产物根：apps/*（Expo + RN 应用）与 packages/*（跨端共享包）。
+#
+# 刻意**不**把根目录 `src/` 写成 workspace 包：根 `package.json` 是现有 Capacitor 8 网页壳的
+# 真源（`name: deepseek-app`），它的依赖、锁文件与 CI 门禁（tsc / oxlint src / 六个 check 脚本）
+# 全部按「单个包」口径跑的。把 `src/` 变成 workspace 包会让根依赖的解析从「根 node_modules」
+# 变成「workspace 链接」，本轮（W10-08）不承担那次迁移的风险。
+#
+# 装包由 Lead 统一执行（本 WP 明令禁止 pnpm/npm install）：
+#   pnpm install --frozen-lockfile=false
+# 见 W10-08-REPORT.md 的「Lead 装包时需要执行的命令与顺序」一节。
+packages:
+  - 'apps/*'
+  # 本地 Expo Module（`jingluo-native`）：**必须是 workspace 包**，不能只放在 `modules/` 目录里。
+  # 原因（2026-12-04 真机排查）：`expo-modules-autolinking` 的 `search` 阶段会扫 `modules/`，
+  # 但 `resolve`（gradle 生成模块注册表所依据的那一步）只认 `node_modules` 里的依赖包 ——
+  # 不在其中就被静默跳过。表现为：Kotlin 编得过、类也进了 APK，运行时
+  # `requireNativeModule('JingluoNative')` 依然找不到模块。加进 workspace 后由 pnpm 建软链，
+  # resolve 才看得见它。
+  - 'apps/mobile/modules/*'
+  - 'packages/*'
+
+# ---------------------------------------------------------------------------
+# Issue #8 / #9：依赖隔离 + Windows 长路径（W16 环境层）
+#
+# ⚠ 这三项**必须**写在这里，不能只写在 .npmrc：
+#   实测 pnpm 12.21.0 会读 .npmrc 的 npm 风格键（registry 生效），但**忽略**其中的
+#   pnpm 专有键 —— 在根目录放 .npmrc 后 `pnpm config get virtual-store-dir` 仍返回
+#   undefined；写成下面的 camelCase 键后才返回设置值。.npmrc 里保留同名短横线键，
+#   只为 pnpm ≤11 / 其它兼容 npmrc 的工具留退路。
+# ---------------------------------------------------------------------------
+
+# 虚拟 store 用**仓库内相对路径**，每个 worktree 天然独立（#8 最终方案）。
+#
+# 为什么是相对路径而不是绝对路径：
+#   本文件由 git 跟踪，所有 worktree 共享同一份内容。写死绝对路径（曾用
+#   D:/pn-stores/wt-<id>）意味着**任何一次提交都会把所有 worktree 一起改掉**——
+#   实测把 jingluo-env 的值提交进 main 后，主树的 virtualStoreDir 也被改成了
+#   别人的路径，与它自己的实物 store 对不上。相对路径让每个 worktree 在自己的
+#   工作区根下解析出独立目录，配置只有一份、行为却 per-worktree，不需要任何
+#   本地覆盖文件，也不依赖开发者记得手动改。
+#
+# 为什么不是默认的 node_modules/.pnpm：
+#   CMake 会把源文件绝对路径镜像进 .cxx 对象目录，使包根绝对路径在一条对象路径里
+#   出现两次。.pnpm-store 比 node_modules/.pnpm 短 7 字符，比原方案
+#   D:/pn-stores/wt-<id> 短 3 字符，是三种写法里最短的。
+#
+# ⚠ 仍然不能嵌套在另一个 worktree 的 virtualStoreDir 里（否则对方 install 会清掉
+#   不属于它 lockfile 的目录 → 我方 node_modules 全部链接变断链）。相对路径在当前
+#   布局下天然不嵌套；冲突检测见 scripts/check-env-conflicts.mjs 与 docs/ENV-ISOLATION.md。
+virtualStoreDir: .pnpm-store
+
+# 虚拟 store 目录名上限。实测默认 60（非文档常说的 120）：
+#   react-native-screens@4.30.1_<32位hash> = 60
+#   react-native-worklets@0.13._<32位hash> = 60（版本号已被截断）
+# 取 50 = 33（32 位 hash + 分隔符）+ 17（name@version 前缀，仍然认得出是哪个包）。
+virtualStoreDirMaxLength: 36
+
+# 显式固化 per-package node_modules（isolated 是默认值，写出来是契约）：
+# 根 web 壳与 apps/mobile 各有一份 node_modules 入口，互不提升、互不覆盖。
+nodeLinker: isolated
+
+# 版本化 patch（内容见 patches/*.patch）。这里是**唯一权威位置**。
+#
+# Issue #19：根 package.json 的 `pnpm` 字段已整段删除。pnpm 12 不再读它（读也只读这里），
+# 双写反而让 `pnpm run *` 直接死在 ERR_PNPM_VERIFY_DEPS_BEFORE_RUN 上——报错原文是
+# 「installing would drop "pnpm.patchedDependencies"，because the "pnpm" field in
+# package.json is no longer read」。即：package.json 一侧写的是 lockfile 里已记录的配置，
+# 12 又读不到，于是判定「这次 install 会把它丢掉」而拒绝执行任何 script。
+# 现在只留这一处，6 条 patch 全部在此登记（pnpm config get patchedDependencies 为 6 条）。
+patchedDependencies:
+  react-native-screens@4.30.1: 'patches/react-native-screens@4.30.1.patch'
+  react-native-worklets@0.13.0: 'patches/react-native-worklets@0.13.0.patch'
+  react-native-reanimated@4.7.1: 'patches/react-native-reanimated@4.7.1.patch'
+  react-native-gesture-handler@3.5.0: 'patches/react-native-gesture-handler@3.5.0.patch'
+  react-native-webview@14.0.1: 'patches/react-native-webview@14.0.1.patch'
+  expo-modules-core@58.2.0: 'patches/expo-modules-core@58.2.0.patch'
+  expo-sqlite@58.0.18: 'patches/expo-sqlite@58.0.18.patch'
+
+# Phase 1（decouple）：packages/contracts 已成为文件/存储/备份/迁移契约的唯一真源；
+# 旧路径（src/services/platform/filePort.ts 等）保留一行 export * 门面，Phase 5 收口时删除。
