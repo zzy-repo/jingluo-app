@@ -1,0 +1,513 @@
+// [layer: unit | 纯 Node（OPFS + CAS + WaSqliteDriver + 多标签页主从容灾 + 旧快照迁移 + PDF 行聚类），零浏览器零网络 | 耗时: <2s]
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+
+import { createContentAddressedStore } from '../../packages/infrastructure/src/filesystem/content-store.ts'
+import {
+  createDurableByteStoreFilePort,
+  createOpfsDurableFilePort,
+} from '../../packages/infrastructure/src/filesystem/opfs.ts'
+import { sha256Hex } from '../../packages/infrastructure/src/crypto/sha256.ts'
+import { applySqliteSchema } from '../../packages/infrastructure/src/storage/sqlite/dbSchema.ts'
+import { isSqliteError, runInTransaction } from '../../packages/infrastructure/src/storage/sqlite/driver.ts'
+import { createMemorySqliteDriver } from '../../packages/infrastructure/src/storage/sqlite/memoryDriver.ts'
+import {
+  WaSqliteOpenError,
+  createWaSqliteDriver,
+} from '../../packages/infrastructure/src/storage/sqlite/waSqliteDriver.ts'
+import { classifyWaSqliteError, validateSqlParams } from '../../packages/infrastructure/src/storage/sqlite/waSqliteProtocol.ts'
+import { migrateWebSnapshotToWaSqliteIfNeeded } from '../../apps/mobile/src/shell/adapters/webStoragePorts.ts'
+import { createWebPdfAttachmentHost, pdfTextItemsToLines } from '../../apps/mobile/src/shell/adapters/webPdfAttachmentHost.ts'
+import { pickWebLegacyBackupFiles } from '../../apps/mobile/src/shell/adapters/legacyBackupImportWeb.ts'
+import { createWebCryptoPort, encryptArchive } from '../../packages/infrastructure/src/archive/index.ts'
+import { formatSessionExportContent, unwrapArchiveBytesIfEncrypted } from '../../apps/mobile/src/presentation/chat/webSessionExportAdapter.ts'
+import { consumePendingWebPayOrder, rememberPendingWebPayOrder } from '../../apps/mobile/src/infrastructure/platform/webPayReturnPort.ts'
+import { shouldPreventWebPageTouchMove } from '../../apps/mobile/src/infrastructure/platform/webViewportPort.ts'
+
+const createMockOpfsStorage = ({ quota = 500 * 1024 * 1024, usage = 10 * 1024 * 1024, supportMove = true } = {}) => {
+  const makeFile = (name) => {
+    let data = new Uint8Array(0)
+    let lastModified = 1_760_000_000_000
+    const handle = {
+      kind: 'file',
+      name,
+      async getFile() {
+        const snap = data.slice()
+        const mtime = lastModified
+        return {
+          size: snap.byteLength,
+          lastModified: mtime,
+          async arrayBuffer() {
+            return snap.buffer.slice(snap.byteOffset, snap.byteOffset + snap.byteLength)
+          },
+          slice(start = 0, end = snap.byteLength) {
+            const s = Math.max(0, Math.min(snap.byteLength, start))
+            const e = Math.max(s, Math.min(snap.byteLength, end))
+            const sub = snap.subarray(s, e)
+            return {
+              size: sub.byteLength,
+              async arrayBuffer() {
+                return sub.buffer.slice(sub.byteOffset, sub.byteOffset + sub.byteLength)
+              },
+            }
+          },
+        }
+      },
+      async createWritable(opts = {}) {
+        const chunks = opts.keepExistingData ? [data.slice()] : []
+        let closed = false
+        let aborted = false
+        return {
+          async write(chunk) {
+            if (closed || aborted) throw new Error('stream-closed')
+            chunks.push(chunk.slice())
+          },
+          async close() {
+            if (closed || aborted) return
+            closed = true
+            const total = chunks.reduce((acc, c) => acc + c.byteLength, 0)
+            const merged = new Uint8Array(total)
+            let offset = 0
+            for (const c of chunks) {
+              merged.set(c, offset)
+              offset += c.byteLength
+            }
+            data = merged
+            lastModified += 100
+          },
+          async abort() {
+            aborted = true
+            chunks.length = 0
+          },
+        }
+      },
+      _getRaw: () => data,
+    }
+    if (supportMove) {
+      handle.move = async (destParent, newName) => {
+        destParent._adoptFile(newName, data.slice(), lastModified)
+        handle._deletedFromParent?.()
+      }
+    }
+    return handle
+  }
+
+  const makeDir = (name) => {
+    const entries = new Map()
+    const dir = {
+      kind: 'directory',
+      name,
+      _adoptFile(childName, rawBytes, mtime) {
+        const f = makeFile(childName)
+        f._deletedFromParent = () => entries.delete(childName)
+        entries.set(childName, f)
+        return f.createWritable().then(async (w) => {
+          await w.write(rawBytes)
+          await w.close()
+          void mtime
+        })
+      },
+      async getDirectoryHandle(child, opts = {}) {
+        const cur = entries.get(child)
+        if (!cur) {
+          if (!opts.create) {
+            const e = new Error(`dir missing: ${child}`)
+            e.name = 'NotFoundError'
+            throw e
+          }
+          const created = makeDir(child)
+          entries.set(child, created)
+          return created
+        }
+        if (cur.kind !== 'directory') {
+          const e = new Error('type mismatch')
+          e.name = 'TypeMismatchError'
+          throw e
+        }
+        return cur
+      },
+      async getFileHandle(child, opts = {}) {
+        const cur = entries.get(child)
+        if (!cur) {
+          if (!opts.create) {
+            const e = new Error(`file missing: ${child}`)
+            e.name = 'NotFoundError'
+            throw e
+          }
+          const created = makeFile(child)
+          created._deletedFromParent = () => entries.delete(child)
+          entries.set(child, created)
+          return created
+        }
+        if (cur.kind !== 'file') {
+          const e = new Error('type mismatch')
+          e.name = 'TypeMismatchError'
+          throw e
+        }
+        return cur
+      },
+      async removeEntry(child) {
+        if (!entries.has(child)) {
+          const e = new Error('missing')
+          e.name = 'NotFoundError'
+          throw e
+        }
+        entries.delete(child)
+      },
+      async *entries() {
+        for (const pair of entries.entries()) yield pair
+      },
+    }
+    return dir
+  }
+
+  const root = makeDir('')
+  return {
+    getDirectory: async () => root,
+    estimate: async () => ({ quota, usage }),
+    persist: async () => true,
+  }
+}
+
+/** 用内存真 SQL 引擎模拟 Worker 侧 WaSqliteBackend，验证主线程驱动的锁、事务隔离与迁移语义 */
+const createBackedWaBackend = (options = {}) => {
+  const mem = createMemorySqliteDriver()
+  let activeTx = null
+  let userVersion = options.initialUserVersion ?? 15
+
+  return {
+    mem,
+    backend: {
+      async open(cmd) {
+        if (userVersion > cmd.targetUserVersion) {
+          throw new WaSqliteOpenError('verify', `user_version=${userVersion} > ${cmd.targetUserVersion}`)
+        }
+        await mem.exec('PRAGMA foreign_keys = ON')
+        return { vfs: 'opfs', journalMode: 'wal', userVersion: cmd.targetUserVersion }
+      },
+      async exec(sql, txToken) {
+        if (activeTx !== null && txToken !== activeTx) {
+          throw new Error('cannot start or interleave outside active txToken')
+        }
+        if (/^PRAGMA\s+foreign_keys\s*=\s*OFF/i.test(sql.trim())) {
+          await mem.exec('PRAGMA foreign_keys = OFF')
+          return
+        }
+        if (/^PRAGMA\s+foreign_keys\s*=\s*ON/i.test(sql.trim())) {
+          await mem.exec('PRAGMA foreign_keys = ON')
+          return
+        }
+        await mem.exec(sql)
+      },
+      async run(sql, params, txToken) {
+        if (activeTx !== null && txToken !== activeTx) {
+          throw new Error('interleaved run outside txToken')
+        }
+        const stmt = await mem.prepare(sql)
+        return stmt.run(params)
+      },
+      async all(sql, params, txToken) {
+        if (activeTx !== null && txToken !== activeTx) {
+          throw new Error('interleaved all outside txToken')
+        }
+        if (/^PRAGMA\s+foreign_key_check/i.test(sql.trim())) {
+          return []
+        }
+        const stmt = await mem.prepare(sql)
+        return stmt.all(params)
+      },
+      async beginTx(txToken) {
+        if (activeTx !== null) throw new Error('nested tx')
+        activeTx = txToken
+        await mem.exec('BEGIN')
+      },
+      async commitTx(txToken) {
+        if (activeTx !== txToken) throw new Error('mismatched commit token')
+        activeTx = null
+        await mem.exec('COMMIT')
+      },
+      async rollbackTx(txToken) {
+        if (activeTx === txToken) {
+          activeTx = null
+          await mem.exec('ROLLBACK')
+        }
+      },
+      async close() {
+        activeTx = null
+        await mem.close()
+      },
+    },
+  }
+}
+
+test('OPFS DurableFilePort + ContentAddressedStore：流式分块发布、去重校验与无 move() WebKit 路径全部等价', async () => {
+  for (const supportMove of [true, false]) {
+    const storageManager = createMockOpfsStorage({ supportMove })
+    const port = createOpfsDurableFilePort({
+      storageManager,
+      chunkBytes: 64 * 1024,
+      locks: null,
+    })
+    const cas = createContentAddressedStore({
+      files: port,
+      now: () => 1_760_000_000_000,
+      hash: async (b) => sha256Hex(b),
+    })
+
+    // 构造 180KiB 数据（跨越 3 个 64KiB 分块）
+    const payload = new Uint8Array(180 * 1024)
+    for (let i = 0; i < payload.length; i += 1) payload[i] = (i * 17 + 3) & 0xff
+    const expectedSha = sha256Hex(payload)
+
+    // 1. 从逻辑路径流式搬运入仓（putObjectFromPath -> copyStream -> renameAtomic -> hashFile）
+    await port.writeBytes('incoming/upload.bin', payload)
+    const r1 = await cas.putObject('device-global', { logicalPath: 'incoming/upload.bin' })
+    assert.equal(r1.sha256, expectedSha)
+    assert.equal(r1.byteLength, payload.byteLength)
+    assert.equal(r1.deduplicated, false)
+
+    // 2. 二次入仓命中内容寻址去重，且回读校验 ok
+    const r2 = await cas.putObject('device-global', payload)
+    assert.equal(r2.deduplicated, true)
+    assert.equal(await cas.verifyObject('device-global', expectedSha, payload.byteLength), 'ok')
+    assert.deepEqual(await cas.getObjectBytes('device-global', expectedSha), payload)
+
+    // 3. 配额读取如实反映 quota - usage
+    assert.equal(await port.availableDiskBytes(), 490 * 1024 * 1024)
+  }
+})
+
+test('WaSqliteDriver：事务原子回滚、过期 tx 作用域阻断、参数校验与高版本库失败关闭', async () => {
+  // 高版本 user_version 必须失败关闭
+  await assert.rejects(
+    () =>
+      createWaSqliteDriver({
+        databaseName: 'jingluo-main.db',
+        createBackend: () => createBackedWaBackend({ initialUserVersion: 99 }).backend,
+      }),
+    (err) => err instanceof WaSqliteOpenError && err.stage === 'verify',
+  )
+
+  const { backend } = createBackedWaBackend()
+  const driver = await createWaSqliteDriver({
+    databaseName: 'jingluo-main.db',
+    createBackend: () => backend,
+  })
+
+  await applySqliteSchema(driver, { now: () => 1_760_000_000_000 })
+
+  // 非法参数（NaN / boolean）必须在进 Worker 前报 bind-invalid
+  assert.throws(() => validateSqlParams([Number.NaN]), (e) => isSqliteError(e, 'bind-invalid'))
+  assert.equal(classifyWaSqliteError({ code: 1555, message: 'PRIMARY KEY' }).code, 'constraint-primary-key')
+  assert.equal(classifyWaSqliteError({ code: 787, message: 'FK' }).code, 'constraint-foreign-key')
+
+  // 事务抛错必须整体回滚，且过期 tx 句柄不可再调用
+  let leakedTx = null
+  await assert.rejects(
+    () =>
+      runInTransaction(driver, async (tx, fkState) => {
+        leakedTx = tx
+        assert.equal(fkState, 'on')
+        const ins = await tx.prepare(
+          'INSERT INTO settings (key, value, is_default, updated_at, schema_version) VALUES (?, ?, 0, ?, 1)',
+        )
+        await ins.run(['k1', 'v1', 100])
+        throw new Error('abort-on-purpose')
+      }),
+    /abort-on-purpose/,
+  )
+
+  const afterRollback = await (await driver.prepare('SELECT value FROM settings WHERE key = ?')).get(['k1'])
+  assert.equal(afterRollback, undefined, '回滚后不得残留半次写入')
+  await assert.rejects(() => leakedTx.exec('SELECT 1'), (e) => isSqliteError(e, 'state-transaction'))
+
+  await driver.close()
+})
+
+test('Web 旧整库 JSON 快照（EngineDump v1 含十六进制 BLOB）无损原子迁入 WaSqliteDriver', async () => {
+  const sourceMem = createMemorySqliteDriver()
+  await applySqliteSchema(sourceMem, { now: () => 1_760_000_000_000 })
+  await (
+    await sourceMem.prepare(
+      'INSERT INTO sessions (id, title, created_at, updated_at, pinned_at, root_message_id, branch_of_session_id, branch_of_message_id, message_count, schema_version, payload) VALUES (?, ?, ?, ?, NULL, NULL, NULL, NULL, 0, 1, ?)',
+    )
+  ).run(['sess-legacy-1', '继承自旧快照的会话', 1000, 2000, '{"pinned":true}'])
+  await (
+    await sourceMem.prepare(
+      'INSERT INTO app_assets (key, bytes, mime_type, updated_at, schema_version) VALUES (?, ?, ?, ?, 1)',
+    )
+  ).run(['bg-1', new Uint8Array([0xde, 0xad, 0xbe, 0xef]), 'image/png', 2000])
+
+  const dumpJson = JSON.stringify(sourceMem.engine.dumpState())
+  const storeMap = new Map([['jingluo-main.db.snapshot.json', new TextEncoder().encode(dumpJson)]])
+  const legacyByteStore = {
+    get: async (k) => storeMap.get(k),
+    put: async (k, v) => { storeMap.set(k, v) },
+    delete: async (k) => { storeMap.delete(k) },
+    keys: async () => [...storeMap.keys()],
+  }
+
+  // 同时验证 DurableByteStoreFilePort 降级适配器
+  const fallbackDurable = createDurableByteStoreFilePort({ store: legacyByteStore })
+  const receipt = await fallbackDurable.writeAtomic('cas/test.bin', new Uint8Array([1, 2, 3, 4]))
+  assert.equal(receipt.byteLength, 4)
+
+  const { backend } = createBackedWaBackend()
+  const targetDriver = await createWaSqliteDriver({
+    databaseName: 'jingluo-main.db',
+    createBackend: () => backend,
+  })
+  await applySqliteSchema(targetDriver, { now: () => 1_760_000_005_000 })
+
+  const outcome = await migrateWebSnapshotToWaSqliteIfNeeded({
+    driver: targetDriver,
+    legacySnapshotStore: legacyByteStore,
+    now: () => 1_760_000_005_000,
+  })
+  assert.equal(outcome.status, 'migrated')
+
+  const migratedSession = await (
+    await targetDriver.prepare('SELECT title, payload FROM sessions WHERE id = ?')
+  ).get(['sess-legacy-1'])
+  assert.equal(migratedSession?.title, '继承自旧快照的会话')
+  assert.equal(migratedSession?.payload, '{"pinned":true}')
+
+  const migratedAsset = await (
+    await targetDriver.prepare('SELECT bytes FROM app_assets WHERE key = ?')
+  ).get(['bg-1'])
+  assert.deepEqual(migratedAsset?.bytes, new Uint8Array([0xde, 0xad, 0xbe, 0xef]))
+
+  // 幂等重跑直接命中回执，不重复导入
+  const second = await migrateWebSnapshotToWaSqliteIfNeeded({
+    driver: targetDriver,
+    legacySnapshotStore: legacyByteStore,
+  })
+  assert.equal(second.status, 'already-migrated')
+  await targetDriver.close()
+})
+
+test('Web PDF 宿主与旧版三件套选择器：几何行聚类与预算守卫生效', async () => {
+  const lines = pdfTextItemsToLines([
+    { str: '第二行内容', transform: [1, 0, 0, 12, 40, 680], width: 60 },
+    { str: 'Hello', transform: [1, 0, 0, 12, 40, 700], width: 30 },
+    { str: 'World', transform: [1, 0, 0, 12, 76, 700], width: 32 },
+  ])
+  assert.deepEqual(lines, ['Hello World', '第二行内容'])
+
+  const pdfHost = createWebPdfAttachmentHost({
+    loadPdfJs: async () => ({
+      getDocument: () => ({
+        promise: Promise.resolve({
+          numPages: 1,
+          getPage: async () => ({
+            getTextContent: async () => ({
+              items: [{ str: '鲸落 Web 版 PDF 解析正常', transform: [1, 0, 0, 12, 20, 720], width: 140 }],
+            }),
+          }),
+        }),
+      }),
+    }),
+  })
+  const pdfBytes = new TextEncoder().encode('%PDF-1.7\n1 0 obj\n<<>>\nendobj')
+  const parsed = await pdfHost.parse({
+    bytes: pdfBytes,
+    name: 'guide.pdf',
+    mimeType: 'application/pdf',
+    maxChars: 10_000,
+  })
+  assert.equal(parsed.ok, true)
+  if (parsed.ok) {
+    assert.match(parsed.text, /\[第1页\]/)
+    assert.match(parsed.text, /鲸落 Web 版 PDF 解析正常/)
+  }
+
+  // 三件套选择器预检拦截不同前缀的备份文件
+  const makeWebFile = (name, text) => {
+    const raw = new TextEncoder().encode(text)
+    return {
+      name,
+      size: raw.byteLength,
+      slice: (s = 0, e = raw.byteLength) => ({
+        arrayBuffer: async () => raw.subarray(s, e).buffer.slice(raw.subarray(s, e).byteOffset, raw.subarray(s, e).byteOffset + raw.subarray(s, e).byteLength),
+      }),
+    }
+  }
+  await assert.rejects(
+    () =>
+      pickWebLegacyBackupFiles({
+        signal: new AbortController().signal,
+        pickFiles: async () => [
+          makeWebFile('b-20261201T000000000Z.manifest.json', '{}'),
+          makeWebFile('b-20261202T000000000Z.zip', 'PK'),
+        ],
+      }),
+    /legacy-import-mismatched-set/,
+  )
+})
+
+test('Web 会话 Markdown/TXT 导出、.jlenc WebCrypto 加密归档往返、视口防回弹与支付回跳状态', async () => {
+  const md = formatSessionExportContent({
+    title: '架构评审记录',
+    format: 'markdown',
+    messages: [
+      { id: 'm1', role: 'user', content: '如何解决整库 JSON 快照卡顿？', createdAt: 1_760_000_000_000 },
+      {
+        id: 'm2',
+        role: 'assistant',
+        thinking: '对比全量序列化与 WAL 页级刷盘的写放大差异。',
+        content: '切换为 wa-sqlite + OPFS + 内容寻址原件仓。',
+        createdAt: 1_760_000_001_000,
+      },
+    ],
+  })
+  assert.match(md, /# 架构评审记录/)
+  assert.match(md, /<summary>深度思考<\/summary>/)
+  assert.match(md, /wa-sqlite \+ OPFS \+ 内容寻址原件仓/)
+
+  const txt = formatSessionExportContent({
+    title: '纯文本导出',
+    format: 'txt',
+    messages: [{ id: 'm1', role: 'user', content: '测试纯文本导出' }],
+  })
+  assert.match(txt, /标题：纯文本导出/)
+  assert.match(txt, /测试纯文本导出/)
+
+  const cryptoPort = createWebCryptoPort()
+  const plainZip = new TextEncoder().encode('PK\x03\x04mock-archive-payload')
+  const encrypted = await encryptArchive(plainZip, 'Correct-Horse-Battery-Staple-2026', cryptoPort)
+  const unwrapped = await unwrapArchiveBytesIfEncrypted({
+    bytes: encrypted,
+    requestPassphrase: async () => 'Correct-Horse-Battery-Staple-2026',
+  })
+  assert.deepEqual(unwrapped, plainZip)
+  assert.deepEqual(
+    await unwrapArchiveBytesIfEncrypted({
+      bytes: plainZip,
+      requestPassphrase: async () => {
+        throw new Error('should-not-prompt-on-plain-zip')
+      },
+    }),
+    plainZip,
+  )
+
+  assert.equal(shouldPreventWebPageTouchMove({ touches: [{}, {}], target: null }, null), false)
+
+  const memSession = new Map()
+  const prevSessionStorage = globalThis.sessionStorage
+  globalThis.sessionStorage = {
+      getItem: (k) => memSession.get(k) ?? null,
+      setItem: (k, v) => {
+        memSession.set(k, v)
+      },
+      removeItem: (k) => {
+        memSession.delete(k)
+      },
+  }
+  try {
+    rememberPendingWebPayOrder('ord_20261211_web_01')
+    assert.equal(consumePendingWebPayOrder(), 'ord_20261211_web_01')
+    assert.equal(consumePendingWebPayOrder(), null)
+  } finally {
+    globalThis.sessionStorage = prevSessionStorage
+  }
+})

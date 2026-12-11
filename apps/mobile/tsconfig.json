@@ -83,6 +83,11 @@
         "../../packages/infrastructure/src/storage/tombstone/index.ts"
       ],
       "@jingluo/infrastructure/filesystem/native": ["../../packages/infrastructure/src/filesystem/native.ts"],
+      "@jingluo/infrastructure/filesystem/opfs": ["../../packages/infrastructure/src/filesystem/opfs.ts"],
+      "@jingluo/infrastructure/filesystem/idb": ["../../packages/infrastructure/src/filesystem/idb.ts"],
+      "@jingluo/infrastructure/filesystem/web": ["../../packages/infrastructure/src/filesystem/web.ts"],
+      "@jingluo/infrastructure/archive": ["../../packages/infrastructure/src/archive/index.ts"],
+      "@jingluo/infrastructure/storage/sqlite/waSqliteDriver": ["../../packages/infrastructure/src/storage/sqlite/waSqliteDriver.ts"],
       // Phase 6（平台库直连收口）：安全存储的实现在 packages/infrastructure/src/security/native.ts，
       // 子路径名与文件名一致，但同样要一条映射 —— 没有 workspace 链接就没有 node_modules 解析链。
       "@jingluo/infrastructure/security/native": ["../../packages/infrastructure/src/security/native.ts"],

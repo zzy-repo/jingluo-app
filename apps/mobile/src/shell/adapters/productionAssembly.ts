@@ -37,6 +37,7 @@ import type { CapabilityReport, MobilePlatform, PlatformPorts, RootEnvironment }
 import type { FeaturePorts } from '../featurePorts.js'
 import { registerNativeSha256StreamFactory, sha256Hex } from '@jingluo/infrastructure/crypto/sha256'
 import { createNativeLegacyBackupImport } from './legacyBackupImportNative.js'
+import { createWebLegacyBackupImport } from './legacyBackupImportWeb.js'
 // W17-Lane1：旧 IndexedDB（chat-demo v15）→ 主库的桥接迁移（导出 → staging → 对账 → 提交 → 搬运）
 import { boot as migrationBoot, bridge as legacyBridge } from '@jingluo/infrastructure/migration'
 import { readVerifiedNativeBridgeCommit } from './nativeMigrationReceipt.js'
@@ -3279,6 +3280,11 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
     history,
     ...(input.platform === 'android' || input.platform === 'ios' ? {
       legacyBackupImport: createNativeLegacyBackupImport({
+        driver, readScopeId, now: nowMs, checksum: { sha256: hashBytes },
+        ...(objects === undefined ? {} : { objects }),
+      }),
+    } : input.platform === 'web' ? {
+      legacyBackupImport: createWebLegacyBackupImport({
         driver, readScopeId, now: nowMs, checksum: { sha256: hashBytes },
         ...(objects === undefined ? {} : { objects }),
       }),

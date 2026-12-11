@@ -8,7 +8,57 @@ export type DiagnosticTextDelivery =
   | { readonly ok: true; readonly status: 'download' | 'shared' | 'text-shared' }
   | { readonly ok: false; readonly status: 'canceled' | 'unavailable' | 'failed'; readonly reason?: string }
 
-const REVOKE_DELAY_MS = 10_000
+const REVOKE_DELAY_MS = 30_000
+
+const isMobileTouchBrowser = (): boolean => {
+  const g = globalThis as {
+    navigator?: { maxTouchPoints?: number; userAgent?: string }
+    matchMedia?: (q: string) => { matches: boolean }
+  }
+  if (typeof g.matchMedia === 'function' && g.matchMedia('(pointer: coarse)').matches) {
+    return true
+  }
+  return (g.navigator?.maxTouchPoints ?? 0) > 0 && /Mobile|Android|iPhone|iPad|MicroMessenger/i.test(g.navigator?.userAgent ?? '')
+}
+
+/**
+ * 手机端内置 WebView（微信 / 抖音 / 旧版 iOS Safari）常静默丢弃 blob `<a download>`：
+ * 若检测到触屏移动浏览器且支持 Web Share API Level 2 文件分享，优先拉起原生系统「存储到文件 / 分享」面板。
+ */
+const tryShareFileOnMobileBrowser = async (
+  bytes: Uint8Array,
+  fileName: string,
+  mimeType: string,
+): Promise<'shared' | 'canceled' | 'unsupported'> => {
+  if (!isMobileTouchBrowser() || typeof File !== 'function') {
+    return 'unsupported'
+  }
+  const nav = (globalThis as {
+    navigator?: {
+      canShare?: (data: { files: File[] }) => boolean
+      share?: (data: { files: File[]; title?: string }) => Promise<void>
+    }
+  }).navigator
+  if (typeof nav?.canShare !== 'function' || typeof nav?.share !== 'function') {
+    return 'unsupported'
+  }
+  try {
+    const copy = new Uint8Array(bytes.byteLength)
+    copy.set(bytes)
+    const file = new File([copy], fileName, { type: mimeType })
+    if (!nav.canShare({ files: [file] })) {
+      return 'unsupported'
+    }
+    await nav.share({ files: [file], title: fileName })
+    return 'shared'
+  } catch (error) {
+    const name = (error as { name?: unknown } | null)?.name
+    if (name === 'AbortError') {
+      return 'canceled'
+    }
+    return 'unsupported'
+  }
+}
 
 const triggerBrowserDownload = (blob: Blob, fileName: string): void => {
   const url = URL.createObjectURL(blob)
@@ -16,6 +66,7 @@ const triggerBrowserDownload = (blob: Blob, fileName: string): void => {
   link.href = url
   link.download = fileName
   link.rel = 'noopener'
+  link.style.display = 'none'
   document.body.appendChild(link)
   link.click()
   link.remove()
@@ -29,12 +80,16 @@ export const deliverArchiveZip = async (input: {
   readonly fileName: string
 }): Promise<ArchiveDelivery> => {
   if (Platform.OS === 'web') {
-    // 复制一份独立缓冲区：`zipArchive` 返回的视图可能只是大 buffer 的一段，直接交给 Blob 会截错
-    const blob = new Blob([new Uint8Array(input.bytes)], { type: 'application/zip' })
+    const copy = new Uint8Array(input.bytes.byteLength)
+    copy.set(input.bytes)
+    const mobileShare = await tryShareFileOnMobileBrowser(copy, input.fileName, 'application/zip')
+    if (mobileShare === 'shared') {
+      return 'shared'
+    }
+    const blob = new Blob([copy], { type: 'application/zip' })
     triggerBrowserDownload(blob, input.fileName)
     return 'download'
   }
-  // 原生：复用设置页那套「写缓存 + 系统分享」，参数形状逐字相同（bytes / fileName）
   const { shared } = await createExpoDataManagementIo().saveZip(input)
   return shared ? 'shared' : 'cache'
 }
@@ -49,6 +104,14 @@ export const deliverDiagnosticTextFile = async (input: {
       return { ok: false, status: 'unavailable', reason: 'browser-download-unavailable' }
     }
     try {
+      const encoded = new TextEncoder().encode(input.content)
+      const mobileShare = await tryShareFileOnMobileBrowser(encoded, input.fileName, 'text/plain;charset=utf-8')
+      if (mobileShare === 'shared') {
+        return { ok: true, status: 'shared' }
+      }
+      if (mobileShare === 'canceled') {
+        return { ok: false, status: 'canceled' }
+      }
       const blob = new Blob([input.content], { type: 'text/plain;charset=utf-8' })
       triggerBrowserDownload(blob, input.fileName)
       return { ok: true, status: 'download' }

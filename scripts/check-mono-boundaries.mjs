@@ -103,7 +103,7 @@ export const DEBT_BASELINE = {
   //   Issue #195：`apps/mobile/app/(screen)/_layout.tsx` 那个显式返回按钮（`BackToChatButton`）随
   //   「钱包 / 模型来源 / 数据保护搬回 (main) 透明蒙版栈」一起删掉，它身上那条
   //   `../../../../src/i18n/index.js` 跨包相对 import 也一起没了 → 224 再降 1 到 223（只降不升）。
-  'MONO-CROSS-PKG-REL': 196,      // 198 → 196。Wave 2 统一 settingsI18n 入口后净降 2 条。
+  'MONO-CROSS-PKG-REL': 194,      // 198 → 196。Wave 2 统一 settingsI18n 入口后净降 2 条。
                                   //   · packages/design-tokens 新建 package.json（tokens/presentation/webVars）：
                                   //     ui-native 自己逃出包根的 5 条 + apps/mobile 的 4 条 → 包名；
                                   //   · packages/ui-native 补 ./settings、./update、./theme/themePreference 三个 exports：
@@ -134,6 +134,8 @@ const PLATFORM_ISOLATION = {
   ],
   'expo-sqlite': ['packages/infrastructure/src/storage/sqlite/expoSqliteDriver.ts'],
   'expo-secure-store': ['packages/infrastructure/src/security/native.ts'],
+  'wa-sqlite': ['packages/infrastructure/src/storage/sqlite/waSqliteWorkerRuntime.ts'],
+  'pdfjs-dist': ['apps/mobile/src/shell/adapters/webPdfAttachmentHost.ts'],
   idb: [
     'packages/infrastructure/src/storage/idb/idbSessionRepository.ts',
     // Phase 2 落点：IDB 字节库（Web FilePort 的持久后端）

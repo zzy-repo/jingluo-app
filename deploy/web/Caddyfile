@@ -1,0 +1,31 @@
+# 鲸落（Jingluo）Web 版 Caddy 自动 HTTPS 同源部署配置
+chat.example.com {
+    encode zstd gzip
+
+    handle /api/v1/* {
+        reverse_proxy https://test.nekoai.com.cn:18442 {
+            header_up Host test.nekoai.com.cn:18442
+        }
+    }
+
+    handle /v1/* {
+        reverse_proxy https://test.nekoai.com.cn:18442 {
+            header_up Host test.nekoai.com.cn:18442
+            flush_interval -1
+        }
+    }
+
+    handle_path /compact-api/* {
+        reverse_proxy https://apia.ecsafe.cn {
+            header_up Host apia.ecsafe.cn
+        }
+    }
+
+    handle {
+        root * /srv/jingluo-web
+        @wasm path *.wasm
+        header @wasm Content-Type application/wasm
+        try_files {path} {path}/ /index.html
+        file_server
+    }
+}

@@ -27,14 +27,15 @@ import { createNativeSecureStore } from '../src/infrastructure/platform/native/s
 import { registerNativeCryptoHost } from '../src/infrastructure/platform/native/nativeCryptoHostRegistry.js'
 import { registerNativeAttachmentHost, setAttachmentSdkEnabled } from '../src/shell/adapters/attachmentSdkToggle.js'
 import { createExpoSqliteDriver, getExpoSqliteDefaultDirectory } from '@jingluo/infrastructure/storage/sqlite/expoSqliteDriver'
-import { createPersistentSqliteDriver } from '@jingluo/infrastructure/storage/sqlite/persistentDriver'
 import { applySqliteSchema } from '@jingluo/infrastructure/storage/sqlite/dbSchema'
-import { createIdbByteStore } from '../../../src/services/platform/filePortIdb.js'
-import { createWebFilePort } from '../../../src/services/platform/filePortWeb.js'
+import { createIdbByteStore } from '@jingluo/infrastructure/filesystem/idb'
+import { installWebPayReturnObserver, rememberPendingWebPayOrder } from '../src/infrastructure/platform/webPayReturnPort.js'
+import { installWebMobileViewportEngine } from '../src/infrastructure/platform/webViewportPort.js'
+import { createWebPdfAttachmentHost } from '../src/shell/adapters/webPdfAttachmentHost.js'
+import { createProductionWebStoragePorts } from '../src/shell/adapters/webStoragePorts.js'
 import { createWebSecureStore } from '../../../src/services/platform/secureStoreWeb.js'
 import { LazyMathWorkHostSlot } from '../src/presentation/chat/whalefall/LazyMathWorkHostSlot.js'
 import { BlurTargetView, FullscreenZoomHost, type BlurTargetRef } from '../src/presentation/chat/whalefall/FullscreenZoomModal.js'
-import { createWebSqliteSnapshot } from '../src/shell/adapters/webSqliteSnapshot.js'
 import { translateUntrusted } from '../../../src/i18n/index.js'
 import { readPersistedTombstones } from '../../../src/services/chat/protection/tombstoneStore.js'
 import { mayRenderMainUi, runStartupSequence, type BootState, type StartupSequenceResult } from '../src/bootstrap/index.js'
@@ -105,12 +106,33 @@ const nativeBackNavigationPort = (): BackNavigationPort => (nativeBackNavigation
 const webDeviceIdentityPort = (): DeviceIdentityPort => (webDeviceIdentity ??= createWebDeviceIdentityPort())
 const webClipboardAudioPort = (): ClipboardAudioPort => createWebClipboardAudioPort(webHostGlobal.isSecureContext === false ? { insecure: true } : {})
 
+const resolveWebCompactionEndpoints = (raw: typeof endpointsConfig.contextCompaction) => {
+  const origin = (webHostGlobal.location as { origin?: unknown } | null | undefined)?.origin
+  if (typeof origin !== 'string' || origin === '' || !raw || typeof raw !== 'object') {
+    return raw
+  }
+  return {
+    ...raw,
+    baseUrl: `${origin.replace(/\/+$/, '')}/compact-api`,
+  }
+}
+
 const createWebHostPorts = async () => {
   const idbFactory = (webHostGlobal.indexedDB ?? null) as Parameters<typeof createIdbByteStore>[0]['factory']
-  const driver = createPersistentSqliteDriver(createWebSqliteSnapshot(createIdbByteStore({ factory: idbFactory, dbName: 'chat-demo-sqlite' })))
-  const files = createWebFilePort({ store: createIdbByteStore({ factory: idbFactory }) })
+  const webStorage = await createProductionWebStoragePorts({
+    databaseName: 'jingluo-main.db',
+    createIdbStore: (dbName) => createIdbByteStore({ factory: idbFactory, ...(dbName === undefined ? {} : { dbName }) }),
+  })
   const secureStore = createWebSecureStore({ storage: (webHostGlobal.localStorage ?? null) as Parameters<typeof createWebSecureStore>[0]['storage'] })
-  return { driver, network: createNativeNetworkPort(), secureStore, files, backNavigation: webBackNavigationPort() }
+  return {
+    driver: webStorage.driver,
+    files: webStorage.files,
+    durableFiles: webStorage.durableFiles,
+    quotaReport: webStorage.quotaReport,
+    network: createNativeNetworkPort(),
+    secureStore,
+    backNavigation: webBackNavigationPort(),
+  }
 }
 
 const resolveHostKind = (): 'web' | 'native' => {
@@ -146,19 +168,31 @@ const assembleWebEnvironment = async (
   onSessionLost: () => void, onDegraded: (key: string) => void,
 ): Promise<Awaited<ReturnType<typeof assembleFullMobileEnvironment>>> => {
   const lab = readDualSdkLab()
-  const { driver, network: defaultNetwork, secureStore, files } = await createWebHostPorts()
+  const { driver, network: defaultNetwork, secureStore, files, durableFiles } = await createWebHostPorts()
   const network = lab === undefined ? defaultNetwork : createAppNetworkPort(lab)
+  registerNativeAttachmentHost(lab?.attachment === false ? null : createWebPdfAttachmentHost())
   setAttachmentSdkEnabled(lab?.attachment ?? true)
-  await applySqliteSchema(driver, { now: () => Date.now() })
   let lookupOrder: ((orderId: string) => Promise<unknown>) | undefined
+  const checkoutPort = createWebCheckoutPort({
+    allowedHosts: endpointsConfig.pay.checkoutAllowedHosts,
+    openUrl: async (url) => {
+      try {
+        const parsed = new URL(url)
+        const oid = parsed.searchParams.get('orderId') ?? parsed.searchParams.get('order_id') ?? ''
+        if (oid) rememberPendingWebPayOrder(oid)
+      } catch { /* ignore malformed query */ }
+      window.location.assign(url)
+      return true
+    },
+    lookupOrder: async (orderId) => { if (lookupOrder === undefined) throw new Error('checkout-order-lookup-unbound'); return lookupOrder(orderId) },
+  })
   const adapters: PlatformPorts = {
     ...createWebPlatformPorts({ clipboardAudio: webClipboardAudioPort(), deviceIdentity: webDeviceIdentityPort() }),
-    checkout: createWebCheckoutPort({
-      allowedHosts: endpointsConfig.pay.checkoutAllowedHosts,
-      openUrl: async (url) => { window.location.assign(url); return true },
-      lookupOrder: async (orderId) => { if (lookupOrder === undefined) throw new Error('checkout-order-lookup-unbound'); return lookupOrder(orderId) },
-    }),
+    checkout: checkoutPort,
   }
+  installWebPayReturnObserver((orderId) => {
+    void checkoutPort.verifyPayment({ orderId, clientClaim: 'returned' }).catch(() => undefined)
+  })
   const webLegacyProbe = await probeWebLegacyAbsence(webHostGlobal.indexedDB as Parameters<typeof probeWebLegacyAbsence>[0])
   const webLegacyMigration = webLegacyProbe.evidence === 'name-present-unproven'
     ? await runWebLegacyBridgeAtBoot({ driver, indexedDb: webHostGlobal.indexedDB as Parameters<typeof runWebLegacyBridgeAtBoot>[0]['indexedDb'] })
@@ -168,9 +202,10 @@ const assembleWebEnvironment = async (
   }
   const webLegacySettled = webLegacyProbe.absent || webLegacyMigration?.status === 'migrated' || webLegacyMigration?.status === 'already-migrated'
   const environment = await assembleFullMobileEnvironment({
-    platform: resolveMobilePlatform(), originalStorage: 'sqlite-blob',
+    platform: resolveMobilePlatform(),
     ...(webLegacySettled ? { legacySource: createAbsentLegacyIdbSlotPorts(LEGACY_ABSENT_SOURCE_VERSION) } : {}),
-    driver, network, secureStore, files, adapters,
+    driver, network, secureStore, files, durableFiles, adapters,
+    compactionEndpoints: lab === undefined ? resolveWebCompactionEndpoints(endpointsConfig.contextCompaction) : endpointsConfig.contextCompaction,
     readTombstones: () => readLegacyTombstonesForHost(() => readPersistedTombstones()),
     baseUrl: lab?.origin ?? resolveConsumeBaseUrl(),
     ...(lab === undefined && typeof process.env.EXPO_PUBLIC_BUILTIN_RESPONSES_PROXY_ORIGIN === 'string' &&
@@ -520,6 +555,7 @@ function AppShellLayout(): ReactNode {
   useEffect(() => {
     try { Appearance.setColorScheme(themePreference === 'system' ? 'unspecified' : themePreference) } catch { /* unsupported */ }
   }, [themePreference])
+  useEffect(() => (resolveHostKind() === 'web' ? installWebMobileViewportEngine() : undefined), [])
   const updateCheck = useStartupUpdateGate()
   const updateGate = updateCheck?.gate ?? NO_UPDATE_GATE
   useEffect(() => { if (updateCheck !== null && !updateCheck.checked) recentBugDiagnostics.record('startupUpdateCheckFailed') }, [updateCheck])

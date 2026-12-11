@@ -97,7 +97,10 @@
     "check:log-coverage": "node scripts/check-log-coverage.mjs",
     "check:redact": "node scripts/check-redact.mjs",
     "check:hardcoded-ports": "node scripts/check-hardcoded-ports.mjs",
-    "check:eol": "node scripts/check-eol.mjs"
+    "check:eol": "node scripts/check-eol.mjs",
+    "dev:web": "pnpm --filter @jingluo/mobile run web:web",
+    "build:web": "node scripts/build-web.mjs",
+    "preview:web": "node scripts/preview-web-dist.mjs"
   },
   "dependencies": {
     "@jingluo/app-config": "workspace:*",

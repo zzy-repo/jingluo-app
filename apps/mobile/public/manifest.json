@@ -1,0 +1,12 @@
+{
+  "name": "鲸落 Whale Fall",
+  "short_name": "鲸落",
+  "description": "鲸落智能对话 Web 应用（离线持久化存储与多端会话继承）",
+  "lang": "zh-CN",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0F162F",
+  "theme_color": "#0F162F"
+}

@@ -28,7 +28,8 @@
     "web:web": "expo start --web --port 8085 --host lan",
     "web:android": "expo start --web --port 8086 --host lan",
     "web:preview": "expo start --web --port 8087 --host lan",
-    "preview": "expo start --web --port 8087 --host lan"
+    "preview": "expo start --web --port 8087 --host lan",
+    "build:web": "expo export --platform web --output-dir dist"
   },
   "dependencies": {
     "@expo/metro-runtime": "~58.0.17",
@@ -73,7 +74,9 @@
     "react-native-web": "^0.21.4",
     "react-native-webview": "14.0.1",
     "react-native-worklets": "0.13.0",
-    "zustand": "^5.1.0"
+    "zustand": "^5.1.0",
+    "pdfjs-dist": "2.16.105",
+    "wa-sqlite": "^1.0.0"
   },
   "devDependencies": {
     "@expo/config-plugins": "~58.0.14",

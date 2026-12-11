@@ -139,7 +139,9 @@ const testAccountPaths = {
   GET: new Set(['/api/v1/settings/public', '/api/v1/auth/me', '/api/v1/user/profile', '/api/v1/user/aff', '/api/v1/usage', '/api/v1/usage/stats', '/api/v1/redeem/history', '/api/v1/keys', '/api/v1/payment/plans', '/api/v1/payment/orders/my', '/api/v1/announcements']),
   POST: new Set(['/api/v1/auth/login']),
 }
-const PROXY_PREFIXES = [endpointsJson.consume.apiV1Prefix, endpointsJson.consume.gatewayPrefix]
+const COMPACT_PROXY_PREFIX = '/compact-api'
+const compactUpstream = endpointsJson.contextCompaction?.baseUrl ? new URL(endpointsJson.contextCompaction.baseUrl) : null
+const PROXY_PREFIXES = [endpointsJson.consume.apiV1Prefix, endpointsJson.consume.gatewayPrefix, ...(compactUpstream ? [COMPACT_PROXY_PREFIX] : [])]
 const HOP_BY_HOP = ['connection', 'keep-alive', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade']
 const pathnameOf = (url) => (typeof url !== 'string' ? '' : url.includes('?') ? url.slice(0, url.indexOf('?')) : url)
 const isTestAccountReq = (req) => testAccountUpstream !== undefined && testAccountPaths[req.method]?.has(pathnameOf(req.url)) === true
@@ -149,8 +151,10 @@ const shouldProxy = (url) => {
 }
 
 const createProxyRequest = (req) => {
-  const isTestAcct = testGatewayEnabled && isTestAccountReq(req)
-  const upstream = isTestAcct ? testAccountUpstream : consumeUpstream
+  const isCompactReq = compactUpstream !== null && (pathnameOf(req.url) === COMPACT_PROXY_PREFIX || pathnameOf(req.url).startsWith(`${COMPACT_PROXY_PREFIX}/`))
+  const isTestAcct = !isCompactReq && testGatewayEnabled && isTestAccountReq(req)
+  const upstream = isCompactReq ? compactUpstream : isTestAcct ? testAccountUpstream : consumeUpstream
+  const upstreamPath = isCompactReq ? (req.url.slice(COMPACT_PROXY_PREFIX.length) || '/') : req.url
   const transport = upstream.protocol === 'https:' ? require('node:https') : require('node:http')
   const headers = isTestAcct
     ? { authorization: req.headers.authorization, 'content-type': 'application/json' }
@@ -169,7 +173,7 @@ const createProxyRequest = (req) => {
     hostname: upstream.hostname,
     port: upstream.port === '' ? (upstream.protocol === 'https:' ? 443 : 80) : Number(upstream.port),
     method: req.method,
-    path: req.url,
+    path: upstreamPath,
     headers,
   })
 }

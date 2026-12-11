@@ -19,7 +19,9 @@
 
 | 子路径 | 交付的东西 |
 |---|---|
-| `@jingluo/infrastructure/filesystem/web` | 浏览器 FilePort（Origin Private File System / 下载） |
+| `@jingluo/infrastructure/filesystem/web` | 浏览器基础 FilePort |
+| `@jingluo/infrastructure/filesystem/opfs` | 浏览器 OPFS 原子持久化 DurableFilePort（含 256KiB 流式哈希与 IDB 降级） |
+| `@jingluo/infrastructure/storage/sqlite/waSqliteDriver` | Web 端 wa-sqlite (OPFSCoopSyncVFS / IDBBatchAtomicVFS) 驱动与多标签页主从容灾 |
 | `@jingluo/infrastructure/filesystem/idb` | IndexedDB 字节库（Web FilePort 的持久后端） |
 | `@jingluo/infrastructure/filesystem/native` | **全仓唯一** import `expo-file-system` 之处：原生 FilePort |
 | `@jingluo/infrastructure/filesystem/content-store` | 内容寻址原件仓（sha256 摘要 → 对象） |
@@ -50,6 +52,7 @@
 | `@jingluo/contracts/*` | 唯一允许的 workspace 依赖（端口与 DTO） |
 | `fflate` | ZIP 编解码（`archive/`、`parsers/docx.ts`、`backup/`）。纯算法，无平台 API |
 | `idb` | **仅** `filesystem/idb.ts` 与 `storage/idb/*` |
+| `wa-sqlite` | **仅** `storage/sqlite/waSqliteWorkerRuntime.ts` |
 | `expo-file-system` | **仅** `filesystem/native.ts` |
 | WebCrypto（`globalThis.crypto`） | 加密信封；不 import `node:crypto`（WebView 里没有） |
 

@@ -1,0 +1,50 @@
+# 鲸落（Jingluo）生产级 Web 版架构与部署指南
+
+本分支（`jingluo-web`）基于 `felix4396/jingluo` 新一代 Monorepo 端口与适配器架构，补齐了完整的生产级 Web 存储引擎、全功能业务适配器、多路径旧版会话无损继承、全格式导入导出以及多机型移动端浏览器视口适配。
+
+## 一、 核心能力全景
+
+1. **零丢数据存储底座（`wa-sqlite` + `OPFS` + `CAS`）**
+   - `packages/infrastructure/src/storage/sqlite/waSqliteDriver.ts` + `waSqliteWorkerRuntime.ts`：在 Dedicated Worker 中运行真实 SQLite 3（首选 `OPFSCoopSyncVFS` 页级同步刷盘，受限环境自动降级 `IDBBatchAtomicVFS`），无需配置 `COOP`/`COEP` 隔离头；通过 `Web Locks` + `BroadcastChannel` 实现多标签页主从路由与关闭主标签页自动无缝接管。
+   - `packages/infrastructure/src/filesystem/opfs.ts`：实现完整 `DurableFilePort`（`256KiB` 有界内存流式 `hashFile` / `copyStream` + 临时文件原子交换 + 回读摘要核验），激活 `@jingluo/infrastructure/filesystem/content-store` 内容寻址原件仓，将大附件物理剥离出 SQLite 主库。
+   - `apps/mobile/src/shell/adapters/webStoragePorts.ts`：启动自动调用 `navigator.storage.persist()` 请求持久化配额豁免，避免浏览器自动驱逐站点数据。
+
+2. **四条会话无损继承路径**
+   - **同源旧版 Capacitor / Web IndexedDB（`chat-demo` v12–v15）原地自动升级**：首启探测并自动桥接迁入 `wa-sqlite`，保留完整分支消息树与图片原件。
+   - **预览版整库快照（`jingluo-main.db.snapshot.json`）自动升级**：单笔排他事务导入全部历史表并通过 `PRAGMA foreign_key_check` 与行数对账，紧接着将 `file_objects.bytes` 自动剥离至 OPFS 原件仓。
+   - **旧版 App 备份三件套手动导入（`legacyBackupImportWeb.ts`）**：在「设置 → 导入旧版鲸落备份」直接支持选取 `.manifest.json` + `.zip` + `.attachments.zip`，按 `4MiB` 滚动分块有界读取并合并入库。
+   - **标准 `deepseek_data-*.zip`（v3）与分享链接导入**：支持合并或覆盖模式导入，以及 `.jlenc` 加密归档透明解封。
+
+3. **全格式导出与移动端浏览器分享兼容**
+   - 全量历史导出 ZIP、侧边栏多选会话导出 ZIP、单会话 Markdown（`.md`）/ 纯文本（`.txt`）导出、`.jlenc` 口令加密归档导出、诊断日志导出。
+   - 在 iOS Safari、Android Chrome 及微信/抖音内置浏览器中优先支持 Web Share API Level 2（`navigator.share({ files })`）调起系统原生保存/分享面板，桌面端回退标准 `<a download>`。
+
+4. **全业务功能对齐与多手机屏幕适配**
+   - **PDF 与 Office 文档附件解析**：`webPdfAttachmentHost.ts` 动态按需加载 `pdfjs-dist` 并按基线几何聚类还原中文/英文阅读行序，配合纯 TS `docx`/`doc`/`txt` 解析器覆盖主流文档。
+   - **上下文压缩、图片理解、语音输入与支付回跳对账**：同源反代全覆盖 `/api/v1/`、`/v1/`（无缓冲 SSE 流式）与 `/compact-api/`；内置 `webVoiceRecorderPort.ts` 实时频谱录音与 `webPayReturnPort.ts` 支付返回自动查单。
+   - **多机型视口与安全区（`+html.tsx` + `webViewportPort.ts` + `screenInsets.ts`）**：支持 `100dvh` + `window.visualViewport` 软键盘高度实时跟随、Fail-Open 防整页橡皮筋滚动锁死、iOS 输入框 `16px` 防自动缩放、全面屏/灵动岛 `env(safe-area-inset-*)` 像素安全区，以及窄屏（小于 `960px`）左边缘右滑打开会话抽屉与桌面端（大于等于 `960px`）常驻双栏切换。
+
+## 二、 本地开发与静态构建
+
+环境要求：Node.js 22+ 与 `pnpm`。
+
+```bash
+# 1. 安装工作区依赖
+pnpm install --frozen-lockfile=false
+
+# 2. 启动带同源反代的 Web 开发服务器（默认端口 8085）
+pnpm run dev:web
+
+# 3. 构建生产级静态产物（输出至 dist-web/）
+pnpm run build:web
+
+# 4. 本地同源反代预览生产构建产物（默认端口 8090）
+pnpm run preview:web
+```
+
+## 三、 生产环境一键部署（必须启用 HTTPS 与同源反代）
+
+上游消费与推理网关不返回 CORS 头，且浏览器 WebCrypto 加密、持久化存储配额与麦克风录音均依赖 HTTPS 安全上下文（`window.isSecureContext === true`）。
+
+- **Docker + Caddy 自动 HTTPS 部署**：修改 `deploy/web/Caddyfile` 中的域名后，在 `deploy/web/` 目录运行 `docker compose up -d --build`。
+- **Nginx 部署**：将 `dist-web/` 部署到站点目录，参考 `deploy/web/nginx.conf` 配置 `/api/v1/`、`/v1/`（保持 `proxy_buffering off;`）与 `/compact-api/` 同源转发。
