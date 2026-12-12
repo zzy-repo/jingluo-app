@@ -164,3 +164,44 @@ const createSessionVerify = (container: RootContainer): SessionVerify => async (
  */
 export const hydrateSettingsPersistenceFromContainer = (container: RootContainer): Promise<void> =>
   attachSettingsPersistence(container.ports.features.settings.store, themePersistenceForPlatform(container.platform))
+
+type BackgroundPersistenceFlusher = () => Promise<void>
+let registeredWalCheckpointer: BackgroundPersistenceFlusher | null = null
+
+export const registerWalCheckpointer = (flusher: BackgroundPersistenceFlusher | null): void => {
+  registeredWalCheckpointer = flusher
+}
+
+/**
+ * Flush in-flight streaming checkpoints first, then passively checkpoint SQLite WAL back into `jingluo-main.db`
+ * so Huawei PowerGenie / HarmonyOS background kills or Huawei Phone Clone copies never lose recent turns.
+ */
+export const flushBackgroundPersistenceFromContainer = async (
+  container: RootContainer | null | undefined,
+): Promise<void> => {
+  try {
+    await container?.ports.features.chat.registry.flushCheckpoints?.()
+  } catch {
+    // Non-fatal: continue to WAL checkpoint even if no round flusher or round already settled.
+  }
+  try {
+    await registeredWalCheckpointer?.()
+  } catch {
+    // Passive WAL checkpoint is best-effort and must never crash lifecycle transitions.
+  }
+}
+
+export const flushBackgroundPersistenceFromEnvironment = async (
+  environment: RootEnvironment | null | undefined,
+): Promise<void> => {
+  try {
+    await environment?.ports.features.chat.registry.flushCheckpoints?.()
+  } catch {
+    // Non-fatal: continue to passive WAL checkpoint.
+  }
+  try {
+    await registeredWalCheckpointer?.()
+  } catch {
+    // Best-effort passive WAL checkpoint.
+  }
+}

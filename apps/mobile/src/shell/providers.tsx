@@ -100,6 +100,15 @@ export const useReadingSettings = (): ReadingContextValue => {
  *
  * 与 `useReadingSettings` 同一口径：没有 Provider 就抛错，不给「看起来能用」的默认值。
  */
+export type ShellBootFailure = {
+  readonly outcome: string
+  readonly code: string | null
+  readonly subStage?: string | null
+  readonly reason: string | null
+  readonly steps?: readonly string[]
+  readonly gaps?: readonly string[]
+}
+
 export type ShellRuntime = {
   readonly state: ShellState
   readonly container: RootContainer | null
@@ -107,6 +116,9 @@ export type ShellRuntime = {
   readonly startupRecovery: StartupRecoveryReport | null
   readonly updateGate: ShellUpdateGate
   readonly retryBoot?: () => void
+  readonly platform?: string
+  readonly bootFailure?: ShellBootFailure | null
+  readonly failure?: { readonly code: string; readonly message: string } | null
 }
 
 const ShellRuntimeContext = createContext<ShellRuntime | undefined>(undefined)

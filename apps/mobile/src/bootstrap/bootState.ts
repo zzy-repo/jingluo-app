@@ -10,6 +10,7 @@ export type BootStateKind = (typeof BOOT_STATE_KINDS)[number]
 export type BlockedBootState = {
   readonly kind: 'blocked'
   readonly code: string
+  readonly subStage?: string | null
   readonly reason: string
   readonly gaps: readonly AssemblyGap[]
   readonly rescueEvidence?: StartupRescueEvidence
@@ -29,6 +30,7 @@ export type RecoveringBootState = {
   readonly kind: 'recovering'
   readonly reason: string
   readonly phase: BootPhase
+  readonly subStage?: string | null
   readonly recoveryOptions: readonly string[]
   readonly failure: { readonly code: string; readonly message: string } | null
 }

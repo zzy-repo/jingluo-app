@@ -70,6 +70,8 @@ export type SqliteSessionRepositoryOptions = {
   readonly objects?: ContentStoreBinding
   /** Insert new sessions and references using attachment metadata already created in this transaction. */
   readonly appendOnly?: boolean
+  /** Optional per-message save progress hook used during bulk archive import. */
+  readonly onSaveProgress?: (processedMessages: number, totalMessages: number) => void | Promise<void>
 }
 
 export type SqliteSessionRepository<
@@ -1563,6 +1565,9 @@ export const createSqliteSessionRepository = <
       for (let ordinal = 0; ordinal < rawMessages.length; ordinal += 1) {
         const message = asObject(rawMessages[ordinal], `会话 ${sessionId} 的第 ${ordinal} 条消息`)
         await writeMessage(scope, sessionId, ordinal, message, referenced)
+        if (options.onSaveProgress !== undefined) {
+          await options.onSaveProgress(ordinal + 1, rawMessages.length)
+        }
       }
 
       // 元数据在写引用时已经落库（见 writeMessage）；这里只补原件字节。

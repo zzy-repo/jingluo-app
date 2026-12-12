@@ -10,6 +10,23 @@ export type NativeKeychainAccessible = (typeof NATIVE_KEYCHAIN_ACCESSIBLE_VALUES
 export const DEFAULT_KEYCHAIN_ACCESSIBLE: NativeKeychainAccessible = 'WHEN_UNLOCKED_THIS_DEVICE_ONLY'
 const SECURE_KEY_SHAPE = /^[A-Za-z0-9._-]+$/
 
+/**
+ * Android Keystore cipher/key invalidation patterns observed after Huawei Phone Clone, OS backup restore,
+ * or biometric/lockscreen credential reset where old SharedPreferences ciphertext can no longer be decrypted.
+ */
+const KEYSTORE_CORRUPT_SLOT_PATTERN =
+  /AEADBadTagException|BadPaddingException|KeyPermanentlyInvalidatedException|UnrecoverableKeyException|InvalidKeyException|IllegalBlockSizeException|Could not decrypt|decrypt(?:ion)? failed|KeyStoreException/i
+
+const isCorruptKeystoreSlotError = (error: unknown): boolean => {
+  if (error instanceof SecureStoreError) return error.kind === 'corrupt'
+  const name = typeof (error as { readonly name?: unknown } | null)?.name === 'string'
+    ? String((error as { readonly name: string }).name)
+    : ''
+  if (name === 'SecurityError' || name === 'NotAllowedError') return false
+  const message = error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+  return KEYSTORE_CORRUPT_SLOT_PATTERN.test(message)
+}
+
 export type NativeSecureStoreCall = { keychainAccessible?: NativeKeychainAccessible; keychainService?: string; requireAuthentication?: boolean }
 export type NativeSecureStoreModule = {
   getItemAsync(key: string, options?: NativeSecureStoreCall): Promise<string | null>
@@ -67,7 +84,14 @@ export const createNativeSecureStore = (options: NativeSecureStoreOptions = {}):
       try { usable = await native.isAvailableAsync() } catch (error) { throw classifyStorageFault(error) }
       if (!usable) throw new SecureStoreError('unavailable', 'Keystore is not available on this device (emulator without hardware keystore, or device still locked)')
     }
-    try { return await task(native) } catch (error) { throw classifyStorageFault(error) }
+    try {
+      return await task(native)
+    } catch (error) {
+      if (what === 'read' && isCorruptKeystoreSlotError(error)) {
+        throw new SecureStoreError('corrupt', 'secure storage entry corrupted after keystore change', error)
+      }
+      throw classifyStorageFault(error)
+    }
   }
 
   return {
@@ -77,7 +101,16 @@ export const createNativeSecureStore = (options: NativeSecureStoreOptions = {}):
       const text = assertSecureValue(value)
       const bytes = new TextEncoder().encode(text).byteLength
       if (bytes > maxValueBytes) throw new SecureValueTooLargeError(bytes, maxValueBytes)
-      await enqueue(() => guarded('write', (m) => m.setItemAsync(composite, text, nativeCall)))
+      await enqueue(() => guarded('write', async (m) => {
+        try {
+          await m.setItemAsync(composite, text, nativeCall)
+        } catch (error) {
+          if (!isCorruptKeystoreSlotError(error)) throw error
+          // Clear unrecoverable cloned/invalidated Keystore entry and re-establish a fresh key slot.
+          await m.deleteItemAsync(composite, nativeCall).catch(() => undefined)
+          await m.setItemAsync(composite, text, nativeCall)
+        }
+      }))
     },
     remove: async (key) => { const composite = composeKey(assertSecureKey(key)); await enqueue(() => guarded('delete', (m) => m.deleteItemAsync(composite, nativeCall))) },
     keys: async () => {

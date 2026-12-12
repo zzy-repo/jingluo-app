@@ -26,6 +26,8 @@ import { shouldPreventWebPageTouchMove } from '../../apps/mobile/src/infrastruct
 import { isTransientSqliteAssembleError } from '../../apps/mobile/src/bootstrap/transientAssembleRetry.ts'
 import { deliverArchiveZipStream } from '../../apps/mobile/src/presentation/chat/chatArchiveDeliveryAdapter.ts'
 import { getVisibleMessages } from '../../src/services/chat/pureMessages.ts'
+import { errorSubStageOf, runBootStage } from '../../apps/mobile/src/shell/startupStageError.ts'
+import { fetchZipBytesBounded } from '../../apps/mobile/src/presentation/settings/dataManagementAdapter.ts'
 
 const createMockOpfsStorage = ({ quota = 500 * 1024 * 1024, usage = 10 * 1024 * 1024, supportMove = true } = {}) => {
   const makeFile = (name) => {
@@ -628,4 +630,41 @@ test('上游 PR #361 对齐：rootMessageId 缺失与悬空 selectedChildId 消�
     healed.map((m) => m.id),
     ['m1', 'm2', 'm3'],
   )
+})
+
+test('上游 PR #362-#364 对齐：Web 启动 subStage 故障标签保留与浏览器直链下载流式百分比进度', async () => {
+  await assert.rejects(
+    () =>
+      runBootStage('sqlite-open-failed', 'sqlite-open', async () => {
+        throw new WaSqliteOpenError('pragma', 'wal unavailable')
+      }),
+    (err) => {
+      assert.equal(err instanceof WaSqliteOpenError, true)
+      assert.equal(err.code, 'sqlite-pragma-failed')
+      assert.equal(errorSubStageOf(err), 'sqlite-open')
+      return true
+    },
+  )
+
+  const events = []
+  const chunks = [new Uint8Array([0x50, 0x4b, 0x03, 0x04]), new Uint8Array([1, 2, 3, 4, 5, 6])]
+  let idx = 0
+  const bytes = await fetchZipBytesBounded('https://example.com/archive.zip', {
+    onProgress: (p) => events.push(p),
+    fetchResponse: async () => ({
+      ok: true, status: 200,
+      headers: { get: (k) => (k.toLowerCase() === 'content-length' ? '10' : null) },
+      body: {
+        getReader: () => ({
+          read: async () => (idx < chunks.length ? { done: false, value: chunks[idx++] } : { done: true, value: undefined }),
+          cancel: async () => {},
+        }),
+      },
+    }),
+  })
+  assert.equal(bytes.byteLength, 10)
+  assert.equal(events[0]?.loaded, 0)
+  assert.equal(events[0]?.total, 10)
+  assert.equal(events.at(-1)?.loaded, 10)
+  assert.equal(events.at(-1)?.total, 10)
 })

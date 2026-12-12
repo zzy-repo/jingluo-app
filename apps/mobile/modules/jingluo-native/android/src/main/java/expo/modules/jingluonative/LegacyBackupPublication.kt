@@ -4,13 +4,14 @@ import android.content.Context
 import android.database.Cursor
 import android.database.DatabaseErrorHandler
 import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteException
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import java.io.File
 import java.io.RandomAccessFile
 
-/** Private staging and atomic, no-replace publication. Never opens the live path for writing. */
+/** Private staging and atomic, no-replace publication. Never creates or mutates an absent live path. */
 internal object LegacyBackupPublication {
     private const val receipt = "legacy_backup_recovery_v1"
     private val stageName = Regex("\\.jingluo-restore-[a-zA-Z0-9-]+\\.db")
@@ -19,11 +20,24 @@ internal object LegacyBackupPublication {
     private val noDelete = DatabaseErrorHandler { _ -> }
     private const val baseFlags = SQLiteDatabase.NO_LOCALIZED_COLLATORS
 
+    /**
+     * Resolve and validate `jingluo-main.db` inside the app sandbox using canonical path equivalence.
+     * Supports HarmonyOS NEXT containers, Huawei App Twin (`/data/user/128/...`), and ROM `/data/user/0`
+     * symlink aliases where `context.filesDir.path` and `context.filesDir.canonicalPath` differ as raw strings.
+     */
     private fun main(context: Context, path: String): File {
-        val file = File(File(context.filesDir.canonicalFile, "SQLite"), "jingluo-main.db")
-        require(file.path == path)
-        if (exists(file.parentFile!!)) check(file.parentFile!!.canonicalPath == file.parentFile!!.path)
-        return file
+        val candidate = File(path)
+        require(candidate.isAbsolute && candidate.name == "jingluo-main.db")
+        val canonicalFilesDir = context.filesDir.canonicalFile
+        val canonicalSandboxPrefix = canonicalFilesDir.path + File.separator
+        val expectedCanonical = File(File(canonicalFilesDir, "SQLite"), "jingluo-main.db").canonicalPath
+        val actualCanonical = candidate.canonicalPath
+        require(actualCanonical == expectedCanonical && actualCanonical.startsWith(canonicalSandboxPrefix))
+        val parent = candidate.parentFile ?: throw IllegalArgumentException("Missing parent directory for main database")
+        if (exists(parent)) {
+            check(parent.canonicalPath.startsWith(canonicalSandboxPrefix))
+        }
+        return File(expectedCanonical)
     }
 
     private fun exists(file: File): Boolean = try {
@@ -42,14 +56,50 @@ internal object LegacyBackupPublication {
     }
 
     private fun checkRegular(file: File) {
-        check(OsConstants.S_ISREG(Os.lstat(file.path).st_mode))
+        val lstat = Os.lstat(file.path)
+        val effective = if (OsConstants.S_ISLNK(lstat.st_mode)) Os.stat(file.path) else lstat
+        check(OsConstants.S_ISREG(effective.st_mode))
+    }
+
+    private fun hasNonEmptyWalWithoutShm(file: File): Boolean {
+        val wal = File(file.path + "-wal")
+        val shm = File(file.path + "-shm")
+        return exists(wal) && wal.length() > 0L && !exists(shm)
+    }
+
+    /**
+     * If Huawei PowerGenie / Phone Clone left a non-empty `-wal` without `-shm`, `OPEN_READONLY` on some
+     * Android/HarmonyOS SQLite builds either fails to map `-shm` or cannot see uncheckpointed WAL frames.
+     * Safely replay & passive-checkpoint on the verified existing file (without `CREATE_IF_NECESSARY`).
+     */
+    internal fun checkpointOrphanWalIfPresent(file: File) {
+        if (!exists(file) || !hasNonEmptyWalWithoutShm(file)) return
+        runCatching {
+            SQLiteDatabase.openDatabase(file.path, null, baseFlags or SQLiteDatabase.OPEN_READWRITE, noDelete).use { db ->
+                db.rawQuery("PRAGMA wal_checkpoint(PASSIVE)", null).use { it.moveToFirst() }
+            }
+        }
     }
 
     fun inspect(context: Context, path: String, version: Int): Any {
         val file = main(context, path)
         if (absent(file)) return "absent"
         checkRegular(file)
-        return inspectFile(file, version, false)
+        checkpointOrphanWalIfPresent(file)
+        return try {
+            inspectFile(file, version, false)
+        } catch (error: SQLiteException) {
+            if (File(file.path + "-wal").let { exists(it) && it.length() > 0L }) {
+                runCatching {
+                    SQLiteDatabase.openDatabase(file.path, null, baseFlags or SQLiteDatabase.OPEN_READWRITE, noDelete).use { db ->
+                        db.rawQuery("PRAGMA wal_checkpoint(PASSIVE)", null).use { it.moveToFirst() }
+                    }
+                }
+                inspectFile(file, version, false)
+            } else {
+                throw error
+            }
+        }
     }
 
     /** When publishing is false, skip full-DB B-tree & overflow scans; keep strict checks for pre-publish staging. */

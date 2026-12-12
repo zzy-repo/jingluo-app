@@ -204,6 +204,7 @@ import {
   type LogEntry,
 } from '../logging.js'
 import { recentBugDiagnostics, RECENT_DIAGNOSTIC_LOG_LIMIT } from '../recentBugDiagnostics.js'
+import { runBootStage, tagBootStageError } from '../startupStageError.js'
 import { createReleaseManifestPort } from './updates.js'
 import { createInviteAffWebPort } from './inviteAff.js'
 import { createMobileWalletBundle } from './walletDeps.js'
@@ -1106,17 +1107,25 @@ const migrateLegacyBackupKeyRecord = async (deps: BackupKeyResolveDeps): Promise
 export const resolveBackupKeyRefAtBoot = async (
   deps: BackupKeyResolveDeps & { readonly probe?: () => Promise<BackupCryptoCapability> },
 ): Promise<BackupKeyRef> => {
-  const capability = await (deps.probe ?? (() => refreshBackupCryptoCapability()))()
+  const capability = await runBootStage(
+    'backup-crypto-probe-failed',
+    'backup-crypto-probe',
+    () => (deps.probe ?? (() => refreshBackupCryptoCapability()))(),
+  )
   if (!capability.available) {
-    throw new Error(
-      `备份加密能力自检未通过（${capability.reason ?? 'unknown'}）：${capability.detail ?? '宿主没有给出原因'}。` +
-        '装配失败关闭 —— 这台机器上「加密」这件事本身不可信，拒绝装配（绝不写明文备份，P0-04）',
+    throw tagBootStageError(
+      new Error(
+        `备份加密能力自检未通过（${capability.reason ?? 'unknown'}）：${capability.detail ?? '宿主没有给出原因'}。` +
+          '装配失败关闭 —— 这台机器上「加密」这件事本身不可信，拒绝装配（绝不写明文备份，P0-04）',
+      ),
+      'backup-crypto-probe-failed',
+      'backup-crypto-probe',
     )
   }
   if (deps.injected !== undefined) {
     return deps.injected
   }
-  return readOrProvisionBackupKeyRef(deps)
+  return runBootStage('backup-key-store-failed', 'backup-key-store', () => readOrProvisionBackupKeyRef(deps))
 }
 
 /**
@@ -4262,7 +4271,7 @@ export const assembleFullMobileEnvironment = async (
    * 并且全进程只有一个包装驱动 —— 下面的设置预热、装配出来的各 feature 都用它。
    */
   const revision = createRevisionStore({ driver: input.driver })
-  await revision.ensure()
+  await runBootStage('sqlite-revision-failed', 'revision-ensure', () => revision.ensure())
   const driver = revision.driver
   const isolatedDriver = revision.isolatedDriver ?? driver
   // 公告已读账 + 门禁账：没注入 storage 就用 `settings` 表做持久层（启动预读，运行期同步读写）。
@@ -4336,7 +4345,7 @@ export const assembleFullMobileEnvironment = async (
   // Ownership checks run inside journaled session writes. Finish their idempotent
   // DDL first: on Web, connection-level exec cannot reacquire a snapshot lock
   // already held by that write. Main records and journal still commit together.
-  await built.wire.ensureScopeOwnershipSchemaAtBoot()
+  await runBootStage('sqlite-schema-failed', 'sqlite-schema', () => built.wire.ensureScopeOwnershipSchemaAtBoot())
   /**
    * P0-05 复审第 2 条：**在开放任何业务写入之前**结清上次停在 `applying` 的导入事务。
    *
@@ -4352,7 +4361,9 @@ export const assembleFullMobileEnvironment = async (
   if (input.platform === 'web' && input.originalStorage === 'sqlite-blob' && input.durableFiles === undefined) {
     input.onWireEvent?.('migration:skipped', { reason: 'web-sqlite-blob' })
   } else {
-    const migration = await built.wire.runFileObjectsMigrationAtBoot()
+    const migration = await runBootStage('file-objects-migration-failed', 'file-objects-migration', () =>
+      built.wire.runFileObjectsMigrationAtBoot(),
+    )
     if (migration.remaining > 0) {
       // 迁不完（例如 halt 策略停在冲突行）：如实上报，不假装迁完了；旧 BLOB 一个字节都没清。
       console.warn('[boot] 文件对象迁出未完成', {
@@ -4362,7 +4373,7 @@ export const assembleFullMobileEnvironment = async (
       })
     }
   }
-  await built.settlePendingImport()
+  await runBootStage('pending-import-settle-failed', 'pending-import-settle', () => built.settlePendingImport())
   await chatRequestPreferences.bindReasoningStore(createSqlSettingsStore(isolatedDriver, () => built.clock.now()))
   /**
    * 压缩产物的读取口：`RootEnvironment` / `FeaturePorts` 的形状不在本切片写域里（扩不了字段），
@@ -4402,7 +4413,9 @@ export const assembleFullMobileEnvironment = async (
   let bridgeSource: LegacyIdbSlotPortsWithProbe | undefined
   let bootSqlite = sqliteSlot
   if (nativeBridge !== undefined) {
-    const { last, committedAt, staging } = await readVerifiedNativeBridgeCommit(driver, nativeBridge)
+    const { last, committedAt, staging } = await runBootStage('native-bridge-verify-failed', 'native-bridge-verify', () =>
+      readVerifiedNativeBridgeCommit(driver, nativeBridge),
+    )
     const witness = async (): Promise<StorageWitness> => {
       const existing = await sqliteSlot.witness()
       if (existing.unavailable || existing.committedAt || existing.hasData) return existing
@@ -4451,7 +4464,7 @@ export const assembleFullMobileEnvironment = async (
     ...(input.capabilities === undefined ? {} : { capabilities: input.capabilities }),
   }
 
-  const ports = await assembleMobilePorts(registry, seed)
+  const ports = await runBootStage('port-assembly-failed', 'feature-ports', () => assembleMobilePorts(registry, seed))
   // Keep platform image services lazy; startup (including Web and recovery) need not load the decoder.
   const defaultBackgroundMedia: DefaultBackgroundMedia = {
     discardPicked: async (uri) =>

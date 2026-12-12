@@ -47,7 +47,11 @@ export const selectRecoveryWorkspace = async (store: SecureStorePort, enabled: b
 
 export const canUseRecoveryWorkspaceFor = (code: string): boolean =>
   /^legacy-migration-(?:refused|failed|interrupted(?:-backup-available)?)$/u.test(code) ||
-  /^legacy-store-(?:unreadable|version-unknown|probe-failed|capability-blocked)(?:-backup-(?:available|unknown))?$/u.test(code)
+  /^legacy-store-(?:unreadable|version-unknown|probe-failed|capability-blocked)(?:-backup-(?:available|unknown))?$/u.test(code) ||
+  code === 'first-run-marker-write-failed' ||
+  code === 'main-database-unverified' ||
+  code === 'backup-recovery-unverified' ||
+  /^sqlite-(?:open|pragma|verify)-failed$/u.test(code)
 
 export type RecoveryWorkspaceReprobe<T> = {
   /** Attempt to open the primary workspace when isolated recovery was previously selected. */
@@ -71,7 +75,14 @@ export const openSelectedWorkspace = async <T>(ports: {
   readonly onPrimaryFailure: (error: unknown) => boolean
   readonly reprobePrimary?: RecoveryWorkspaceReprobe<T>
 }): Promise<{ readonly value: T; readonly isolated: boolean }> => {
-  if (!(await readRecoveryWorkspaceSelected(ports.control))) {
+  let previouslySelected = false
+  try {
+    previouslySelected = await readRecoveryWorkspaceSelected(ports.control)
+  } catch {
+    // Do not block primary workspace probing if control slot cipher was invalidated after Phone Clone.
+    previouslySelected = false
+  }
+  if (!previouslySelected) {
     try {
       return { value: await ports.primary(), isolated: false }
     } catch (error) {

@@ -5,8 +5,27 @@ export const STARTUP_FEEDBACK_KEY = 'startup-feedback-v1'
 const RETAIN = 3
 const DAY = 86_400_000
 const STEPS = ['assemble', 'read-persistence', 'migrate', 'enter-ui'] as const
+const SUB_STAGES = [
+  'legacy-gate', 'sqlite-open', 'sqlite-schema', 'revision-ensure',
+  'backup-crypto-probe', 'backup-key-store', 'file-objects-migration',
+  'pending-import-settle', 'native-bridge-verify', 'isolated-merge',
+  'feature-ports', 'legacy-slot', 'read-persistence', 'migrate', 'verify-ready',
+] as const
 const OUTCOMES = ['ready', 'blocked', 'recovering', 'version-too-new'] as const
-const CODES = ['assembly-contract', 'assembly-failed', 'missing-port', 'unknown-platform', 'main-database-unverified', 'migration-failed', 'legacy-migration-refused', 'legacy-migration-failed', 'recovery-failed', 'legacy-migration-incomplete', 'legacy-migration-interrupted', 'legacy-migration-interrupted-backup-available', 'sqlite-open-failed', 'sqlite-pragma-failed', 'sqlite-verify-failed'] as const
+const CODES = [
+  'assembly-contract', 'assembly-failed', 'missing-port', 'unknown-platform',
+  'main-database-unverified', 'migration-failed', 'legacy-migration-refused', 'legacy-migration-failed',
+  'recovery-failed', 'legacy-migration-incomplete', 'legacy-migration-interrupted',
+  'legacy-migration-interrupted-backup-available', 'sqlite-open-failed', 'sqlite-pragma-failed',
+  'sqlite-verify-failed', 'sqlite-schema-failed', 'sqlite-revision-failed',
+  'backup-crypto-probe-failed', 'backup-key-store-failed', 'backup-key-provision-failed',
+  'native-bridge-marker-missing', 'native-bridge-source-missing', 'native-staged-object-store-missing',
+  'native-bridge-verify-failed', 'file-objects-migration-failed', 'pending-import-settle-failed',
+  'isolated-merge-failed', 'startup-data-unreadable', 'legacy-slot-unverified',
+  'port-assembly-failed', 'environment-assembly-failed',
+  'first-run-marker-write-failed', 'backup-recovery-unverified',
+  'startup-session-list-unreadable', 'startup-session-unreadable', 'startup-migrated-sessions-missing',
+] as const
 export interface StartupFeedbackPort {
   get(key: string): Promise<string | null>
   set(key: string, value: string): Promise<void>
@@ -21,10 +40,12 @@ const sanitize = (value: unknown) => {
   const outcome = allowed(OUTCOMES, v.outcome)
   if (typeof time !== 'number' || !Number.isSafeInteger(time) || time < 0 || time > 8.64e15 || outcome === null) return null
   const probe = sanitizeStartupRescueEvidence(object(v.legacyProbe))
+  const subStage = allowed(SUB_STAGES, v.subStage)
   return {
     time, outcome, retry: v.retry === true,
     isolated: v.isolated === true,
     stage: allowed(STEPS, v.stage),
+    ...(subStage !== null ? { subStage } : {}),
     failureCode: outcome === 'ready' ? null : isLegacyProbeFailure(v.failureCode) ? v.failureCode as string : allowed(CODES, v.failureCode) ?? 'unknown',
     buildVersion: numericVersion(v.buildVersion),
     buildNumber: numericVersion(v.buildNumber),

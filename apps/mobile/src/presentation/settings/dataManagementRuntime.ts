@@ -68,6 +68,7 @@ export interface DataManagementPorts {
       document: ArchiveInspection['document']
       originals: ReadonlyMap<string, Uint8Array>
       lazyOriginals?: ReadonlyMap<string, LazyArchiveOriginal>
+      onProgress?: (processed: number, total: number) => void | Promise<void>
     }) => Promise<unknown>
   }
   readonly sessions: {
@@ -141,6 +142,7 @@ export const runArchiveImport = async (
   mode: ImportMode = 'skip',
   beforeWrite?: () => Promise<void>,
   onSessionProcessed?: AppendImportInput['onSessionProcessed'],
+  onWorkProgress?: AppendImportInput['onWorkProgress'],
 ): Promise<ImportOutcome> => {
   const official = isOfficialHistoryArchive(entries)
   const inspection = ports.history.inspect(normalizeDeepSeekHistory(entries))
@@ -152,6 +154,7 @@ export const runArchiveImport = async (
       originals: inspection.originals,
       ...(inspection.lazyOriginals === undefined ? {} : { lazyOriginals: inspection.lazyOriginals }),
       ...(onSessionProcessed === undefined ? {} : { onSessionProcessed }),
+      ...(onWorkProgress === undefined ? {} : { onWorkProgress }),
     })
     return { ...outcome, sessions: inspection.document.sessions.length, merged: 0, replaced: 0 }
   }
@@ -165,6 +168,7 @@ export const runArchiveImport = async (
     plan,
     originals: inspection.originals,
     ...(inspection.lazyOriginals === undefined ? {} : { lazyOriginals: inspection.lazyOriginals }),
+    ...(onWorkProgress === undefined ? {} : { onProgress: onWorkProgress }),
   })
   const skipped = plan.sessions.filter((session) => session.action === 'skip').length
   const replaced = plan.sessions.filter((session) => session.action === 'replace').length

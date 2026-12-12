@@ -217,6 +217,7 @@ export type AppendStore = {
   readonly hasSession: (id: string) => Promise<boolean>
   readonly hasAttachment: (id: string) => Promise<boolean>
   readonly saveSession: SessionStorePort['saveSession']
+  readonly setSaveProgress?: (listener: ((processed: number, total: number) => void | Promise<void>) | undefined) => void
   readonly attachments: Pick<AttachmentPorts, 'writeMeta' | 'writeOriginal' | 'readOriginal'>
 }
 
@@ -337,7 +338,14 @@ export const createAppendImportTransaction = (input: ImportWriterInput): NonNull
     assertScope()
     const driver = transactionDriver(tx)
     const has = async (sql: string, id: string) => (await (await tx.prepare(sql)).get([id])) !== undefined
-    const sessionStore = createMobileSessionStore(driver, { ...input.options, appendOnly: true })
+    let saveProgressListener: ((processed: number, total: number) => void | Promise<void>) | undefined
+    const sessionStore = createMobileSessionStore(driver, {
+      ...input.options,
+      appendOnly: true,
+      onSaveProgress: async (processed, total) => {
+        await saveProgressListener?.(processed, total)
+      },
+    })
     const writer = input.wrapSessionStore?.(sessionStore, driver, scopeId, revision) ?? sessionStore
     const result = await work({
       existingSessions: (ids) => readExistingImportIds(driver, 'sessions', ids),
@@ -351,6 +359,9 @@ export const createAppendImportTransaction = (input: ImportWriterInput): NonNull
       hasAttachment: async (id) => await has('SELECT id FROM attachment_meta WHERE id = ?', id) ||
         await has('SELECT attachment_id FROM file_objects WHERE attachment_id = ?', id),
       saveSession: (session) => writer.saveSession(session),
+      setSaveProgress: (listener) => {
+        saveProgressListener = listener
+      },
       attachments: createMobileAttachmentDeps({ ...input, driver }).port,
     })
     assertScope()
@@ -1125,25 +1136,60 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
 
   const transactAppend = input.transactAppend
   const append: FeaturePorts['history']['append'] = transactAppend === undefined ? undefined :
-    ({ document, originals, lazyOriginals, onSessionProcessed }) => transactAppend(async (store) => {
+    ({ document, originals, lazyOriginals, onSessionProcessed, onWorkProgress }) => transactAppend(async (store) => {
       const reserved = new Set(document.sessions.flatMap((session) =>
         session.messages.flatMap((message) => message.attachments.map(({ id }) => id))))
       const existingSessions = await store.existingSessions?.([...new Set(document.sessions.map(({ id }) => id))])
       const existingAttachments = await store.existingAttachments?.([...reserved])
+      const plannedSeenAttachments = new Set<string>()
+      const sessionPlanWeight = document.sessions.map((archive) => {
+        if (existingSessions?.has(archive.id) === true) {
+          return { attachmentUnits: 0, sessionUnits: 1 }
+        }
+        let attachmentUnits = 0
+        for (const message of archive.messages) {
+          for (const attachment of message.attachments) {
+            if (!plannedSeenAttachments.has(attachment.id)) {
+              plannedSeenAttachments.add(attachment.id)
+              attachmentUnits += 1
+            }
+          }
+        }
+        return {
+          attachmentUnits,
+          sessionUnits: Math.max(1, archive.messages.length),
+        }
+      })
+      const totalWork = sessionPlanWeight.reduce((sum, item) => sum + item.attachmentUnits + item.sessionUnits, 0)
       const savedSessions = new Set<string>()
       const imported = new Map<string, string>()
       let added = 0
       let skipped = 0
       let attachments = 0
+      let completedWork = 0
       const reportProcessed = () => onSessionProcessed?.(added + skipped, document.sessions.length)
+      const reportWork = async (processed = completedWork): Promise<void> => {
+        if (onWorkProgress !== undefined) {
+          await onWorkProgress(Math.min(totalWork, processed), totalWork)
+        }
+      }
       reportProcessed()
-      for (const archive of document.sessions) {
+      await reportWork(0)
+      for (let sessionIndex = 0; sessionIndex < document.sessions.length; sessionIndex += 1) {
+        const archive = document.sessions[sessionIndex]
+        if (archive === undefined) continue
+        const planWeight = sessionPlanWeight[sessionIndex] ?? { attachmentUnits: 0, sessionUnits: 1 }
+        const sessionStartWork = completedWork
+        const sessionEndWork = sessionStartWork + planWeight.attachmentUnits + planWeight.sessionUnits
         if (savedSessions.has(archive.id) || (existingSessions?.has(archive.id) ?? await store.hasSession(archive.id))) {
           skipped += 1
+          completedWork = sessionEndWork
           reportProcessed()
+          await reportWork()
           continue
         }
         const session = archiveSessionToSession(archive)
+        let doneAttachmentUnits = 0
         for (const message of archive.messages) {
           for (const attachment of message.attachments) {
             if (imported.has(attachment.id)) continue
@@ -1176,18 +1222,39 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
               attachments += 1
             }
             imported.set(attachment.id, id)
+            if (doneAttachmentUnits < planWeight.attachmentUnits) {
+              doneAttachmentUnits += 1
+              completedWork = sessionStartWork + doneAttachmentUnits
+              await reportWork()
+            }
           }
         }
-        await store.saveSession({
-          ...session,
-          messages: session.messages.map((message) => message.role === 'assistant' ? message : {
-            ...message,
-            files: message.files.map((file) => ({ ...file, id: imported.get(file.id) ?? file.id })),
-          }),
+        const sessionBaseWork = sessionStartWork + planWeight.attachmentUnits
+        completedWork = sessionBaseWork
+        const msgWeight = planWeight.sessionUnits
+        store.setSaveProgress?.(async (doneMessages, totalMessages) => {
+          if (totalMessages <= 0) return
+          const delta = Math.min(msgWeight - 1, Math.floor((doneMessages * msgWeight) / totalMessages))
+          if (delta > 0) {
+            await reportWork(sessionBaseWork + delta)
+          }
         })
+        try {
+          await store.saveSession({
+            ...session,
+            messages: session.messages.map((message) => message.role === 'assistant' ? message : {
+              ...message,
+              files: message.files.map((file) => ({ ...file, id: imported.get(file.id) ?? file.id })),
+            }),
+          })
+        } finally {
+          store.setSaveProgress?.(undefined)
+        }
         savedSessions.add(archive.id)
         added += 1
+        completedWork = sessionEndWork
         reportProcessed()
+        await reportWork()
       }
       return { added, skipped, attachments }
     })

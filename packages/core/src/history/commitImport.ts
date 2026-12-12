@@ -38,6 +38,7 @@ export type CommitInput = {
   document: ArchiveDocument
   originals: ReadonlyMap<string, Uint8Array>
   lazyOriginals?: ReadonlyMap<string, LazyArchiveOriginal>
+  readonly onProgress?: (processed: number, total: number) => void | Promise<void>
 }
 
 /** 文档里全部附件（按 id 去重），附带它所属会话 id 便于诊断。 */
@@ -122,9 +123,22 @@ const writeAll = async (input: CommitInput, ports: ImportCommitPorts): Promise<I
 
   const transaction = await ports.beginTransaction()
   try {
+    const attachmentIds = [...planned.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+    const attachmentWorkCount = attachmentIds.filter((id) => {
+      const attachment = attachments.get(id)
+      const action = planned.get(id)?.action ?? 'missing'
+      return attachment !== undefined && action !== 'keep'
+    }).length
+    const totalWork = attachmentWorkCount + doc.sessions.length
+    let completedWork = 0
+    const reportProgress = async (): Promise<void> => {
+      await input.onProgress?.(completedWork, totalWork)
+    }
+    await reportProgress()
+
     // 先落附件（元数据 + 原件），再落会话：避免出现「会话已存在、附件还没写」的中间态被读到
     const writtenAttachments: string[] = []
-    for (const id of [...planned.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
+    for (const id of attachmentIds) {
       const attachment = attachments.get(id)
       if (attachment === undefined) {
         continue
@@ -156,12 +170,16 @@ const writeAll = async (input: CommitInput, ports: ImportCommitPorts): Promise<I
           writtenAttachments.push(id)
         }
       }
+      completedWork += 1
+      await reportProgress()
     }
 
     for (const session of doc.sessions) {
       const action = sessionActions.get(session.id) ?? 'skip'
       if (action === 'skip') {
         skipped.push(session.id)
+        completedWork += 1
+        await reportProgress()
         continue
       }
       if (action === 'merge') {
@@ -173,6 +191,8 @@ const writeAll = async (input: CommitInput, ports: ImportCommitPorts): Promise<I
           await transaction.putSession(mergeSessions(local, session), 'merge')
           merged.push(session.id)
         }
+        completedWork += 1
+        await reportProgress()
         continue
       }
       await transaction.putSession(session, action)
@@ -181,6 +201,8 @@ const writeAll = async (input: CommitInput, ports: ImportCommitPorts): Promise<I
       } else {
         written.push(session.id)
       }
+      completedWork += 1
+      await reportProgress()
     }
 
     const commitResult: ImportCommitResult = {

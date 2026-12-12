@@ -55,6 +55,7 @@ const owners = new WeakMap<ChatPorts['registry'], Map<string, object>>()
 
 export const CHECKPOINT_INTERVAL_MS = 1_500
 export const CHECKPOINT_CHARS = 800
+export const FIRST_CHECKPOINT_CHARS = 160
 
 const contextOf = (plan: RoundPlan): ChatContext => ({
   history: plan.history,
@@ -361,6 +362,7 @@ export const executeRound = async (
                     : 0
                 : 0
             if (
+              (lastCheckpointedReply === plan.reply && checkpointChars >= FIRST_CHECKPOINT_CHARS) ||
               checkpointChars >= CHECKPOINT_CHARS ||
               ports.plan.clock.now() - checkpointAt >= CHECKPOINT_INTERVAL_MS
             ) {

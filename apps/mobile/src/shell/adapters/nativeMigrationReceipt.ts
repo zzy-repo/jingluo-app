@@ -1,6 +1,7 @@
 import { boot, bridge } from '@jingluo/infrastructure/migration'
 import type { SqliteDriverPort } from '@jingluo/infrastructure/storage/sqlite'
-import type { LegacyMigrationMarkerStore } from './legacyMigrationBridge.js'
+import type { TargetDatabaseState } from '../firstRunChoice.js'
+import { LEGACY_MIGRATION_ENGINE_VERSION, LEGACY_MIGRATION_MARKER_SCHEMA, LEGACY_MIGRATION_MARKER_VERSION, type LegacyMigrationMarkerRead, type LegacyMigrationMarkerStore } from './legacyMigrationBridge.js'
 
 type ExpectedAttempt = { readonly sourceVersion: number; readonly markerAttemptId?: string }
 
@@ -23,6 +24,107 @@ export const readVerifiedNativeBridgeCommit = async (driver: SqliteDriverPort, e
   }
   return { last, committedAt, staging }
 }
+
+/**
+ * Inspect an already-verified `jingluo-main.db` for an intact `bridge_journal` + `bridge_stg_meta`
+ * migration commit witness. Used to self-heal when `SecureStore` loses or cannot decrypt
+ * `LEGACY_MIGRATION_MARKER_KEY` (e.g. after Huawei Phone Clone onto a new device/HarmonyOS NEXT).
+ */
+export const readVerifiedBridgeCommitFromExistingDb = async (
+  driver: SqliteDriverPort,
+): Promise<{
+  readonly sourceVersion: number
+  readonly targetSchemaVersion: number
+  readonly attemptId: string
+  readonly committedAt: number
+} | null> => {
+  try {
+    const checkTable = await driver.prepare(
+      "SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name IN ('bridge_journal', 'bridge_stg_meta')",
+    )
+    const tableRow = await checkTable.get([])
+    if (Number(tableRow?.n ?? 0) < 2) return null
+
+    const journalStore = await bridge.createSqliteBridgeJournalStore(driver, { ensureSchema: false })
+    const journal = await bridge.readBridgeJournal(journalStore)
+    const last = journal.kind === 'ok' ? bridge.lastBridgeAttempt(journal.journal) : undefined
+    if (last === undefined || !Number.isSafeInteger(last.sourceVersion) || last.sourceVersion <= 0) {
+      return null
+    }
+    const { committedAt } = await readVerifiedNativeBridgeCommit(driver, {
+      sourceVersion: last.sourceVersion,
+      markerAttemptId: last.attemptId,
+    })
+    return {
+      sourceVersion: last.sourceVersion,
+      targetSchemaVersion: last.targetVersion,
+      attemptId: last.attemptId,
+      committedAt: Number(committedAt),
+    }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Wrap `LegacyMigrationMarkerStore` so that if `SecureStore` cannot read the marker (`read-failed`,
+ * `absent`, or `invalid` after Phone Clone Keystore reset), a verified `jingluo-main.db` containing
+ * an intact `bridge_journal` + `bridge_stg_meta` commit witness is trusted and used to self-heal `SecureStore`.
+ */
+export const withSqliteBackedMigrationMarker = (options: {
+  readonly marker: LegacyMigrationMarkerStore
+  readonly inspectTarget: () => Promise<TargetDatabaseState>
+  readonly openExistingDriver: () => Promise<SqliteDriverPort>
+}): LegacyMigrationMarkerStore => ({
+  read: async (): Promise<LegacyMigrationMarkerRead> => {
+    const primary = await options.marker.read()
+    if (primary.status === 'migrated') return primary
+    try {
+      const target = await options.inspectTarget()
+      if (target.status !== 'has-sessions' && target.status !== 'empty') return primary
+      const driver = await options.openExistingDriver()
+      let witness: Awaited<ReturnType<typeof readVerifiedBridgeCommitFromExistingDb>> = null
+      try {
+        witness = await readVerifiedBridgeCommitFromExistingDb(driver)
+      } finally {
+        await driver.close().catch(() => undefined)
+      }
+      if (witness === null) return primary
+      if (primary.status === 'read-failed' || primary.status === 'invalid') {
+        await options.marker.clear().catch(() => undefined)
+      }
+      const healed = await options.marker
+        .commit({
+          sourceVersion: witness.sourceVersion,
+          targetSchemaVersion: witness.targetSchemaVersion,
+          attemptId: witness.attemptId,
+        })
+        .catch(() => null)
+      if (healed !== null && healed.status === 'migrated') {
+        return healed
+      }
+      return {
+        status: 'migrated',
+        detail: `已从主库迁移账本自愈确认（v${witness.sourceVersion} → v${witness.targetSchemaVersion}，attempt=${witness.attemptId}）`,
+        marker: {
+          schema: LEGACY_MIGRATION_MARKER_SCHEMA,
+          markerVersion: LEGACY_MIGRATION_MARKER_VERSION,
+          engineVersion: LEGACY_MIGRATION_ENGINE_VERSION,
+          sourceVersion: witness.sourceVersion,
+          targetSchemaVersion: witness.targetSchemaVersion,
+          completedAt: witness.committedAt,
+          attemptId: witness.attemptId,
+          state: 'committed',
+          verified: true,
+        },
+      }
+    } catch {
+      return primary
+    }
+  },
+  commit: (input) => options.marker.commit(input),
+  clear: () => options.marker.clear(),
+})
 
 export const commitVerifiedNativeMigrationReceipt = async (
   driver: SqliteDriverPort,

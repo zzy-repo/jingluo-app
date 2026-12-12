@@ -37,9 +37,15 @@ export const ARCHIVE_ZIP_LIMITS: ArchiveZipLimits = Object.freeze({
 /** 真正解压的函数（默认 fflate `unzipSync`）；用例注入探针断言「限额拒绝时它一次都没被调用」。 */
 export type ArchiveInflate = (bytes: Uint8Array) => Record<string, Uint8Array>
 
+export type ArchiveWorkProgress = {
+  readonly processed: number
+  readonly total: number
+}
+
 export type UnzipArchiveOptions = {
   readonly limits?: Partial<ArchiveZipLimits>
   readonly inflate?: ArchiveInflate
+  readonly onProgress?: (progress: ArchiveWorkProgress) => void | Promise<void>
 }
 
 export class ArchiveZipError extends Error {
@@ -135,6 +141,11 @@ export const unzipArchive = async (
   assertDeclaredLimits(declared, limits)
 
   let files: Record<string, Uint8Array>
+  const workTotal = declared.reduce((sum, item) => (item.path.endsWith('/') ? sum : sum + Math.max(1, item.originalSize)), 0)
+  let workDone = 0
+  if (options.onProgress !== undefined && workTotal > 0) {
+    await options.onProgress({ processed: 0, total: workTotal })
+  }
   try {
     if (inflate !== undefined) {
       files = inflate(bytes)
@@ -155,12 +166,24 @@ export const unzipArchive = async (
         for await (const chunk of entry.stream) {
           content.set(chunk, offset)
           offset += chunk.byteLength
+          if (options.onProgress !== undefined && workTotal > 0) {
+            await options.onProgress({ processed: workDone + Math.min(entry.size, offset), total: workTotal })
+          }
         }
         files[entry.path] = content
+        if (!entry.path.endsWith('/')) {
+          workDone += Math.max(1, entry.size)
+          if (options.onProgress !== undefined && workTotal > 0) {
+            await options.onProgress({ processed: Math.min(workDone, workTotal), total: workTotal })
+          }
+        }
       }
     }
   } catch (error) {
     throw new ArchiveZipError('corrupt', error instanceof Error ? error.message : undefined)
+  }
+  if (options.onProgress !== undefined && workTotal > 0 && workDone < workTotal) {
+    await options.onProgress({ processed: workTotal, total: workTotal })
   }
 
   const paths = Object.keys(files)
@@ -335,6 +358,7 @@ export type ArchiveEntrySpillStore = {
 export type UnzipArchiveSourceOptions = {
   readonly limits?: Partial<ArchiveZipLimits>
   readonly spill?: ArchiveEntrySpillStore
+  readonly onProgress?: (progress: ArchiveWorkProgress) => void | Promise<void>
 }
 
 const CRC32_TABLE = Uint32Array.from({ length: 256 }, (_, value) => {
@@ -547,6 +571,11 @@ export const unzipArchiveSource = async (
 
   const { entries: cdEntries, cdOffset } = await parseCentralDirectoryFromSource(source, limits)
   const ordered = [...cdEntries].sort((a, b) => a.offset - b.offset)
+  const workTotal = ordered.reduce((sum, entry) => (entry.path.endsWith('/') ? sum : sum + Math.max(1, entry.size)), 0)
+  let workDone = 0
+  if (options.onProgress !== undefined && workTotal > 0) {
+    await options.onProgress({ processed: 0, total: workTotal })
+  }
   const extractedByCdIndex = new Map<number, ArchiveEntry>()
   let totalActual = 0
   let macrotaskBytes = 0
@@ -679,6 +708,9 @@ export const unzipArchiveSource = async (
           macrotaskBytes = 0
           await new Promise<void>((resolve) => setTimeout(resolve, 0))
         }
+        if (options.onProgress !== undefined && workTotal > 0) {
+          await options.onProgress({ processed: workDone + Math.min(entry.size, entryActual), total: workTotal })
+        }
       }
       if (inflater !== null && entry.compressedSize === 0) {
         try {
@@ -693,6 +725,10 @@ export const unzipArchiveSource = async (
         throw new ArchiveZipError('corrupt', 'crc or size mismatch')
       }
       totalActual += entryActual
+      workDone += Math.max(1, entry.size)
+      if (options.onProgress !== undefined && workTotal > 0) {
+        await options.onProgress({ processed: workDone, total: workTotal })
+      }
       if (spillWriter !== undefined) {
         const lazy = await spillWriter.finish()
         extractedByCdIndex.set(entry.cdIndex, { path: entry.path, bytes: new Uint8Array(0), lazy })

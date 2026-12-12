@@ -45,9 +45,42 @@ export type ArchiveImportStage = 'read' | 'download' | 'unzip' | 'chooseMode' | 
 const paintImportStage = (): Promise<void> =>
   new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
 
+const PROGRESS_YIELD_INTERVAL_MS = 16
+
+const createStageProgressReporter = (
+  mounted: { readonly current: boolean },
+  setProgress: (value: { readonly processed: number; readonly total: number } | null) => void,
+  options: { readonly yieldFrame: boolean } = { yieldFrame: true },
+) => {
+  let lastPercent = -1
+  let lastPaintAt = Date.now()
+  let paintedIntermediate = false
+  return async (processed: number, total: number): Promise<void> => {
+    if (!mounted.current || total <= 0) return
+    const clamped = Math.min(total, Math.max(0, processed))
+    const percent = Math.floor((clamped * 100) / total)
+    const now = Date.now()
+    const percentChanged = percent !== lastPercent
+    if (!percentChanged && clamped !== total && now - lastPaintAt < PROGRESS_YIELD_INTERVAL_MS) {
+      return
+    }
+    lastPercent = percent
+    setProgress({ processed: clamped, total })
+    const firstIntermediate = !paintedIntermediate && percent > 0 && percent < 100
+    if (options.yieldFrame && percentChanged && (firstIntermediate || now - lastPaintAt >= PROGRESS_YIELD_INTERVAL_MS)) {
+      if (percent > 0 && percent < 100) {
+        paintedIntermediate = true
+      }
+      lastPaintAt = now
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+    }
+  }
+}
+
 export interface DataManagementApi {
   readonly importStage: ArchiveImportStage | null
   readonly importWriteProgress: { readonly processed: number; readonly total: number } | null
+  readonly importStageProgress?: { readonly processed: number; readonly total: number } | null
   readonly selectImportMode: (mode: ImportMode | null) => void
   /** 容器里两份能力都在才为 true；缺了按钮该置灰并说清原因 */
   readonly ready: boolean
@@ -116,6 +149,7 @@ export const useDataManagement = (overrides: UseDataManagementOptions = {}): Dat
   const [busy, setBusy] = useState(false)
   const [importStage, setImportStage] = useState<ArchiveImportStage | null>(null)
   const [importWriteProgress, setImportWriteProgress] = useState<DataManagementApi['importWriteProgress']>(null)
+  const [importStageProgress, setImportStageProgress] = useState<DataManagementApi['importWriteProgress']>(null)
   const active = useRef(false)
   const mounted = useRef(false)
   const modeResolver = useRef<((mode: ImportMode | null) => void) | null>(null)
@@ -179,23 +213,31 @@ export const useDataManagement = (overrides: UseDataManagementOptions = {}): Dat
       }
       try {
         setImportWriteProgress(null)
+        setImportStageProgress(null)
         setImportStage('unzip')
         await paintImportStage()
+        const reportUnzipProgress = createStageProgressReporter(mounted, setImportStageProgress)
         const entries =
           input instanceof Uint8Array
-            ? await unzipArchive(input)
+            ? await unzipArchive(input, { onProgress: ({ processed, total }) => reportUnzipProgress(processed, total) })
             : typeof ArchiveZip.unzipArchiveSource === 'function'
               ? await ArchiveZip.unzipArchiveSource(
                   input.source,
-                  input.spill === undefined ? {} : { spill: input.spill },
+                  {
+                    ...(input.spill === undefined ? {} : { spill: input.spill }),
+                    onProgress: ({ processed, total }) => reportUnzipProgress(processed, total),
+                  },
                 )
-              : await unzipArchive(await input.source.readSlice(0, input.source.size))
+              : await unzipArchive(await input.source.readSlice(0, input.source.size), {
+                  onProgress: ({ processed, total }) => reportUnzipProgress(processed, total),
+                })
         if (!(input instanceof Uint8Array)) {
           // 解压完成后立刻释放源 ZIP 句柄与导入副本，无需陪跑到用户选完策略与写入结束。
           await input.releaseSource().catch(() => undefined)
         }
         const official = isOfficialHistoryArchive(entries)
         if (!mounted.current) return
+        setImportStageProgress(null)
         const mode = official ? 'skip' : await new Promise<ImportMode | null>((resolve) => {
           modeResolver.current = resolve
           setImportStage('chooseMode')
@@ -204,14 +246,17 @@ export const useDataManagement = (overrides: UseDataManagementOptions = {}): Dat
           setStatus(null)
           return
         }
+        setImportStageProgress(null)
         setImportStage('validate')
         await paintImportStage()
+        const reportWriteProgress = createStageProgressReporter(mounted, setImportStageProgress)
         const outcome = await runArchiveImport(ports, entries, mode, async () => {
+          setImportStageProgress(null)
           setImportStage('write')
           await paintImportStage()
         }, (processed, total) => {
           if (mounted.current) setImportWriteProgress({ processed, total })
-        })
+        }, (processed, total) => reportWriteProgress(processed, total))
         // 计数一律取自计划的 action（新增 = insert，合并 = merge，覆盖 = replace），不拿「包里有几个会话」冒充「新增了几个」。
         setStatus({
           tone: 'ok',
@@ -256,6 +301,8 @@ export const useDataManagement = (overrides: UseDataManagementOptions = {}): Dat
         setStatus({ tone: 'error', text: `读取文件失败：${describeArchiveError(error)}` })
       } finally {
         setImportStage(null)
+        setImportStageProgress(null)
+        setImportWriteProgress(null)
         active.current = false
         setBusy(false)
       }
@@ -289,23 +336,29 @@ export const useDataManagement = (overrides: UseDataManagementOptions = {}): Dat
         setBusy(true)
         setStatus(null)
         setImportWriteProgress(null)
+        setImportStageProgress(null)
         setImportStage('download')
         void (async () => {
           try {
             let added = 0
             const fetcher =
               fetchShareRef.current ?? (await import('./shareFetchAdapter.js')).fetchDeepSeekShare
+            const reportWriteProgress = createStageProgressReporter(mounted, setImportStageProgress)
             const outcome = await importSharedConversation(
               {
                 now: Date.now,
                 fetchShare: fetcher,
                 writeEntries: async (entries) => {
+                  setImportStageProgress(null)
                   setImportStage('validate')
                   await paintImportStage()
                   const res = await runArchiveImport(ports, entries, 'skip', async () => {
+                    setImportStageProgress(null)
                     setImportStage('write')
                     await paintImportStage()
-                  })
+                  }, (processed, total) => {
+                    if (mounted.current) setImportWriteProgress({ processed, total })
+                  }, (processed, total) => reportWriteProgress(processed, total))
                   added = res.added
                 },
               },
@@ -338,6 +391,8 @@ export const useDataManagement = (overrides: UseDataManagementOptions = {}): Dat
           } finally {
             refreshSessions()
             setImportStage(null)
+            setImportStageProgress(null)
+            setImportWriteProgress(null)
             active.current = false
             setBusy(false)
           }
@@ -349,20 +404,30 @@ export const useDataManagement = (overrides: UseDataManagementOptions = {}): Dat
       active.current = true
       setBusy(true)
       setStatus(null)
+      setImportWriteProgress(null)
+      setImportStageProgress(null)
       setImportStage('download')
+      const reportDownloadProgress = createStageProgressReporter(mounted, setImportStageProgress, { yieldFrame: false })
+      const onDownloadProgress = (progress: { readonly loaded: number; readonly total: number | undefined }): void => {
+        if (progress.total !== undefined && progress.total > 0) {
+          void reportDownloadProgress(progress.loaded, progress.total)
+        }
+      }
       void (async () => {
         try {
           if (io.downloadZipSource !== undefined && typeof ArchiveZip.unzipArchiveSource === 'function') {
-            const handle = await io.downloadZipSource(trimmed)
+            const handle = await io.downloadZipSource(trimmed, undefined, onDownloadProgress)
             await doImport(handle, true)
           } else {
-            const bytes = await io.downloadZip(trimmed)
+            const bytes = await io.downloadZip(trimmed, undefined, onDownloadProgress)
             await doImport(bytes, true)
           }
         } catch (error) {
           setStatus({ tone: 'error', text: describeHistoryLinkImportError(error) })
         } finally {
           setImportStage(null)
+          setImportStageProgress(null)
+          setImportWriteProgress(null)
           active.current = false
           setBusy(false)
         }
@@ -450,6 +515,7 @@ export const useDataManagement = (overrides: UseDataManagementOptions = {}): Dat
     ready: ports !== null,
     importStage,
     importWriteProgress,
+    importStageProgress,
     selectImportMode,
     busy,
     status,

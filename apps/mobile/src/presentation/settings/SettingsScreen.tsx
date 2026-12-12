@@ -2389,9 +2389,21 @@ export function SettingsDataPage(props: SettingsScreenProps): ReactNode {
       ? null
       : { tone: share.status.error ? ('error' as const) : ('ok' as const), text: t(share.status.key) })
   const writeProgress = data.importStage === 'write' ? data.importWriteProgress : null
-  const committing = writeProgress !== null && writeProgress.processed === writeProgress.total
-  const percent = writeProgress !== null && !committing && writeProgress.total > 0
-    ? Math.floor(writeProgress.processed * 100 / writeProgress.total) : null
+  const stageProgress =
+    data.importStage === 'write'
+      ? (data.importStageProgress ?? data.importWriteProgress)
+      : data.importStage === 'download' || data.importStage === 'unzip'
+        ? (data.importStageProgress ?? null)
+        : null
+  const committing =
+    data.importStage === 'write' &&
+    ((writeProgress !== null && writeProgress.total > 0 && writeProgress.processed >= writeProgress.total) ||
+      (data.importStageProgress != null && data.importStageProgress.total > 0 && data.importStageProgress.processed >= data.importStageProgress.total))
+  const percent = stageProgress !== null && stageProgress.total > 0
+    ? (data.importStage === 'write'
+        ? Math.min(99, Math.max(0, Math.floor((stageProgress.processed * 100) / stageProgress.total)))
+        : Math.min(100, Math.max(0, Math.floor((stageProgress.processed * 100) / stageProgress.total))))
+    : null
   const importModeTitle = chinese ? '选择导入方式' : 'Choose how to import'
   const importLabels = chinese
     ? { read: '等待选择文件或读取 ZIP', download: '正在下载 ZIP', unzip: '正在解压 ZIP', validate: '正在校验导入内容', write: '正在写入会话和附件' }

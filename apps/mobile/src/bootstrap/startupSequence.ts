@@ -3,6 +3,7 @@
  * Each step runs only after the previous succeeds; only `ready` may mount the main UI.
  */
 import { BootDatabaseRefusedError } from '../shell/adapters/bootPorts.js'
+import { errorSubStageOf } from '../shell/startupStageError.js'
 import { runBootstrap, type BootstrapHooks, type BootstrapOutcome } from '../shell/bootstrap.js'
 import { composeRoot, type RootContainer } from '../shell/composeRoot.js'
 import type { ShellEnvironmentLoader } from '../shell/bootController.js'
@@ -52,8 +53,26 @@ export const verifyStartupSessionReadiness = async (
   if (loadStartupSessionSample !== undefined && expectedSessionIds.length === 0 && initialSessionId === null) {
     return { requestedSessionId: initialSessionId, session: null }
   }
-  const sampleId = expectedSessionIds[0] ?? summaries[0]?.id
-  if (sampleId !== undefined && !(await sessions.open(sampleId)).ok) throw new Error('startup-session-unreadable')
+  const candidates: string[] = []
+  const seenCandidates = new Set<string>()
+  for (const id of [...expectedSessionIds, ...summaries.map((item) => item.id)]) {
+    if (!seenCandidates.has(id)) {
+      seenCandidates.add(id)
+      candidates.push(id)
+      if (candidates.length >= 8) break
+    }
+  }
+  if (candidates.length > 0) {
+    let anyReadable = false
+    for (const candidateId of candidates) {
+      const opened = await sessions.open(candidateId).catch(() => ({ ok: false as const }))
+      if (opened.ok) {
+        anyReadable = true
+        break
+      }
+    }
+    if (!anyReadable) throw new Error('startup-session-unreadable')
+  }
   return { requestedSessionId: initialSessionId, session: null }
 }
 
@@ -136,8 +155,10 @@ export const runStartupSequence = async (deps: StartupSequenceDeps): Promise<Sta
   try {
     container = composeRoot(loadHints === undefined ? await deps.load() : await deps.load(loadHints))
   } catch (error) {
+    const subStage = errorSubStageOf(error)
     return finish({
       kind: 'blocked', code: errorCode(error), reason: errorMessage(error), gaps: gapsOf(error),
+      ...(subStage === null ? {} : { subStage }),
       ...(error instanceof BootDatabaseRefusedError && error.rescueEvidence !== undefined ? { rescueEvidence: error.rescueEvidence } : {}),
       ...(error instanceof BootDatabaseRefusedError && error.backupRestore !== undefined ? { backupRestore: error.backupRestore } : {}),
     }, null, null, null)
@@ -154,6 +175,7 @@ export const runStartupSequence = async (deps: StartupSequenceDeps): Promise<Sta
   if (!persistenceResult.ok) {
     return finish({
       kind: 'recovering', reason: `持久化状态读不出来：${errorMessage(persistenceResult.error)}`, phase: 'read-only-safe-mode',
+      subStage: 'read-persistence',
       recoveryOptions: ['export-archive'], failure: { code: errorCode(persistenceResult.error), message: errorMessage(persistenceResult.error) },
     }, container, null, readOnly)
   }
@@ -167,14 +189,22 @@ export const runStartupSequence = async (deps: StartupSequenceDeps): Promise<Sta
   try { boot = await runBootstrap(container, deps.hooks ?? {}) } catch (error) {
     return finish({
       kind: 'recovering', reason: `迁移流程抛错：${errorMessage(error)}`, phase: 'migration-failed',
+      subStage: errorSubStageOf(error) ?? 'migrate',
       recoveryOptions: [], failure: { code: errorCode(error), message: errorMessage(error) },
     }, container, null, readOnly)
   }
 
   const state = readyOrRecovering(boot)
   if (state.kind === 'ready') {
-    try { await deps.verifyReady?.(container) } catch {
-      return finish({ kind: 'blocked', code: 'startup-data-unreadable', reason: '暂时无法读取本机记录；请先不要卸载应用。', gaps: [] }, null, boot, readOnly)
+    try { await deps.verifyReady?.(container) } catch (error) {
+      const verifyCode = errorCode(error)
+      return finish({
+        kind: 'blocked',
+        code: verifyCode !== 'unknown' ? verifyCode : 'startup-data-unreadable',
+        subStage: errorSubStageOf(error) ?? 'verify-ready',
+        reason: '暂时无法读取本机记录；请先不要卸载应用。',
+        gaps: [],
+      }, null, boot, readOnly)
     }
     steps.push('enter-ui')
   }

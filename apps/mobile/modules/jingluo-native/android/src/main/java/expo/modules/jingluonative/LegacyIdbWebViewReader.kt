@@ -62,6 +62,7 @@ object LegacyIdbWebViewReader {
     private const val LOAD_ERROR_GRACE_MS = 500L
     private const val ACTIVITY_ATTACH_WAIT_MS = 1500L
     private const val ACTIVITY_ATTACH_POLL_MS = 50L
+    private const val MIRROR_RETRY_MIN_REMAINING_MS = 2500L
 
     private val stageLock = Any()
     private val leaseHandler = Handler(Looper.getMainLooper())
@@ -175,6 +176,8 @@ object LegacyIdbWebViewReader {
         private var view: WebView? = null
         private var container: ViewGroup? = null
         private var keepScreenOnActivity: Activity? = null
+        private var mirrorLease: LegacyIdbCrossEngineMirror.MirrorLease? = null
+        @Volatile private var mirrorAttempted = false
         @Volatile private var attached = false
         private val messages = ArrayList<String>()
         private var stagedResult: String? = null
@@ -195,10 +198,70 @@ object LegacyIdbWebViewReader {
                         if (finished.get()) return@evaluateJavascript
                         val status = decodeJsString(value)
                         if (synchronized(lock) { receivedCount } == 0 && isPageFailureStatus(status)) {
-                            finish(failure(CODE_PAGE_ERROR, "页面报告失败但消息没有送达：$status"))
+                            if (status.startsWith("db-not-found:") && canAttemptCrossEngineMirror()) {
+                                attemptCrossEngineMirrorOr {
+                                    finish(failure(CODE_PAGE_ERROR, "页面报告失败但消息没有送达：$status"))
+                                }
+                            } else {
+                                finish(failure(CODE_PAGE_ERROR, "页面报告失败但消息没有送达：$status"))
+                            }
                         } else handler.postDelayed(this, PROBE_INTERVAL_MS)
                     }
                 } catch (_: Throwable) { handler.postDelayed(this, PROBE_INTERVAL_MS) }
+            }
+        }
+
+        private fun canAttemptCrossEngineMirror(): Boolean =
+            !mirrorAttempted && (timeoutMs - elapsed() > MIRROR_RETRY_MIN_REMAINING_MS)
+
+        private fun isCrossEngineMissingPayload(payload: String): Boolean {
+            if (!canAttemptCrossEngineMirror()) return false
+            return try {
+                val obj = JSONObject(payload)
+                if (obj.opt("ok") != false) return false
+                val code = obj.optString("code", "")
+                val reason = obj.optString("reason", "")
+                code.startsWith("db-not-found") || reason.startsWith("db-not-found") ||
+                    code == "db-would-be-created" || reason == "db-would-be-created"
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        private fun attemptCrossEngineMirrorOr(onUnavailable: () -> Unit) {
+            if (finished.get() || mirrorAttempted) {
+                onUnavailable()
+                return
+            }
+            mirrorAttempted = true
+            handler.post {
+                if (finished.get()) return@post
+                val prepared = runCatching {
+                    LegacyIdbCrossEngineMirror.tryPrepare(context, origin, locationId)
+                }.getOrNull()
+                if (prepared == null) {
+                    onUnavailable()
+                    return@post
+                }
+                mirrorLease = prepared
+                handler.removeCallbacks(probe)
+                detachAndDestroyCurrentView()
+                synchronized(lock) {
+                    messages.clear()
+                    bytes = 0L
+                    expectedTotal = -1
+                    lastLoadError = ""
+                }
+                val hostActivity = resolveAttachableActivity()
+                val nextView = try { createView(hostActivity) } catch (error: Throwable) {
+                    finish(failure(CODE_WEBVIEW_UNAVAILABLE, "创建跨内核镜像读取 WebView 失败：${describe(error)}"))
+                    return@post
+                }
+                view = nextView
+                runCatching { nextView.onResume() }
+                runCatching { nextView.resumeTimers() }
+                try { nextView.loadDataWithBaseURL(origin, html, "text/html", "UTF-8", null) }
+                catch (error: Throwable) { finish(failure(CODE_LOAD_FAILED, "跨内核镜像装载页面失败：${describe(error)}")) }
             }
         }
 
@@ -313,6 +376,19 @@ object LegacyIdbWebViewReader {
             if (finished.get()) return
             if (payload == null) { finish(failure(CODE_BRIDGE_MISSING, "桥回传了 null：页面与宿主的通道不可用")); return }
             val size = payload.toByteArray(Charsets.UTF_8).size.toLong()
+            val tryMirror = synchronized(lock) {
+                !finished.get() && receivedCount == 0 && size <= maxBatchBytes && isCrossEngineMissingPayload(payload)
+            }
+            if (tryMirror) {
+                attemptCrossEngineMirrorOr {
+                    deliverRawBridgeMessage(size, payload)
+                }
+                return
+            }
+            deliverRawBridgeMessage(size, payload)
+        }
+
+        private fun deliverRawBridgeMessage(size: Long, payload: String) {
             var keepWaiting = true
             var result: String? = null
             synchronized(lock) {
@@ -401,7 +477,7 @@ object LegacyIdbWebViewReader {
             handler.post { teardown(json) }
         }
 
-        private fun teardown(json: String) {
+        private fun detachAndDestroyCurrentView() {
             val webView = view; view = null
             val holder = container; container = null
             runCatching { holder?.keepScreenOn = false }
@@ -412,6 +488,13 @@ object LegacyIdbWebViewReader {
             runCatching { (holder?.parent as? ViewGroup)?.removeView(holder) }
             runCatching { holder?.removeAllViews() }
             runCatching { webView?.destroy() }
+        }
+
+        private fun teardown(json: String) {
+            detachAndDestroyCurrentView()
+            val mirror = mirrorLease
+            mirrorLease = null
+            runCatching { mirror?.cleanup() }
             var result = json
             if (stage != null) {
                 try {

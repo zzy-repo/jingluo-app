@@ -55,15 +55,20 @@ export interface StagedZipImportHandle {
   cleanup(): Promise<void>
 }
 
+export type ArchiveByteProgress = {
+  readonly loaded: number
+  readonly total: number | undefined
+}
+
 export interface DataManagementIo {
   /** 选一个 ZIP 并读出字节；用户取消回 `null`（不是错误） */
   pickZip(): Promise<Uint8Array | null>
   /** 大包防 OOM：选一个 ZIP 并返回随机切片句柄与磁盘溢出池，零整包读入 JS 堆 */
   pickZipSource?(): Promise<StagedZipImportHandle | null>
   /** 从 http(s) 链接下载 ZIP；失败时 `throw`（`message` 里带 HTTP 状态码） */
-  downloadZip(url: string, signal?: AbortSignal): Promise<Uint8Array>
+  downloadZip(url: string, signal?: AbortSignal, onProgress?: (progress: ArchiveByteProgress) => void): Promise<Uint8Array>
   /** 大包防 OOM：流式下载 ZIP 到私有暂存文件并返回随机切片句柄与磁盘溢出池 */
-  downloadZipSource?(url: string, signal?: AbortSignal): Promise<StagedZipImportHandle>
+  downloadZipSource?(url: string, signal?: AbortSignal, onProgress?: (progress: ArchiveByteProgress) => void): Promise<StagedZipImportHandle>
   /**
    * 把 ZIP 写到本机缓存并发起系统分享。
    * `shared: false` 时，`fileName` 是保存在缓存里的实际文件名。
@@ -86,6 +91,7 @@ export interface BoundedZipDownloadOptions {
   readonly signal?: AbortSignal
   readonly limitBytes?: number
   readonly timeoutMs?: number
+  readonly onProgress?: (progress: ArchiveByteProgress) => void
 }
 
 const abortError = (message: string, name: 'AbortError' | 'TimeoutError'): Error => {
@@ -148,13 +154,15 @@ export const streamZipBounded = async (
   }
 
   const declared = Number(response.headers.get('content-length'))
-  const gate = planDownloadGate(Number.isFinite(declared) && declared > 0 ? declared : undefined, limitBytes)
+  const totalDeclared = Number.isFinite(declared) && declared > 0 ? declared : undefined
+  const gate = planDownloadGate(totalDeclared, limitBytes)
   if (!gate.ok) {
     await cancelBody()
     clearTimeout(timer)
     callerSignal?.removeEventListener('abort', forwardAbort)
     throw new ImportTooLargeError(gate.actualBytes ?? gate.limitBytes, gate.limitBytes)
   }
+  options.onProgress?.({ loaded: 0, total: totalDeclared })
 
   const reader = response.body?.getReader()
   if (reader === undefined) {
@@ -191,6 +199,10 @@ export const streamZipBounded = async (
         throw new ImportTooLargeError(totalBytes, limitBytes)
       }
       await options.onChunk(part.value)
+      options.onProgress?.({ loaded: totalBytes, total: totalDeclared })
+    }
+    if (totalBytes > 0 || totalDeclared !== undefined) {
+      options.onProgress?.({ loaded: totalBytes, total: totalDeclared ?? totalBytes })
     }
     return totalBytes
   } catch (error) {
@@ -255,13 +267,15 @@ export const fetchZipBytesBounded = async (
   }
 
   const declared = Number(response.headers.get('content-length'))
-  const gate = planDownloadGate(Number.isFinite(declared) && declared > 0 ? declared : undefined, limitBytes)
+  const totalDeclared = Number.isFinite(declared) && declared > 0 ? declared : undefined
+  const gate = planDownloadGate(totalDeclared, limitBytes)
   if (!gate.ok) {
     await cancelBody()
     clearTimeout(timer)
     callerSignal?.removeEventListener('abort', forwardAbort)
     throw new ImportTooLargeError(gate.actualBytes ?? gate.limitBytes, gate.limitBytes)
   }
+  options.onProgress?.({ loaded: 0, total: totalDeclared })
 
   const reader = response.body?.getReader()
   if (reader === undefined) {
@@ -299,6 +313,10 @@ export const fetchZipBytesBounded = async (
         throw new ImportTooLargeError(totalBytes, limitBytes)
       }
       chunks.push(part.value)
+      options.onProgress?.({ loaded: totalBytes, total: totalDeclared })
+    }
+    if (totalBytes > 0 || totalDeclared !== undefined) {
+      options.onProgress?.({ loaded: totalBytes, total: totalDeclared ?? totalBytes })
     }
     const bytes = new Uint8Array(totalBytes)
     let offset = 0
@@ -384,12 +402,12 @@ export const createExpoDataManagementIo = (): DataManagementIo => {
         : read(uri)
     },
 
-    async downloadZip(url: string, signal?: AbortSignal) {
+    async downloadZip(url: string, signal?: AbortSignal, onProgress?: (progress: ArchiveByteProgress) => void) {
       if (Platform?.OS === 'android' || Platform?.OS === 'ios') {
         const { fetch: nativeFetch } = await import('expo/fetch')
-        return fetchZipBytesBounded(url, { signal, fetchResponse: nativeFetch })
+        return fetchZipBytesBounded(url, { signal, fetchResponse: nativeFetch, onProgress })
       }
-      return fetchZipBytesBounded(url, { signal })
+      return fetchZipBytesBounded(url, { signal, onProgress })
     },
 
     async saveZip(input) {
@@ -546,9 +564,9 @@ export const createExpoDataManagementIo = (): DataManagementIo => {
       }
     },
 
-    async downloadZipSource(url: string, signal?: AbortSignal): Promise<StagedZipImportHandle> {
+    async downloadZipSource(url: string, signal?: AbortSignal, onProgress?: (progress: ArchiveByteProgress) => void): Promise<StagedZipImportHandle> {
       if (isBrowserHost()) {
-        const bytes = await fetchZipBytesBounded(url, { signal })
+        const bytes = await fetchZipBytesBounded(url, { signal, onProgress })
         return {
           source: memoryZipSourceOf(bytes),
           releaseSource: async () => {},
@@ -572,6 +590,7 @@ export const createExpoDataManagementIo = (): DataManagementIo => {
         await streamZipBounded(url, {
           signal,
           ...(fetchResponse === undefined ? {} : { fetchResponse }),
+          onProgress,
           onChunk: async (chunk) => {
             await stageWriter.write(chunk).catch((error: unknown) => {
               if (error instanceof RangeError && error.message === 'picked-file-too-large') {

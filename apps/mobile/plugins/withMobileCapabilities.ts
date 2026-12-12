@@ -13,6 +13,7 @@ export const EXTERNAL_IMPORT_MIME_TYPES = [
   'application/zip',
   'application/json',
   'text/markdown',
+  'application/octet-stream',
 ] as const
 
 const EXTERNAL_IMPORT_SCHEMES = ['content', 'file'] as const

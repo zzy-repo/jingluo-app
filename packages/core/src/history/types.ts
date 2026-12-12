@@ -169,6 +169,8 @@ export type AppendImportInput = {
   readonly lazyOriginals?: ReadonlyMap<string, LazyArchiveOriginal>
   /** Work completed inside the transaction, not a durable commit receipt. */
   readonly onSessionProcessed?: (processed: number, total: number) => void
+  /** Fine-grained work progress (sessions, messages, and attachments) inside the transaction. */
+  readonly onWorkProgress?: (processed: number, total: number) => void | Promise<void>
 }
 
 /** A storage adapter commits these counts only after an atomic insert-only import. */

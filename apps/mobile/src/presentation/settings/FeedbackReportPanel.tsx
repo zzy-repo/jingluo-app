@@ -13,6 +13,8 @@ import {
   type FeedbackBootSummary,
   type FeedbackFlowStep,
   type FeedbackIssueContext,
+  type FeedbackLastFailure,
+  type FeedbackRecentEventSummary,
 } from './feedbackDraftViewModel.js'
 import { useTranslate } from './settingsI18n.js'
 
@@ -46,6 +48,8 @@ export interface FeedbackReportPanelProps {
   readonly appVersion: string
   readonly platform: string
   readonly capabilityStatus: string
+  readonly lastFailure?: FeedbackLastFailure | null
+  readonly recentEvents?: readonly FeedbackRecentEventSummary[]
   readonly previewPort?: ((draft: FeedbackDraftShape) => Promise<FeedbackPreviewShape>) | null
   readonly submitPort?: ((draft: FeedbackDraftShape, preview: FeedbackPreviewShape) => Promise<FeedbackSubmitResultShape>) | null
   readonly copyText: (text: string) => Promise<boolean>
@@ -118,11 +122,23 @@ export function FeedbackReportPanel(props: FeedbackReportPanelProps): ReactEleme
         capabilityStatus: props.capabilityStatus,
         issueContext: props.context,
         recentBugText: recentBugDiagnostics.text(),
+        lastFailure: props.lastFailure,
+        recentEvents: props.recentEvents,
         remoteDiagnostics,
         redactText: redact,
         privacyNotice: t('feedback.privacyNotice'),
       }),
-    [props.appVersion, props.platform, props.bootSummary, props.capabilityStatus, props.context, remoteDiagnostics, t],
+    [
+      props.appVersion,
+      props.platform,
+      props.bootSummary,
+      props.capabilityStatus,
+      props.context,
+      props.lastFailure,
+      props.recentEvents,
+      remoteDiagnostics,
+      t,
+    ],
   )
 
   const handleCopyBundle = useCallback(async () => {

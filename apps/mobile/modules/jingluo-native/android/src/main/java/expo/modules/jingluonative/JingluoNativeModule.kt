@@ -185,6 +185,7 @@ class JingluoNativeModule : Module() {
         AsyncFunction("inspectMainDatabase") { path: String, schemaVersion: Int ->
             val file = File(path)
             require(file.isAbsolute && file.name == "jingluo-main.db")
+            LegacyBackupPublication.checkpointOrphanWalIfPresent(file)
             val flags = SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS
             SQLiteDatabase.openDatabase(path, null, flags, DatabaseErrorHandler { _ -> }).use { db ->
                 db.rawQuery("PRAGMA quick_check(1)", null).use { c -> check(c.moveToFirst() && c.getString(0) == "ok" && !c.moveToNext()) }
