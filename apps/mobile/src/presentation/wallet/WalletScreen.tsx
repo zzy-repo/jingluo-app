@@ -54,9 +54,10 @@ import type { ComponentRef, ReactNode } from 'react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
 
-import { Button, contentColumnStyle, IconChevronRightOutline14, IconDataOutline16, IconDocumentOutline16, isDomHost, testId, useTokens } from '@jingluo/ui-native'
+import { Button, contentColumnStyle, IconChevronRightOutline14, IconDataOutline16, IconDocumentOutline16, isDomHost, testId, useTokens, useUiTheme } from '@jingluo/ui-native'
 import type { Tokens } from '@jingluo/ui-native'
 
+import { useSettingsSheetScrollBinding } from '@jingluo/ui-native/settings'
 import { SettingsPageFrame } from '../settings/SettingsPageFrame.js'
 import { WALLET_IDS, walletCopyCardId, walletOrderRowId } from '@jingluo/ui-native/testIDs'
 import {
@@ -350,9 +351,40 @@ export interface WalletScreenProps {
   readonly hasFeedbackCallback?: boolean
 }
 
+const WalletSheetScrollView = (props: {
+  readonly page: string
+  readonly testID: string
+  readonly children: ReactNode
+}): ReactNode => {
+  const sheetScroll = useSettingsSheetScrollBinding()
+  const tokens = useTokens()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
+  const bg = isLiquidGlass ? 'transparent' : tokens.color.sidebarFill
+  return (
+    <ScrollView
+      key={props.page}
+      testID={props.testID}
+      style={sheetScroll.fitContent ? { flexGrow: 0, flexShrink: 1, backgroundColor: bg } : { flex: 1, backgroundColor: bg }}
+      scrollEnabled={sheetScroll.scrollEnabled}
+      overScrollMode={sheetScroll.overScrollMode}
+      bounces={sheetScroll.bounces}
+      scrollEventThrottle={sheetScroll.scrollEventThrottle}
+      onLayout={sheetScroll.onLayout}
+      onContentSizeChange={sheetScroll.onContentSizeChange}
+      onScroll={sheetScroll.onScroll}
+      contentContainerStyle={[styles.page, contentColumnStyle, props.page !== 'home' && { gap: 12 }]}
+      keyboardShouldPersistTaps="handled"
+    >
+      {props.children}
+    </ScrollView>
+  )
+}
+
 export const WalletScreen = (props: WalletScreenProps): ReactNode => {
   const { view, t } = props
   const tokens = useTokens()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
+  const cardSurface = isLiquidGlass ? { backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.055)' : 'rgba(255, 255, 255, 0.74)', borderWidth: StyleSheet.hairlineWidth, borderColor: tokens.scheme === 'dark' ? 'rgba(216, 230, 255, 0.14)' : 'rgba(15, 23, 42, 0.08)' } : { backgroundColor: tokens.color.bgElevated }
   /** 兑换输入框：只活在本次页面里，不落盘、不进日志；按下「兑换」才交给路由层提交 */
   const [page, setPage] = useState<'home' | 'cards' | 'history' | 'pay'>('home')
   const [focusRedeem, setFocusRedeem] = useState(false)
@@ -396,17 +428,11 @@ export const WalletScreen = (props: WalletScreenProps): ReactNode => {
      * 文件头第 1 条「不自带外壳：没有 `Modal`、没有遮罩」。
      */
     <SettingsPageFrame contentKey={page} contentDirection={page === 'home' ? -1 : 1} title={t(titleKey)} onLocalBack={page === 'home' ? undefined : backToHome}>
-    <ScrollView
-      key={page}
-      testID={WALLET_IDS.screen}
-      style={{ flex: 1, backgroundColor: tokens.color.sidebarFill }}
-      contentContainerStyle={[styles.page, contentColumnStyle, page !== 'home' && { gap: 12 }]}
-      keyboardShouldPersistTaps="handled"
-    >
+    <WalletSheetScrollView page={page} testID={WALLET_IDS.screen}>
       {page === 'home' ? <>
 
       {/* ── 页首一行：余额卡 + 付款入口（`.walletHead:783`；卡片本体来自设置面板 `.card`） ── */}
-      <View style={[styles.card, { borderRadius: CARD_RADIUS, backgroundColor: tokens.color.bgElevated }]}>
+      <View style={[styles.card, { borderRadius: CARD_RADIUS, ...cardSurface }]}>
         <View style={styles.walletHead}>
           {/* 余额：`.balance:753`（`padding: 16px 0`、透明底、无圆角）+ `.balanceKey:760` + `.balanceValue:766` */}
           <View testID={WALLET_IDS.balanceCard} style={styles.balance}>
@@ -446,7 +472,7 @@ export const WalletScreen = (props: WalletScreenProps): ReactNode => {
         </View>
       </View>
 
-      <View style={[styles.card, { borderRadius: CARD_RADIUS, backgroundColor: tokens.color.bgElevated }]}>
+      <View style={[styles.card, { borderRadius: CARD_RADIUS, ...cardSurface }]}>
         {(['cards', 'history'] as const).map((target, index) => (
           <Pressable key={target} testID={target === 'cards' ? WALLET_IDS.openCards : WALLET_IDS.historyEntry} accessibilityRole="button"
             onPress={() => {
@@ -543,7 +569,7 @@ export const WalletScreen = (props: WalletScreenProps): ReactNode => {
 
       {page === 'cards' ? <>
       {/* ── 卡密兑换：`.section:76` 标题 + `.list:118` 卡密列表 + `.form:187` 输入与按钮 ── */}
-      <View style={[styles.card, { borderRadius: CARD_RADIUS, backgroundColor: tokens.color.bgElevated }]}>
+      <View style={[styles.card, { borderRadius: CARD_RADIUS, ...cardSurface }]}>
         <View style={styles.cardBody}>
           {/* 小标题：基准是 `t('consumeRedeemTitle')` =「兑换卡密」（`MyCardsTab.tsx:252`）。
               本屏原先取的是 `oursRedeemTitle`（=「卡密兑换」），词序与基准相反 —— 按基准逐字改。
@@ -557,7 +583,7 @@ export const WalletScreen = (props: WalletScreenProps): ReactNode => {
           {view.cardsError === null ? null : (
             <View
               testID={WALLET_IDS.cardsError}
-              style={[styles.state, { borderRadius: RADIUS_10, backgroundColor: tokens.color.interactiveHover }]}
+              style={[styles.state, isLiquidGlass ? { borderRadius: 14, backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.055)' : 'rgba(255, 255, 255, 0.62)', borderWidth: StyleSheet.hairlineWidth, borderColor: tokens.scheme === 'dark' ? 'rgba(216, 230, 255, 0.14)' : 'rgba(15, 23, 42, 0.08)' } : { borderRadius: RADIUS_10, backgroundColor: tokens.color.interactiveHover }]}
             >
               <Text
                 testID={WALLET_IDS.cardsErrorText}
@@ -602,7 +628,7 @@ export const WalletScreen = (props: WalletScreenProps): ReactNode => {
             <View style={styles.list}>
               <View
                 testID={WALLET_IDS.cardMasked}
-                style={[styles.item, { borderColor: tokens.color.border, borderRadius: RADIUS_10 }]}
+                style={[styles.item, isLiquidGlass ? { borderRadius: 14, backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.06)' : 'rgba(255, 255, 255, 0.72)', borderWidth: StyleSheet.hairlineWidth, borderColor: tokens.scheme === 'dark' ? 'rgba(216, 230, 255, 0.16)' : 'rgba(15, 23, 42, 0.09)' } : { borderColor: tokens.color.border, borderRadius: RADIUS_10 }]}
               >
                 {/* `.itemTop:138`：`flex-wrap` + `justify-content: space-between`，基线对齐 */}
                 <View style={styles.itemTop}>
@@ -635,13 +661,21 @@ export const WalletScreen = (props: WalletScreenProps): ReactNode => {
                 styles.input,
                 {
                   minHeight: presentation.fieldHeight,
-                  borderRadius: tokens.radius.item,
-                  borderColor: inputFocused ? tokens.color.accent : 'transparent',
-                  backgroundColor: tokens.color.inputFill,
+                  borderRadius: isLiquidGlass ? 14 : tokens.radius.item,
+                  borderWidth: isLiquidGlass && !inputFocused ? StyleSheet.hairlineWidth : 1,
+                  borderColor: inputFocused
+                    ? tokens.color.accent
+                    : isLiquidGlass
+                      ? (tokens.scheme === 'dark' ? 'rgba(216, 230, 255, 0.18)' : 'rgba(15, 23, 42, 0.11)')
+                      : 'transparent',
+                  backgroundColor: isLiquidGlass
+                    ? (inputFocused
+                        ? (tokens.scheme === 'dark' ? 'rgba(86, 134, 254, 0.12)' : 'rgba(57, 100, 254, 0.05)')
+                        : (tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.068)' : 'rgba(255, 255, 255, 0.80)'))
+                    : tokens.color.inputFill,
                   color: tokens.color.text,
                   fontSize: tokens.type.ui.fontSize,
                   lineHeight: tokens.type.ui.lineHeight,
-                  // `.input:focus:207` `box-shadow: 0 0 0 2px var(--dsw-alias-interactive-bg-hover-accent)`
                   boxShadow: inputFocused ? `0 0 0 2px ${tokens.color.hoverAccent}` : undefined,
                 },
               ]}
@@ -692,7 +726,7 @@ export const WalletScreen = (props: WalletScreenProps): ReactNode => {
       {/* ── 购买 L4（基准 `BuyTab.tsx:188-201`：`.body:68` 里「说明」+「灰底 state 块 + 前往购买」） ──
           整屏只有这三样：说明（按平台取词）/ 下架态那一句 / 一颗恒定存在的 `前往购买`。
           **没有套餐网格**：基准 #331 之后原产品不再请求 `/api/plans`，下架就是正常态。 */}
-      <View style={[styles.card, { borderRadius: CARD_RADIUS, backgroundColor: tokens.color.bgElevated }]}>
+      <View style={[styles.card, { borderRadius: CARD_RADIUS, ...cardSurface }]}>
         <View style={styles.payBody}>
           {/* `.hint:298`：12/18 label-tertiary。两端「在哪儿打开」不同：原生 App 内、Web 新标签页。
               判据是**宿主能力**（`isDomHost()`：宿主是不是浏览器 / RNW）而不是平台身份 ——
@@ -701,7 +735,7 @@ export const WalletScreen = (props: WalletScreenProps): ReactNode => {
             {t(isDomHost() ? view.buy.hintKeyWeb : view.buy.hintKeyNative)}
           </Text>
           {/* `.state:92`：灰底 10px 圆角块，`align-items: flex-start`；按钮在 `.stateActions:110` */}
-          <View style={[styles.state, { borderRadius: RADIUS_10, backgroundColor: tokens.color.interactiveHover }]}>
+          <View style={[styles.state, isLiquidGlass ? { borderRadius: 14, backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.055)' : 'rgba(255, 255, 255, 0.62)', borderWidth: StyleSheet.hairlineWidth, borderColor: tokens.scheme === 'dark' ? 'rgba(216, 230, 255, 0.14)' : 'rgba(15, 23, 42, 0.08)' } : { borderRadius: RADIUS_10, backgroundColor: tokens.color.interactiveHover }]}>
             <Text selectable style={[styles.stateText, { color: tokens.color.textSecondary }]}>
               {t(view.buy.emptyKey)}
             </Text>
@@ -734,11 +768,17 @@ export const WalletScreen = (props: WalletScreenProps): ReactNode => {
               testID={walletOrderRowId(order.orderId)}
               style={[
                 styles.item,
-                {
-                  borderColor: tokens.color.border,
-                  borderRadius: RADIUS_10,
-                  backgroundColor: tokens.color.bgElevated,
-                },
+                isLiquidGlass
+                  ? {
+                      borderRadius: 14,
+                      backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.055)' : 'rgba(255, 255, 255, 0.74)',
+                      borderWidth: StyleSheet.hairlineWidth,
+                      borderColor: tokens.scheme === 'dark' ? 'rgba(216, 230, 255, 0.14)' : 'rgba(15, 23, 42, 0.08)',
+                    }
+                  : {
+                      borderRadius: RADIUS_10,
+                      borderColor: tokens.color.border,
+                    },
               ]}
             >
               <View style={styles.itemTop}>
@@ -765,7 +805,7 @@ export const WalletScreen = (props: WalletScreenProps): ReactNode => {
           ))}
         </View>
       ) : (
-        <View style={[styles.card, { borderRadius: CARD_RADIUS, backgroundColor: tokens.color.bgElevated }]}>
+        <View style={[styles.card, { borderRadius: CARD_RADIUS, ...cardSurface }]}>
           <View style={styles.cardBody}>
             <View testID={WALLET_IDS.emptyState} style={styles.empty}>
               <Text style={[styles.emptyMain, { color: tokens.color.text }]}>{t('wallet.empty')}</Text>
@@ -784,7 +824,7 @@ export const WalletScreen = (props: WalletScreenProps): ReactNode => {
          */
         <View
           testID={WALLET_IDS.historyPage}
-          style={[styles.card, { borderRadius: CARD_RADIUS, backgroundColor: tokens.color.bgElevated }]}
+          style={[styles.card, { borderRadius: CARD_RADIUS, ...cardSurface }]}
         >
           <View style={styles.cardBody}>
             <View style={styles.sectionHead}>
@@ -801,7 +841,7 @@ export const WalletScreen = (props: WalletScreenProps): ReactNode => {
           </View>
         </View>
       ) : null}
-    </ScrollView>
+    </WalletSheetScrollView>
     </SettingsPageFrame>
   )
 }

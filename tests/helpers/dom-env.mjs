@@ -282,6 +282,7 @@ export const useGlobalSearchParams = () => ({})
 export const useFocusEffect = () => {}
 export const useNavigation = () => ({ navigate() {}, goBack() {}, setOptions() {} })
 export const router = { push() {}, replace() {}, back() {}, navigate() {} }
+export const PanResponder = { create: (config = {}) => ({ panHandlers: config }) }
 ${[
   'View', 'Text', 'Pressable', 'TextInput', 'ScrollView', 'Image', 'Modal', 'KeyboardAvoidingView',
   'ActivityIndicator', 'SafeAreaView', 'FlatList', 'SectionList', 'VirtualizedList', 'RefreshControl',

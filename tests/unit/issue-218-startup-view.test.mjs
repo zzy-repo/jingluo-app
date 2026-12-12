@@ -63,6 +63,7 @@ const harness = ({ sessionId = null, sessions } = {}) => {
     resolveActiveChatSession: () => sessionId,
     useScreenInsets: () => ({}),
     useSettingsStore: () => 'system',
+    useUiTheme: () => 'classic',
     useStartupUpdateGate: () => updateCheck,
     NO_UPDATE_GATE: { forced: false },
     recentBugDiagnostics: { record() {} },
@@ -94,7 +95,7 @@ const harness = ({ sessionId = null, sessions } = {}) => {
   for (const name of [
     'MobileProviders', 'BackNavigationProvider', 'ShellRuntimeProvider', 'Shell',
     'ForcedUpdateDialog', 'AppAlertHost', 'AppShareToastHost', 'LoadingScreen',
-    'VersionTooNewScreen', 'ChatScreenPortsProvider', 'View', 'BlurTargetView', 'LazyMathWorkHostSlot', 'FullscreenZoomHost', 'ReadOnlyBanner',
+    'VersionTooNewScreen', 'ChatScreenPortsProvider', 'ThemeRootSurface', 'View', 'BlurTargetView', 'LazyMathWorkHostSlot', 'FullscreenZoomHost', 'ReadOnlyBanner',
     'Slot', 'Stack', 'RescueScreen',
   ]) scope[name] = name
   scope.Stack = { Screen: 'Stack.Screen' }

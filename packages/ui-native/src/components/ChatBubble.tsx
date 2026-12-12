@@ -35,7 +35,7 @@
  * 两者放在同一个 `Text` 里但不拆组件的话，一条 8k 字的消息每 30ms 会重排整段文本 ——
  * 那是中低端机上肉眼可见的掉帧（chat/MessageBubble.tsx 头部有完整推导，这里不再重复）。
  */
-import { memo, useEffect, useState, type ReactElement } from 'react'
+import { memo, useEffect, useRef, useState, type ReactElement } from 'react'
 import { watchImagePreview, type ImagePreview, type ResolveImagePreview } from './messageImagePreviewLifecycle.js'
 import {
   ActivityIndicator,
@@ -56,6 +56,7 @@ import { IconCloseOutline16, IconDocumentOutline16, IconPhotoErrorFill20 } from 
 import { StreamCursor } from '../chat/StreamCursor.js'
 import { itemTestId, testId, TEST_IDS } from '../testIDs.js'
 import { useTokens } from '../theme/useTokens.js'
+import { useUiTheme } from '../theme/useTokens.js'
 import type { Tokens } from '../theme/tokens.js'
 
 import { pickTokens } from '../theme/tokens.js'
@@ -88,8 +89,12 @@ export interface ChatBubbleEditLabels {
  * 传到 `ChatWorkbench`，再由它**逐项透传**成本 props —— 调用方仍然零 `useState`。
  */
 export interface ChatBubbleEditing {
+  /** 当前被编辑的消息 ID（用于虚拟列表 cell 原地复用时重置本地草稿） */
+  readonly messageId?: string
   /** 编辑中的草稿（旧版 `draft`，`UserMessage.tsx:78`） */
   readonly draft: string
+  /** 行内输入草稿同步回调（供宿主以零重渲染 ref 暂存，防止虚拟列表滑出回收丢失已敲文本） */
+  readonly onDraftChange?: (text: string) => void
   /** 能否发送：旧版 `canSend = !busy && (draft.trim() !== '' || files.length > 0)`（`UserMessage.tsx:117`） */
   readonly canSend: boolean
   /** 忙碌（旧版 `disabled={busy}`，`UserMessage.tsx:224`） */
@@ -416,6 +421,13 @@ export function ChatBubbleEditor(props: ChatBubbleEditing): ReactElement {
    * 初值不会串 —— 同一时刻最多一条消息处于编辑态（ViewModel 保证），每条消息各有自己的实例。
    */
   const [text, setText] = useState(props.draft)
+  const editingMessageIdRef = useRef(props.messageId)
+  if (editingMessageIdRef.current !== props.messageId) {
+    editingMessageIdRef.current = props.messageId
+    if (text !== props.draft) {
+      setText(props.draft)
+    }
+  }
   /** 旧版 `canSend = !busy && draft.trim() !== ''`（`UserMessage.tsx:117`），这里的 draft 是本地这份 */
   const canSend = props.disabled !== true && text.trim() !== ''
   // 字号 / 行高 / 字重：旧版 `.textarea` 与 `.bubble` 用同一组 `--ds-reading-*`（`:103-105`）
@@ -451,7 +463,10 @@ export function ChatBubbleEditor(props: ChatBubbleEditing): ReactElement {
         autoFocus={props.disabled !== true}
         value={text}
         editable={props.disabled !== true}
-        onChangeText={setText}
+        onChangeText={(nextText) => {
+          setText(nextText)
+          props.onDraftChange?.(nextText)
+        }}
         onContentSizeChange={props.onEditorSizeChange}
         onFocus={() => {
           setFocused(true)
@@ -830,10 +845,20 @@ function ChatBubbleImpl(props: ChatBubbleProps) {
    *   · 助手（`AssistantMessage.module.css:1-12`）：裸文本 —— 不设底色/圆角/左右内边距，
    *     只保留正文区 `padding-bottom: 6px`。别再给助手加底色，旧版没有。
    */
+  const isDark = tokens.scheme === 'dark'
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
   const surface: ViewStyle = mine
     ? {
         maxWidth: mineMaxWidth,
-        backgroundColor: tokens.color.bubbleMine,
+        ...(isLiquidGlass
+          ? {
+              backgroundColor: isDark ? 'rgba(255, 255, 255, 0.085)' : 'rgba(244, 244, 245, 0.92)',
+              borderWidth: StyleSheet.hairlineWidth,
+              borderColor: isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(0, 0, 0, 0.04)',
+            }
+          : {
+              backgroundColor: tokens.color.bubbleMine,
+            }),
         borderRadius: tokens.radius.bubble,
         paddingVertical: BUBBLE_PADDING_VERTICAL,
         paddingHorizontal: BUBBLE_PADDING_HORIZONTAL,

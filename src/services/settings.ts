@@ -29,6 +29,9 @@ export type ChatMode = 'fast' | 'expert'
 /** 主题偏好；默认跟随系统 */
 export type ThemePreference = 'light' | 'dark' | 'system'
 
+/** 界面视觉主题；默认 classic（main 分支经典扁平样式），可选 liquid-glass（液态玻璃样式） */
+export type UiTheme = 'classic' | 'liquid-glass'
+
 /**
  * 消息区阅读设置（issue #102）：字号 / 字重 / 行高各三到四档。
  * 档位值只是「选了什么」，具体像素落在 src/styles/reading.css 的 token 上；
@@ -55,6 +58,7 @@ export type EnterKeyMode = 'enter-send' | 'modifier-send' | 'button-only'
 type Settings = {
   locale: Locale
   themePreference: ThemePreference
+  uiTheme: UiTheme
   location: UserLocation | null
   ttsVoice: TtsVoice
   chatMode: ChatMode
@@ -73,6 +77,7 @@ const KEYS = {
   locale: 'chat-demo:locale',
   location: 'chat-demo:location',
   themePreference: 'chat-demo:theme-preference',
+  uiTheme: 'chat-demo:ui-theme',
   ttsVoice: 'chat-demo:tts-voice',
   chatMode: 'chat-demo:chat-mode',
   thinking: 'chat-demo:thinking',
@@ -139,6 +144,11 @@ const initialLocation = (): UserLocation | null => {
 const initialThemePreference = (): ThemePreference => {
   const saved = read(KEYS.themePreference)
   return saved === 'light' || saved === 'dark' ? saved : 'system'
+}
+
+const initialUiTheme = (): UiTheme => {
+  const saved = read(KEYS.uiTheme)
+  return saved === 'liquid-glass' ? 'liquid-glass' : 'classic'
 }
 
 /** 思考过程默认折叠；脏值回落折叠，不把非法值渲染出去 */
@@ -209,6 +219,7 @@ export const useSettings = create<Settings>(() => {
     locale: initialLocale(),
     location: initialLocation(),
     themePreference: initialThemePreference(),
+    uiTheme: initialUiTheme(),
     ttsVoice: initialTtsVoice(),
     chatMode,
     thinking: chatMode === 'expert',
@@ -230,6 +241,11 @@ export const setLocale = (locale: Locale) => {
 export const setThemePreference = (themePreference: ThemePreference) => {
   write(KEYS.themePreference, themePreference)
   useSettings.setState({ themePreference })
+}
+
+export const setUiTheme = (uiTheme: UiTheme) => {
+  write(KEYS.uiTheme, uiTheme)
+  useSettings.setState({ uiTheme })
 }
 
 export const setTtsVoice = (ttsVoice: TtsVoice) => {

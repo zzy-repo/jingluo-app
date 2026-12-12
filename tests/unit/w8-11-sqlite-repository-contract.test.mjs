@@ -109,8 +109,8 @@ test('长会话分页读取消息块与附件，不为每条消息单独执行�
   await repo.saveSession(session)
   prepares = 0
   assert.deepEqual(await repo.loadSession(session.id), session)
-  // 两次主读取，加两批消息块、两批附件引用与两批附件版本槽。
-  assert.equal(prepares, 8)
+  // 两次主读取，加两批消息块与一次按 session_id 索引的会话级附件引用预筛（无附件时零版本槽空查）。
+  assert.equal(prepares, 5)
 })
 
 // ───────────────────────── 负控 1：事务真的会回滚 ─────────────────────────

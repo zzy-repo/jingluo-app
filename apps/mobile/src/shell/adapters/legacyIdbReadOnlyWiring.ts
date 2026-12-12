@@ -130,6 +130,9 @@ const NATIVE_TIMEOUT_FLOOR_MS = 1000
 /** 批消息的 JSON 外壳余量：页面按 base64 长度分批，UTF-8 字节 = base64 长度 + 字段名与引号。 */
 const BATCH_MESSAGE_OVERHEAD_BYTES = 4096
 
+/** LevelDB 磁盘体积超过 4 MiB 且已接入流式通道时，直接走流式游标提取，跳过必败的首轮全量 getAll() WebView。 */
+export const LEGACY_IDB_PREFER_STAGED_BYTES = 4 * 1024 * 1024
+
 /**
  * 把原生 `legacyIdbRead` 包成 `exchange`：**这是让 `read()` 能出 `found` 的那一段**。
  *
@@ -247,6 +250,8 @@ export type LegacyIdbReadOnlyWiringOptions = {
   readonly knownLocationIds?: readonly string[]
   readonly onIdentityEvidence?: (evidence: LegacyDataDirIdentityEvidence, locations: readonly LegacyLocationReport[]) => void
   readonly onOversize?: NonNullable<Parameters<typeof createLegacyIdbWebViewExchange>[0]['onOversize']>
+  /** 当目标位置 LevelDB 字节数超过该阈值且配置了 onOversize 时，直接触发流式降级而不先开 getAll() WebView。 */
+  readonly preferStagedAboveBytes?: number
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -262,6 +267,7 @@ type NativeIdbDirEntry = {
   /** 目录名（WebView 的 origin 编码，例如 `https_example_0.indexeddb.leveldb` 这一层）。 */
   readonly name: string
   readonly leveldbFiles: number
+  readonly totalBytes?: number
 }
 
 const idbEntriesOf = (value: unknown): readonly NativeIdbDirEntry[] | null => {
@@ -271,9 +277,11 @@ const idbEntriesOf = (value: unknown): readonly NativeIdbDirEntry[] | null => {
     if (!isRecord(entry)) return null
     const name = entry['name']
     const count = entry['leveldbFiles']
+    const rawBytes = entry['totalBytes']
     if (typeof name !== 'string' || !name.trim() || /[/\\]/.test(name) || name.includes('\0')) return null
     if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0) return null
-    out.push({ name, leveldbFiles: count })
+    const totalBytes = typeof rawBytes === 'number' && Number.isSafeInteger(rawBytes) && rawBytes >= 0 ? rawBytes : undefined
+    out.push({ name, leveldbFiles: count, ...(totalBytes === undefined ? {} : { totalBytes }) })
   }
   return out
 }
@@ -348,16 +356,20 @@ const toLocationReport = (
     }
   }
   if (nativeReadOrigin !== undefined) {
-    // 系统 WebView 没有选择 profile 的接口；禁止拿其他 origin / 进程的目录为默认 WebView 背书。
+    // 系统 WebView 没有选择 profile 的接口；仅主进程默认 profile 与老版平铺根目录可由默认 WebView 打开，禁止拿多进程/异构目录背书。
     const [token] = originDirFragments(nativeReadOrigin)
-    if (locationId !== 'app-webview-default' || !nonEmpty.some(entry => entry.name === `${token}.indexeddb.leveldb`)) {
+    const readableByDefaultWebView = locationId === 'app-webview-default' || locationId === 'app-webview-root'
+    if (!readableByDefaultWebView || !nonEmpty.some(entry => entry.name === `${token}.indexeddb.leveldb`)) {
       return { locationId, status: 'identity-uncertain', detail: '发现的目录与原生 WebView 的 origin / profile 不一致' }
     }
   }
+  const hasTotalBytes = nonEmpty.some((entry) => entry.totalBytes !== undefined)
+  const totalBytes = hasTotalBytes ? nonEmpty.reduce((sum, entry) => sum + (entry.totalBytes ?? 0), 0) : undefined
   return {
     locationId,
     status: 'checked-found',
     detail: `${nonEmpty.length} 个旧壳 origin 的 IDB 目录、共 ${nonEmpty.reduce((sum, entry) => sum + entry.leveldbFiles, 0)} 个 leveldb 文件`,
+    ...(totalBytes === undefined ? {} : { totalBytes }),
   }
 }
 
@@ -592,6 +604,31 @@ export const createLegacyIdbReadOnlyAccessFromNative = (
           exchange: async (request) => {
             if (released) {
               throw new Error('host-released')
+            }
+            const stageThreshold = options.preferStagedAboveBytes
+            if (
+              stageThreshold !== undefined &&
+              stageThreshold > 0 &&
+              options.exchange === null &&
+              options.onOversize !== undefined &&
+              webViewOrigin !== undefined
+            ) {
+              const read = await evidence()
+              const location = read.locations.find(
+                (item) => item.locationId === request.locationId && item.status === 'checked-found',
+              )
+              if (location?.totalBytes !== undefined && location.totalBytes > stageThreshold) {
+                try {
+                  options.onOversize({ dbName, origin: webViewOrigin, locationId: request.locationId })
+                } catch {
+                  /* observational */
+                }
+                throw new LegacyNativeBridgeFailure(
+                  'accumulated-cap',
+                  `legacy-idb-precheck-oversize：位置 ${request.locationId} 的 LevelDB 体积 ${location.totalBytes} 字节超过单页快读阈值 ${stageThreshold}，直接转入流式游标通道`,
+                  { observedBytes: location.totalBytes, limitBytes: stageThreshold },
+                )
+              }
             }
             if (resolvedExchange === null) {
               throw new Error('webview-host-missing：这台机器没有接旧库 WebView 通道（原生缺 legacyIdbRead 或没有 origin）')

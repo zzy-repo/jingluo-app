@@ -5,6 +5,7 @@ import {
   createWorkbenchSelector,
   createWorkbenchState,
   hasMessageFiles,
+  hasVisibleMessageId,
   reduceWorkbench,
   toMessageItems,
   MISSING_PORTS_REASON,
@@ -78,6 +79,8 @@ export type ChatRoundStreamPort = {
 
   getActiveRound?(sessionId: string): ActiveRoundStreamState | undefined
 
+  isSessionActive?(sessionId: string): boolean
+
   subscribeCompletion?(sessionId: string, listener: (roundId: string) => void): () => void
 }
 
@@ -87,7 +90,7 @@ export type ChatScreenUseCases = {
   readonly send: (
     text: string,
     streamRoundId: string,
-    onQuestionPersisted?: () => void,
+    onQuestionPersisted?: (persisted?: { readonly session: ChatSession; readonly reply: ChatSession['messages'][number] }) => void,
     correlation?: RoundCorrelation,
     beforeSettles?: PresentationWaiter,
   ) => Promise<RoundResultView>
@@ -133,6 +136,7 @@ export type PreloadedChatSession = {
 }
 
 const sessionsEqualShallow = (a: ChatSession | null, b: ChatSession): boolean => {
+  if (a === b) return true
   if (a === null || a.id !== b.id || a.title !== b.title || a.updatedAt !== b.updatedAt ||
       a.pinnedAt !== b.pinnedAt || a.rootMessageId !== b.rootMessageId || a.messages.length !== b.messages.length) {
     return false
@@ -183,15 +187,30 @@ export type ChatScreenPorts = {
 
   readonly telemetry?: ClientTelemetryPort
 
+  readonly flushStreamingCheckpoint?: () => Promise<void>
+
   readonly draft?: {
     readonly load: () => Promise<import('../../shell/adapters/composerDraftStore.js').ComposerDraft | null>
     readonly restoreAttachments: (attachments: import('../../shell/adapters/composerDraftStore.js').ComposerDraft['attachments']) => void
-    readonly save: (text: string) => Promise<void>
-    readonly adoptSession?: (sessionId: string, text: string) => Promise<void>
+    readonly save: (
+      text: string,
+      editing?: import('../../shell/adapters/composerDraftStore.js').ComposerEditingDraft,
+    ) => Promise<void>
+    readonly adoptSession?: (
+      sessionId: string,
+      text: string,
+      editing?: import('../../shell/adapters/composerDraftStore.js').ComposerEditingDraft,
+    ) => Promise<void>
   }
   readonly pendingFiles?: () => readonly MessageFileView[]
   readonly hasPendingFiles?: () => boolean
   readonly subscribePendingFiles?: (listener: () => void) => () => void
+  readonly subscribeSessionMeta?: (
+    listener: (event: {
+      readonly sessionId: string
+      readonly patch: { readonly title?: string; readonly pinnedAt?: number; readonly hasPinnedAt?: boolean }
+    }) => void,
+  ) => () => void
 }
 
 export type ChatScreenActions = {
@@ -295,6 +314,7 @@ export const createChatScreenCore = (ports: ChatScreenPorts | null): ChatScreenC
   const stoppedSettledByRequestId = new Map<string, string>()
   let draftSaveTimer: ReturnType<typeof setTimeout> | null = null
   let draftSaveDirty = false
+  let onEditingCleared: (() => void) | null = null
   let disposed = false
   let settleSendGuard: (() => boolean) | null = null
 
@@ -348,7 +368,11 @@ export const createChatScreenCore = (ports: ChatScreenPorts | null): ChatScreenC
   }
   const dispatch = (event: WorkbenchEvent): void => {
     const previousChat = state.chat
+    const previousEditingId = state.editing.messageId
     state = reduceWorkbench(state, event)
+    if (previousEditingId !== null && state.editing.messageId === null) {
+      onEditingCleared?.()
+    }
     if (event.type === 'chat' && event.event.type === 'scroll' && previousChat === state.chat) return
     if (event.type === 'chat' && (event.event.type === 'delta' || event.event.type === 'tick')
       && previousChat.messages === state.chat.messages
@@ -654,8 +678,12 @@ export const createChatScreenCore = (ports: ChatScreenPorts | null): ChatScreenC
     }
     const sentDraftRevision = draftTextRevision
     let questionPersisted = false
-    const consumeDraft = () => {
+    const consumeDraft = (persisted?: { readonly session: ChatSession; readonly reply: ChatSession['messages'][number] }) => {
       questionPersisted = true
+      if (persisted !== undefined && !disposed && state.session === null) {
+        state = { ...state, session: persisted.session, loaded: true }
+        emit()
+      }
       if (draftTextRevision !== sentDraftRevision) return
       draftText = ''
       saveDraft()
@@ -1039,15 +1067,29 @@ export const createChatScreenCore = (ports: ChatScreenPorts | null): ChatScreenC
   let draftText = ''
   let draftRevision = 0
   let draftTextRevision = 0
+  let editDraftRevision = 0
   let restoringDraft = false
   const DRAFT_SAVE_DEBOUNCE_MS = 300
+  const currentEditingDraft = ():
+    | import('../../shell/adapters/composerDraftStore.js').ComposerEditingDraft
+    | undefined =>
+    state.editing.messageId === null
+      ? undefined
+      : { messageId: state.editing.messageId, text: state.editing.draft }
+  const persistCurrentDraft = (): void => {
+    const editing = currentEditingDraft()
+    const saving = editing === undefined
+      ? ports?.draft?.save(draftText)
+      : ports?.draft?.save(draftText, editing)
+    void saving?.catch(() => logFailure('chat.draft-save-failed', {}))
+  }
   const flushDraftSave = (): void => {
     if (draftSaveTimer !== null) {
       clearTimeout(draftSaveTimer)
       draftSaveTimer = null
     }
     draftSaveDirty = false
-    void ports?.draft?.save(draftText).catch(() => logFailure('chat.draft-save-failed', {}))
+    persistCurrentDraft()
   }
   const saveDraft = (immediate = true): void => {
     if (immediate) {
@@ -1062,8 +1104,13 @@ export const createChatScreenCore = (ports: ChatScreenPorts | null): ChatScreenC
       draftSaveTimer = null
       if (!draftSaveDirty) return
       draftSaveDirty = false
-      void ports?.draft?.save(draftText).catch(() => logFailure('chat.draft-save-failed', {}))
+      persistCurrentDraft()
     }, DRAFT_SAVE_DEBOUNCE_MS)
+  }
+  onEditingCleared = () => {
+    if (!restoringDraft) {
+      saveDraft(true)
+    }
   }
 
   const unsubscribePendingFiles = ports?.subscribePendingFiles?.(() => {
@@ -1072,6 +1119,23 @@ export const createChatScreenCore = (ports: ChatScreenPorts | null): ChatScreenC
       saveDraft(true)
     }
     settleSendGuard?.()
+    emit()
+  })
+  const unsubscribeSessionMeta = ports?.subscribeSessionMeta?.(({ sessionId, patch }) => {
+    if (disposed || state.session === null || state.session.id !== sessionId) return
+    const nextTitle = patch.title !== undefined ? patch.title : state.session.title
+    const nextPinnedAt = patch.hasPinnedAt ? patch.pinnedAt : state.session.pinnedAt
+    if (nextTitle === state.session.title && nextPinnedAt === state.session.pinnedAt) return
+    const nextSession: ChatSession = {
+      ...state.session,
+      title: nextTitle,
+    }
+    if (nextPinnedAt === undefined) {
+      delete (nextSession as { pinnedAt?: number }).pinnedAt
+    } else {
+      ;(nextSession as { pinnedAt?: number }).pinnedAt = nextPinnedAt
+    }
+    state = { ...state, session: nextSession }
     emit()
   })
 
@@ -1441,17 +1505,27 @@ export const createChatScreenCore = (ports: ChatScreenPorts | null): ChatScreenC
       if (state.chat.activeRequestId !== null) {
         return
       }
+      editDraftRevision += 1
       dispatch({ type: 'editBegin', messageId, draft: target.text })
+      saveDraft(true)
     },
 
     changeEditDraft(text: string): void {
       if (state.editing.messageId === null) {
         return
       }
+      const changed = text !== state.editing.draft
       dispatch({ type: 'editDraftChange', text })
+      if (changed) {
+        editDraftRevision += 1
+        saveDraft(false)
+      }
     },
 
     cancelEdit(): void {
+      if (state.editing.messageId !== null) {
+        editDraftRevision += 1
+      }
       dispatch({ type: 'editEnd' })
     },
 
@@ -1466,6 +1540,9 @@ export const createChatScreenCore = (ports: ChatScreenPorts | null): ChatScreenC
       }
       if (ports === null) {
         return
+      }
+      if (draftSaveDirty) {
+        flushDraftSave()
       }
       const useCase = ports.useCases.edit
       if (useCase === undefined) {
@@ -1492,8 +1569,7 @@ export const createChatScreenCore = (ports: ChatScreenPorts | null): ChatScreenC
       if (blockWhileSettling()) {
         return
       }
-      const diskPath = state.session === null ? null : toMessageItems(state.session)
-      if (diskPath !== null && !diskPath.some((message) => message.id === messageId)) {
+      if (state.session !== null && !hasVisibleMessageId(state.session, messageId)) {
         dispatch({
           type: 'notice',
           error: { code: 'chat-edit-not-allowed', retryable: false, message: '这条提问还没落库，暂时改不了它' },
@@ -1561,7 +1637,8 @@ export const createChatScreenCore = (ports: ChatScreenPorts | null): ChatScreenC
     }
     const sessionId = state.session.id
     const active = ports.stream.getActiveRound?.(sessionId)
-    if (active === undefined) {
+    const sessionBusy = active !== undefined || ports.stream.isSessionActive?.(sessionId) === true
+    if (!sessionBusy) {
       return
     }
     // 找到盘上对应的在途回复消息（切出再切回时重挂实时流与停止键，INV-02）。
@@ -1573,7 +1650,18 @@ export const createChatScreenCore = (ports: ChatScreenPorts | null): ChatScreenC
         break
       }
     }
-    if (targetReplyId === undefined) {
+    if (targetReplyId === undefined || active === undefined) {
+      // 首次落盘尚在写队列或流刚开始尚未广播首个分片时，仍先订阅终态完成通知，确保落定后必重读最新分支、绝不卡在旧快照。
+      unsubscribeCompletion?.()
+      unsubscribeCompletion = ports.stream.subscribeCompletion?.(sessionId, (finishedRoundId) => {
+        if (disposed || (active !== undefined && finishedRoundId !== '' && finishedRoundId !== active.roundId)) return
+        unsubscribeCompletion?.()
+        unsubscribeCompletion = null
+        void ports.useCases.load().then((reloaded) => {
+          if (disposed || !reloaded.ok) return
+          dispatch({ type: 'snapshotLoaded', session: reloaded.session })
+        }).catch(() => {})
+      }) ?? null
       return
     }
     const attachedReplyId = targetReplyId
@@ -1674,7 +1762,10 @@ export const createChatScreenCore = (ports: ChatScreenPorts | null): ChatScreenC
       const backgrounding = next.visibility === 'background'
       previous = next
       dispatch({ type: 'connectivity', connectivity: next.connectivity })
-      if (backgrounding && draftSaveDirty) flushDraftSave()
+      if (backgrounding) {
+        if (draftSaveDirty) flushDraftSave()
+        void ports?.flushStreamingCheckpoint?.().catch(() => logFailure('chat.checkpoint-flush-failed', {}))
+      }
       if (returning) void reconcileCheckpoints()
     })
   }
@@ -1733,17 +1824,42 @@ export const createChatScreenCore = (ports: ChatScreenPorts | null): ChatScreenC
     if (!disposed && state.session !== null) waitingAction?.()
     const recovery = reconcileCheckpoints()
     subscribeForeground()
-    if (ports.draft && draftRevision === 0) {
+    if (ports.draft && (draftRevision === 0 || editDraftRevision === 0)) {
       try {
         const saved = await ports.draft.load()
-        if (saved && !disposed && draftRevision === 0) {
-          draftText = saved.text
+        if (saved && !disposed) {
+          let staleEditing = false
           restoringDraft = true
           try {
-            ports.draft.restoreAttachments(saved.attachments)
-            chat({ type: 'draftChange', text: saved.text, composing: false })
+            if (draftRevision === 0) {
+              draftText = saved.text
+              ports.draft.restoreAttachments(saved.attachments)
+              chat({ type: 'draftChange', text: saved.text, composing: false })
+            }
+            if (
+              saved.editing !== undefined &&
+              editDraftRevision === 0 &&
+              state.editing.messageId === null &&
+              state.chat.activeRequestId === null
+            ) {
+              const canRestoreEditing = state.chat.messages.some(
+                (message) => message.id === saved.editing?.messageId && message.role === 'user',
+              )
+              if (canRestoreEditing) {
+                dispatch({
+                  type: 'editBegin',
+                  messageId: saved.editing.messageId,
+                  draft: saved.editing.text,
+                })
+              } else {
+                staleEditing = true
+              }
+            }
           } finally {
             restoringDraft = false
+          }
+          if (staleEditing) {
+            saveDraft(true)
           }
         }
       } catch {
@@ -1779,12 +1895,17 @@ export const createChatScreenCore = (ports: ChatScreenPorts | null): ChatScreenC
         clearTimeout(draftSaveTimer)
         draftSaveTimer = null
       }
+      // 刷新/流式生成中途切换对话卸载时，立即把已收到的流式增量刷盘，避免未满 800 字阈值的内容在切走期间滞留内存。
+      if (state.chat.activeRequestId !== null || roundInFlight !== null) {
+        void ports?.flushStreamingCheckpoint?.().catch(() => logFailure('chat.checkpoint-flush-failed', {}))
+      }
       disposed = true
       unsubscribeLifecycle?.()
       finishPresentation?.()
       stoppedRequest = null
       presentationWaiter = null
       unsubscribePendingFiles?.()
+      unsubscribeSessionMeta?.()
       settleSendGuard?.()
       afterHistoryLoaded = undefined
       listeners.clear()

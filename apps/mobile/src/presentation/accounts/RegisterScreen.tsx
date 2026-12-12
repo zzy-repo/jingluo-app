@@ -1,6 +1,7 @@
-/** 注册页渲染层：SettingsPageFrame 外壳 + SharedAuthCard 映射。 */
+/** 注册页渲染层：SettingsPageFrame 半透明液态玻璃外壳 + SharedAuthCard 映射。 */
 import type { ReactNode } from 'react'
 
+import { useUiTheme } from '@jingluo/ui-native'
 import { SettingsPageFrame } from '../settings/SettingsPageFrame.js'
 import { AuthGateCodeRow, AuthGateFieldError, AuthGateInput, AuthGateNotice, AuthGateSendCodeButton, AuthScrollContainer, SharedAuthCard } from './AuthGateParts.js'
 import { ACCOUNT_TEST_IDS, testId } from '@jingluo/ui-native/testIDs'
@@ -37,12 +38,13 @@ export interface RegisterScreenProps {
 }
 
 export function RegisterScreen(props: RegisterScreenProps): ReactNode {
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
   const { view, t, emailVerifyEnabled, invitationCodeEnabled } = props
   const errorKey = registerErrorCopyKey(view)
   const sendCodeErrorKey = sendCodeErrorCopyKey(view)
   const codeLabel = cooldownSeconds(view) > 0 ? t('auth.card.countdown', { seconds: cooldownSeconds(view) }) : t('auth.card.sendCode')
   return (
-    <SettingsPageFrame title={t('auth.sheet.title')} backdrop="opaque">
+    <SettingsPageFrame title={t('auth.sheet.title')} backdrop={isLiquidGlass ? 'transparent' : 'opaque'} fitContent={isLiquidGlass}>
       <AuthScrollContainer testID={ACCOUNT_TEST_IDS.registerScreen} insets={props.insets}>
         <SharedAuthCard
           mode="register"

@@ -1,5 +1,6 @@
 import { planContinue } from '../../../services/chat/pure/chatPlans.js'
 import { getReplyText } from '../../../services/chat/pure/reply.js'
+import type { AssistantMessage, Session } from '../../../services/contracts/chat.js'
 import { chatFail, chatOk, type ChatResult } from '../domain/result.js'
 import { loadSessionOrFail } from './loadSession.js'
 import type { ChatPorts } from './ports.js'
@@ -18,28 +19,35 @@ export const continueRound = (
   ports: ChatPorts,
   input: {
     sessionId: string
+    session?: Session
     messageId: string
     streamRoundId?: string
     billingRoundId?: string
     attempt?: number
     providerKind?: 'deepseek' | 'anthropic' | 'openai' | 'ours'
     beforeSettles?: BeforeRoundSettles
+    onInitialPersisted?: (persisted: { readonly session: Session; readonly reply: AssistantMessage }) => void
   },
 ): Promise<ChatResult<RoundOutcome>> =>
   withRoundCancellation(
     ports,
     input.sessionId,
     async (cancel) => {
-      const loaded = await loadSessionOrFail(ports, input.sessionId)
-      if (!loaded.ok) {
-        return loaded
+      let session: Session
+      if (input.session !== undefined && input.session.id === input.sessionId) {
+        session = input.session
+      } else {
+        const loaded = await loadSessionOrFail(ports, input.sessionId)
+        if (!loaded.ok) {
+          return loaded
+        }
+        session = loaded.value
       }
-      const session = loaded.value
       const plan = planContinue(session, input.messageId, { ...ports.plan, canContinue: ports.canContinue })
       const previous = plan?.prefix
       if (plan && previous) {
         if (!cancel.cancelled) {
-          return executeRound(ports, plan, cancel, undefined, input.streamRoundId, undefined, {
+          return executeRound(ports, plan, cancel, input.onInitialPersisted, input.streamRoundId, undefined, {
             ...(input.billingRoundId === undefined ? {} : { billingRoundId: input.billingRoundId }),
             ...(input.attempt === undefined ? {} : { attempt: input.attempt }),
             ...(input.providerKind === undefined ? {} : { providerKind: input.providerKind }),

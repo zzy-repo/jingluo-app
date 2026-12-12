@@ -38,6 +38,7 @@ import { StyleSheet, TextInput, useWindowDimensions } from 'react-native'
 
 import { TEST_IDS } from '../testIDs.js'
 import { useTokens } from '../theme/useTokens.js'
+import { useUiTheme } from '../theme/useTokens.js'
 import { AppText } from './Text.js'
 
 /** `card` = 聊天输入卡（24 圆角 / 白底 / 60 两行高）；`field` = 普通单行输入（10 圆角 / 36 高） */
@@ -79,6 +80,8 @@ export function Input(props: InputProps) {
   const invalid = props.errorText !== undefined && props.errorText !== ''
   const shape: InputShape = props.shape ?? (props.multiline === true ? 'card' : 'field')
   const isCard = shape === 'card'
+  const isDark = tokens.scheme === 'dark'
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
   /** `card` 的焦点态：`ChatInput.module.css:20-22` `&:focus-within` 换底色（不是加描边） */
   const [focused, setFocused] = useState(false)
   const { width: windowWidth } = useWindowDimensions()
@@ -139,15 +142,23 @@ export function Input(props: InputProps) {
             /* card 走旧版 issue #47「无边设计」：`ChatInput.module.css:12-14` 只有 `background: var(--dsw-alias-bg-skeleton)`
              * 与圆角，**没有 border** → 无描边 + `inputFill`；field 仍是 `OursServices.module.css:204-214` 的 1px 描边 + 白底。
              * 错误态永远保留描边（红边是把 `borderColor` 染红，边没了就什么都看不见）。 */
-            borderWidth: invalid || !isCard ? 1 : 0,
-            borderColor: invalid ? tokens.color.danger : focused && !isCard ? tokens.color.accent : 'transparent',
+            borderWidth: isLiquidGlass ? (invalid ? 1 : (!isCard ? StyleSheet.hairlineWidth : 0)) : (invalid || !isCard ? 1 : 0),
+            borderColor: invalid
+              ? tokens.color.danger
+              : focused && !isCard
+                ? tokens.color.accent
+                : (isLiquidGlass && !isCard ? (isDark ? 'rgba(216, 230, 255, 0.15)' : 'rgba(15, 23, 42, 0.09)') : 'transparent'),
             /* `.wrapper` 底色 `--dsw-alias-bg-skeleton`（`:14`），聚焦换 `--dsw-alias-interactive-bg-active`
              * （`:20-22`）。RN 这里立即切换（组件内不做 Animated 插值，过渡见 ChatComposer 的 0.18s 版） */
             backgroundColor: isCard
               ? focused
                 ? tokens.color.bgPressed
                 : tokens.color.inputFill
-              : tokens.color.bgSunken,
+              : !isLiquidGlass
+                ? tokens.color.bgSunken
+                : focused
+                  ? (isDark ? 'rgba(86, 134, 254, 0.12)' : 'rgba(57, 100, 254, 0.045)')
+                  : (isDark ? 'rgba(255, 255, 255, 0.06)' : 'rgba(255, 255, 255, 0.76)'),
             color: tokens.color.text,
             fontSize: tokens.type.body.fontSize,
             // `:10` 输入区行高 = `--line-height: 24px`（不是正文的 28）；field 沿用正文行高

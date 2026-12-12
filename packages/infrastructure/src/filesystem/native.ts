@@ -1327,3 +1327,330 @@ export const sweepPrivateImportFiles = async (
     return removed
   })
 }
+
+/* ── 流式 ZIP 落盘 / 随机切片读取 / 私有原件溢出暂存（大包导入导出防 OOM）──────── */
+
+const STREAM_WRITE_BUFFER_BYTES = 512 * 1024
+let streamTempSeq = 0
+
+export type NativeStreamFileWriter = {
+  write(chunk: Uint8Array): Promise<void>
+  commit(): Promise<{ readonly uri: string; readonly byteLength: number }>
+  abort(): Promise<void>
+}
+
+const createBufferedUriWriter = (
+  mod: NativeFileSystemModule,
+  tempUri: string,
+  finalUri: string,
+  maxBytes?: number,
+): NativeStreamFileWriter => {
+  let handle: NativeFileHandle | undefined
+  let tempFile: NativeFileEntry | undefined
+  const buffer = new Uint8Array(STREAM_WRITE_BUFFER_BYTES)
+  let buffered = 0
+  let written = 0
+  let closed = false
+
+  const ensureOpen = (): NativeFileHandle => {
+    if (handle !== undefined) return handle
+    const slash = tempUri.lastIndexOf('/')
+    if (slash > 0) {
+      const dir = new mod.Directory(tempUri.slice(0, slash))
+      if (!dir.exists) {
+        dir.create({ intermediates: true, idempotent: true })
+      }
+    }
+    const file = new mod.File(tempUri)
+    if (file.exists) {
+      file.delete()
+    }
+    tempFile = file
+    handle = file.open()
+    return handle
+  }
+
+  const flushBuffer = async (): Promise<void> => {
+    if (buffered === 0) return
+    const active = ensureOpen()
+    const slice = buffer.subarray(0, buffered)
+    active.offset = written
+    // Copy slice so downstream native implementations holding buffer asynchronously cannot see mutations.
+    await active.writeBytes(slice.slice())
+    written += buffered
+    buffered = 0
+  }
+
+  const cleanupTemp = (): void => {
+    if (handle !== undefined) {
+      closeHandleQuietly(handle)
+      handle = undefined
+    }
+    if (tempFile !== undefined) {
+      try {
+        if (tempFile.exists) tempFile.delete()
+      } catch {
+        // Ignore best-effort cleanup error.
+      }
+      tempFile = undefined
+    }
+  }
+
+  return {
+    write: (chunk) =>
+      runUri(finalUri, async () => {
+        if (closed) {
+          throw new FilePortError('unavailable', 'stream writer is already closed')
+        }
+        const bytes = assertBytes(chunk)
+        if (bytes.byteLength === 0) return
+        if (maxBytes !== undefined && written + buffered + bytes.byteLength > maxBytes) {
+          closed = true
+          cleanupTemp()
+          throw new RangeError('picked-file-too-large')
+        }
+        let cursor = 0
+        while (cursor < bytes.byteLength) {
+          const room = STREAM_WRITE_BUFFER_BYTES - buffered
+          const take = Math.min(room, bytes.byteLength - cursor)
+          buffer.set(bytes.subarray(cursor, cursor + take), buffered)
+          buffered += take
+          cursor += take
+          if (buffered === STREAM_WRITE_BUFFER_BYTES) {
+            await flushBuffer()
+          }
+        }
+      }),
+    commit: () =>
+      runUri(finalUri, async () => {
+        if (closed) {
+          throw new FilePortError('unavailable', 'stream writer is already closed')
+        }
+        ensureOpen()
+        await flushBuffer()
+        closed = true
+        if (handle !== undefined) {
+          closeHandleQuietly(handle)
+          handle = undefined
+        }
+        const source = tempFile ?? new mod.File(tempUri)
+        tempFile = undefined
+        if (tempUri !== finalUri) {
+          const target = new mod.File(finalUri)
+          try {
+            if (typeof source.move === 'function') {
+              await source.move(target, { overwrite: true })
+            } else {
+              if (target.exists) target.delete()
+              const r = source.open()
+              const w = target.open()
+              let at = 0
+              try {
+                for (;;) {
+                  const piece = await r.readBytes(STREAM_WRITE_BUFFER_BYTES)
+                  if (!(piece instanceof Uint8Array) || piece.byteLength === 0) break
+                  w.offset = at
+                  await w.writeBytes(piece)
+                  at += piece.byteLength
+                  if (written > 0 && at >= written) break
+                }
+              } finally {
+                closeHandleQuietly(r)
+                closeHandleQuietly(w)
+              }
+              if (source.exists) source.delete()
+            }
+          } catch (error) {
+            try {
+              if (source.exists) source.delete()
+            } catch {}
+            throw error
+          }
+        }
+        return { uri: finalUri, byteLength: written }
+      }),
+    abort: async () => {
+      closed = true
+      cleanupTemp()
+    },
+  }
+}
+
+/** 流式写入缓存目录下的导出文件（峰值缓冲 512KiB，写完原子就位，中断自动删半成品）。 */
+export const openCacheWriteStream = (
+  fileName: string,
+  options: NativeUriIoOptions = {},
+): NativeStreamFileWriter => {
+  const mod = resolveModule(options)
+  if (!CACHE_FILE_NAME.test(fileName)) {
+    throw new TypeError(`cache file name must match ${String(CACHE_FILE_NAME)}, got ${fileName}`)
+  }
+  streamTempSeq += 1
+  const cacheUri = trimTrailing(toUri(mod.Paths.cache, 'Paths.cache'))
+  const finalUri = `${cacheUri}/${fileName}`
+  const tempUri = `${cacheUri}/.partial-${Date.now().toString(36)}-${streamTempSeq}-${fileName}`
+  return createBufferedUriWriter(mod, tempUri, finalUri)
+}
+
+/** 流式写入私有导入暂存区（例如 HTTP 链接下载 ZIP 流式落盘，超 maxBytes 立即中止并清零临时文件）。 */
+export const openPrivateImportWriteStream = (
+  options: PrivateImportStageOptions,
+): NativeStreamFileWriter => {
+  const mod = resolveModule(options)
+  const targetName = privateImportFileName(options.fileName)
+  streamTempSeq += 1
+  const dirUri = privateImportDirUri(mod)
+  const finalUri = `${dirUri}/${targetName}`
+  const tempUri = `${dirUri}/${PRIVATE_IMPORT_FILE_PREFIX}part-${Date.now().toString(36)}-${streamTempSeq}.tmp`
+  return createBufferedUriWriter(mod, tempUri, finalUri, options.maxBytes)
+}
+
+export type NativeRandomAccessReader = {
+  readonly size: number
+  readSlice(start: number, length: number): Promise<Uint8Array>
+  close(): Promise<void>
+}
+
+/** 打开本地 `file://` 归档句柄做随机偏移切片读取（无需将 200MiB ZIP 整份装入 JS 堆）。 */
+export const openUriRandomAccessReader = (
+  uri: string,
+  options: NativeUriIoOptions = {},
+): NativeRandomAccessReader => {
+  const mod = resolveModule(options)
+  const file = new mod.File(uri)
+  if (!file.exists) {
+    throw new FilePortError('not_found', `no such file: ${uri}`)
+  }
+  const size = file.size
+  if (!Number.isSafeInteger(size) || size < 0) {
+    throw new FilePortError('corrupt', `invalid file size for ${uri}`)
+  }
+  if (options.maxBytes !== undefined && size > options.maxBytes) {
+    throw new RangeError('picked-file-too-large')
+  }
+  let handle: NativeFileHandle | undefined = file.open()
+  let queue: Promise<unknown> = Promise.resolve()
+
+  return {
+    size,
+    readSlice: (start, length) => {
+      const task = queue.catch(() => undefined).then(() =>
+        runUri(uri, async () => {
+          if (handle === undefined) {
+            throw new FilePortError('unavailable', 'random-access reader is closed')
+          }
+          if (!Number.isSafeInteger(start) || !Number.isSafeInteger(length) || start < 0 || length < 0 || start + length > size) {
+            throw new RangeError('slice-out-of-bounds')
+          }
+          if (length === 0) return new Uint8Array(0)
+          const out = new Uint8Array(length)
+          let at = 0
+          while (at < length) {
+            handle.offset = start + at
+            const piece = await handle.readBytes(length - at)
+            if (!(piece instanceof Uint8Array) || piece.byteLength === 0 || piece.byteLength > length - at) {
+              throw new FilePortError('corrupt', `unexpected EOF while slicing ${uri}`)
+            }
+            out.set(piece, at)
+            at += piece.byteLength
+          }
+          return out
+        }),
+      )
+      queue = task
+      return task
+    },
+    close: async () => {
+      const current = handle
+      handle = undefined
+      if (current !== undefined) {
+        closeHandleQuietly(current)
+      }
+    },
+  }
+}
+
+export type PrivateArchiveSpillEntryWriter = {
+  write(chunk: Uint8Array): Promise<void>
+  finish(): Promise<{
+    readonly byteLength: number
+    readonly sha256: string
+    readonly readBytes: () => Promise<Uint8Array>
+  }>
+  abort(): Promise<void>
+}
+
+export type PrivateArchiveSpillStore = {
+  openEntryWriter(): PrivateArchiveSpillEntryWriter
+  cleanup(): Promise<void>
+}
+
+/**
+ * 导入解压期二进制附件的私有磁盘溢出池（`<cache>/legacy-import/` 下）：
+ * 解压出的附件原件直接流式写盘并同步累计 SHA-256，在用户选择导入策略与结构校验期间零原件驻留 JS 堆；
+ * 提交阶段按需逐个 `readBytes()` 读取，结束后 `cleanup()` 一键清空。
+ */
+export const createPrivateArchiveSpillStore = (
+  options: NativeUriIoOptions = {},
+): PrivateArchiveSpillStore => {
+  const mod = resolveModule(options)
+  streamTempSeq += 1
+  const runTag = `${Date.now().toString(36)}-${streamTempSeq}`
+  const dirUri = privateImportDirUri(mod)
+  const trackedUris = new Set<string>()
+  let entrySeq = 0
+  let cleaned = false
+
+  return {
+    openEntryWriter(): PrivateArchiveSpillEntryWriter {
+      if (cleaned) {
+        throw new FilePortError('unavailable', 'archive spill store already cleaned up')
+      }
+      entrySeq += 1
+      const targetUri = `${dirUri}/${PRIVATE_IMPORT_FILE_PREFIX}spill-${runTag}-${entrySeq}.bin`
+      trackedUris.add(targetUri)
+      const writer = createBufferedUriWriter(mod, `${targetUri}.part`, targetUri)
+      const hasher = createSha256Stream()
+      let totalBytes = 0
+      return {
+        async write(chunk: Uint8Array): Promise<void> {
+          if (chunk.byteLength === 0) return
+          hasher.update(chunk)
+          totalBytes += chunk.byteLength
+          await writer.write(chunk)
+        },
+        async finish() {
+          const committed = await writer.commit()
+          const sha256 = hasher.digest()
+          return {
+            byteLength: committed.byteLength === totalBytes ? totalBytes : committed.byteLength,
+            sha256,
+            readBytes: () => readUriBytesChunked(targetUri, { ...options, maxBytes: Math.max(1, totalBytes) }),
+          }
+        },
+        async abort(): Promise<void> {
+          await writer.abort()
+          trackedUris.delete(targetUri)
+          try {
+            const f = new mod.File(targetUri)
+            if (f.exists) f.delete()
+          } catch {}
+        },
+      }
+    },
+    async cleanup(): Promise<void> {
+      cleaned = true
+      for (const uri of [...trackedUris]) {
+        trackedUris.delete(uri)
+        try {
+          const f = new mod.File(uri)
+          if (f.exists) f.delete()
+        } catch {}
+        try {
+          const part = new mod.File(`${uri}.part`)
+          if (part.exists) part.delete()
+        } catch {}
+      }
+    },
+  }
+}

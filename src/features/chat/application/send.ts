@@ -1,6 +1,6 @@
 import type { Cancellation } from '../ports/chatTransport.js'
 import { planSend, type SendFile } from '../../../services/chat/pure/chatPlans.js'
-import type { Session } from '../../../services/contracts/chat.js'
+import type { AssistantMessage, Session } from '../../../services/contracts/chat.js'
 import { chatFail } from '../domain/result.js'
 import type { ChatPorts } from './ports.js'
 import { runRound, type BeforeRoundSettles, type RoundOutcome } from './runRound.js'
@@ -25,7 +25,7 @@ export const sendRound = async (
     providerKind?: 'deepseek' | 'anthropic' | 'openai' | 'ours'
     cancellation?: Cancellation
     /** Observe the initial durable write, independently of the model response. */
-    onQuestionPersisted?: () => void
+    onQuestionPersisted?: (persisted: { readonly session: Session; readonly reply: AssistantMessage }) => void
     beforeSettles?: BeforeRoundSettles
   }
 ): Promise<ChatResult<RoundOutcome>> => {

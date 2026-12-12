@@ -12,7 +12,7 @@
 import type { ReactNode } from 'react'
 import { StyleSheet, Text as RNText, TextInput, View } from 'react-native'
 
-import { Button, pickTokens, useTokens } from '@jingluo/ui-native'
+import { Button, pickTokens, useTokens, useUiTheme } from '@jingluo/ui-native'
 
 import type { InviteBindMode, InviteBindState } from './inviteBindModel.js'
 
@@ -35,13 +35,27 @@ export interface InviteBindViewProps {
 
 export function InviteBindView(props: InviteBindViewProps): ReactNode {
   const tokens = useTokens()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
+  const isDark = tokens.scheme === 'dark'
   const { t, mode, state } = props
   if (mode === 'hidden') {
     return null
   }
   if (mode === 'bound') {
     return (
-      <View testID={INVITE_BIND_DONE_TEST_ID} style={[styles.guide, { backgroundColor: tokens.color.bgLayer3 }]}>
+      <View
+        testID={INVITE_BIND_DONE_TEST_ID}
+        style={[
+          styles.guide,
+          isLiquidGlass
+            ? {
+                backgroundColor: isDark ? 'rgba(255, 255, 255, 0.05)' : 'rgba(255, 255, 255, 0.62)',
+                borderWidth: StyleSheet.hairlineWidth,
+                borderColor: isDark ? 'rgba(216, 230, 255, 0.14)' : 'rgba(15, 23, 42, 0.07)',
+              }
+            : { backgroundColor: tokens.color.bgLayer3 },
+        ]}
+      >
         <RNText style={[styles.guideTitle, { color: tokens.color.text }]}>{t('inviteBindDone')}</RNText>
         <RNText style={[metrics.type.caption, styles.hint, { color: tokens.color.textMuted }]}>
           {t('inviteBindDoneHint')}
@@ -69,7 +83,15 @@ export function InviteBindView(props: InviteBindViewProps): ReactNode {
           editable={!state.busy}
           style={[
             styles.input,
-            { borderColor: tokens.color.border, backgroundColor: tokens.color.bg, color: tokens.color.text },
+            isLiquidGlass
+              ? {
+                  borderWidth: StyleSheet.hairlineWidth,
+                  borderRadius: 12,
+                  borderColor: isDark ? 'rgba(216, 230, 255, 0.18)' : 'rgba(15, 23, 42, 0.10)',
+                  backgroundColor: isDark ? 'rgba(255, 255, 255, 0.065)' : 'rgba(255, 255, 255, 0.78)',
+                  color: tokens.color.text,
+                }
+              : { borderColor: tokens.color.border, backgroundColor: tokens.color.bg, color: tokens.color.text },
           ]}
         />
         <View style={styles.actionSlot}>

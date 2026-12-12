@@ -56,6 +56,7 @@ export interface MobileTitleDeps {
   readonly baseUrl: string
   readonly resolveEndpoint?: () => Promise<MobileTitleEndpoint | null>
   readonly readApiKey?: () => Promise<string | null> | string | null
+  readonly isResponsesUnsupported?: (baseUrl: string) => Promise<boolean> | boolean
   /** 模型名：端点没给就用这个（页面上当前选中的模型） */
   readonly fallbackModel?: string
   readonly log?: (event: string, detail: Record<string, unknown>) => void
@@ -171,7 +172,7 @@ export const createMobileTitleGenerator = (deps: MobileTitleDeps): ((text: strin
     try {
       const endpoint = deps.resolveEndpoint === undefined ? null : await deps.resolveEndpoint()
       const base = (endpoint?.baseUrl ?? deps.baseUrl).trim().replace(/\/+$/, '')
-      if (endpoint?.protocol === 'anthropic') {
+      if (endpoint?.protocol === 'anthropic' || (base !== '' && (await deps.isResponsesUnsupported?.(base)))) {
         log('title.skip', { reason: 'responses-unsupported' })
         return localFallback
       }

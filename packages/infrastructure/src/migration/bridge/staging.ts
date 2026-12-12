@@ -551,6 +551,12 @@ const stageSnapshotInto = async (
     await tx.putMeta(STAGING_META_KEYS.sourceFingerprint, snapshot.sourceFingerprint)
     await tx.putMeta(STAGING_META_KEYS.exportedAt, String(snapshot.exportedAt))
     await tx.putMeta(STAGING_META_KEYS.stagingStartedAt, String(deps.clock.now()))
+    if (snapshot.quarantinedAttachments !== undefined && snapshot.quarantinedAttachments.length > 0) {
+      await tx.putMeta(STAGING_META_KEYS.quarantinedAttachments, canonicalJson(snapshot.quarantinedAttachments))
+    }
+    if (snapshot.healedAnomalies !== undefined && snapshot.healedAnomalies.length > 0) {
+      await tx.putMeta(STAGING_META_KEYS.healedAnomalies, canonicalJson(snapshot.healedAnomalies))
+    }
   })
   batches += 1
 

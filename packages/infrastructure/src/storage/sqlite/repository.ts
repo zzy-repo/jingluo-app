@@ -77,6 +77,7 @@ export type SqliteSessionRepository<
   TSummary extends SessionLike = SessionLike,
 > = SessionRepositoryWithFiles<TSession, TSummary> & RecentHistoryReader & {
   loadStartupSessionSample(requestedId?: string): Promise<TSummary[]>
+  loadSessionMeta(sessionId: string): Promise<{ readonly title: string; readonly pinnedAt?: number } | undefined>
   loadInterruptedReplySessionIds(): Promise<readonly string[]>
   saveRoundChanges(session: TSession, replyId: string, previous?: TSession, guard?: () => boolean): Promise<void>
   saveSession(session: TSession, files?: readonly StoredFile[] | (() => boolean), guard?: () => boolean): Promise<void>
@@ -576,9 +577,24 @@ export const createSqliteSessionRepository = <
     return blocks
   }
 
-  const loadFiles = async (scope: SqliteTransactionScope, keys: readonly string[]): Promise<Map<string, unknown[]>> => {
-    const refs = await loadByKeys(scope, 'SELECT message_key, attachment_id, ordinal FROM message_attachments WHERE message_key', keys, ' ORDER BY ordinal ASC')
-    const slots = await loadByKeys(scope, 'SELECT message_key, ordinal, parser_version FROM message_attachment_versions WHERE message_key', keys)
+  const loadFiles = async (scope: SqliteTransactionScope, keys: readonly string[], sessionId?: string): Promise<Map<string, unknown[]>> => {
+    if (keys.length === 0) return new Map()
+    let refs: SqlRow[]
+    if (sessionId !== undefined) {
+      const allSessionRefs = await all(
+        scope,
+        'SELECT message_key, attachment_id, ordinal FROM message_attachments WHERE session_id = ? ORDER BY message_key ASC, ordinal ASC',
+        [sessionId],
+      )
+      if (allSessionRefs.length === 0) return new Map()
+      const keySet = new Set(keys)
+      refs = allSessionRefs.filter((ref) => typeof ref.message_key === 'string' && keySet.has(ref.message_key))
+    } else {
+      refs = await loadByKeys(scope, 'SELECT message_key, attachment_id, ordinal FROM message_attachments WHERE message_key', keys, ' ORDER BY ordinal ASC')
+    }
+    if (refs.length === 0) return new Map()
+    const attachedKeys = [...new Set(refs.map((ref) => asText(ref.message_key, 'message_attachments.message_key')))]
+    const slots = await loadByKeys(scope, 'SELECT message_key, ordinal, parser_version FROM message_attachment_versions WHERE message_key', attachedKeys)
     const versions = new Map<string, Map<number, string>>()
     for (const slot of slots) {
       const key = asText(slot.message_key, 'message_attachment_versions.message_key')
@@ -618,7 +634,7 @@ export const createSqliteSessionRepository = <
       return { key: messageKeyOf(sessionId, id), message, splitField: splitFieldOfRole(message.role) }
     })
     const blocks = await loadBlocks(scope, decoded.filter(({ splitField }) => splitField === 'blocks').map(({ key }) => key))
-    const files = await loadFiles(scope, decoded.filter(({ splitField }) => splitField === 'files').map(({ key }) => key))
+    const files = await loadFiles(scope, decoded.filter(({ splitField }) => splitField === 'files').map(({ key }) => key), sessionId)
     const messages = decoded.map(({ key, message, splitField }) => {
       if (splitField === 'blocks') message.blocks = blocks.get(key) ?? []
       if (splitField === 'files') message.files = files.get(key) ?? []
@@ -658,8 +674,6 @@ export const createSqliteSessionRepository = <
 
   const loadRecentHistoryPage: RecentHistoryReader['loadRecentHistoryPage'] = async (sessionId, limit, beforeMessageId) => {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 256) throw new RangeError('Invalid history page size')
-    // Share imports have legacy root repair rules which require the domain's complete tree.
-    if (sessionId.startsWith('deepseek-share-')) return undefined
     return await runInTransaction(driver, async (scope) => {
       const row = await get(scope, 'SELECT schema_version, payload FROM sessions WHERE id = ?', [sessionId])
       if (row === undefined) return undefined
@@ -667,6 +681,8 @@ export const createSqliteSessionRepository = <
       const envelope = parseJsonObject(asText(row.payload, 'sessions.payload'), `会话 ${sessionId}`)
       if (typeof envelope.title !== 'string') return undefined
       const tip = envelope[historyTipField]
+      // Legacy #281 share imports without a verified root->tip chain still require domain root recovery.
+      if (sessionId.startsWith('deepseek-share-') && typeof tip !== 'string' && tip !== null) return undefined
       if (typeof tip === 'string' || tip === null) {
         let key = tip === null ? null : messageKeyOf(sessionId, tip)
         let child: unknown = null
@@ -830,6 +846,25 @@ export const createSqliteSessionRepository = <
       }
       return summary as unknown as TSummary
     })
+  }
+
+  const loadSessionMeta = async (
+    sessionId: string,
+  ): Promise<{ readonly title: string; readonly pinnedAt?: number } | undefined> => {
+    const row = await get(
+      readScope,
+      'SELECT title, pinned_at, schema_version FROM sessions WHERE id = ?',
+      [sessionId],
+    )
+    if (row === undefined) {
+      return undefined
+    }
+    assertSupportedSchemaVersion('sessions', asInteger(row.schema_version, 'sessions.schema_version'))
+    const title = asText(row.title, 'sessions.title')
+    if (row.pinned_at !== null && row.pinned_at !== undefined) {
+      return { title, pinnedAt: asInteger(row.pinned_at, 'sessions.pinned_at') }
+    }
+    return { title }
   }
 
   type FilePayload = { readonly bytes: Uint8Array; readonly mimeType: string }
@@ -1742,6 +1777,7 @@ export const createSqliteSessionRepository = <
   return {
     loadSessionSummaries: () => loadSessionSummaries(),
     loadStartupSessionSample: (requestedId) => loadSessionSummaries(true, requestedId),
+    loadSessionMeta,
     loadInterruptedReplySessionIds,
     searchHistory: createIndexedHistorySearch(driver),
     loadRecentHistoryPage,

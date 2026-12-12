@@ -10,7 +10,7 @@ import { reply, userMessage } from '../helpers/chat-message-fixtures.mjs'
 const react = fixtureUrl('domain06-07/mini-react.mjs')
 installTsResolve({
   stubs: {
-    '@jingluo/ui-native': inlineModule("export const SiteThumbnails = 'site-thumbnails'"),
+    '@jingluo/ui-native': inlineModule("export const SiteThumbnails = 'site-thumbnails'; export const pickTokens = () => ({ space: {}, radius: {}, layout: {} })"),
   },
   onResolve: (specifier, { parentURL }) =>
     parentURL?.endsWith('/useChatReplyExtras.tsx') && (specifier === 'react' || specifier === 'react/jsx-runtime')

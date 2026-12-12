@@ -60,6 +60,7 @@ export const SEND_GUARD_COPY = {
   sendBlockedNoApiKey: zh['mobileChat.sendGuard.noApiKey'],
   sendBlockedManagedKeyMissing: zh['mobileChat.sendGuard.managedKeyMissing'],
   settingsApiKeyFormatBlocked: zh['mobileChat.sendGuard.apiKeyFormatBlocked'],
+  sendBlockedProtocolUnsupported: zh['mobileChat.sendGuard.protocolUnsupported'],
   sendBlockedBaseUrlEmpty: zh['mobileChat.sendGuard.baseUrlEmpty'],
   sendBlockedBaseUrlNoProtocol: zh['mobileChat.sendGuard.baseUrlNoProtocol'],
   sendBlockedBaseUrlEndpointPath: zh['mobileChat.sendGuard.baseUrlEndpointPath'],
@@ -237,7 +238,7 @@ export const checkSendGuard = (input: SendGuardInput): SendGuardVerdict => {
   if (input.unsupportedProtocol === true) {
     return block(
       'protocol_unsupported',
-      '当前模型来源协议暂不支持聊天发送，请切换为内置服务或 OpenAI 兼容渠道',
+      SEND_GUARD_COPY.sendBlockedProtocolUnsupported,
       SEND_GUARD_COPY.sendBlockedOpenModels,
       'models'
     )

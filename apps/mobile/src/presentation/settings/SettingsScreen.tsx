@@ -48,9 +48,15 @@ import {
   IconWalletOutline16,
   Select,
   itemTestId,
+  GlassSurface,
+  elevationStyle,
   testId,
   pickTokens,
+  useGlassControlSheen,
+  useGlassModalBackdropEffect,
   useTokens,
+  useUiTheme,
+  type UiTheme,
 } from '@jingluo/ui-native'
 import { SETTINGS_CONTENT_PADDING_H, SettingsDialogShell } from '@jingluo/ui-native/settings'
 
@@ -80,7 +86,6 @@ import { usePreferenceSettings } from './usePreferenceSettings.js'
 import { FeedbackSheet } from './FeedbackSheet.js'
 import { useShareImport } from './useShareImport.js'
 import { ShareBrowserDialog } from './ShareBrowserDialog.js'
-import { canonicalSharePage } from './shareBrowserBridge.js'
 import { DataBackupFields, readDataBackupSurface } from './DataBackupFields.js'
 import type { SettingsPage } from './settingsNavContext.js'
 import { useSettingsNav, type SettingsExternalRoute } from './settingsNavContext.js'
@@ -310,7 +315,7 @@ const useOpenSettingsPage = (): ((page: SettingsPage) => void) => {
 type IconRenderer = (props: { size?: number; color?: string }) => ReactNode
 
 const renderRowIcon = (Icon: IconRenderer, tokens: Tokens): ReactNode => (
-  <Icon size={ICON_SIZE} color={tokens.color.textSecondary} />
+  <Icon size={ICON_SIZE} color={tokens.uiTheme === 'liquid-glass' ? tokens.color.text : tokens.color.textSecondary} />
 )
 
 /**
@@ -428,18 +433,25 @@ export const SettingsGroup = (props: {
   readonly children: ReactNode
 }): ReactNode => {
   const tokens = useTokens()
+  const isLiquidGlass = tokens.uiTheme === 'liquid-glass'
+  const groupTitleColor = isLiquidGlass
+    ? (tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.46)' : 'rgba(0, 0, 0, 0.44)')
+    : tokens.color.groupTitle
   return (
     <View style={{ marginBottom: props.last === true ? GROUP_GAP_LAST : GROUP_GAP }}>
       {props.title === null || props.title === undefined ? null : (
         <RNText
           accessibilityRole="header"
           numberOfLines={1}
-          style={[styles.groupTitle, { color: tokens.color.groupTitle }]}
+          style={[styles.groupTitle, { color: groupTitleColor }]}
         >
           {props.title}
         </RNText>
       )}
-      <SectionCard testID={props.testID} style={[styles.card, { paddingVertical: 0, gap: 0, borderRadius: CARD_RADIUS }]}>
+      <SectionCard
+        testID={props.testID}
+        style={[styles.card, { paddingVertical: 0, gap: 0, borderRadius: isLiquidGlass ? 24 : CARD_RADIUS }]}
+      >
         {props.children}
       </SectionCard>
     </View>
@@ -452,8 +464,20 @@ export const SettingsCard = (props: {
   readonly style?: { readonly marginBottom?: number }
   readonly children: ReactNode
 }): ReactNode => {
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
   return (
-    <SectionCard testID={props.testID} style={[styles.card, { paddingVertical: 0, gap: 0, borderRadius: CARD_RADIUS, marginBottom: props.style?.marginBottom ?? 0 }]}>
+    <SectionCard
+      testID={props.testID}
+      style={[
+        styles.card,
+        {
+          paddingVertical: 0,
+          gap: 0,
+          borderRadius: isLiquidGlass ? 24 : CARD_RADIUS,
+          marginBottom: props.style?.marginBottom ?? 0,
+        },
+      ]}
+    >
       {props.children}
     </SectionCard>
   )
@@ -468,19 +492,24 @@ export const SettingsCard = (props: {
  * overlay 时改成 `position: absolute` 贴在父节点上沿（父节点必须是行的外层容器），
  * 不参与高度计算；其余非一级行的块（思考过程 / 回车键等）保持流式，行为不变。
  */
-export const CardDivider = (props: { readonly inset?: number; readonly overlay?: boolean }): ReactNode => {
+export const CardDivider = (props: { readonly inset?: number; readonly overlay?: boolean; readonly edgePadding?: number }): ReactNode => {
   const tokens = useTokens()
+  const dividerColor =
+    tokens.uiTheme === 'liquid-glass'
+      ? (tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.065)' : 'rgba(0, 0, 0, 0.055)')
+      : tokens.color.borderSoft
   const inset = props.inset === undefined ? ROW_DIVIDER_INSET : props.inset
+  const edgePad = props.edgePadding ?? 0
   if (props.overlay === true) {
     return (
       <View
         // 纯装饰：不拦截触摸，落在这 1dp 上的点击直接归下层的行（Pressable）
         pointerEvents="none"
-        style={[styles.dividerOverlay, { left: inset, backgroundColor: tokens.color.borderSoft }]}
+        style={[styles.dividerOverlay, { left: edgePad + inset, right: edgePad, backgroundColor: dividerColor }]}
       />
     )
   }
-  return <View style={[styles.divider, { marginLeft: inset, backgroundColor: tokens.color.borderSoft }]} />
+  return <View style={[styles.divider, { marginLeft: inset, backgroundColor: dividerColor }]} />
 }
 
 /**
@@ -597,7 +626,7 @@ export const SettingsRow = (props: {
       <View style={rowStyle}>{content}</View>
       {/* 分隔线仍是 Pressable 的子节点（点上沿那 1dp 照样触发本行），但绝对定位、不占高度：
           行恒为 minHeight 56，带线与不带线一致 */}
-      {props.dividerBefore === true ? <CardDivider overlay inset={props.dividerInset ?? (props.icon == null ? 0 : ROW_DIVIDER_INSET)} /> : null}
+      {props.dividerBefore === true ? <CardDivider overlay edgePadding={CARD_PADDING_H} inset={props.dividerInset ?? (props.icon == null ? 0 : ROW_DIVIDER_INSET)} /> : null}
     </Pressable>
   )
 }
@@ -727,6 +756,7 @@ export function SettingsHomePage(props: SettingsScreenProps): ReactNode {
   }
 
   const tokens = useTokens()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
   const { view, t } = props
   const themeRow = view.preferenceRows.find((row) => row.id === 'theme') ?? null
   const announcements = useAnnouncements()
@@ -774,7 +804,13 @@ export function SettingsHomePage(props: SettingsScreenProps): ReactNode {
           testID={testId('settings', 'themeOption')}
           icon={renderRowIcon(IconLightOutline16, tokens)}
           label={t('settingsRowAppearance')}
-          value={themeRow === null ? null : t(themeRow.valueKey)}
+          value={
+            themeRow === null
+              ? null
+              : isLiquidGlass
+                ? `${t('settingsUiThemeLiquidGlassOption')} · ${t(themeRow.valueKey)}`
+                : t(themeRow.valueKey)
+          }
           chevron
           onPress={() => {
             openSettingsPage('appearance')
@@ -1117,7 +1153,7 @@ export function SettingsAuthPage(_props: SettingsScreenProps): ReactNode {
      * 再套一层 `SettingsGroup`（卡内 16）就变成 16+16+20=52，输入框在 390 视口 x=68 / 宽 254，
      * 比基准（x=52 / 宽 286）每侧窄 16。直接放在页面 16 内距上：卡 x=16、输入 x=52。
      */
-    <View testID={testId('settings', 'authCardHost')} style={{ marginBottom: GROUP_GAP_LAST }}>
+    <View testID={testId('settings', 'authCardHost')} style={{ marginBottom: 4 }}>
       <AccountAuthCard
         onSubmit={submitAuth}
         onDismiss={() => setAuthOpen(false)}
@@ -1150,6 +1186,7 @@ export const formatAccountId = (raw: string): string => {
 
 export function SettingsProfilePage(props: SettingsScreenProps): ReactNode {
   const tokens = useTokens()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
   const { t } = props
   const account = useAccountEntry()
   const email = account.email ?? ''
@@ -1238,7 +1275,7 @@ export function SettingsProfilePage(props: SettingsScreenProps): ReactNode {
             }
           })
         }}
-        style={[styles.logoutCard, { backgroundColor: tokens.color.bg, opacity: account.busy ? 0.5 : 1 }]}
+        style={({ pressed }) => [styles.logoutCard, isLiquidGlass ? { overflow: 'hidden', backgroundColor: pressed ? (tokens.scheme === 'dark' ? 'rgba(239, 68, 68, 0.16)' : 'rgba(239, 68, 68, 0.09)') : (tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.055)' : 'rgba(255, 255, 255, 0.76)'), borderWidth: StyleSheet.hairlineWidth, borderColor: tokens.scheme === 'dark' ? 'rgba(255, 110, 110, 0.24)' : 'rgba(239, 68, 68, 0.16)', opacity: account.busy ? 0.5 : 1 } : { overflow: 'hidden', backgroundColor: pressed ? tokens.color.interactiveHover : tokens.color.bgElevated, opacity: account.busy ? 0.5 : 1 }]}
       >
         <RNText style={[styles.logoutText, { color: tokens.color.danger }]}>{t('auth.profile.logout')}</RNText>
       </Pressable>
@@ -1247,6 +1284,15 @@ export function SettingsProfilePage(props: SettingsScreenProps): ReactNode {
 }
 
 /* ── 子页：外观 ───────────────────────────────────────────────────────────── */
+
+const UI_THEME_OPTIONS: readonly {
+  readonly uiTheme: UiTheme
+  readonly labelKey: string
+  readonly testIdSuffix: string
+}[] = [
+  { uiTheme: 'classic', labelKey: 'settingsUiThemeClassicOption', testIdSuffix: 'uiThemeClassic' },
+  { uiTheme: 'liquid-glass', labelKey: 'settingsUiThemeLiquidGlassOption', testIdSuffix: 'uiThemeLiquidGlass' },
+]
 
 const THEME_OPTIONS: readonly {
   readonly pref: ThemePreference
@@ -1343,6 +1389,7 @@ const ReadingSizePanel = (props: {
     0,
     READING_SIZE_OPTIONS.findIndex((option) => option.value === value),
   )
+  const thumbSheen = useGlassControlSheen(tokens.scheme === 'dark', 'clear')
   const isDefault = value === 'standard'
   const [trackWidth, setTrackWidth] = useState(0)
   /**
@@ -1452,6 +1499,7 @@ const ReadingSizePanel = (props: {
    * 缩略图位置：拖动中用触点的**连续比例**（逐帧跟手），非拖动时由真实档位反推（吸附到六档）。
    * 松手那一下两者基本重合 —— 最终提交的正是终点位置对应的那一档。
    */
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
   const thumbRatio =
     dragX === null || trackWidth <= 0 ? index / steps : Math.min(Math.max(dragX, 0), trackWidth) / trackWidth
   const thumbOffset = trackWidth <= 0 ? 0 : thumbRatio * trackWidth
@@ -1480,12 +1528,37 @@ const ReadingSizePanel = (props: {
       </View>
 
       <View style={styles.sizePreview}>
-        <View style={[styles.sizePreviewBubble, styles.sizePreviewMine, { backgroundColor: tokens.color.accent }]}>
-          <RNText selectable style={[tokens.type.body, { color: tokens.color.onAccent }]}>
+        <View
+          style={[
+            styles.sizePreviewBubble,
+            styles.sizePreviewMine,
+            isLiquidGlass
+              ? {
+                  backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.10)' : 'rgba(0, 0, 0, 0.055)',
+                }
+              : { backgroundColor: tokens.color.accent },
+          ]}
+        >
+          <RNText
+            selectable
+            style={[
+              tokens.type.body,
+              { color: isLiquidGlass ? tokens.color.text : tokens.color.onAccent },
+            ]}
+          >
             {t('settingDialogReadingSample')}
           </RNText>
         </View>
-        <View style={[styles.sizePreviewBubble, { backgroundColor: tokens.color.interactiveHover }]}>
+        <View
+          style={[
+            styles.sizePreviewBubble,
+            isLiquidGlass
+              ? {
+                  backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.045)' : 'rgba(0, 0, 0, 0.032)',
+                }
+              : { backgroundColor: tokens.color.interactiveHover },
+          ]}
+        >
           <RNText selectable style={[tokens.type.body, { color: tokens.color.text }]}>
             {t('settingDialogReadingSampleReply')}
           </RNText>
@@ -1530,15 +1603,55 @@ const ReadingSizePanel = (props: {
           {...panResponder.panHandlers}
           style={styles.sizeTrack}
         >
-          <View pointerEvents="none" style={[styles.sizeTicks, { backgroundColor: tokens.color.interactiveHover }]}>
+          <View
+            pointerEvents="none"
+            style={[
+              styles.sizeTicks,
+              {
+                backgroundColor: isLiquidGlass
+                  ? (tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.12)' : 'rgba(0, 0, 0, 0.08)')
+                  : tokens.color.interactiveHover,
+              },
+            ]}
+          >
+            {isLiquidGlass && trackWidth > 0 ? (
+              <View
+                pointerEvents="none"
+                style={{
+                  position: 'absolute',
+                  left: 0,
+                  top: 0,
+                  bottom: 0,
+                  width: Math.max(6, thumbOffset),
+                  borderRadius: 999,
+                  backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.52)' : 'rgba(0, 0, 0, 0.42)',
+                }}
+              />
+            ) : null}
             {READING_SIZE_OPTIONS.map((option) => (
               <View key={option.value} style={[styles.sizeTick, { backgroundColor: tokens.color.textMuted }]} />
             ))}
           </View>
           <View
             pointerEvents="none"
-            style={[styles.sizeThumb, trackWidth <= 0 ? null : { left: thumbOffset - SIZE_THUMB / 2 }]}
-          />
+            style={[
+              styles.sizeThumb,
+              isLiquidGlass
+                ? {
+                    width: dragX !== null ? 40 : SIZE_THUMB,
+                    height: dragX !== null ? 28 : SIZE_THUMB,
+                    borderRadius: dragX !== null ? 14 : SIZE_THUMB / 2,
+                    overflow: 'hidden',
+                    borderWidth: 1,
+                    backgroundColor: tokens.scheme === 'dark' ? '#e5e5e7' : '#ffffff',
+                    borderColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.24)' : 'rgba(0, 0, 0, 0.10)',
+                  }
+                : null,
+              trackWidth <= 0 ? null : { left: thumbOffset - (isLiquidGlass && dragX !== null ? 20 : SIZE_THUMB / 2) },
+            ]}
+          >
+            {isLiquidGlass ? thumbSheen : null}
+          </View>
           {/* 六块命中区：点第几段就是第几档（`aria`/无障碍仍由外层那一个 slider 承担） */}
           <View style={styles.sizeHitRow}>
             {READING_SIZE_OPTIONS.map((option) => (
@@ -1704,6 +1817,9 @@ const ChatBackgroundField = ({ t }: { readonly t: (key: string) => string }): Re
 
 export function SettingsAppearancePage(props: SettingsScreenProps): ReactNode {
   const tokens = useTokens()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
+  const clearCardSheen = useGlassControlSheen(tokens.scheme === 'dark', 'clear')
+  const selectedCardSheen = useGlassControlSheen(tokens.scheme === 'dark', 'tinted')
   const { t } = props
   const prefs = usePreferenceSettings()
   const view = props.view
@@ -1717,13 +1833,98 @@ export function SettingsAppearancePage(props: SettingsScreenProps): ReactNode {
           ? 'dark'
           : 'system'
 
+  const optionCardColors = (selected: boolean) =>
+    isLiquidGlass
+      ? {
+          position: 'relative' as const,
+          overflow: 'hidden' as const,
+          borderRadius: 18,
+          backgroundColor: selected
+            ? (tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.12)' : 'rgba(0, 0, 0, 0.068)')
+            : (tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.035)' : 'rgba(0, 0, 0, 0.028)'),
+          borderColor: selected
+            ? (tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.22)' : 'rgba(0, 0, 0, 0.16)')
+            : (tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.05)' : 'rgba(0, 0, 0, 0.04)'),
+        }
+      : {
+          backgroundColor: selected ? tokens.color.selectorFill : tokens.color.bgElevated,
+          borderColor: selected ? tokens.color.selectorFill : tokens.color.border,
+        }
+
   return (
     <SettingsGroup last>
-      {/* 主题：两张一行 + 跟随系统整行（142×82 / 间距 12） */}
+      {/* 主题：界面视觉主题（默认经典 / 液态玻璃）+ 色板档位（浅色 / 深色 / 跟随系统） */}
       <View style={styles.blockTop}>
         <RNText style={[styles.blockTitle, { color: tokens.color.text }]}>
           {t('avatarMenuSettingsDialogThemeItemLabel')}
         </RNText>
+      </View>
+      <View style={[styles.themeGrid, { marginBottom: 12 }]}>
+        {UI_THEME_OPTIONS.map((option) => {
+          const selected = prefs.uiTheme === option.uiTheme
+          const isGlassCard = option.uiTheme === 'liquid-glass'
+          return (
+            <Pressable
+              key={option.uiTheme}
+              testID={testId('settings', option.testIdSuffix)}
+              accessibilityRole="radio"
+              accessibilityState={{ checked: selected }}
+              aria-checked={selected}
+              onPress={() => prefs.setUiTheme(option.uiTheme)}
+              style={({ pressed }) => [
+                styles.themeOption,
+                {
+                  ...optionCardColors(selected),
+                  opacity: pressed ? 0.85 : 1,
+                  transform: isLiquidGlass ? [{ scale: pressed ? 0.98 : 1 }] : undefined,
+                },
+              ]}
+            >
+              {isLiquidGlass ? (selected ? selectedCardSheen : clearCardSheen) : null}
+              <View
+                pointerEvents="none"
+                style={{
+                  width: 24,
+                  height: 24,
+                  borderRadius: isGlassCard ? 12 : 7,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  backgroundColor: isLiquidGlass
+                    ? (tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.10)' : 'rgba(0, 0, 0, 0.06)')
+                    : tokens.color.inputFill,
+                  borderWidth: StyleSheet.hairlineWidth,
+                  borderColor: isLiquidGlass
+                    ? (tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.18)' : 'rgba(0, 0, 0, 0.10)')
+                    : tokens.color.border,
+                }}
+              >
+                <View
+                  style={{
+                    width: isGlassCard ? 10 : 12,
+                    height: isGlassCard ? 10 : 8,
+                    borderRadius: isGlassCard ? 5 : 2,
+                    backgroundColor: isLiquidGlass
+                      ? (selected ? tokens.color.text : tokens.color.textMuted)
+                      : (selected ? tokens.color.accent : tokens.color.textMuted),
+                    opacity: selected ? 0.92 : 0.65,
+                  }}
+                />
+              </View>
+              <RNText
+                numberOfLines={1}
+                style={[
+                  styles.themeOptionLabel,
+                  {
+                    color: tokens.color.text,
+                    fontWeight: isLiquidGlass && selected ? '600' : '500',
+                  },
+                ]}
+              >
+                {t(option.labelKey)}
+              </RNText>
+            </Pressable>
+          )
+        })}
       </View>
       <View style={styles.themeGrid}>
         {THEME_OPTIONS.map((option) => {
@@ -1735,26 +1936,33 @@ export function SettingsAppearancePage(props: SettingsScreenProps): ReactNode {
               testID={testId('settings', option.testIdSuffix)}
               accessibilityRole="radio"
               accessibilityState={{ checked: selected }}
-              /**
-               * `aria-checked` 必须显式给：react-native-web 0.21 不再把
-               * `accessibilityState={{ checked }}` 输出成 `aria-checked`（实测三张卡的
-               * `aria-checked` 全是 null，读屏念不出「当前选的是哪一档」）。
-               * 与 `presentation/accounts/AuthSegment.tsx` 的 `aria-selected` 同一个解法。
-               */
               aria-checked={selected}
               onPress={() => props.onSelectTheme(option.pref)}
               style={({ pressed }) => [
                 styles.themeOption,
                 option.pref === 'system' ? styles.themeOptionWide : null,
                 {
-                  backgroundColor: selected ? tokens.color.selectorFill : tokens.color.bgElevated,
-                  borderColor: selected ? tokens.color.selectorFill : tokens.color.border,
+                  ...optionCardColors(selected),
                   opacity: pressed ? 0.85 : 1,
+                  transform: isLiquidGlass ? [{ scale: pressed ? 0.98 : 1 }] : undefined,
                 },
               ]}
             >
-              <Icon size={20} color={tokens.color.text} />
-              <RNText numberOfLines={1} style={[styles.themeOptionLabel, { color: tokens.color.text }]}>
+              {isLiquidGlass ? (selected ? selectedCardSheen : clearCardSheen) : null}
+              <Icon
+                size={20}
+                color={tokens.color.text}
+              />
+              <RNText
+                numberOfLines={1}
+                style={[
+                  styles.themeOptionLabel,
+                  {
+                    color: tokens.color.text,
+                    fontWeight: isLiquidGlass && selected ? '600' : '500',
+                  },
+                ]}
+              >
                 {t(option.labelKey)}
               </RNText>
             </Pressable>
@@ -2060,80 +2268,6 @@ export function SettingsUpdatePage(props: SettingsScreenProps): ReactNode {
  */
 const DATA_ACTION_HINT = 'settingsDataActionUnavailable' as const
 
-/**
- * 「导入分享会话」行（基准 `SettingsDialog.tsx:1734-1800` `ImportShare`）：说明在上，链接输入 + 导入按钮在下；
- * 只在原生端渲染（调用点的 `isNativeRuntime()` 门禁）。状态是 i18n key，成功 `historyImportedOne`，
- * 失败取基准 `shareInvalid / shareUnofficial / shareUnavailable / shareUnreadable / shareFetchFailed / shareSaveFailed`。
- */
-const ShareImportRow = (props: {
-  readonly t: (key: string) => string
-  readonly dataBusy: boolean
-  readonly onImported: () => void
-}): ReactNode => {
-  const tokens = useTokens()
-  const { t } = props
-  const [link, setLink] = useState('')
-  const [sharePage, setSharePage] = useState<string | null>(null)
-  const share = useShareImport({
-    otherBusy: props.dataBusy,
-    // 基准只在成功后清空输入；失败保留链接，方便用户改一下再试
-    onImported: () => {
-      setLink('')
-      props.onImported()
-    },
-  })
-  const blocked = !share.ready || share.busy || props.dataBusy || sharePage !== null || link.trim() === ''
-  const openShare = () => {
-    if (blocked) return
-    const page = canonicalSharePage(link)
-    if (page === null) share.submit(link) // Existing validator supplies the specific invalid-link message; no request.
-    else { share.clearStatus(); setSharePage(page) }
-  }
-  const hint = share.status === null ? t('shareImportDescription') : t(share.status.key)
-  return (
-    <View style={styles.block}>
-      <RNText style={[styles.blockTitle, { color: tokens.color.text }]}>{t('shareImport')}</RNText>
-      <RNText
-        selectable
-        style={[styles.note, { color: share.status?.error === true ? tokens.color.danger : tokens.color.groupTitle }]}
-      >
-        {hint}
-      </RNText>
-      <TextInput
-        testID={testId('settings', 'importShareInput')}
-        accessibilityLabel={t('shareLink')}
-        value={link}
-        onChangeText={(text) => {
-          setLink(text)
-          share.clearStatus()
-        }}
-        editable={!share.busy}
-        placeholder="https://chat.deepseek.com/share/…"
-        placeholderTextColor={tokens.color.labelCaption}
-        autoCapitalize="none"
-        autoCorrect={false}
-        keyboardType="url"
-        returnKeyType="go"
-        onSubmitEditing={openShare}
-        style={[styles.linkInput, { color: tokens.color.text, borderColor: tokens.color.border }]}
-      />
-      <View style={styles.actionsRow}>
-        <Button
-          testID={testId('settings', 'importShareButton')}
-          label={share.busy ? t('shareLoading') : t('shareImportAction')}
-          variant="secondary"
-          size="m"
-          disabled={blocked}
-          onPress={openShare}
-        />
-      </View>
-      {sharePage === null ? null : <ShareBrowserDialog page={sharePage} t={t} stage={share.busy ? share.stage : null} onClose={() => { if (!share.busy) setSharePage(null) }} onRead={(response) => {
-        share.submit(sharePage, response, () => setSharePage(null))
-      }} />}
-    </View>
-  )
-}
-
 const ARCHIVE_IMPORT_MODES = ['merge', 'skip', 'replace'] as const
 const ARCHIVE_IMPORT_MODE_TEST_IDS: Record<ImportMode, string> = {
   merge: testId('settings', 'importModeMerge'),
@@ -2152,6 +2286,8 @@ function ArchiveImportModeDialog({ chinese, title, onSelect }: {
   readonly onSelect: (mode: ImportMode | null) => void
 }): ReactNode {
   const tokens = useTokens()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
+  const isDark = tokens.scheme === 'dark'
   const labels = chinese ? IMPORT_MODE_LABEL : ENGLISH_IMPORT_MODE_LABEL
   const cancel = () => onSelect(null)
 
@@ -2159,8 +2295,39 @@ function ArchiveImportModeDialog({ chinese, title, onSelect }: {
     <View
       onAccessibilityEscape={cancel}
       testID={testId('settings', 'importModeDialog')}
-      style={{ width: '100%', maxWidth: 440, maxHeight: '100%', alignSelf: 'center', backgroundColor: tokens.color.bg, borderRadius: 16 }}
+      style={[
+        { width: '100%', maxWidth: 440, maxHeight: '100%', alignSelf: 'center', overflow: 'hidden' },
+        isLiquidGlass
+          ? {
+              backgroundColor: 'transparent',
+              borderWidth: 0,
+              borderRadius: 28,
+              ...elevationStyle({
+                color: isDark ? '#000000' : '#0f172a',
+                offsetHeight: 12,
+                radius: 30,
+                opacity: isDark ? 0.42 : 0.13,
+                elevation: 0,
+              }),
+            }
+          : {
+              backgroundColor: tokens.color.bgElevated,
+              borderWidth: 1,
+              borderColor: tokens.color.borderInverted,
+              borderRadius: 22,
+            },
+      ]}
     >
+      {isLiquidGlass ? (
+        <GlassSurface
+          variant="dialog"
+          material="regular"
+          surfaceScope="modal-window"
+          radius={28}
+          style={StyleSheet.absoluteFill}
+          pointerEvents="none"
+        />
+      ) : null}
       <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 20, gap: 12 }}>
         <AppText variant="bodyStrong" accessibilityRole="header">{title}</AppText>
         <AppText variant="caption" tone="secondary">
@@ -2177,20 +2344,50 @@ function ArchiveImportModeDialog({ chinese, title, onSelect }: {
 
 export function SettingsDataPage(props: SettingsScreenProps): ReactNode {
   const tokens = useTokens()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
+  const isDark = tokens.scheme === 'dark'
   const { view, t } = props
   /**
    * 导入 / 导出这四颗按钮以前是硬编码 `disabled` —— 能力早就装好了（`features.history`），
    * 只是没人接线，所以整块「点不动」。现在经 `useDataManagement` 走真实链路：
    * 选文件 → 解压 → inspect → plan → commit（写入带 data-protection 保护点）。
    */
-  const data = useDataManagement()
+  /** 「从链接导入」统一输入框：自动识别 DeepSeek 导出 ZIP 直链与官方分享链接（只在原生端渲染） */
+  const [linkText, setLinkText] = useState('')
+  const [sharePage, setSharePage] = useState<string | null>(null)
+  const shareClearRef = useRef<() => void>(() => {})
+  const shareBusyRef = useRef(false)
+  const sharePageRef = useRef<string | null>(null)
+  const data = useDataManagement({
+    onLinkImported: () => setLinkText(''),
+    onShareLink: ({ page }) => {
+      if (shareBusyRef.current || sharePageRef.current !== null) return
+      shareClearRef.current()
+      setSharePage(page)
+    },
+  })
+  const share = useShareImport({
+    otherBusy: data.busy,
+    // 成功后清空输入并刷新会话条数；失败保留链接便于用户修改重试
+    onImported: () => {
+      setLinkText('')
+      data.refreshSessions()
+    },
+  })
+  shareClearRef.current = share.clearStatus
+  shareBusyRef.current = share.busy
+  sharePageRef.current = sharePage
+  const anyImportBusy = data.busy || share.busy || sharePage !== null
   const runtime = useShellRuntime()
   /** 「数据备份与恢复」六项的端口（F15）；容器没装好就是 null，那六行如实画「读不到」 */
   const dataBackupSurface = useMemo(() => readDataBackupSurface(runtime.container), [runtime.container])
   const chinese = useSettings((state) => state.locale === 'zh-CN')
-  /** 「从链接导入」输入框的文本（只在原生端渲染，见下方平台门禁） */
-  const [linkText, setLinkText] = useState('')
-  const banner = data.status
+  useGlassModalBackdropEffect(isLiquidGlass && data.importStage !== null)
+  const banner =
+    data.status ??
+    (share.status === null
+      ? null
+      : { tone: share.status.error ? ('error' as const) : ('ok' as const), text: t(share.status.key) })
   const writeProgress = data.importStage === 'write' ? data.importWriteProgress : null
   const committing = writeProgress !== null && writeProgress.processed === writeProgress.total
   const percent = writeProgress !== null && !committing && writeProgress.total > 0
@@ -2211,11 +2408,44 @@ export function SettingsDataPage(props: SettingsScreenProps): ReactNode {
             if (data.importStage === 'chooseMode') data.selectImportMode(null)
           }}
         >
-          <View accessibilityViewIsModal style={{ flex: 1, justifyContent: 'center', padding: 24, backgroundColor: 'rgba(0,0,0,0.55)' }}>
+          <View accessibilityViewIsModal style={{ flex: 1, justifyContent: 'center', padding: 24, backgroundColor: isLiquidGlass ? tokens.color.overlay : 'rgba(0,0,0,0.55)' }}>
             {data.importStage === 'chooseMode' ? (
               <ArchiveImportModeDialog chinese={chinese} title={importModeTitle} onSelect={data.selectImportMode} />
             ) : (
-              <View style={{ backgroundColor: tokens.color.bg, padding: 24, borderRadius: 16, gap: 12 }}>
+              <View
+                style={[
+                  { padding: 24, gap: 12, overflow: 'hidden' },
+                  isLiquidGlass
+                    ? {
+                        backgroundColor: 'transparent',
+                        borderWidth: 0,
+                        borderRadius: 28,
+                        ...elevationStyle({
+                          color: isDark ? '#000000' : '#0f172a',
+                          offsetHeight: 12,
+                          radius: 30,
+                          opacity: isDark ? 0.42 : 0.13,
+                          elevation: 0,
+                        }),
+                      }
+                    : {
+                        backgroundColor: tokens.color.bgElevated,
+                        borderWidth: 1,
+                        borderColor: tokens.color.borderInverted,
+                        borderRadius: 22,
+                      },
+                ]}
+              >
+                {isLiquidGlass ? (
+                  <GlassSurface
+                    variant="dialog"
+                    material="regular"
+                    surfaceScope="modal-window"
+                    radius={28}
+                    style={StyleSheet.absoluteFill}
+                    pointerEvents="none"
+                  />
+                ) : null}
                 <RNText accessibilityLiveRegion="polite" style={{ color: tokens.color.text, fontSize: 16, fontWeight: '600' }}>
                   {committing ? (chinese ? '正在提交导入结果' : 'Committing import') : importLabels[data.importStage]}
                   {percent === null ? '' : ` · ${percent}%`}
@@ -2223,7 +2453,7 @@ export function SettingsDataPage(props: SettingsScreenProps): ReactNode {
                 {percent === null ? null : (
                   <View accessibilityRole="progressbar" accessibilityValue={{ min: 0, max: 100, now: percent }}
                     style={{ height: 6, borderRadius: 3, backgroundColor: tokens.color.selectorFill }}>
-                    <View style={{ width: `${percent}%`, height: 6, borderRadius: 3, backgroundColor: tokens.color.text }} />
+                    <View style={{ width: `${percent}%`, height: 6, borderRadius: 3, backgroundColor: tokens.color.accent }} />
                   </View>
                 )}
               </View>
@@ -2306,7 +2536,7 @@ export function SettingsDataPage(props: SettingsScreenProps): ReactNode {
             variant="primary"
             size="l"
             fullWidth
-            disabled={!data.ready || data.busy}
+            disabled={!data.ready || anyImportBusy}
             accessibilityHint={data.ready ? undefined : t(DATA_ACTION_HINT)}
             onPress={data.importFromFile}
           />
@@ -2328,7 +2558,7 @@ export function SettingsDataPage(props: SettingsScreenProps): ReactNode {
         {isNativeRuntime() ? (
           <>
             <CardDivider inset={0} />
-            {/* 从链接导入：粘贴导出包直链，由 App 自己下载（原生 HTTP）后走同一套导入 */}
+            {/* 从链接导入：统一入口自动识别导出包 ZIP 直链与 chat.deepseek.com/share/… 官方分享链接 */}
             <View style={styles.block}>
               <RNText style={[styles.blockTitle, { color: tokens.color.text }]}>{t('historyImportFromUrl')}</RNText>
               <RNText selectable style={[styles.note, { color: tokens.color.groupTitle }]}>
@@ -2337,32 +2567,66 @@ export function SettingsDataPage(props: SettingsScreenProps): ReactNode {
               <TextInput
                 testID={testId('settings', 'importLinkInput')}
                 value={linkText}
-                onChangeText={setLinkText}
+                onChangeText={(text) => {
+                  setLinkText(text)
+                  share.clearStatus()
+                  if (data.status?.tone === 'error') data.clearStatus()
+                }}
+                editable={!anyImportBusy}
                 accessibilityLabel={t('historyImportFromUrl')}
-                placeholder="https://…/history.zip"
+                placeholder="https://…/*.zip / https://chat.deepseek.com/share/…"
                 placeholderTextColor={tokens.color.labelCaption}
                 autoCapitalize="none"
                 autoCorrect={false}
                 keyboardType="url"
-                style={[styles.linkInput, { color: tokens.color.text, borderColor: tokens.color.border }]}
+                returnKeyType="go"
+                onSubmitEditing={() => {
+                  if (!data.ready || anyImportBusy || linkText.trim().length === 0) return
+                  share.clearStatus()
+                  data.importFromLink(linkText)
+                }}
+                style={[
+                  styles.linkInput,
+                  isLiquidGlass
+                    ? {
+                        color: tokens.color.text,
+                        borderRadius: 14,
+                        borderWidth: StyleSheet.hairlineWidth,
+                        borderColor: tokens.scheme === 'dark' ? 'rgba(216, 230, 255, 0.18)' : 'rgba(15, 23, 42, 0.11)',
+                        backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.065)' : 'rgba(255, 255, 255, 0.78)',
+                      }
+                    : { color: tokens.color.text, borderColor: tokens.color.border },
+                ]}
               />
               <View style={styles.actionsRow}>
                 <Button
                   testID={testId('settings', 'importLinkButton')}
-                  label={data.busy ? t('settingsDataBusy') : t('historyImportUrlStart')}
+                  label={share.busy ? t('shareLoading') : data.busy ? t('settingsDataBusy') : t('historyImportUrlStart')}
                   variant="secondary"
                   size="l"
-                  disabled={!data.ready || data.busy || linkText.trim().length === 0}
+                  disabled={!data.ready || anyImportBusy || linkText.trim().length === 0}
                   accessibilityHint={data.ready ? undefined : t(DATA_ACTION_HINT)}
-                  onPress={() => data.importFromLink(linkText)}
+                  onPress={() => {
+                    share.clearStatus()
+                    data.importFromLink(linkText)
+                  }}
                 />
               </View>
+              {sharePage === null ? null : (
+                <ShareBrowserDialog
+                  page={sharePage}
+                  t={t}
+                  stage={share.busy ? share.stage : null}
+                  onClose={() => {
+                    if (!share.busy) setSharePage(null)
+                  }}
+                  onRead={(response) => {
+                    data.clearStatus()
+                    share.submit(sharePage, response, () => setSharePage(null))
+                  }}
+                />
+              )}
             </View>
-
-            <CardDivider inset={0} />
-
-            {/* 导入分享会话（#158 方案 A）：基准 `ImportShare`，与「从链接导入」同一个原生端门禁 */}
-            <ShareImportRow t={t} dataBusy={data.busy} onImported={data.refreshSessions} />
           </>
         ) : null}
         <CardDivider inset={0} />
@@ -2386,7 +2650,7 @@ export function SettingsDataPage(props: SettingsScreenProps): ReactNode {
               label={data.busy ? t('historyExporting') : t('exportAllDownload')}
               variant="secondary"
               size="l"
-              disabled={!data.ready || data.busy || data.sessionCount === 0}
+              disabled={!data.ready || anyImportBusy || data.sessionCount === 0}
               accessibilityHint={data.ready ? undefined : t(DATA_ACTION_HINT)}
               onPress={data.exportAll}
             />
@@ -2498,6 +2762,8 @@ const styles = StyleSheet.create({
   /** 可点行的外层：分隔线叠层与行内容同在其中，让分隔线那一像素也在点击区里 */
   rowTouch: {
     flexShrink: 0,
+    marginHorizontal: -CARD_PADDING_H,
+    paddingHorizontal: CARD_PADDING_H,
   },
   rowWithDetail: {
     paddingVertical: metrics.space.md,

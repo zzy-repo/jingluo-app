@@ -267,6 +267,21 @@ export type CorruptAttachment = {
   readonly reason: string
 }
 
+export type HealedMigrationAnomalyKind =
+  | 'branch-normalized'
+  | 'branch-summary-aligned'
+  | 'dangling-parent'
+  | 'parent-cycle'
+  | 'dangling-selected-child'
+  | 'dangling-root'
+  | 'orphan-session-memory'
+
+export type HealedMigrationAnomaly = {
+  readonly kind: HealedMigrationAnomalyKind
+  readonly id: string
+  readonly detail: string
+}
+
 /** 旧设置快照：`entries` 是原样字符串，`semantics` 是「显式 / 脏值回落缺省」之后的生效语义。 */
 export type LegacySettingsSnapshot = {
   readonly entries: Readonly<Record<string, string>>
@@ -304,8 +319,12 @@ export type SourceSnapshot = {
   readonly stores: readonly SnapshotStore[]
   /** 按 fileId 排序，保证指纹可复现。 */
   readonly attachments: readonly AttachmentRecord[]
-  /** 非空 = 旧数据已损坏，不允许开始迁移。 */
+  /** 非空 = 旧数据已损坏（未启用隔离策略时不允许开始迁移）。 */
   readonly corruptAttachments: readonly CorruptAttachment[]
+  /** 启用隔离策略后被降级保留元数据、跳过损坏字节的附件清单。 */
+  readonly quarantinedAttachments?: readonly CorruptAttachment[]
+  /** 启用历史脏数据自愈策略后修复的悬空树指针、异构分支或孤儿记忆清单。 */
+  readonly healedAnomalies?: readonly HealedMigrationAnomaly[]
   /**
    * `files.blob` 之外的二进制字段（例如 `appAssets.blob` 的背景图）。可缺省以保持旧快照可构造；
    * 导出器每次都填（可能是空数组）。空数组 = 这个旧库没有这类字段。
@@ -387,6 +406,8 @@ export const STAGING_META_KEYS = {
   sourceVersion: 'source_version',
   exportedAt: 'exported_at',
   stagingStartedAt: 'staging_started_at',
+  quarantinedAttachments: 'quarantined_attachments',
+  healedAnomalies: 'healed_anomalies',
 } as const
 
 /** staging 里的表名。前 4 张与旧 store 同名（逐表对账才对得上），后两张是桥自己的账。 */

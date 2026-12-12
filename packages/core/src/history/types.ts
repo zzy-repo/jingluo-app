@@ -67,10 +67,18 @@ export type ArchiveDocument = ArchiveManifest & {
   extras?: JsonObject
 }
 
-/** 归档里的一个条目（路径 + 原始字节）；顺序即写出顺序。 */
+/** 落盘暂存的懒读取原件（大包导入时避免把上百 MB 附件同时驻留进 JS 堆）。 */
+export type LazyArchiveOriginal = {
+  readonly byteLength: number
+  readonly sha256?: string
+  readonly readBytes: () => Promise<Uint8Array>
+}
+
+/** 归档里的一个条目（路径 + 原始字节）；当 `lazy` 存在时 `bytes` 仅作占位，实际字节经 `lazy.readBytes()` 按需逐条读取。 */
 export type ArchiveEntry = {
   path: string
   bytes: Uint8Array
+  lazy?: LazyArchiveOriginal
 }
 
 export type ArchiveStats = {
@@ -145,6 +153,7 @@ export type ImportTransaction = {
   readSession: (sessionId: string) => Promise<ArchiveSession | undefined>
   putAttachment: (meta: AttachmentMeta) => Promise<void>
   putOriginal: (attachmentId: string, bytes: Uint8Array) => Promise<void>
+  putLazyOriginal?: (attachmentId: string, original: LazyArchiveOriginal) => Promise<void>
   commit: () => Promise<void>
   rollback: () => Promise<void>
 }
@@ -157,6 +166,7 @@ export type ImportCommitPorts = {
 export type AppendImportInput = {
   readonly document: ArchiveDocument
   readonly originals: ReadonlyMap<string, Uint8Array>
+  readonly lazyOriginals?: ReadonlyMap<string, LazyArchiveOriginal>
   /** Work completed inside the transaction, not a durable commit receipt. */
   readonly onSessionProcessed?: (processed: number, total: number) => void
 }
@@ -195,9 +205,30 @@ export type ProtectionPort = {
 export type ExportPorts = {
   /** 读会话（含消息树与附件元数据）；不传 ids = 全量 */
   readSessions: (sessionIds?: readonly string[]) => Promise<readonly ArchiveSession[]>
+  /** 可选逐条流式读会话（避免一次性驻留全部原始 Session 对象） */
+  iterateSessions?: (sessionIds?: readonly string[]) => AsyncIterable<ArchiveSession>
   /** 读原件字节；缺失返回 undefined（缺原件是合法状态） */
   readOriginal: (attachmentId: string) => Promise<Uint8Array | undefined>
+  /** 可选只读分块摘要核对（不把整份原件读进 JS 堆）；缺失返回 undefined */
+  hashOriginal?: (attachmentId: string) => Promise<{ readonly sha256: string; readonly byteLength: number } | undefined>
+  /** 可选分块流式读原件字节；缺失返回 undefined */
+  streamOriginal?: (attachmentId: string) => AsyncIterable<Uint8Array> | undefined
   hash: HashFn
+}
+
+export type ExportStreamEntry = {
+  readonly path: string
+  readonly bytes?: Uint8Array
+  readonly stream?: AsyncIterable<Uint8Array>
+  readonly byteLength: number
+  readonly compress: boolean
+}
+
+export type ExportStreamSink = (entry: ExportStreamEntry) => Promise<void>
+
+export type ExportStreamResult = {
+  readonly warnings: readonly ArchiveWarning[]
+  readonly stats: ArchiveStats
 }
 
 export type ExportResult = {

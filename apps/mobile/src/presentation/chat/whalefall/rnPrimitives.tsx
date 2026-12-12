@@ -737,7 +737,7 @@ export function createClientPrimitives(handlers: ClientPrimitivesHandlers = {}) 
       }
 
       const safeProps: Record<string, any> = { key: props.testID, testID: props.testID }
-      for (const key of Object.keys(props)) {
+      for (const key in props) {
         if (VIEW_ONLY_KEYS.has(key)) {
           safeProps[key] = props[key]
         }

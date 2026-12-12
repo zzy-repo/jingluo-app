@@ -48,3 +48,10 @@ pnpm run preview:web
 
 - **Docker + Caddy 自动 HTTPS 部署**：修改 `deploy/web/Caddyfile` 中的域名后，在 `deploy/web/` 目录运行 `docker compose up -d --build`。
 - **Nginx 部署**：将 `dist-web/` 部署到站点目录，参考 `deploy/web/nginx.conf` 配置 `/api/v1/`、`/v1/`（保持 `proxy_buffering off;`）与 `/compact-api/` 同源转发。
+
+## 最新上游同步（PR #350–#358 已集成）
+
+- **Liquid Glass 3.0 / Classic 双主题实时切换**：完整同步双主题 UI 架构，Web 端通过原生 CSS `backdrop-filter` / `-webkit-backdrop-filter` 与渐隐边缘遮罩（`mask-image`）呈现液态玻璃折射质感，同时零原生 Android 视图依赖。
+- **官方与第三方全协议流式网关**：同步 DeepSeek 官方渠道（`/anthropic/v1/messages` 流式 SSE）、第三方 OpenAI（`/v1/responses` 首包前无损自动回退 `/v1/chat/completions` 并持久化端点偏好）及第三方 Anthropic（`/v1/messages` 流式与 Web CORS 头自适应重试）多协议支持。
+- **流式切后台即时刷盘与超大会话提速**：Web 装配接入 `AppState` 可见性桥接，手机锁屏或切换标签页时立即触发 `flushCheckpoints()` 刷入 `wa-sqlite`；同步 9,500+ 消息超大会话投影缓存与分块结构共享优化。
+- **OPFS 磁盘流式归档防 OOM 与瞬态锁自愈**：`deliverArchiveZipStream` 在 Web 端优先直写 OPFS `.export-tmp/` 生成磁盘映射 `File` 再触发下载或系统分享（JS 堆内存 O(1)）；`WaSqliteDriver` 对齐 `SQLITE_BUSY` 指数退避重试与启动暂态锁自动恢复。

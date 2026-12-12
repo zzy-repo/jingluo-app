@@ -20,6 +20,10 @@ object LegacyIdbEvidence {
     private const val MAX_ENTRIES_PER_LOCATION = 32
     private const val MAX_SIBLING_DIRS = 8
 
+    // Default-process WebView roots across standard Android / GMS and Huawei System WebView (HarmonyOS / EMUI).
+    private val PRIMARY_WEBVIEW_ROOTS = listOf("app_webview", "app_hws_webview")
+    private val EXTRA_CUSTOM_WEBVIEW_DIRS = setOf("app_xwalkcore", "app_tbs", "app_ucmsdk")
+
     fun collect(context: Context?): Map<String, Any?> {
         if (context == null) return mapOf("available" to false, "reason" to "no-react-context")
         val app = context.applicationContext ?: context
@@ -28,23 +32,43 @@ object LegacyIdbEvidence {
         }
         if (!dataDir.isDirectory) return mapOf("available" to false, "reason" to "data-dir-unavailable")
         val packageName = app.packageName
-        val webviewDir = File(dataDir, "app_webview")
-        val webviewExists: Boolean? = try {
-            if (OsConstants.S_ISDIR(Os.lstat(webviewDir.path).st_mode)) true else null
-        } catch (error: ErrnoException) {
-            if (error.errno == OsConstants.ENOENT) false else null
-        } catch (_: SecurityException) {
-            null
+
+        var anyPrimaryExists = false
+        var anyPrimaryUncertain = false
+        var earliestPrimaryMtime = 0L
+        for (rootName in PRIMARY_WEBVIEW_ROOTS) {
+            val rootDir = File(dataDir, rootName)
+            val rootIsDir: Boolean? = try {
+                if (OsConstants.S_ISDIR(Os.lstat(rootDir.path).st_mode)) true else null
+            } catch (error: ErrnoException) {
+                if (error.errno == OsConstants.ENOENT) false else null
+            } catch (_: SecurityException) {
+                null
+            }
+            when (rootIsDir) {
+                true -> {
+                    anyPrimaryExists = true
+                    val mtime = try { rootDir.lastModified() } catch (_: SecurityException) { 0L }
+                    if (mtime > 0L && (earliestPrimaryMtime == 0L || mtime < earliestPrimaryMtime)) {
+                        earliestPrimaryMtime = mtime
+                    }
+                }
+                false -> Unit
+                null -> anyPrimaryUncertain = true
+            }
         }
-        val webviewLastModifiedMs = try {
-            if (webviewExists == true) webviewDir.lastModified() else 0L
-        } catch (_: SecurityException) {
-            0L
+        val webviewExists: Boolean? = when {
+            anyPrimaryUncertain -> null
+            anyPrimaryExists -> true
+            else -> false
         }
+        val webviewLastModifiedMs = if (webviewExists == true) earliestPrimaryMtime else 0L
 
         val locations = mutableListOf<Map<String, Any?>>()
-        locations += locationOf(LOCATION_APP_WEBVIEW_DEFAULT, File(dataDir, "app_webview/Default/IndexedDB"), dataDir)
-        locations += locationOf(LOCATION_APP_WEBVIEW_ROOT, File(dataDir, "app_webview/IndexedDB"), dataDir)
+        for (rootName in PRIMARY_WEBVIEW_ROOTS) {
+            locations += locationOf(LOCATION_APP_WEBVIEW_DEFAULT, File(dataDir, "$rootName/Default/IndexedDB"), dataDir)
+            locations += locationOf(LOCATION_APP_WEBVIEW_ROOT, File(dataDir, "$rootName/IndexedDB"), dataDir)
+        }
 
         var siblingCount = 0
         val siblings = try { dataDir.listFiles() } catch (_: SecurityException) { null }
@@ -52,7 +76,7 @@ object LegacyIdbEvidence {
             locations += uninspected(LOCATION_APP_WEBVIEW_PROCESS_SUFFIXED, "data-dir-unlistable")
         } else {
             for (sibling in siblings) {
-                if (!sibling.name.startsWith("app_webview_")) continue
+                if (!isSecondaryWebViewDir(sibling.name)) continue
                 if (siblingCount == MAX_SIBLING_DIRS) {
                     locations += uninspected(LOCATION_APP_WEBVIEW_PROCESS_SUFFIXED, "sibling-limit")
                     break
@@ -75,6 +99,15 @@ object LegacyIdbEvidence {
             "appWebviewLastModifiedMs" to webviewLastModifiedMs,
             "locations" to locations
         )
+    }
+
+    private fun isSecondaryWebViewDir(name: String): Boolean {
+        if (name in PRIMARY_WEBVIEW_ROOTS) return false
+        val lower = name.lowercase(Locale.US)
+        return lower.startsWith("app_webview_") ||
+            lower.startsWith("app_hws_webview_") ||
+            (lower.startsWith("app_") && lower.contains("webview")) ||
+            lower in EXTRA_CUSTOM_WEBVIEW_DIRS
     }
 
     private fun locationOf(locationId: String, dir: File, dataDir: File): Map<String, Any?> {

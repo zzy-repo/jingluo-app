@@ -33,12 +33,14 @@ import {
   type ReadingFontWeight,
   type ReadingLineHeight,
   type ThinkingDisplay,
+  type UiTheme,
 } from '../../../../../src/services/settings.js'
+import { dispatchSettings, useSettingsStore } from './settingsStore.js'
 import type { TtsVoice } from '../../../../../src/services/ttsVoice.js'
 
 import { setReadingSelection } from '@jingluo/ui-native'
 
-export type { EnterKeyMode, Locale, ReadingFontSize, ReadingFontWeight, ReadingLineHeight, ThinkingDisplay, TtsVoice }
+export type { EnterKeyMode, Locale, ReadingFontSize, ReadingFontWeight, ReadingLineHeight, ThinkingDisplay, TtsVoice, UiTheme }
 
 /**
  * 阅读设置 → 消息区字号表的桥。
@@ -64,6 +66,7 @@ useSettings.subscribe((state) => syncReadingSelection(state))
 
 export interface PreferenceSettings {
   readonly locale: Locale
+  readonly uiTheme: UiTheme
   readonly ttsVoice: TtsVoice
   readonly thinkingDisplay: ThinkingDisplay
   readonly enterKeyMode: EnterKeyMode
@@ -71,6 +74,7 @@ export interface PreferenceSettings {
   readonly readingFontWeight: ReadingFontWeight
   readonly readingLineHeight: ReadingLineHeight
   readonly setLocale: (locale: Locale) => void
+  readonly setUiTheme: (uiTheme: UiTheme) => void
   readonly setTtsVoice: (voice: TtsVoice) => void
   readonly setThinkingDisplay: (display: ThinkingDisplay) => void
   readonly setEnterKeyMode: (mode: EnterKeyMode) => void
@@ -80,10 +84,16 @@ export interface PreferenceSettings {
 }
 
 /** 订阅整份偏好（含 `locale`）：语言一变，所有调用方重渲染，`props.t` 再取就是新语种的文案 */
+const setUiThemePref = (uiTheme: UiTheme): void => {
+  dispatchSettings({ type: 'setUiTheme', uiTheme })
+}
+
 export const usePreferenceSettings = (): PreferenceSettings => {
   const state = useSettings()
+  const uiTheme = useSettingsStore((s) => s.state.uiTheme)
   return {
     locale: state.locale,
+    uiTheme,
     ttsVoice: state.ttsVoice,
     thinkingDisplay: state.thinkingDisplay,
     enterKeyMode: state.enterKeyMode,
@@ -91,6 +101,7 @@ export const usePreferenceSettings = (): PreferenceSettings => {
     readingFontWeight: state.readingFontWeight,
     readingLineHeight: state.readingLineHeight,
     setLocale,
+    setUiTheme: setUiThemePref,
     setTtsVoice,
     setThinkingDisplay,
     setEnterKeyMode,

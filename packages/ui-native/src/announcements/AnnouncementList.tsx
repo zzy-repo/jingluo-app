@@ -15,7 +15,7 @@ import { Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions } fr
 
 import { IconWarningOutline16 } from '../icons/index.js'
 import { itemTestId, testId } from '../testIDs.js'
-import { useTokens } from '../theme/useTokens.js'
+import { useTokens, useUiTheme } from '../theme/useTokens.js'
 import {
   ANNOUNCEMENT_LABELS_ZH,
   COLLAPSIBLE_MIN_LENGTH,
@@ -84,6 +84,8 @@ function AnnouncementRow(props: {
   readonly onMarkRead?: (id: string) => void
 }) {
   const tokens = useTokens()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
+  const isDark = tokens.scheme === 'dark'
   const { item, labels } = props
   // 太长的正文 / 带换行的正文才给「展开全文」——短公告三行就放得下，多一个开关只是噪音
   // （旧 `AnnouncementList.tsx:78`）。
@@ -149,12 +151,18 @@ function AnnouncementRow(props: {
             onPress={() => props.onMarkRead?.(item.id)}
             style={({ pressed }) => [
               styles.itemReadButton,
-              {
-                borderColor: tokens.color.border,
-                // 旧版底色是 `--dsw-alias-bg-layer-2`（= `tokens.color.bgElevated`）；
-                // 它在 Web 上有 hover / active 两档底色（`:258-265`），RN 按下即终态，取 hover 那一档
-                backgroundColor: pressed ? tokens.color.interactiveHover : tokens.color.bgElevated,
-              },
+              isLiquidGlass
+                ? {
+                    borderWidth: StyleSheet.hairlineWidth,
+                    borderColor: isDark ? 'rgba(216, 230, 255, 0.22)' : 'rgba(15, 23, 42, 0.13)',
+                    backgroundColor: pressed
+                      ? (isDark ? 'rgba(255, 255, 255, 0.16)' : 'rgba(15, 23, 42, 0.105)')
+                      : (isDark ? 'rgba(255, 255, 255, 0.09)' : 'rgba(15, 23, 42, 0.055)'),
+                  }
+                : {
+                    borderColor: tokens.color.border,
+                    backgroundColor: pressed ? tokens.color.interactiveHover : tokens.color.bgElevated,
+                  },
             ]}
           >
             <Text style={[styles.itemReadButtonText, { color: tokens.color.text }]}>{labels.markRead}</Text>

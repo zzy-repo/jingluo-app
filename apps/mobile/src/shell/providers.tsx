@@ -106,6 +106,7 @@ export type ShellRuntime = {
   readonly readOnly: boolean
   readonly startupRecovery: StartupRecoveryReport | null
   readonly updateGate: ShellUpdateGate
+  readonly retryBoot?: () => void
 }
 
 const ShellRuntimeContext = createContext<ShellRuntime | undefined>(undefined)

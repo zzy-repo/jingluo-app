@@ -7,7 +7,7 @@ import { useScreenInsets } from '../../shell/screenInsets.js'
 import { useBackNavigationPort } from '../../shell/backNavigationContext.js'
 
 /** Shared reference-style chrome for standalone routes. No business state or nested scroll. */
-export function SettingsPageFrame({ title, children, onLocalBack, backTestID, contentKey, contentDirection, backdrop = 'transparent' }: {
+export function SettingsPageFrame({ title, children, onLocalBack, backTestID, contentKey, contentDirection, backdrop = 'transparent', fitContent = false }: {
   readonly title: string
   readonly children: ReactNode
   readonly onLocalBack?: (() => void) | undefined
@@ -26,6 +26,7 @@ export function SettingsPageFrame({ title, children, onLocalBack, backTestID, co
    *   「底下透出来」—— 一眼看得见；反过来（缺省不透明）症状是把聊天页悄悄吃掉，谁都发现不了。
    */
   readonly backdrop?: 'opaque' | 'transparent' | undefined
+  readonly fitContent?: boolean | undefined
 }): ReactNode {
   /** #125：订阅语言 —— 下面「返回 / 关闭」是 render 时读当前语言的普通调用，不订阅就停在切换前的语言 */
   useTranslate()
@@ -52,7 +53,7 @@ export function SettingsPageFrame({ title, children, onLocalBack, backTestID, co
       backTestID={backTestID} backLabel={translateUntrusted('back')} closeLabel={translateUntrusted('close')}
       {...(contentKey === undefined ? {} : { contentKey })}
       {...(contentDirection === undefined ? {} : { contentDirection })}
-      topInset={insets.top} bottomInset={insets.bottom} opaqueBackdrop={backdrop === 'opaque'} scrollContent={false}>
+      topInset={insets.top} bottomInset={insets.bottom} opaqueBackdrop={backdrop === 'opaque'} fitContent={fitContent} scrollContent={false}>
       {children}
     </SettingsDialogShell>
   )

@@ -9,13 +9,13 @@
     "./theme": "./src/theme/tokens.ts",
     "./theme/useTokens": "./src/theme/useTokens.ts",
     "./theme/themePreference": "./src/theme/themePreference.ts",
+    "./theme/uiThemePreference": "./src/theme/uiThemePreference.ts",
     "./components": "./src/components/index.ts",
     "./chat": "./src/chat/index.ts",
     "./icons": "./src/icons/index.ts",
     "./testIDs": "./src/testIDs.ts",
     "./settings": "./src/settings/SettingsDialogShell.tsx",
-    "./update": "./src/update/index.ts",
-    "./theme/themePreference": "./src/theme/themePreference.ts"
+    "./update": "./src/update/index.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json --noEmit"
@@ -38,5 +38,5 @@
   "dependencies": {
     "@jingluo/design-tokens": "workspace:*"
   },
-  "exportsNote": "本轮（monorepo 验收标准 1/3）新增三个入口，全是 apps/mobile 实际直连 src 内部文件的收口：`./theme/themePreference`（setThemePreference，settingsStore 写偏好）、`./settings`（SettingsDialogShell + SETTINGS_CONTENT_PADDING_H，3 个屏幕在用）、`./update`（UpdateDialog / AppUpdateField / 三个文案纯函数，强制更新弹窗与设置页在用）。它们都属公开接口，故提升为 exports 而不是让消费方继续相对路径钻进来。"
+  "exportsNote": "本轮（monorepo 验收标准 1/3）新增入口，全是 apps/mobile 实际直连 src 内部文件的收口：`./theme/themePreference`、`./theme/uiThemePreference`、`./settings`、`./update`。它们都属公开接口，故提升为 exports 而不是让消费方继续相对路径钻进来。"
 }

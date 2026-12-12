@@ -14,8 +14,12 @@ const labelOf = ({ status }: StartupProgressSnapshot): string => {
       : `正在暂存旧版记录（${mib(status.processedBytes)} / ${mib(status.totalBytes)}）`
     case 'sealing': return '正在整理已暂存的旧版记录'
     case 'migrating': return '正在准备迁移旧版记录'
-    case 'applying': return '正在写入旧版记录'
-    case 'readback': return '正在核对已迁移的数据'
+    case 'applying': return startupProgressRatio(status.processedItems, status.totalItems) === undefined
+      ? '正在写入旧版记录'
+      : `正在写入旧版记录（已处理 ${status.processedItems} / ${status.totalItems} 条会话）`
+    case 'readback': return startupProgressRatio(status.processedItems, status.totalItems) === undefined
+      ? '正在核对已迁移的数据'
+      : `正在核对已迁移的数据（已核对 ${status.processedItems} / ${status.totalItems} 条会话）`
     case 'verifying': return '正在核验迁移凭据'
     case 'preparing': return '正在核对本机记录是否可用'
     case 'ready': return '已完成检查'

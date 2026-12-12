@@ -254,6 +254,8 @@ export type ReadBackVerificationTuning = {
   readonly physicalObjectOf?: PhysicalObjectResolver
   /** 阶段结束回调（已校验对象数 / 复用量 / 耗时）。抛错只会被吞掉，不会影响报告。 */
   readonly onMetrics?: (metrics: ReadBackVerificationMetrics) => void
+  /** 会话逐条读回进度回调（仅供 UI 进度条展示，抛错不影响报告）。 */
+  readonly onSessionProgress?: (processedSessions: number, totalSessions: number) => void
 }
 
 export const DEFAULT_READBACK_CONCURRENCY = 4

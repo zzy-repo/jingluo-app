@@ -25,7 +25,7 @@ import { getReplyText, settleReply } from '../../../../../src/services/chat/inde
 import { guessExtensionByLanguage } from '../../../../../src/services/markdown/codeLines.js'
 import type { BranchCreationResult } from './BranchFromHereDialog.js'
 import type { RoundDiagnosticChannel } from './roundDiagnosticMeta.js'
-import { setCachedSession } from './chatSessionCache.js'
+import { patchCachedSessionMeta, setCachedSession, subscribeCachedSessionMeta, type CachedSessionMetaListener } from './chatSessionCache.js'
 import type { AttachmentErrorCode } from './attachmentDraft.js'
 import type { RichCopyPayload } from './RichMessageBody.js'
 import { normalizeProviderKind } from './chatRichViewModel.js'
@@ -79,6 +79,12 @@ const protocolToProviderKind = (protocol: string | undefined, locked: boolean): 
     return 'deepseek'
   }
   return 'openai'
+}
+
+const isSupportedCatalogProtocol = (protocol: string | undefined): boolean => {
+  if (protocol === undefined || protocol.trim() === '') return true
+  const value = protocol.toLowerCase()
+  return value.includes('openai') || value.includes('anthropic') || value.includes('deepseek')
 }
 
 const errorTextOf = (error: Reply['error']): string | null => {
@@ -330,7 +336,7 @@ export interface RichChatHandlers {
     readonly billingRoundId?: string
     readonly attempt?: number
     readonly cancellation?: Cancellation
-    readonly onQuestionPersisted?: () => void
+    readonly onQuestionPersisted?: (persisted?: { readonly session: Session; readonly reply: Reply }) => void
     readonly text: string
     readonly session?: Session | null
     readonly beforeSettles?: PresentationWaiter
@@ -641,10 +647,13 @@ export const createRichChatHandlers = (
           ...(input.billingRoundId === undefined ? {} : { billingRoundId: input.billingRoundId }),
           ...(input.attempt === undefined ? {} : { attempt: input.attempt }),
           ...(input.cancellation === undefined ? {} : { cancellation: input.cancellation }),
-          onQuestionPersisted: () => {
+          onQuestionPersisted: (persisted) => {
             const next = attachments.filter((item) => !sentDrafts.has(item))
             if (next.length !== attachments.length) updateAttachments(next)
-            input.onQuestionPersisted?.()
+            if (persisted !== undefined) {
+              sessionAccess?.setCurrent(persisted.session)
+            }
+            input.onQuestionPersisted?.(persisted)
           },
         })
         if (!result.ok) {
@@ -811,18 +820,93 @@ export type ChatScreenPortsExtras = {
   } | null>
 }
 
+const backgroundAutoTitledByContainer = new WeakMap<RootContainer, Set<string>>()
+
+const ensureAutoTitledSet = (container: RootContainer): Set<string> => {
+  let set = backgroundAutoTitledByContainer.get(container)
+  if (set === undefined) {
+    set = new Set<string>()
+    backgroundAutoTitledByContainer.set(container, set)
+  }
+  return set
+}
+
 export const createChatScreenPorts = (
   container: RootContainer,
   options: ChatScreenWiringOptions
 ): ChatScreenPorts & ChatScreenPortsExtras => {
-  let current: Session | null = options.preloadedSession?.peek() ?? null
+  const isBackgroundRoundActive = (sessionId: string | null | undefined): boolean =>
+    typeof sessionId === 'string' &&
+    sessionId !== '' &&
+    sessionId !== 'new' &&
+    (container.ports?.features?.chat?.registry?.isActive?.(sessionId) === true ||
+      chatStreamBus.getActiveRound?.(sessionId) !== undefined)
+
+  // 目标会话后台仍有流式轮次在飞时，拒绝使用可能滞后于实时分支的静态缓存快照覆盖首屏（防刷新切走再切回闪回旧分支）。
+  const effectivePreloadedSession = isBackgroundRoundActive(options.sessionId)
+    ? undefined
+    : options.preloadedSession
+
+  let detached = false
+  let current: Session | null = effectivePreloadedSession?.peek() ?? null
   if (current !== null) setCachedSession(container, current)
   const updateCurrent = (session: Session | null): void => {
+    if (detached) return
     current = session
     if (session !== null) setCachedSession(container, session)
   }
 
-  let detached = false
+  const maybeGenerateNewSessionTitleInBackground = (settledSession: Session, firstUserText: string): void => {
+    if (detached) return
+    const generator = container.ports?.generateSessionTitle
+    if (!generator) return
+    const currentTitle = settledSession.title.trim()
+    const untitled = translateUntrusted('untitledChat')
+    if (currentTitle !== '' && currentTitle !== untitled) return
+    const promptText = firstUserText.trim()
+    if (promptText === '') return
+    const seen = ensureAutoTitledSet(container)
+    if (seen.has(settledSession.id)) return
+    seen.add(settledSession.id)
+    void Promise.resolve()
+      .then(async () => {
+        // 让前台 useChatAutoTitle 优先观察，若用户已切去别的对话导致前台未命名，则由后台兜底完成命名并同步侧边栏。
+        await new Promise<void>((resolve) => { setTimeout(resolve, 40) })
+        if (detached) return
+        const latestMeta = await container.ports?.features?.sessions?.store?.loadSessionMeta?.(settledSession.id).catch(() => undefined)
+        if (latestMeta !== undefined && latestMeta.title.trim() !== '' && latestMeta.title.trim() !== untitled) {
+          return
+        }
+        const generated = (await generator(promptText)).trim()
+        if (generated === '' || detached) return
+        const latestBeforeWrite = await container.ports?.features?.sessions?.store?.loadSessionMeta?.(settledSession.id).catch(() => undefined)
+        if (latestBeforeWrite !== undefined && latestBeforeWrite.title.trim() !== '' && latestBeforeWrite.title.trim() !== untitled) {
+          return
+        }
+        const renamed = await container.features.sessions.rename(settledSession.id, generated)
+        if (renamed.ok) {
+          patchCachedSessionMeta(container, settledSession.id, { title: generated })
+        }
+      })
+      .catch(() => undefined)
+  }
+  const sessionMetaListeners = new Set<CachedSessionMetaListener>()
+  const applyMetaPatchToCurrent = (
+    sessionId: string,
+    patch: { readonly title?: string; readonly pinnedAt?: number | undefined; readonly hasPinnedAt?: boolean },
+  ): void => {
+    if (detached || current === null || current.id !== sessionId) return
+    const nextTitle = patch.title !== undefined ? patch.title : current.title
+    const nextPinnedAt = patch.hasPinnedAt ? patch.pinnedAt : current.pinnedAt
+    if (nextTitle === current.title && nextPinnedAt === current.pinnedAt) return
+    const refreshed: Session = { ...current, title: nextTitle }
+    if (nextPinnedAt === undefined) {
+      delete (refreshed as { pinnedAt?: number }).pinnedAt
+    } else {
+      ;(refreshed as { pinnedAt?: number }).pinnedAt = nextPinnedAt
+    }
+    current = refreshed
+  }
   let activeSend: ReturnType<typeof createRoundCancellation> | undefined
 
   const rich = createRichChatHandlers(container, options, {
@@ -884,7 +968,12 @@ export const createChatScreenPorts = (
     }
     updateCurrent(clampedSession)
     try {
-      await container.ports.features.sessions.store.saveSession(clampedSession)
+      const store = container.ports.features.sessions.store
+      if (typeof store.saveRoundChanges === 'function') {
+        await store.saveRoundChanges(clampedSession, clampedReply.id)
+      } else {
+        await store.saveSession(clampedSession)
+      }
     } catch {}
     return {
       ...round,
@@ -964,7 +1053,7 @@ export const createChatScreenPorts = (
       authenticated: identity !== null,
       apiKey: key,
       managedSource: locked,
-      unsupportedProtocol: facts?.protocol === 'anthropic',
+      unsupportedProtocol: !isSupportedCatalogProtocol(facts?.protocol),
       baseUrl: selection?.baseUrl || facts?.defaults.baseUrl || '',
       model: selection?.model || facts?.defaults.model || '',
       spec: getSpec(protocolToProviderKind(facts?.protocol, locked)),
@@ -1015,7 +1104,7 @@ export const createChatScreenPorts = (
       },
       loadOlderHistoryPage: fetchOlderHistoryPage,
     }),
-    ...(options.preloadedSession === undefined ? {} : { preloadedSession: options.preloadedSession }),
+    ...(effectivePreloadedSession === undefined ? {} : { preloadedSession: effectivePreloadedSession }),
     ...(options.insets === undefined ? {} : { insets: options.insets }),
     clock: container.ports.clock,
     ids: container.ports.ids,
@@ -1080,17 +1169,29 @@ export const createChatScreenPorts = (
       }
     })(),
     rich,
+    flushStreamingCheckpoint: () =>
+      container.ports.features.chat.registry.flushCheckpoints?.(current?.id) ?? Promise.resolve(),
     draft: {
       load: () => draftStore().load(),
       restoreAttachments: rich.setAttachments,
-      save: async (text) => {
-        if (!resettingDraft) await draftStore().save({ text, attachments: rich.getAttachments() })
+      save: async (text, editing) => {
+        if (!resettingDraft) {
+          await draftStore().save({
+            text,
+            attachments: rich.getAttachments(),
+            ...(editing === undefined ? {} : { editing }),
+          })
+        }
       },
-      adoptSession: async (sessionId, text) => {
+      adoptSession: async (sessionId, text, editing) => {
         if (draftSessionId !== null) return
         draftSessionId = sessionId
         activeDraft = createComposerDraftStore(container.ports.files, sessionId)
-        await activeDraft.save({ text, attachments: rich.getAttachments() })
+        await activeDraft.save({
+          text,
+          attachments: rich.getAttachments(),
+          ...(editing === undefined ? {} : { editing }),
+        })
         await newDraft.save({ text: '', attachments: [] })
       },
     },
@@ -1103,6 +1204,23 @@ export const createChatScreenPorts = (
     // 发送中的提问可立即使用草稿图片；草稿清除后由附件仓库接手。
     hasPendingFiles: () => rich.getAttachments().some((item) => item.file !== undefined),
     subscribePendingFiles: (listener) => rich.subscribeAttachments(listener),
+    subscribeSessionMeta: (listener) => {
+      if (sessionMetaListeners.size === 0) {
+        const unsubCache = subscribeCachedSessionMeta(container, (event) => {
+          applyMetaPatchToCurrent(event.sessionId, event.patch)
+          for (const item of Array.from(sessionMetaListeners)) item(event)
+        })
+        sessionMetaListeners.add(listener)
+        return () => {
+          sessionMetaListeners.delete(listener)
+          if (sessionMetaListeners.size === 0) unsubCache()
+        }
+      }
+      sessionMetaListeners.add(listener)
+      return () => {
+        sessionMetaListeners.delete(listener)
+      }
+    },
     pendingFiles: () =>
       toMessageFiles(
         rich.getAttachments().flatMap((item) => (item.file === undefined ? [] : [item.file])),
@@ -1169,6 +1287,7 @@ export const createChatScreenPorts = (
       subscribe: (listener, roundId, sessionId) =>
         chatStreamBus.subscribe((text, kind) => listener({ kind, text }), roundId, sessionId),
       getActiveRound: (sessionId) => chatStreamBus.getActiveRound?.(sessionId),
+      isSessionActive: (sessionId) => isBackgroundRoundActive(sessionId),
       subscribeCompletion: (sessionId, listener) =>
         chatStreamBus.subscribeCompletion?.(sessionId, listener) ?? (() => {}),
     },
@@ -1180,7 +1299,7 @@ export const createChatScreenPorts = (
     lifecycle: container.ports.adapters.lifecycle,
     checkpoints: createCheckpointRecoveryPort({
       store: container.ports.features.sessions.store,
-      isActive: (sessionId) => container.ports.features.chat.registry.isActive?.(sessionId) === true,
+      isActive: (sessionId) => container.ports?.features?.chat?.registry?.isActive?.(sessionId) === true,
       now: () => container.ports.clock.now(),
     }),
     useCases: {
@@ -1205,11 +1324,12 @@ export const createChatScreenPorts = (
       async send(
         text: string,
         streamRoundId: string,
-        onQuestionPersisted?: () => void,
+        onQuestionPersisted?: (persisted?: { readonly session: Session; readonly reply: Reply }) => void,
         correlation?: RoundCorrelation,
         beforeSettles?: PresentationWaiter,
       ): Promise<RoundResultView> {
         const startedAt = Date.now()
+        const wasNewSession = current === null
         try {
           recordAction('chat_send', 'send-message', {
             hasFiles: rich.getAttachments().length > 0,
@@ -1217,7 +1337,6 @@ export const createChatScreenPorts = (
             ...(correlation === undefined ? {} : { correlationId: correlation.billingRoundId }),
           })
         } catch {}
-        const persistence = onQuestionPersisted === undefined ? {} : { onQuestionPersisted }
         const presentation = beforeSettles === undefined ? {} : { beforeSettles }
         const cancellation = createRoundCancellation()
         activeSend = cancellation
@@ -1225,11 +1344,27 @@ export const createChatScreenPorts = (
         if (trackedSessionId !== null) {
           chatStreamBus.startRound?.(trackedSessionId, streamRoundId)
         }
+        const handleInitialSendPersisted = (persisted?: { readonly session: Session; readonly reply: Reply }): void => {
+          if (persisted !== undefined) {
+            updateCurrent(persisted.session)
+            if (trackedSessionId === null) {
+              trackedSessionId = persisted.session.id
+              chatStreamBus.startRound?.(trackedSessionId, streamRoundId)
+            }
+          }
+          onQuestionPersisted?.(persisted)
+        }
+        const persistence = { onQuestionPersisted: handleInitialSendPersisted }
         try {
           // 已有会话发送前同步盘上最新会话信封（title / pinnedAt），避免抽屉改名/置顶/自动标题被闭包旧快照回滚（INV-06），
           // 同时保持内存消息树原样，避免重灌 attachment_meta 字段与当轮新附件元数据产生形态差异。
           if (current !== null) {
-            const latest = await container.ports.features.sessions.store.loadSession(current.id).catch(() => undefined)
+            const store = container.ports.features.sessions.store
+            const latest = await (
+              typeof store.loadSessionMeta === 'function'
+                ? store.loadSessionMeta(current.id)
+                : store.loadSession(current.id)
+            ).catch(() => undefined)
             if (latest !== undefined) {
               const refreshed: Session = { ...current, title: latest.title }
               if (latest.pinnedAt === undefined) {
@@ -1269,12 +1404,20 @@ export const createChatScreenPorts = (
                     }
                     updateCurrent(clampedSession)
                     try {
-                      await container.ports.features.sessions.store.saveSession(clampedSession)
+                      const store = container.ports.features.sessions.store
+                      if (typeof store.saveRoundChanges === 'function') {
+                        await store.saveRoundChanges(clampedSession, view.replyId)
+                      } else {
+                        await store.saveSession(clampedSession)
+                      }
                     } catch {}
                     return { ...view, text: overrideText, status: 'stopped', session: clampedSession }
                   })()
                 : view
-            if (settledView.ok) trackedSessionId = settledView.session.id
+            if (settledView.ok) {
+              trackedSessionId = settledView.session.id
+              if (wasNewSession) maybeGenerateNewSessionTitleInBackground(settledView.session, text)
+            }
             try {
               const durationMs = Math.max(0, Date.now() - startedAt)
               if (settledView.ok) {
@@ -1307,7 +1450,14 @@ export const createChatScreenPorts = (
               record('chat_abort', 'info', 'chat round aborted', { flow: 'chat', durationMs })
             }
           } catch {}
-          return result.ok ? await finalizeRound(result.value, streamRoundId) : roundFailure(result.error.code, result.error.message)
+          if (!result.ok) {
+            return roundFailure(result.error.code, result.error.message)
+          }
+          const finalized = await finalizeRound(result.value, streamRoundId)
+          if (finalized.ok && wasNewSession) {
+            maybeGenerateNewSessionTitleInBackground(finalized.session, text)
+          }
+          return finalized
         } catch (error) {
           return roundFailure('chat-transport-failed', error instanceof Error ? error.message : String(error))
         } finally {
@@ -1371,20 +1521,28 @@ export const createChatScreenPorts = (
         runSessionRound(streamRoundId, '还没有会话，无法重新生成', (sessionId) =>
           container.features.chat.regenerate({
             sessionId,
+            ...(current !== null && current.id === sessionId ? { session: current } : {}),
             messageId,
             streamRoundId,
             ...(correlation === undefined ? {} : { billingRoundId: correlation.billingRoundId, attempt: correlation.attempt }),
             ...(beforeSettles === undefined ? {} : { beforeSettles }),
+            onInitialPersisted: ({ session }) => {
+              updateCurrent(session)
+            },
           })),
 
       continueGeneration: (messageId, streamRoundId, correlation, beforeSettles) =>
         runSessionRound(streamRoundId, '还没有会话，无法继续生成', (sessionId) =>
           container.features.chat.continue({
             sessionId,
+            ...(current !== null && current.id === sessionId ? { session: current } : {}),
             messageId,
             streamRoundId,
             ...(correlation === undefined ? {} : { billingRoundId: correlation.billingRoundId, attempt: correlation.attempt }),
             ...(beforeSettles === undefined ? {} : { beforeSettles }),
+            onInitialPersisted: ({ session }) => {
+              updateCurrent(session)
+            },
           })),
 
       async switchVersion(messageId: string): Promise<VersionSwitchResultView> {
@@ -1435,6 +1593,7 @@ export const createChatScreenPorts = (
         runSessionRound(input.streamRoundId, '还没有会话，无法修改提问', (sessionId) =>
           container.features.chat.edit({
             sessionId,
+            ...(current !== null && current.id === sessionId ? { session: current } : {}),
             messageId: input.messageId,
             content: input.content,
             streamRoundId: input.streamRoundId,

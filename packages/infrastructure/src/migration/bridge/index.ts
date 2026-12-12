@@ -221,6 +221,9 @@ export {
 } from './types.js'
 export type {
   AttachmentRecord,
+  CorruptAttachment,
+  HealedMigrationAnomaly,
+  HealedMigrationAnomalyKind,
   ReconcileCheck,
   ReconcileReport,
   SourceSnapshot,

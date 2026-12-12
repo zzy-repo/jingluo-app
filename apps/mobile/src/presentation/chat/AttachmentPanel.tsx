@@ -3,7 +3,7 @@ import { Pressable, StyleSheet, View } from 'react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import Svg, { Circle, Path, Rect } from 'react-native-svg'
 
-import { AppText, CHAT_TOOL_IDS, useTokens } from '@jingluo/ui-native'
+import { AppText, CHAT_TOOL_IDS, useTokens, useUiTheme } from '@jingluo/ui-native'
 import { IconDocumentOutline16 } from '@jingluo/ui-native/icons'
 import { useTranslate } from './chatI18n.js'
 
@@ -65,6 +65,7 @@ function PanelEntry(props: {
   readonly onPress: () => void
 }): ReactNode {
   const tokens = useTokens()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
   return (
     <Pressable
       testID={props.testID}
@@ -79,9 +80,19 @@ function PanelEntry(props: {
         {
           gap: tokens.space.xs,
           paddingVertical: tokens.space.sm,
-          borderRadius: tokens.radius.item,
+          borderRadius: isLiquidGlass ? 16 : tokens.radius.item,
           minHeight: Math.max(tokens.control.minTouchTarget, MIN_TOUCH_TARGET_DP),
-          backgroundColor: pressed && !props.disabled ? tokens.color.interactiveHover : 'transparent',
+          ...(isLiquidGlass
+            ? {
+                borderWidth: StyleSheet.hairlineWidth,
+                borderColor: tokens.scheme === 'dark' ? 'rgba(216, 230, 255, 0.14)' : 'rgba(15, 23, 42, 0.08)',
+                backgroundColor: pressed && !props.disabled
+                  ? (tokens.scheme === 'dark' ? 'rgba(86, 134, 254, 0.18)' : 'rgba(57, 100, 254, 0.08)')
+                  : (tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.055)' : 'rgba(255, 255, 255, 0.52)'),
+              }
+            : {
+                backgroundColor: pressed && !props.disabled ? tokens.color.interactiveHover : 'transparent',
+              }),
           opacity: props.disabled ? MUTED_OPACITY : 1,
         },
       ]}
@@ -159,6 +170,6 @@ export function AttachmentPanel(props: AttachmentPanelProps): ReactNode {
 
 const styles = StyleSheet.create({
   // 两个入口等宽：`flex: 1` 平分，`stretch` 让两颗高度一致（大字号档文字变高也不参差）
-  entryRow: { flexDirection: 'row', alignItems: 'stretch' },
+  entryRow: { flexDirection: 'row', alignItems: 'stretch', gap: 8 },
   entry: { flex: 1, flexDirection: 'column', alignItems: 'center', justifyContent: 'center' },
 })

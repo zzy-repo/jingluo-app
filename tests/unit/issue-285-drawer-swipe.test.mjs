@@ -40,7 +40,7 @@ test('#292 release settles by direction of a fling or nearest endpoint, without 
 test('#285/#292 history is behind the persistent translated chat; only safe zones pan', () => {
   assert.ok(page.indexOf('<ChatDrawer\n') < page.indexOf('<Animated.View pointerEvents={overlayDrawerOpen'))
   assert.match(page, /left: screenInsets\.left \+ drawerWidth, zIndex: 2/)
-  assert.match(page, /persistentSidebar \? \{\} : \{ onOpenMenu: drawer\.openDrawer \}/)
+  assert.match(page, /persistentSidebar\s*\?\s*\{\}\s*:\s*\{[\s\S]*?onOpenMenu:[\s\S]*?drawer\.openDrawer\(\)/)
   assert.match(page, /drawerPan=\{drawer\.makePan\}/)
   assert.match(page, /onPress=\{drawer\.closeDrawer\}/)
   assert.match(page, /drawer\.makePan\(-1, drawer\.open\)/)

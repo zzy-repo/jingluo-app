@@ -250,8 +250,22 @@ export const verifyTargetReadBack = async (deps: ReadBackDeps): Promise<ReadBack
   const expectedSessionIds = expectedSessions.map((session) => (typeof session.id === 'string' ? session.id : ''))
   const distinctSessionIds = [...new Set(expectedSessionIds)]
   const sessionById = new Map<string, SessionReadOutcome>()
+  let verifiedProgressCount = 0
+  const totalDistinctSessions = distinctSessionIds.length
   await mapWithConcurrency(distinctSessionIds, concurrency, async (id) => {
     sessionById.set(id, await readSessionOutcome(deps.readBack, id))
+    verifiedProgressCount += 1
+    if (
+      tuning.onSessionProgress !== undefined &&
+      totalDistinctSessions > 0 &&
+      (verifiedProgressCount === 1 || verifiedProgressCount === totalDistinctSessions || verifiedProgressCount % 4 === 0)
+    ) {
+      try {
+        tuning.onSessionProgress(verifiedProgressCount, totalDistinctSessions)
+      } catch {
+        /* observer */
+      }
+    }
   })
   for (const outcome of sessionById.values()) {
     if (outcome.state === 'loaded') {

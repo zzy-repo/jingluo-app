@@ -10,7 +10,8 @@
  *
  *  1. **把原生磁盘余量端口接上**：`readAvailableDiskSpaceBytes()` 是
  *     `expo-file-system` 在全仓唯一被 import 的地方（`@jingluo/infrastructure/filesystem/native`），
- *     读不到就返回 `null` —— 这里把它翻成「查不出就抛」，于是迁移**拒绝开始**而不是赌不会满。
+ *     读不到时回退到 Kotlin 原生 `filesDir.usableSpace` 兜底；两者均读不到才翻成抛错，
+ *     于是既防住部分定制 ROM 下 `expo-file-system` 返回 `null` 导致的误拒，也绝不赌不会满。
  *  2. **把异常收成可判定的结局**：`migrate` 正常情况下只返回四态之一，但「建表失败」「磁盘余量端口抛」
  *     这类错误会以异常形式冒出来；装配层把它们收成 `failed` 并带上原始消息，调用方就不必
  *     在启动路径上写 try/catch（启动路径最怕的就是一个没接住的 rejection）。
@@ -45,8 +46,15 @@ export type NativeLegacyMigrationInput = {
   /** 旧设置写到原生落点的端口（不给 = 设置如实报告为未迁，不影响会话数据迁移）。 */
   readonly settingsTarget?: legacyBridge.NativeSettingsWritePort
   readonly onTargetPhase?: NonNullable<legacyBridge.SqliteNativeBridgeRuntimeOptions['onTargetPhase']>
-  /** 磁盘余量读数（默认 = 原生文件系统读数）。 */
+  readonly onTargetProgress?: NonNullable<legacyBridge.SqliteNativeBridgeRuntimeOptions['onTargetProgress']>
+  /** 磁盘余量读数（默认 = 原生文件系统读数 + Kotlin usableSpace 兜底）。 */
   readonly freeBytes?: legacyBridge.FreeSpaceProbe
+  /** Kotlin 原生 `filesDir.usableSpace` 兜底读数（`expo-file-system` 返回 null 时启用）。 */
+  readonly fallbackUsableSpaceBytes?: () => Promise<number | null> | number | null
+  /** 是否隔离损坏的旧缓存附件（默认 `true`：保留全部聊天正文与完好附件，损坏附件降级为只留文件名）。 */
+  readonly quarantineCorruptAttachments?: boolean
+  /** 是否对历史悬空消息指针与旧版异构 `branchOf` 执行确定性自愈（默认 `true`）。 */
+  readonly sanitizeHistoricalRecords?: boolean
   /**
    * 是否用主库租约表做**跨进程**互斥（默认 `false`）。
    *
@@ -66,19 +74,30 @@ export type NativeLegacyMigrationInput = {
 /**
  * 原生磁盘余量 → `FreeSpaceProbe`。
  *
- * `readAvailableDiskSpaceBytes()` 读不到时返回 `null`（那是「不知道」，不是「0」），
- * 这里翻成抛错：`pipeline` 会记成 `insufficient-space` 并**拒绝开始**，一个字节都不写。
+ * 优先走 `readAvailableDiskSpaceBytes()`；若部分定制 ROM 下 `expo-file-system` 返回 `null`，
+ * 自动回落到 Kotlin 原生 `filesDir.usableSpace` 兜底读数。两者都读不到才抛错（拒绝盲写）。
  */
 export const nativeAvailableDiskSpace = (
   read: () => number | null = readAvailableDiskSpaceBytes,
+  fallbackRead?: () => Promise<number | null> | number | null,
 ): legacyBridge.FreeSpaceProbe => async () => {
   const bytes = read()
-  if (bytes === null) {
-    throw new Error(
-      '原生宿主没有报告剩余空间（expo-file-system 的 Paths.availableDiskSpace 读不到）：拒绝在不知道余量时开始迁移',
-    )
+  if (bytes !== null) {
+    return bytes
   }
-  return bytes
+  if (fallbackRead !== undefined) {
+    try {
+      const fallback = await fallbackRead()
+      if (typeof fallback === 'number' && Number.isFinite(fallback) && fallback >= 0) {
+        return Math.floor(fallback)
+      }
+    } catch {
+      /* fall through to explicit refusal */
+    }
+  }
+  throw new Error(
+    '原生宿主没有报告剩余空间（expo-file-system 的 Paths.availableDiskSpace 与原生 filesDir.usableSpace 均不可读）：拒绝在不知道余量时开始迁移',
+  )
 }
 
 /** 建运行时（建表 + 五个真端口 + 四态引擎）。启动路径只需要拿它的 `migrate()`。 */
@@ -89,10 +108,13 @@ export const createNativeLegacyMigrationRuntime = async (
     driver: input.driver,
     source: input.source,
     settings: input.settings,
-    freeBytes: input.freeBytes ?? nativeAvailableDiskSpace(),
+    freeBytes: input.freeBytes ?? nativeAvailableDiskSpace(readAvailableDiskSpaceBytes, input.fallbackUsableSpaceBytes),
+    quarantineCorruptAttachments: input.quarantineCorruptAttachments ?? true,
+    sanitizeHistoricalRecords: input.sanitizeHistoricalRecords ?? true,
     ...(input.scopeId === undefined ? {} : { scopeId: input.scopeId }),
     ...(input.settingsTarget === undefined ? {} : { settingsTarget: input.settingsTarget }),
     ...(input.onTargetPhase === undefined ? {} : { onTargetPhase: input.onTargetPhase }),
+    ...(input.onTargetProgress === undefined ? {} : { onTargetProgress: input.onTargetProgress }),
     ...(input.stagedObjects ? { stagedObjects: input.stagedObjects } : {}),
     ...(input.objects === undefined ? {} : { objects: input.objects }),
     ...(input.tombstones === undefined ? {} : { tombstones: input.tombstones }),

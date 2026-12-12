@@ -42,6 +42,12 @@ export function deriveBlockPlan(extraction, options = {}) {
   let markdownBlocks = 0;
   let rejectedBlocks = 0;
 
+  const richSpans = options.richSpans ?? [];
+  const openHtmlSpan = options.openHtmlSpan ?? null;
+  const baseOrderedSpans = openHtmlSpan !== null
+    ? (richSpans.length === 0 ? [openHtmlSpan] : [...richSpans, openHtmlSpan])
+    : richSpans;
+
   for (const item of plan.items) {
     const segment = extraction.segments[item.segmentIndex];
     const segmentText = segment !== undefined && typeof segment.text === 'string' ? segment.text : '';
@@ -51,8 +57,6 @@ export function deriveBlockPlan(extraction, options = {}) {
       if (item.kind === 'ui') uiBlocks += 1;
       else markdownBlocks += 1;
       const admitted = { ...base, blockId: item.block.id, admitted: true, rejectedCode: null };
-      const richSpans = options.richSpans ?? [];
-      const openHtmlSpan = options.openHtmlSpan ?? null;
       const bareSvg = item.kind === 'markdown' && options.finished === true && options.replyMode === 'display' && /(?:^|\n)<svg(?=[\s>])/i.test(segmentText)
         ? parseMarkdownToAst(item.block.id, revision, segmentText).nodes.flatMap(node => {
             if (node.type !== 'html-block' || node.unclosed) return [];
@@ -62,8 +66,10 @@ export function deriveBlockPlan(extraction, options = {}) {
             if (richSpans.some(span => start < span.end && end > span.start)) return [];
             return [{ start, end, body: start, bodyEnd: end, type: 'svg', explicit: false }];
           }) : [];
-      if (item.kind === 'markdown' && (richSpans.length || bareSvg.length || openHtmlSpan !== null)) {
-        const ordered = [...richSpans, ...bareSvg, ...(openHtmlSpan ? [openHtmlSpan] : [])].sort((a, b) => a.start - b.start);
+      if (item.kind === 'markdown' && (baseOrderedSpans.length > 0 || bareSvg.length > 0)) {
+        const ordered = bareSvg.length > 0
+          ? [...baseOrderedSpans, ...bareSvg].sort((a, b) => a.start - b.start)
+          : baseOrderedSpans;
         for (const piece of deriveRichMarkdown(admitted, item.block, text, ordered, options.richPresentation, options.replyMode, { htmlSanitizeMode: options.htmlSanitizeMode })) {
           items.push({ ...piece.item, blockId: piece.block.id });
           blocks.push(piece.block);

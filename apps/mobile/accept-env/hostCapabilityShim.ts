@@ -17,3 +17,5 @@
 export const isNativeRuntime = (): boolean => true
 
 export const isAndroidUpdate = (): boolean => false
+
+export const shareBrowserUserAgent = (): string | undefined => undefined

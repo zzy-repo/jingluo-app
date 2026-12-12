@@ -58,7 +58,7 @@ import {
   IconWarningOutline16,
 } from '../icons/index.js'
 import type { Tokens } from '../theme/tokens.js'
-import { useTokens } from '../theme/useTokens.js'
+import { useTokens, useUiTheme } from '../theme/useTokens.js'
 
 import { pickTokens } from '../theme/tokens.js'
 /** 静态度量（间距 / 字号阶梯与配色无关，深浅两套同值）：模块级 StyleSheet 只能读静态值 */
@@ -848,6 +848,8 @@ export interface AssistantNoticeProps {
  */
 export function AssistantNotice(props: AssistantNoticeProps): ReactElement {
   const tokens = useTokens()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
+  const isDark = tokens.scheme === 'dark'
   const [uncontrolled, setUncontrolled] = useState(false)
   const expanded = props.upstreamExpanded ?? uncontrolled
   const toneColor =
@@ -921,7 +923,7 @@ export function AssistantNotice(props: AssistantNoticeProps): ReactElement {
             {expanded ? (
               /* `.noticeUpstreamText`（`:210-223`）：`margin: 0 0 4px`、`padding: 6px 8px`、
                  `max-height: 180px`、底 `--dsw-alias-bg-skeleton`、12/18、`font-family: inherit`（不是等宽！） */
-              <Text style={[styles.noticeUpstreamText, { backgroundColor: tokens.color.inputFill, color: tokens.color.textSecondary }]} selectable>
+              <Text style={[styles.noticeUpstreamText, isLiquidGlass ? { backgroundColor: isDark ? 'rgba(255, 255, 255, 0.06)' : 'rgba(255, 255, 255, 0.72)', borderWidth: StyleSheet.hairlineWidth, borderColor: isDark ? 'rgba(216, 230, 255, 0.14)' : 'rgba(15, 23, 42, 0.08)', borderRadius: 10, color: tokens.color.textSecondary } : { backgroundColor: tokens.color.inputFill, color: tokens.color.textSecondary }]} selectable>
                 {props.upstream}
               </Text>
             ) : null}
@@ -955,6 +957,8 @@ export interface AssistantSourceSummaryProps {
  */
 export function AssistantSourceSummary(props: AssistantSourceSummaryProps): ReactElement {
   const tokens = useTokens()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
+  const isDark = tokens.scheme === 'dark'
   return (
     <Pressable
       onPress={props.onPress}
@@ -971,7 +975,19 @@ export function AssistantSourceSummary(props: AssistantSourceSummaryProps): Reac
             pointerEvents="none"
             style={[
               styles.summaryFill,
-              { backgroundColor: props.active === true || pressed ? tokens.color.bgPressed : tokens.color.interactiveHover },
+              isLiquidGlass
+                ? {
+                    backgroundColor:
+                      props.active === true || pressed
+                        ? (isDark ? 'rgba(86, 134, 254, 0.22)' : 'rgba(57, 100, 254, 0.12)')
+                        : (isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(255, 255, 255, 0.72)'),
+                    borderWidth: StyleSheet.hairlineWidth,
+                    borderColor:
+                      props.active === true
+                        ? (isDark ? 'rgba(156, 192, 255, 0.36)' : 'rgba(57, 100, 254, 0.26)')
+                        : (isDark ? 'rgba(216, 230, 255, 0.18)' : 'rgba(15, 23, 42, 0.10)'),
+                  }
+                : { backgroundColor: props.active === true || pressed ? tokens.color.bgPressed : tokens.color.interactiveHover },
             ]}
           />
           {props.thumbs === undefined ? null : <View style={styles.summaryThumbs}>{props.thumbs}</View>}

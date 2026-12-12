@@ -1,7 +1,8 @@
-import { getSpec, type ProviderKind } from '../../../../../src/services/api/providers.js'
+import { ANTHROPIC_VERSION, getSpec, type ProviderKind } from '../../../../../src/services/api/providers.js'
 import type { ResponsesRequest, ResponsesToolChoice } from '../../../../../src/services/api/responses/index.js'
 import type { ChatRoundRequest } from '../../../../../src/features/chat/ports/chatTransport.js'
-import { serverTools } from '../../../../../src/services/chat/pure/requestBody.js'
+import { SAFETY_CHECK, serverTools } from '../../../../../src/services/chat/pure/requestBody.js'
+export { ANTHROPIC_VERSION, SAFETY_CHECK, serverTools }
 import type { AttachmentCasCache, AttachmentTextReader } from './chatAttachmentContext.js'
 import {
   buildContextPayload,

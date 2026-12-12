@@ -146,8 +146,8 @@ export type LegacyPresenceProbePort = {
 }
 
 /** 旧端口适配层的实现版本（把六态探测口翻成三态时的语义版本）。 */
-// v1 的目录匹配可能漏掉标准 WebView 目录，旧的「已确认没有」不能阻止 v2 重查。
-export const LEGACY_IDB_PROBE_ADAPTER_VERSION = 2
+// v1/v2 未覆盖华为 app_hws_webview 与平铺 app-webview-root 目录，升级 v3 让旧 absent 收据重查一次。
+export const LEGACY_IDB_PROBE_ADAPTER_VERSION = 3
 
 /**
  * 把现有的 `LegacyIdbProbePort`（六态：`ok` / `not-found` / `unreadable` / `version-unknown` /

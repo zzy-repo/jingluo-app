@@ -94,6 +94,12 @@ import {
 } from './managedKeyPolicy.js'
 import { ResponsesContinuationSdk, ResponsesGateway } from '../../../../../src/services/api/responses/index.js'
 import { createRecordedUsageRegistry, fetchRecordedUsage, normalizeUsageCurrency, type RecordedUsageLookup } from './recordedUsage.js'
+import { createDeepSeekOfficialGateway } from './deepseekOfficialGateway.js'
+import {
+  createOpenAIChatCompletionsGateway,
+  createThirdPartyAnthropicGateway,
+  createThirdPartyOpenAIGateway,
+} from './thirdPartyGateway.js'
 import { createResponsesFetch } from './responsesFetch.js'
 import { createTestGatewayProtocol, readTestGatewayProfile } from './testGatewayProtocol.js'
 import { logStreamCadence } from '../../infrastructure/streamCadence.js'
@@ -1463,6 +1469,24 @@ export type FullMobileHostInput = {
 export type AppStateLike = Parameters<typeof installAppStateLog>[1]
 let activeLogBuffer: MobileLogBuffer | null = null
 let diagnosticsHooksInstalled = false
+const backgroundCheckpointHooks = new WeakMap<object, { run: (() => void) | null }>()
+const installBackgroundCheckpointHook = (appState: AppStateLike | undefined, run: () => void): void => {
+  if (appState === undefined || appState === null || typeof appState !== 'object') return
+  const existing = backgroundCheckpointHooks.get(appState)
+  if (existing !== undefined) {
+    existing.run = run
+    return
+  }
+  const slot: { run: (() => void) | null } = { run }
+  backgroundCheckpointHooks.set(appState, slot)
+  if (typeof appState.addEventListener === 'function') {
+    appState.addEventListener('change', (nextState: string) => {
+      if (nextState === 'background' || nextState === 'inactive') {
+        slot.run?.()
+      }
+    })
+  }
+}
 const activeBufferProxy: MobileLogBuffer = {
   record: (entry) => activeLogBuffer?.record(entry),
   snapshot: async () => (activeLogBuffer === null ? { runtime: 'mobile-shell', collected: true, logs: [] } : activeLogBuffer.snapshot()),
@@ -1488,6 +1512,7 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
   readonly snapshot: SnapshotPort
   /** 当前生效的模型端点（来源 / 协议 / 鉴权 / Key / 模型名）：聊天与自动标题共用同一份 */
   readonly readResponsesImageCapability: () => Promise<boolean>
+  readonly isChatCompletionsPreferred: (targetBase: string) => Promise<boolean>
   readonly resolveModelEndpoint: () => Promise<{
     /** 渠道 id（`models.selection.sourceId`）：续接身份 + 实验 allowlist 的唯一可靠来源 */
     readonly id?: string
@@ -1548,18 +1573,7 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
       return `id-${clock.now()}-${seq}`
     },
   }
-  if (input.backupCryptoHost?.api && typeof input.backupCryptoHost.api.createHash === 'function') {
-    const createNativeHash = input.backupCryptoHost.api.createHash.bind(input.backupCryptoHost.api)
-    registerNativeSha256StreamFactory(() => {
-      const handle = createNativeHash('sha256')
-      return {
-        update: (chunk) => {
-          handle.update(chunk)
-        },
-        digest: () => String(handle.digest('hex')).toLowerCase(),
-      }
-    })
-  }
+  activateNativeCryptoSha256(input.backupCryptoHost)
   const hashBytes: HashFn = input.hashBytes ?? ((bytes) => fallbackSha256Hex(bytes))
   const checksum: Checksum = input.checksum ?? {
     sha256: (text) => hashBytes(utf8ToBytes(text)),
@@ -2376,6 +2390,44 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
   const recordedUsage = createRecordedUsageRegistry()
   const continuationSessions = new Map<string, ContinuationSession>()
   const normalizeResponsesBase = (base: string): string => base.trim().replace(/\/+$/, '')
+  const CHAT_COMPLETIONS_BASES_KEY = 'jingluo.models.chatCompletionsBases.v1'
+  const chatCompletionsBases = new Set<string>()
+  let chatCompletionsBasesHydrated = false
+  const hydrateChatCompletionsBases = async (): Promise<void> => {
+    if (chatCompletionsBasesHydrated) return
+    chatCompletionsBasesHydrated = true
+    try {
+      const raw = await settings.store.read(CHAT_COMPLETIONS_BASES_KEY)
+      if (!raw) return
+      const parsed: unknown = JSON.parse(raw)
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (typeof item === 'string' && item.trim() !== '') {
+            chatCompletionsBases.add(normalizeResponsesBase(item))
+          }
+        }
+      }
+    } catch {
+      // 损坏或不可读缓存不影响在线对话与实时回退
+    }
+  }
+  const isChatCompletionsPreferred = async (targetBase: string): Promise<boolean> => {
+    await hydrateChatCompletionsBases()
+    return chatCompletionsBases.has(normalizeResponsesBase(targetBase))
+  }
+  const markChatCompletionsPreferred = async (targetBase: string): Promise<void> => {
+    await hydrateChatCompletionsBases()
+    const normalized = normalizeResponsesBase(targetBase)
+    if (normalized === '') return
+    chatCompletionsBases.delete(normalized)
+    chatCompletionsBases.add(normalized)
+    while (chatCompletionsBases.size > 64) {
+      const oldest = chatCompletionsBases.values().next().value
+      if (oldest === undefined) break
+      chatCompletionsBases.delete(oldest)
+    }
+    await settings.store.write(CHAT_COMPLETIONS_BASES_KEY, JSON.stringify([...chatCompletionsBases])).catch(() => undefined)
+  }
   const chat = createProductionChatDeps({
     store: sessionStore,
     clock,
@@ -2400,7 +2452,8 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
         ))
         const endpoint = await resolveModelEndpoint(hasFiles || request.switches.reasoning === 'on' || request.switches.reasoning === 'off')
         if (signal.aborted) throw new Error('Responses request aborted')
-        if (endpoint.protocol === 'anthropic') throw new Error('responses-endpoint-unsupported')
+        const isOfficialDeepSeek = endpoint.id === 'deepseek-official' || endpoint.id === 'deepseek'
+        if (endpoint.protocol !== 'openai' && endpoint.protocol !== 'anthropic') throw new Error('responses-endpoint-unsupported')
         const baseUrl = normalizeResponsesBase(endpoint.baseUrl)
         let url: URL
         try {
@@ -2555,24 +2608,25 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
         const isBuiltinBillingEndpoint =
           endpointProviderKind === 'ours' || endpoint.managed === true || request.providerKind === 'ours'
         const resolvedProviderKind = endpointProviderKind ?? (endpoint.managed === true ? 'ours' : undefined)
-        const gateway = new ResponsesGateway({
+        const responsesFetch = createResponsesFetch({
+          network: input.network,
+          readAuthorization: currentEndpoint,
+          onBodyCadence: (summary) => logStreamCadence('response-bytes', summary),
+          authHeader: endpoint.auth,
+          feature: 'chat',
+          ...(resolvedProviderKind === undefined ? {} : { providerKind: resolvedProviderKind }),
+          ...(isBuiltinBillingEndpoint
+            ? {
+                compressBody: true,
+                ...(request.billingRoundId === undefined ? {} : { billingRoundId: request.billingRoundId }),
+                ...(request.attempt === undefined ? {} : { attempt: request.attempt }),
+              }
+            : {}),
+        })
+        const responsesGateway = new ResponsesGateway({
           baseUrl,
           ...(active === undefined ? {} : { sdk: active.sdk }),
-          fetchImpl: createResponsesFetch({
-            network: input.network,
-            readAuthorization: currentEndpoint,
-            onBodyCadence: (summary) => logStreamCadence('response-bytes', summary),
-            authHeader: endpoint.auth,
-            feature: 'chat',
-            ...(resolvedProviderKind === undefined ? {} : { providerKind: resolvedProviderKind }),
-            ...(isBuiltinBillingEndpoint
-              ? {
-                  compressBody: true,
-                  ...(request.billingRoundId === undefined ? {} : { billingRoundId: request.billingRoundId }),
-                  ...(request.attempt === undefined ? {} : { attempt: request.attempt }),
-                }
-              : {}),
-          }),
+          fetchImpl: responsesFetch,
           stream: true,
         })
         const registerTurnAttachmentsCas = () => {
@@ -2667,6 +2721,49 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
           ...(onCompleted === undefined ? {} : { onCompleted, ...(onSettled === undefined ? {} : { onSettled }) }),
           diagnosticMeta,
         }
+        const thinkingEnabled =
+          request.switches.reasoning === 'on' ||
+          (request.switches.reasoning !== 'off' && request.switches.thinking === true)
+        if (isOfficialDeepSeek) {
+          return {
+            gateway: createDeepSeekOfficialGateway({
+              baseUrl,
+              fetchImpl: responsesFetch,
+              thinking: thinkingEnabled,
+              search: request.switches.search === true,
+              now: () => clock.now(),
+            }),
+            request: payload,
+            ...roundUsage,
+          }
+        }
+        if (endpoint.protocol === 'anthropic') {
+          return {
+            gateway: createThirdPartyAnthropicGateway({
+              baseUrl,
+              fetchImpl: responsesFetch,
+              thinking: thinkingEnabled,
+              platform: input.platform,
+              now: () => clock.now(),
+            }),
+            request: payload,
+            ...roundUsage,
+          }
+        }
+        const gateway =
+          endpoint.managed || active !== undefined || endpoint.id === 'test-gateway'
+            ? responsesGateway
+            : createThirdPartyOpenAIGateway({
+                baseUrl,
+                primaryGateway: responsesGateway,
+                chatCompletionsGateway: createOpenAIChatCompletionsGateway({
+                  baseUrl,
+                  fetchImpl: responsesFetch,
+                  now: () => clock.now(),
+                }),
+                isChatCompletionsPreferred,
+                markChatCompletionsPreferred,
+              })
         if (active === undefined || !sessionId || !replyId || !continuationAccount) return { gateway, request: payload, ...roundUsage }
         const chain = active
         const generation = ++chain.generation
@@ -2684,8 +2781,8 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
           typeof request.billingRoundId === 'string' && request.billingRoundId.trim() !== ''
             ? `${request.billingRoundId.trim()}:${request.attempt ?? 1}`
             : ids.next()
-        return { gateway, request: payload, ...roundUsage, continuation: {
-          gateway, isCurrent,
+        return { gateway: responsesGateway, request: payload, ...roundUsage, continuation: {
+          gateway: responsesGateway, isCurrent,
           round: {
             key: { accountId: continuationAccount, endpointId: baseUrl, sessionId, branchId: branch },
             full: { ...payload, store: true },
@@ -2717,6 +2814,9 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
     ...chat,
     registry: wrappedRegistry,
   }
+  installBackgroundCheckpointHook(hostInput.appState, () => {
+    void chatWithContinuationCleanup.registry.flushCheckpoints?.()
+  })
 
   // 预热「当前选择的模型」同步缓存：第一轮之前 `plan.model.current()` 就能跟随模型页的选择。
   // 读失败**不许静默**：以前这里 `.catch(() => undefined)`，于是第一轮会悄悄用默认模型、
@@ -3454,6 +3554,7 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
     },
     // 端点 / Key 解析口一并交出去：会话自动标题要在同一份来源口径下再发一次很小的请求
     resolveModelEndpoint,
+    isChatCompletionsPreferred,
     readResponsesImageCapability,
     readManagedModelDirectory,
     readRecordedUsage: recordedUsage.read,
@@ -4278,6 +4379,7 @@ export const assembleFullMobileEnvironment = async (
     baseUrl: input.baseUrl,
     resolveEndpoint: built.resolveModelEndpoint,
     readApiKey: built.readModelApiKey,
+    isResponsesUnsupported: built.isChatCompletionsPreferred,
   })
 
   const sqliteSlot = input.sqliteSlot ?? createDefaultSqliteSlotPorts(driver, nowMs)
@@ -4496,4 +4598,22 @@ export const runWebLegacyBridgeAtBoot = async (
     now,
   })
   return legacyBridge.migrateLegacyIdbToMain(runtime)
+}
+
+export function activateNativeCryptoSha256(
+  host: FullMobileHostInput['backupCryptoHost'] | null | undefined,
+): boolean {
+  if (host?.api && typeof host.api.createHash === 'function') {
+    const createNativeHash = host.api.createHash.bind(host.api)
+    return registerNativeSha256StreamFactory(() => {
+      const handle = createNativeHash('sha256')
+      return {
+        update: (chunk) => {
+          handle.update(chunk)
+        },
+        digest: () => String(handle.digest('hex')).toLowerCase(),
+      }
+    })
+  }
+  return false
 }

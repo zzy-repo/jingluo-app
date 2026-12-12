@@ -28,6 +28,7 @@ export const createMobileSessionStore = (
   return {
     loadSessionSummaries: () => repository.loadSessionSummaries(),
     loadStartupSessionSample: repository.loadStartupSessionSample,
+    loadSessionMeta: (id) => repository.loadSessionMeta(id),
     loadRecentHistoryPage: repository.loadRecentHistoryPage,
     loadInterruptedReplySessionIds: () => repository.loadInterruptedReplySessionIds(),
     searchHistory: repository.searchHistory,

@@ -12,6 +12,7 @@ import type { Session, SessionSummary } from '../../../services/contracts/chat.j
 export type SessionStorePort = Partial<RecentHistoryReader> & {
   loadSessionSummaries(): Promise<SessionSummary[]>
   loadStartupSessionSample?(requestedId?: string): Promise<SessionSummary[]>
+  loadSessionMeta?(id: string): Promise<{ readonly title: string; readonly pinnedAt?: number } | undefined>
   loadInterruptedReplySessionIds?(): Promise<readonly string[]>
   searchHistory?(query: string, limit?: number, offset?: number): Promise<readonly {
     readonly sessionId: string

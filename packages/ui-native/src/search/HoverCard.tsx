@@ -31,7 +31,7 @@ import {
 
 import { testId } from '../testIDs.js'
 import { useTokens } from '../theme/useTokens.js'
-import { shadowStyle } from '../theme/elevation.js'
+import { isDomHost, shadowStyle } from '../theme/elevation.js'
 
 /** 悬停进入延迟（旧版 `HoverCard.tsx:6` `ENTER_DELAY = 300`） */
 const ENTER_DELAY = 300
@@ -142,6 +142,8 @@ export function HoverCard(props: HoverCardProps) {
     ? belowTop
     : Math.max(VIEWPORT_PADDING, (anchor?.y ?? 0) - CARD_GAP - cardHeight)
   const centerX = (anchor?.x ?? 0) + (anchor?.width ?? 0) / 2
+  const isLiquidGlass = tokens.uiTheme === 'liquid-glass'
+  const isDark = tokens.scheme === 'dark'
   const left = Math.min(
     Math.max(centerX - cardWidth / 2, VIEWPORT_PADDING),
     Math.max(VIEWPORT_PADDING, windowWidth - VIEWPORT_PADDING - cardWidth),
@@ -158,15 +160,14 @@ export function HoverCard(props: HoverCardProps) {
         accessibilityState: { expanded: open },
         testID: testId('search', 'hoverCardTrigger'),
       })}
-      <RNModal
-        visible={open}
-        transparent
-        // 旧版浮层没有任何进出场动画（`HoverCard.module.css` 里没有 transition/animation），
-        // RN 这边也不加，避免凭空造一个旧版没有的动效
-        animationType="none"
-        statusBarTranslucent
-        onRequestClose={close}
-      >
+      {open ? (
+        <RNModal
+          visible
+          transparent
+          animationType="none"
+          statusBarTranslucent
+          onRequestClose={close}
+        >
         <View style={styles.layer}>
           {/*
             **RN 侧新增**：旧版没有遮罩（鼠标一移开卡片就消失）。触屏点开必须有「点外面关掉」的出口，
@@ -204,10 +205,17 @@ export function HoverCard(props: HoverCardProps) {
                 maxWidth: CARD_MAX_WIDTH,
                 zIndex: CARD_Z_INDEX,
                 padding: tokens.space.lg,
-                borderRadius: tokens.radius.panel,
-                borderWidth: 1,
-                borderColor: tokens.color.borderInverted,
-                backgroundColor: tokens.color.bgLayer3,
+                borderRadius: isLiquidGlass ? 20 : tokens.radius.panel,
+                borderWidth: isLiquidGlass ? StyleSheet.hairlineWidth : 1,
+                borderColor: isLiquidGlass
+                  ? (isDark ? 'rgba(220, 236, 255, 0.22)' : 'rgba(15, 23, 42, 0.09)')
+                  : tokens.color.borderInverted,
+                backgroundColor: isLiquidGlass
+                  ? (isDark ? 'rgba(26, 30, 40, 0.90)' : 'rgba(255, 255, 255, 0.92)')
+                  : tokens.color.bgLayer3,
+                ...(isLiquidGlass && isDomHost()
+                  ? ({ backdropFilter: 'blur(20px) saturate(150%)', WebkitBackdropFilter: 'blur(20px) saturate(150%)' } as unknown as ViewStyle)
+                  : {}),
                 // 首帧尺寸未定时先隐形，避免位置抖动被看见
                 opacity: cardSize === null ? 0 : 1,
                 ...shadowStyle(tokens.shadow.popover),
@@ -217,7 +225,8 @@ export function HoverCard(props: HoverCardProps) {
             {props.children}
           </View>
         </View>
-      </RNModal>
+        </RNModal>
+      ) : null}
     </>
   )
 }

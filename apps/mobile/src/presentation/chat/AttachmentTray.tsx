@@ -13,11 +13,14 @@ import {
   AppText,
   CHAT_TOOL_IDS,
   FileCard,
+  GlassSurface,
   IconButton,
   IconCloseFill14,
   IconWarningOutline16,
   fileCardDescription,
+  useGlassModalBackdropEffect,
   useTokens,
+  useUiTheme,
   type FileCardStatus,
 } from '@jingluo/ui-native'
 
@@ -115,6 +118,8 @@ function AttachmentDetailPanel(props: {
   readonly onClose: () => void
 }): ReactElement {
   const tokens = useTokens()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
+  useGlassModalBackdropEffect(isLiquidGlass && props.visible)
   const { width: windowWidth, height: windowHeight } = useWindowDimensions()
   const warnings = props.warnings ?? []
   const panelWidth = Math.min(PANEL_WIDTH, windowWidth - PANEL_VIEWPORT_GUTTER)
@@ -141,15 +146,34 @@ function AttachmentDetailPanel(props: {
             {
               width: panelWidth,
               maxHeight: windowHeight * PANEL_MAX_HEIGHT_RATIO,
-
               padding: tokens.space.md,
-              borderRadius: PANEL_RADIUS,
-              backgroundColor: tokens.color.bgLayer3,
-              ...shadowStyle(shadow),
+              ...(isLiquidGlass
+                ? {
+                    overflow: 'hidden',
+                    borderRadius: 22,
+                    backgroundColor: 'transparent',
+                    borderWidth: 0,
+                    ...shadowStyle({ ...tokens.shadow.glassCapsule, elevation: 0 }),
+                  }
+                : {
+                    borderRadius: PANEL_RADIUS,
+                    backgroundColor: tokens.color.bgLayer3,
+                    ...shadowStyle(shadow),
+                  }),
             },
           ]}
           accessibilityRole="alert"
         >
+          {isLiquidGlass ? (
+            <GlassSurface
+              variant="popup"
+              material="regular"
+              surfaceScope="modal-window"
+              radius={22}
+              style={StyleSheet.absoluteFill}
+              pointerEvents="none"
+            />
+          ) : null}
           <ScrollView>
             {/* 对应旧版 Attachments.module.css:97-119 `.header` / `.title` / `.header button` */}
             <View style={styles.panelHeader}>

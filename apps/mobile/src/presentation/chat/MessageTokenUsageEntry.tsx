@@ -1,8 +1,16 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ComponentRef, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentRef, type ReactNode } from 'react'
 import { Animated, Easing, Modal, PanResponder, Pressable, ScrollView, StyleSheet, Text, View, type ViewStyle } from 'react-native'
 
-import { IconButton, useTokens } from '@jingluo/ui-native'
-import { IconDataOutline16 } from '@jingluo/ui-native/icons'
+import {
+  GlassSurface,
+  IconButton,
+  elevationStyle,
+  useGlassControlSheen,
+  useGlassModalBackdropEffect,
+  useTokens,
+  useUiTheme,
+} from '@jingluo/ui-native'
+import { IconCloseOutline16, IconDataOutline16 } from '@jingluo/ui-native/icons'
 
 import { usesWebChatRenderer } from './chatPlatformAdapter.js'
 import { MESSAGE_TOKEN_USAGE_GRABBER_ID, messageTokenUsageTestIds } from '@jingluo/ui-native/testIDs'
@@ -32,6 +40,39 @@ export interface MessageTokenUsageEntryProps {
   }
 }
 
+export interface MessageTokenUsageSheetController {
+  readonly open: (target: MessageTokenUsageEntryProps) => void
+  readonly close: () => void
+  readonly getActive: () => MessageTokenUsageEntryProps | null
+  readonly subscribe: (listener: () => void) => () => void
+}
+
+export const createMessageTokenUsageSheetController = (): MessageTokenUsageSheetController => {
+  let active: MessageTokenUsageEntryProps | null = null
+  const listeners = new Set<() => void>()
+  const notify = (): void => {
+    for (const listener of Array.from(listeners)) listener()
+  }
+  return {
+    open(target) {
+      active = target
+      notify()
+    },
+    close() {
+      if (active === null) return
+      active = null
+      notify()
+    },
+    getActive: () => active,
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => {
+        listeners.delete(listener)
+      }
+    },
+  }
+}
+
 const copyOf = (labels: MessageTokenUsageLabels) => ({
   title: labels.tokenUsage ?? 'Actual usage',
   unavailable: labels.tokenUsageUnavailable ?? 'Usage unavailable',
@@ -48,7 +89,18 @@ const amount = (value: number): string => formatSignificantDecimal(value) ?? '0'
 const formatUnitPrice = (value: string | number): string =>
   formatSignificantDecimal(value, { maxFractionForGteOne: 2, significantDigits: 3 }) ?? String(value)
 
-const PanelText = ({ children, muted = false, strong = false, title = false, total = false, numeric = false, noWrap = false, testID }: {
+const PanelText = ({
+  children,
+  muted = false,
+  strong = false,
+  title = false,
+  total = false,
+  numeric = false,
+  noWrap = false,
+  primaryColor = '#f4f4f5',
+  mutedColor = '#b8b8bd',
+  testID,
+}: {
   readonly children: ReactNode
   readonly muted?: boolean
   readonly strong?: boolean
@@ -56,6 +108,8 @@ const PanelText = ({ children, muted = false, strong = false, title = false, tot
   readonly total?: boolean
   readonly numeric?: boolean
   readonly noWrap?: boolean
+  readonly primaryColor?: string
+  readonly mutedColor?: string
   readonly testID?: string
 }) => (
   <Text
@@ -64,7 +118,14 @@ const PanelText = ({ children, muted = false, strong = false, title = false, tot
     adjustsFontSizeToFit={numeric || total}
     minimumFontScale={numeric || total ? 0.78 : undefined}
     ellipsizeMode={numeric ? 'tail' : undefined}
-    style={{ color: muted ? '#b8b8bd' : '#f4f4f5', fontSize: total ? 26 : title ? 19 : 17, fontWeight: total ? '700' : title || strong ? '600' : '400', fontVariant: numeric || total ? ['tabular-nums'] : undefined, textAlign: numeric ? 'right' : undefined, flexShrink: noWrap ? 0 : numeric ? 1 : 0 }}
+    style={{
+      color: muted ? mutedColor : primaryColor,
+      fontSize: total ? 26 : title ? 19 : 17,
+      fontWeight: total ? '700' : title || strong ? '600' : '400',
+      fontVariant: numeric || total ? ['tabular-nums'] : undefined,
+      textAlign: numeric ? 'right' : undefined,
+      flexShrink: noWrap ? 0 : numeric ? 1 : 0,
+    }}
   >
     {children}
   </Text>
@@ -75,77 +136,148 @@ const reportedUsageMissingByHandler = new WeakMap<
   Set<string>
 >()
 
+const emitUsageMissingOnce = (
+  props: Pick<MessageTokenUsageEntryProps, 'messageId' | 'status' | 'usage' | 'managedBillingChannel' | 'onTelemetry'>,
+  trigger: 'settled' | 'panel_open',
+  localReportedIds: Set<string>,
+): void => {
+  const usage = props.usage ?? null
+  if (props.status !== 'done' || props.managedBillingChannel !== true || usage !== null) return
+  if (props.onTelemetry === undefined) {
+    localReportedIds.add(props.messageId)
+    return
+  }
+  let seen = reportedUsageMissingByHandler.get(props.onTelemetry)
+  if (seen === undefined) {
+    seen = new Set<string>()
+    reportedUsageMissingByHandler.set(props.onTelemetry, seen)
+  }
+  if (seen.has(props.messageId)) return
+  seen.add(props.messageId)
+  try {
+    props.onTelemetry('billing.client.usage_missing', {
+      messageId: props.messageId,
+      status: props.status,
+      managedChannel: true,
+      trigger,
+    })
+  } catch {
+    // Telemetry failures must never disrupt rendering the usage sheet.
+  }
+}
+
 const panelInset = 8
 const gestureSlop = 6
 const flingSpeed = 0.65
 
-export function MessageTokenUsageEntry(props: MessageTokenUsageEntryProps) {
-  const [open, setOpen] = useState(false)
-  const { messageId, readRecordedUsage, status, managedBillingChannel, onTelemetry } = props
+/**
+ * 行内轻量触发按钮：每条助手消息只渲染一颗 IconButton 与终态缺用量遥测检查，
+ * 不在列表行内挂载隐藏 Modal、Animated.Value 或双 PanResponder（P0-1）。
+ */
+export function MessageTokenUsageTrigger(
+  props: MessageTokenUsageEntryProps & { readonly onOpenSheet: (target: MessageTokenUsageEntryProps) => void },
+) {
+  const { messageId, status, managedBillingChannel, onTelemetry, onOpenSheet } = props
   const usage = props.usage ?? null
+  const localReportedIds = useRef<Set<string>>(new Set())
+  useEffect(() => {
+    if (status === 'done' && managedBillingChannel === true && usage === null) {
+      emitUsageMissingOnce(
+        { messageId, status, usage, managedBillingChannel, onTelemetry },
+        'settled',
+        localReportedIds.current,
+      )
+    }
+  }, [managedBillingChannel, messageId, onTelemetry, status, usage])
+  const tokens = useTokens()
+  const copy = copyOf(props.labels)
+  const testIds = messageTokenUsageTestIds(props.messageId)
+
+  return (
+    <IconButton
+      size="xs"
+      accessibilityLabel={copy.title}
+      onPress={() => onOpenSheet(props)}
+      testID={testIds.button}
+    >
+      <IconDataOutline16 size={16} color={tokens.color.textMuted} />
+    </IconButton>
+  )
+}
+
+/**
+ * 工作台级单例 Token 用量浮层宿主：整个聊天页仅挂载 1 个实例，未打开时零 Modal / PanResponder 开销。
+ */
+export function MessageTokenUsageSheetHost({ controller }: { readonly controller: MessageTokenUsageSheetController }) {
+  const active = useSyncExternalStore(controller.subscribe, controller.getActive, controller.getActive)
+  if (active === null) return null
+  return <MessageTokenUsageSheetModal target={active} onClose={controller.close} />
+}
+
+function MessageTokenUsageSheetModal({
+  target,
+  onClose,
+}: {
+  readonly target: MessageTokenUsageEntryProps
+  readonly onClose: () => void
+}) {
+  const tokens = useTokens()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
+  const isDark = tokens.scheme === 'dark'
+  const closeOrbSheen = useGlassControlSheen(isDark, 'clear')
+  useGlassModalBackdropEffect(isLiquidGlass)
+
+  const primaryTextColor = isLiquidGlass ? tokens.color.text : '#f4f4f5'
+  const mutedTextColor = isLiquidGlass ? tokens.color.textSecondary : '#b8b8bd'
+
+  const { messageId, readRecordedUsage, status, managedBillingChannel, onTelemetry } = target
+  const usage = target.usage ?? null
   const [recorded, setRecorded] = useState<RecordedUsage | null>(null)
   const [lookupPending, setLookupPending] = useState(false)
   const localReportedIds = useRef<Set<string>>(new Set())
-  const reportUsageMissingOnce = useCallback(
-    (trigger: 'settled' | 'panel_open') => {
-      if (status !== 'done' || managedBillingChannel !== true || usage !== null) return
-      if (onTelemetry === undefined) {
-        if (localReportedIds.current.has(messageId)) return
-        localReportedIds.current.add(messageId)
-        return
-      }
-      let seen = reportedUsageMissingByHandler.get(onTelemetry)
-      if (seen === undefined) {
-        seen = new Set<string>()
-        reportedUsageMissingByHandler.set(onTelemetry, seen)
-      }
-      if (seen.has(messageId)) return
-      seen.add(messageId)
-      try {
-        onTelemetry('billing.client.usage_missing', {
-          messageId,
-          status,
-          managedChannel: true,
-          trigger,
-        })
-      } catch {
-        // Telemetry failures must never disrupt rendering the usage sheet.
-      }
-    },
-    [managedBillingChannel, messageId, onTelemetry, status, usage],
-  )
-  useEffect(() => {
-    if (status === 'done' && managedBillingChannel === true && usage === null) {
-      reportUsageMissingOnce('settled')
-    }
-  }, [managedBillingChannel, reportUsageMissingOnce, status, usage])
-  useEffect(() => {
-    setRecorded(null)
-    const lookup = open ? readRecordedUsage?.(messageId) : undefined
-    setLookupPending(lookup !== undefined)
-    if (!lookup) {
-      if (open && status === 'done' && managedBillingChannel === true && usage === null) {
-        reportUsageMissingOnce('panel_open')
-      }
-      return
-    }
-    let active = true
-    void lookup.then((result) => {
-      if (!active) return
-      setRecorded(result)
-      if (result === null && status === 'done' && managedBillingChannel === true && usage === null) {
-        reportUsageMissingOnce('panel_open')
-      }
-    }).finally(() => {
-      if (active) setLookupPending(false)
-    })
-    return () => { active = false }
-  }, [managedBillingChannel, messageId, open, readRecordedUsage, reportUsageMissingOnce, status, usage])
   const translateY = useRef(new Animated.Value(0)).current
   const web = usesWebChatRenderer()
   const panelHeight = useRef(0)
   const scrollOffset = useRef(0)
   const closing = useRef(false)
+
+  useEffect(() => {
+    closing.current = false
+    scrollOffset.current = 0
+    translateY.setValue(0)
+  }, [messageId, translateY])
+
+  useEffect(() => {
+    setRecorded(null)
+    const lookup = readRecordedUsage?.(messageId)
+    setLookupPending(lookup !== undefined)
+    if (!lookup) {
+      if (status === 'done' && managedBillingChannel === true && usage === null) {
+        emitUsageMissingOnce(
+          { messageId, status, usage, managedBillingChannel, onTelemetry },
+          'panel_open',
+          localReportedIds.current,
+        )
+      }
+      return
+    }
+    let alive = true
+    void lookup.then((result) => {
+      if (!alive) return
+      setRecorded(result)
+      if (result === null && status === 'done' && managedBillingChannel === true && usage === null) {
+        emitUsageMissingOnce(
+          { messageId, status, usage, managedBillingChannel, onTelemetry },
+          'panel_open',
+          localReportedIds.current,
+        )
+      }
+    }).finally(() => {
+      if (alive) setLookupPending(false)
+    })
+    return () => { alive = false }
+  }, [managedBillingChannel, messageId, onTelemetry, readRecordedUsage, status, usage])
+
   const movePanel = useCallback((dy: number) => {
     translateY.setValue(dy >= 0 ? dy : Math.max(-12, dy * 0.18))
   }, [translateY])
@@ -157,9 +289,9 @@ export function MessageTokenUsageEntry(props: MessageTokenUsageEntryProps) {
   const close = useCallback(() => {
     if (closing.current) return
     closing.current = true
-    setOpen(false)
     translateY.stopAnimation()
-  }, [translateY])
+    onClose()
+  }, [onClose, translateY])
   const finishDrag = useCallback((dy: number | null, velocity = 0) => {
     if (closing.current) return
     const distance = panelHeight.current + panelInset + 32
@@ -174,12 +306,12 @@ export function MessageTokenUsageEntry(props: MessageTokenUsageEntryProps) {
       const duration = Math.min(280, Math.max(90, remaining / speed))
       const easing = Easing.bezier(0.3, Math.min(0.85, 0.3 * speed * duration / remaining), 0.75, 1)
       Animated.timing(translateY, { toValue: Math.max(distance, dy), duration, easing, useNativeDriver: !web }).start(({ finished }) => {
-        if (finished) setOpen(false)
+        if (finished) onClose()
       })
     } else {
       Animated.spring(translateY, { toValue: 0, speed: 22, bounciness: 0, useNativeDriver: !web }).start()
     }
-  }, [movePanel, translateY, web])
+  }, [movePanel, onClose, translateY, web])
   const attachWebDrag = useCallback((node: ComponentRef<typeof View> | null) =>
     attachUsagePanelDrag(node, MESSAGE_TOKEN_USAGE_GRABBER_ID, {
       isContentAtTop: () => scrollOffset.current <= 1,
@@ -189,57 +321,68 @@ export function MessageTokenUsageEntry(props: MessageTokenUsageEntryProps) {
     }), [finishDrag, movePanel, startDrag])
   const nativeDrag = useMemo(() => {
     const dragHandlers = (handle: boolean) => {
-      let active = false
+      let activeDrag = false
       return PanResponder.create({
         onStartShouldSetPanResponder: () => handle && !closing.current,
         onMoveShouldSetPanResponderCapture: (_event, { dx, dy }) =>
           !handle && !closing.current && scrollOffset.current <= 1 && dy > Math.max(gestureSlop, Math.abs(dx)),
-        onPanResponderGrant: () => { active = startDrag() },
-        onPanResponderMove: (_event, { dy }) => { if (active) movePanel(dy) },
+        onPanResponderGrant: () => { activeDrag = startDrag() },
+        onPanResponderMove: (_event, { dy }) => { if (activeDrag) movePanel(dy) },
         onPanResponderRelease: (_event, { dx, dy, vy }) => {
-          if (!active) return
-          active = false
+          if (!activeDrag) return
+          activeDrag = false
           if (handle && Math.abs(dx) < gestureSlop && Math.abs(dy) < gestureSlop) close()
           else finishDrag(dy, vy)
         },
         onPanResponderTerminationRequest: () => false,
         onPanResponderTerminate: () => {
-          if (active) finishDrag(null)
-          active = false
+          if (activeDrag) finishDrag(null)
+          activeDrag = false
         },
       }).panHandlers
     }
     return { handle: dragHandlers(true), content: dragHandlers(false) }
   }, [close, finishDrag, movePanel, startDrag])
-  const tokens = useTokens()
-  const copy = copyOf(props.labels)
-  const pending = props.status === 'pending' || props.status === 'streaming'
+
+  const copy = copyOf(target.labels)
+  const pending = target.status === 'pending' || target.status === 'streaming'
   const input = usage === null ? 0 : usage.inputTokens + usage.cacheCreationInputTokens + usage.cacheReadInputTokens
-  const inputCost = usage === null || props.pricing === undefined ? null : input * props.pricing.inputPricePerMillion / 1_000_000
-  const outputCost = usage === null || props.pricing === undefined ? null : usage.outputTokens * props.pricing.outputPricePerMillion / 1_000_000
+  const inputCost = usage === null || target.pricing === undefined ? null : input * target.pricing.inputPricePerMillion / 1_000_000
+  const outputCost = usage === null || target.pricing === undefined ? null : usage.outputTokens * target.pricing.outputPricePerMillion / 1_000_000
   const totalCost = inputCost === null || outputCost === null ? null : inputCost + outputCost
   const gatewayCurrency = recorded?.currency ?? 'CNY'
   const catalogRates = recorded?.catalogEstimate ? recorded.rates : undefined
   const catalogRows = usage === null ? [] : [usage.inputTokens, usage.outputTokens, usage.cacheReadInputTokens, usage.cacheCreationInputTokens]
-    .map((tokens, index) => {
+    .map((tokenCount, index) => {
       const rate = catalogRates?.[index]
-      return { tokens, rate, cost: rate == null ? null : tokens * Number(rate) / 1_000_000 }
+      return { tokens: tokenCount, rate, cost: rate == null ? null : tokenCount * Number(rate) / 1_000_000 }
     })
-  const catalogTotal = catalogRows.length > 0 && catalogRows.every(({ tokens, cost }) => tokens === 0 || cost !== null)
+  const catalogTotal = catalogRows.length > 0 && catalogRows.every(({ tokens: rowTokens, cost }) => rowTokens === 0 || cost !== null)
     ? catalogRows.reduce((total, { cost }) => total + (cost ?? 0), 0)
     : null
-  const testIds = messageTokenUsageTestIds(props.messageId)
+  const testIds = messageTokenUsageTestIds(target.messageId)
+
+  const summaryDividerStyle: ViewStyle = isLiquidGlass
+    ? { borderColor: isDark ? 'rgba(255, 255, 255, 0.07)' : 'rgba(0, 0, 0, 0.055)' }
+    : { borderColor: '#45454a' }
+
+  const detailsCardStyle: ViewStyle = isLiquidGlass
+    ? {
+        backgroundColor: isDark ? 'rgba(255, 255, 255, 0.055)' : '#ffffff',
+        borderWidth: 0,
+      }
+    : { backgroundColor: '#262626' }
 
   const detailRow = (label: string, value: string, testId?: string) => (
     <View style={styles.row} key={label}>
-      <PanelText muted noWrap>{label}</PanelText>
-      <PanelText numeric testID={testId}>{value}</PanelText>
+      <PanelText muted noWrap primaryColor={primaryTextColor} mutedColor={mutedTextColor}>{label}</PanelText>
+      <PanelText numeric testID={testId} primaryColor={primaryTextColor} mutedColor={mutedTextColor}>{value}</PanelText>
     </View>
   )
 
   const tokenBlock = (title: string, count: number | string | null, price: string | null, cost: string | null, ids?: typeof testIds.input, billing?: string | null) => (
-    <View key={title} style={[styles.group, title !== '输入' && styles.summary]}>
-      <PanelText strong>{title}</PanelText>
+    <View key={title} style={[styles.group, title !== '输入' ? [styles.summary, summaryDividerStyle] : null]}>
+      <PanelText strong primaryColor={primaryTextColor} mutedColor={mutedTextColor}>{title}</PanelText>
       <View style={styles.groupRows}>
         {detailRow('单价', price ?? '未提供', ids?.price)}
         {detailRow('用量', count === null ? '—' : `${count} tokens`, ids?.tokens)}
@@ -250,60 +393,118 @@ export function MessageTokenUsageEntry(props: MessageTokenUsageEntryProps) {
   )
 
   const detailLabels = ['输入', '输出', copy.cacheRead]
-  const contextPercent = props.pricing?.contextPercent
+  const contextPercent = target.pricing?.contextPercent
+
+  const grabberColor = isLiquidGlass
+    ? (isDark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(0, 0, 0, 0.10)')
+    : '#66666b'
 
   return (
-    <>
-      <IconButton
-        size="xs"
-        accessibilityLabel={copy.title}
-        onPress={() => {
-          closing.current = false
-          scrollOffset.current = 0
-          translateY.setValue(0)
-          setOpen(true)
-        }}
-        testID={testIds.button}
-      >
-        <IconDataOutline16 size={16} color={tokens.color.textMuted} />
-      </IconButton>
-      <Modal transparent visible={open} animationType="slide" onRequestClose={close}>
-        <View style={styles.overlay}>
-          <Pressable style={styles.backdrop} accessible={false} onPress={close} testID={testIds.backdrop} />
-          <Animated.View
-            ref={web && open ? attachWebDrag : undefined}
-            onLayout={({ nativeEvent: { layout } }) => {
-              panelHeight.current = layout.height
-            }}
-            style={[styles.panel, { transform: [{ translateY }] }]}
-            accessibilityLabel={copy.title}
-            accessibilityViewIsModal
-            onAccessibilityEscape={close}
-            testID={testIds.panel}
-          >
-            {web ? (
-              <View testID={MESSAGE_TOKEN_USAGE_GRABBER_ID}>
-                <Pressable accessibilityRole="button" accessibilityLabel={copy.close} onPress={close} style={[styles.grabberTarget, webGrabber as unknown as ViewStyle]}>
-                  <View style={styles.grabber} />
-                </Pressable>
-              </View>
-            ) : (
-              <View
-                {...nativeDrag.handle}
-                accessible
-                accessibilityRole="button"
-                accessibilityLabel={copy.close}
-                accessibilityActions={[{ name: 'activate' }]}
-                onAccessibilityAction={({ nativeEvent }) => {
-                  if (nativeEvent.actionName === 'activate') close()
-                }}
-                testID={MESSAGE_TOKEN_USAGE_GRABBER_ID}
-                style={styles.grabberTarget}
-              >
-                <View pointerEvents="none" style={styles.grabber} />
-              </View>
-            )}
-            <View {...(!web ? nativeDrag.content : undefined)} style={styles.scroll}>
+    <Modal transparent visible animationType="slide" onRequestClose={close}>
+      <View style={styles.overlay}>
+        <Pressable
+          style={[
+            styles.backdrop,
+            isLiquidGlass
+              ? { backgroundColor: isDark ? 'rgba(0, 0, 0, 0.44)' : 'rgba(0, 0, 0, 0.16)' }
+              : null,
+          ]}
+          accessible={false}
+          onPress={close}
+          testID={testIds.backdrop}
+        />
+        <Animated.View
+          ref={web ? attachWebDrag : undefined}
+          onLayout={({ nativeEvent: { layout } }) => {
+            panelHeight.current = layout.height
+          }}
+          style={[
+            styles.panel,
+            isLiquidGlass
+              ? {
+                  backgroundColor: 'transparent',
+                  borderWidth: 0,
+                  ...elevationStyle({
+                    color: isDark ? '#000000' : '#0f172a',
+                    offsetHeight: -10,
+                    radius: 30,
+                    opacity: isDark ? 0.42 : 0.13,
+                    elevation: 0,
+                  }),
+                }
+              : styles.panelClassic,
+            { transform: [{ translateY }] },
+          ]}
+          accessibilityLabel={copy.title}
+          accessibilityViewIsModal
+          onAccessibilityEscape={close}
+          testID={testIds.panel}
+        >
+          {isLiquidGlass ? (
+            <GlassSurface
+              variant="dialog"
+              material="regular"
+              surfaceScope="modal-window"
+              radius={36}
+              fallbackBackgroundColor={isDark ? 'rgba(30, 30, 30, 0.92)' : 'rgba(248, 248, 248, 0.92)'}
+              borderColor={isDark ? 'rgba(255, 255, 255, 0.10)' : 'rgba(255, 255, 255, 0.88)'}
+              style={StyleSheet.absoluteFill}
+              pointerEvents="none"
+            />
+          ) : null}
+          {isLiquidGlass ? (
+            <Pressable
+              testID={testIds.close}
+              accessibilityRole="button"
+              accessibilityLabel={copy.close}
+              hitSlop={8}
+              onPress={close}
+              style={({ pressed }) => ({
+                position: 'absolute',
+                top: 14,
+                right: 14,
+                zIndex: 4,
+                width: 34,
+                height: 34,
+                borderRadius: 17,
+                overflow: 'hidden',
+                alignItems: 'center',
+                justifyContent: 'center',
+                borderWidth: isDark ? 1 : StyleSheet.hairlineWidth,
+                borderColor: isDark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(0, 0, 0, 0.04)',
+                backgroundColor: pressed
+                  ? (isDark ? 'rgba(54, 54, 56, 0.96)' : 'rgba(238, 238, 240, 0.96)')
+                  : (isDark ? 'rgba(38, 38, 38, 0.94)' : 'rgba(255, 255, 255, 0.96)'),
+                transform: [{ scale: pressed ? 0.95 : 1 }],
+              })}
+            >
+              {closeOrbSheen}
+              <IconCloseOutline16 size={15} color={primaryTextColor} />
+            </Pressable>
+          ) : null}
+          {web ? (
+            <View testID={MESSAGE_TOKEN_USAGE_GRABBER_ID}>
+              <Pressable accessibilityRole="button" accessibilityLabel={copy.close} onPress={close} style={[styles.grabberTarget, webGrabber as unknown as ViewStyle]}>
+                <View style={[styles.grabber, { backgroundColor: grabberColor }]} />
+              </Pressable>
+            </View>
+          ) : (
+            <View
+              {...nativeDrag.handle}
+              accessible
+              accessibilityRole="button"
+              accessibilityLabel={copy.close}
+              accessibilityActions={[{ name: 'activate' }]}
+              onAccessibilityAction={({ nativeEvent }) => {
+                if (nativeEvent.actionName === 'activate') close()
+              }}
+              testID={MESSAGE_TOKEN_USAGE_GRABBER_ID}
+              style={styles.grabberTarget}
+            >
+              <View pointerEvents="none" style={[styles.grabber, { backgroundColor: grabberColor }]} />
+            </View>
+          )}
+          <View {...(!web ? nativeDrag.content : undefined)} style={styles.scroll}>
             <ScrollView
               style={styles.scroll}
               onScroll={(event) => { scrollOffset.current = event.nativeEvent.contentOffset.y }}
@@ -313,19 +514,34 @@ export function MessageTokenUsageEntry(props: MessageTokenUsageEntryProps) {
             >
               <View style={styles.header}>
                 <View style={styles.titleLine}>
-                  <IconDataOutline16 size={16} color="#f4f4f5" />
-                  <PanelText title>本轮消耗额度</PanelText>
-                  {props.pricing?.free === true ? <View style={styles.badge}><PanelText muted>免费</PanelText></View> : null}
+                  <IconDataOutline16 size={16} color={primaryTextColor} />
+                  <PanelText title primaryColor={primaryTextColor} mutedColor={mutedTextColor}>本轮消耗额度</PanelText>
+                  {target.pricing?.free === true ? (
+                    <View
+                      style={[
+                        styles.badge,
+                        isLiquidGlass
+                          ? {
+                              backgroundColor: isDark ? 'rgba(255, 255, 255, 0.09)' : 'rgba(15, 23, 42, 0.06)',
+                              borderWidth: StyleSheet.hairlineWidth,
+                              borderColor: isDark ? 'rgba(216, 230, 255, 0.20)' : 'rgba(15, 23, 42, 0.10)',
+                            }
+                          : { backgroundColor: '#36363a' },
+                      ]}
+                    >
+                      <PanelText muted primaryColor={primaryTextColor} mutedColor={mutedTextColor}>免费</PanelText>
+                    </View>
+                  ) : null}
                 </View>
-                <PanelText total testID={testIds.cost}>
+                <PanelText total testID={testIds.cost} primaryColor={primaryTextColor} mutedColor={mutedTextColor}>
                   {catalogRates ? (catalogTotal === null ? '—' : formatUsageAmount(catalogTotal, gatewayCurrency)) : recorded?.totalCost != null ? formatUsageAmount(recorded.totalCost, gatewayCurrency) : recorded || lookupPending || totalCost === null ? '—' : `${amount(totalCost)} 元`}
                 </PanelText>
-                <PanelText muted>{catalogRates ? '按模型目录基础费率估算' : recorded ? '网关记录总额' : lookupPending ? '正在查询网关记录' : props.pricing === undefined ? '费率信息未提供' : `按「${props.pricing.tierLabel}」价格估算`}</PanelText>
-                {!lookupPending && recorded?.actualCost == null ? <PanelText muted>实际费用暂未取得</PanelText> : null}
-                {props.pricing?.previewNote && !pending ? <PanelText muted>{props.pricing.previewNote}</PanelText> : null}
+                <PanelText muted primaryColor={primaryTextColor} mutedColor={mutedTextColor}>{catalogRates ? '按模型目录基础费率估算' : recorded ? '网关记录总额' : lookupPending ? '正在查询网关记录' : target.pricing === undefined ? '费率信息未提供' : `按「${target.pricing.tierLabel}」价格估算`}</PanelText>
+                {!lookupPending && recorded?.actualCost == null ? <PanelText muted primaryColor={primaryTextColor} mutedColor={mutedTextColor}>实际费用暂未取得</PanelText> : null}
+                {target.pricing?.previewNote && !pending ? <PanelText muted primaryColor={primaryTextColor} mutedColor={mutedTextColor}>{target.pricing.previewNote}</PanelText> : null}
               </View>
               {catalogRates ? (
-                <View style={styles.details}>
+                <View style={[styles.details, detailsCardStyle]}>
                   {detailLabels.map((label, index) => {
                     const rate = catalogRates[index]
                     const row = catalogRows[index]
@@ -334,7 +550,7 @@ export function MessageTokenUsageEntry(props: MessageTokenUsageEntryProps) {
                   })}
                 </View>
               ) : recorded ? (
-                <View style={styles.details}>
+                <View style={[styles.details, detailsCardStyle]}>
                   {detailLabels.map((label, index) => {
                     const count = recorded.tokens[index]
                     const cost = recorded.costs[index]
@@ -344,35 +560,57 @@ export function MessageTokenUsageEntry(props: MessageTokenUsageEntryProps) {
                     return tokenBlock(label, count, rate == null ? null : `${formatUsageAmount(formatUnitPrice(rate), gatewayCurrency)} / 百万 tokens`, cost == null ? null : formatUsageAmount(cost, gatewayCurrency), undefined, billing)
                   })}
                   {recorded.tokenCost !== null || recorded.actualCost !== null ? (
-                    <View style={styles.summary}>
+                    <View style={[styles.summary, summaryDividerStyle]}>
                       {recorded.tokenCost !== null ? detailRow('Token 费用合计', formatUsageAmount(recorded.tokenCost, gatewayCurrency)) : null}
                       {recorded.actualCost !== null ? detailRow('实际费用', formatUsageAmount(recorded.actualCost, gatewayCurrency)) : null}
                     </View>
                   ) : null}
                 </View>
               ) : pending || usage === null ? (
-                <View style={styles.details}>
-                  <PanelText muted>{pending ? copy.pending : copy.unavailable}</PanelText>
+                <View style={[styles.details, detailsCardStyle]}>
+                  <PanelText muted primaryColor={primaryTextColor} mutedColor={mutedTextColor}>{pending ? copy.pending : copy.unavailable}</PanelText>
                 </View>
               ) : (
-                <View style={styles.details}>
-                  {tokenBlock('输入', input, props.pricing ? `${formatUnitPrice(props.pricing.inputPricePerMillion)} 元 / 百万 tokens` : null, inputCost === null ? null : `${amount(inputCost)} 元`, testIds.input)}
-                  {tokenBlock('输出', usage.outputTokens, props.pricing ? `${formatUnitPrice(props.pricing.outputPricePerMillion)} 元 / 百万 tokens` : null, outputCost === null ? null : `${amount(outputCost)} 元`, testIds.output)}
+                <View style={[styles.details, detailsCardStyle]}>
+                  {tokenBlock('输入', input, target.pricing ? `${formatUnitPrice(target.pricing.inputPricePerMillion)} 元 / 百万 tokens` : null, inputCost === null ? null : `${amount(inputCost)} 元`, testIds.input)}
+                  {tokenBlock('输出', usage.outputTokens, target.pricing ? `${formatUnitPrice(target.pricing.outputPricePerMillion)} 元 / 百万 tokens` : null, outputCost === null ? null : `${amount(outputCost)} 元`, testIds.output)}
                   {usage.cacheReadInputTokens > 0 ? detailRow(copy.cacheRead, `${usage.cacheReadInputTokens} tokens`) : null}
-                  {props.pricing === undefined ? <PanelText muted>费率信息未提供，无法估算金额</PanelText> : null}
+                  {target.pricing === undefined ? <PanelText muted primaryColor={primaryTextColor} mutedColor={mutedTextColor}>费率信息未提供，无法估算金额</PanelText> : null}
                 </View>
               )}
               {typeof contextPercent === 'number' && Number.isFinite(contextPercent) ? (
                 <View style={styles.context}>
-                  <View style={styles.contextRing} />
-                  <PanelText muted>上下文已占用 {contextPercent}%</PanelText>
+                  <View
+                    style={[
+                      styles.contextRing,
+                      {
+                        borderColor: isLiquidGlass
+                          ? (isDark ? 'rgba(156, 192, 255, 0.44)' : 'rgba(57, 100, 254, 0.36)')
+                          : '#49494e',
+                      },
+                    ]}
+                  />
+                  <PanelText muted primaryColor={primaryTextColor} mutedColor={mutedTextColor}>上下文已占用 {contextPercent}%</PanelText>
                 </View>
               ) : null}
             </ScrollView>
-            </View>
-          </Animated.View>
-        </View>
-      </Modal>
+          </View>
+        </Animated.View>
+      </View>
+    </Modal>
+  )
+}
+
+/**
+ * 独立挂载兼容入口（供单独测试或非列表场景直接渲染）。
+ * 列表场景由 `ChatWorkbench` 组合 `MessageTokenUsageTrigger` + 单例 `MessageTokenUsageSheetHost`。
+ */
+export function MessageTokenUsageEntry(props: MessageTokenUsageEntryProps) {
+  const controller = useMemo(() => createMessageTokenUsageSheetController(), [])
+  return (
+    <>
+      <MessageTokenUsageTrigger {...props} onOpenSheet={controller.open} />
+      <MessageTokenUsageSheetHost controller={controller} />
     </>
   )
 }
@@ -396,21 +634,23 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     borderRadius: 36,
     paddingHorizontal: 15,
+  },
+  panelClassic: {
     backgroundColor: '#151515',
     borderColor: '#333338',
   },
   scroll: { flexGrow: 0, flexShrink: 1 },
   content: { gap: 23, paddingBottom: 29, paddingTop: 17 },
   grabberTarget: { alignItems: 'center', justifyContent: 'flex-start', minHeight: 32, paddingTop: 5 },
-  grabber: { width: 36, height: 5, borderRadius: 3, backgroundColor: '#66666b' },
+  grabber: { width: 36, height: 5, borderRadius: 3 },
   header: { gap: 7, paddingHorizontal: 16 },
   titleLine: { flexDirection: 'row', alignItems: 'center', gap: 6 },
-  badge: { backgroundColor: '#36363a', borderRadius: 9, paddingHorizontal: 10, paddingVertical: 5 },
-  details: { backgroundColor: '#262626', borderRadius: 22, paddingHorizontal: 27, paddingVertical: 30, gap: 22 },
+  badge: { borderRadius: 9, paddingHorizontal: 10, paddingVertical: 5 },
+  details: { borderRadius: 22, paddingHorizontal: 27, paddingVertical: 30, gap: 22 },
   group: { gap: 14 },
   groupRows: { gap: 12, paddingBottom: 2 },
-  summary: { gap: 12, borderTopWidth: StyleSheet.hairlineWidth, borderColor: '#45454a', paddingTop: 16 },
+  summary: { gap: 12, borderTopWidth: StyleSheet.hairlineWidth, paddingTop: 16 },
   context: { flexDirection: 'row', justifyContent: 'center', alignItems: 'center', gap: 10 },
-  contextRing: { width: 16, height: 16, borderRadius: 8, borderWidth: 3, borderColor: '#49494e' },
+  contextRing: { width: 16, height: 16, borderRadius: 8, borderWidth: 3 },
   row: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 12 },
 })

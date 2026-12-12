@@ -20,6 +20,7 @@
       "@jingluo/ui-native/settings": ["../../packages/ui-native/src/settings/SettingsDialogShell.tsx"],
       "@jingluo/ui-native/update": ["../../packages/ui-native/src/update/index.ts"],
       "@jingluo/ui-native/theme/themePreference": ["../../packages/ui-native/src/theme/themePreference.ts"],
+      "@jingluo/ui-native/theme/uiThemePreference": ["../../packages/ui-native/src/theme/uiThemePreference.ts"],
       // Phase 6：design-tokens 建包。它的源码直接放在**包根**（没有 src/ 层），
       // 所以通配映射写成 `../../packages/design-tokens/*.ts`，而不是其它包那样的 `src/*`。
       "@jingluo/design-tokens": ["../../packages/design-tokens/index.ts"],

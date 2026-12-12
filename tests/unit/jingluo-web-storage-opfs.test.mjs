@@ -23,6 +23,8 @@ import { createWebCryptoPort, encryptArchive } from '../../packages/infrastructu
 import { formatSessionExportContent, unwrapArchiveBytesIfEncrypted } from '../../apps/mobile/src/presentation/chat/webSessionExportAdapter.ts'
 import { consumePendingWebPayOrder, rememberPendingWebPayOrder } from '../../apps/mobile/src/infrastructure/platform/webPayReturnPort.ts'
 import { shouldPreventWebPageTouchMove } from '../../apps/mobile/src/infrastructure/platform/webViewportPort.ts'
+import { isTransientSqliteAssembleError } from '../../apps/mobile/src/bootstrap/transientAssembleRetry.ts'
+import { deliverArchiveZipStream } from '../../apps/mobile/src/presentation/chat/chatArchiveDeliveryAdapter.ts'
 
 const createMockOpfsStorage = ({ quota = 500 * 1024 * 1024, usage = 10 * 1024 * 1024, supportMove = true } = {}) => {
   const makeFile = (name) => {
@@ -509,5 +511,101 @@ test('Web 会话 Markdown/TXT 导出、.jlenc WebCrypto 加密归档往返、视
     assert.equal(consumePendingWebPayOrder(), null)
   } finally {
     globalThis.sessionStorage = prevSessionStorage
+  }
+})
+
+test('上游 PR #350-#358 对齐：WaSqliteOpenError 归因码、SQLITE_BUSY 瞬态重试与 OPFS 流式归档导出防 OOM', async () => {
+  const openErr = new WaSqliteOpenError('open', 'database is locked by previous worker')
+  assert.equal(openErr.code, 'sqlite-open-failed')
+  assert.equal(isTransientSqliteAssembleError(openErr), true)
+  const verifyErr = new WaSqliteOpenError('verify', 'user_version mismatch')
+  assert.equal(verifyErr.code, 'sqlite-verify-failed')
+  assert.equal(isTransientSqliteAssembleError(verifyErr), false)
+
+  // 验证 WaSqliteDriver 在瞬态 SQLITE_BUSY 锁冲突下自动退避重试成功
+  const base = createBackedWaBackend()
+  let busyCount = 0
+  const flakyBackend = {
+    ...base.backend,
+    async run(sql, params, txToken) {
+      if (busyCount < 2 && /INSERT INTO settings/i.test(sql)) {
+        busyCount += 1
+        throw new Error('SQLITE_BUSY: database is locked')
+      }
+      return base.backend.run(sql, params, txToken)
+    },
+  }
+  const driver = await createWaSqliteDriver({
+    databaseName: 'jingluo-main.db',
+    createBackend: () => flakyBackend,
+  })
+  await applySqliteSchema(driver, { now: () => 1_760_000_000_000 })
+  await (
+    await driver.prepare(
+      'INSERT INTO settings (key, value, is_default, updated_at, schema_version) VALUES (?, ?, 0, ?, 1)',
+    )
+  ).run(['busy-retry-key', 'ok', 1000])
+  assert.equal(busyCount, 2)
+  const row = await (await driver.prepare('SELECT value FROM settings WHERE key = ?')).get(['busy-retry-key'])
+  assert.equal(row?.value, 'ok')
+  await driver.close()
+
+  // 验证 deliverArchiveZipStream 在 Web 端优先走 OPFS .export-tmp/ 流式落盘交付
+  const mockOpfs = createMockOpfsStorage()
+  const prevNav = globalThis.navigator
+  const prevDoc = globalThis.document
+  const prevCreateObjUrl = URL.createObjectURL
+  const prevRevokeObjUrl = URL.revokeObjectURL
+  let downloadedName = null
+  let downloadedSize = 0
+  Object.defineProperty(globalThis, 'navigator', {
+    value: { storage: mockOpfs, maxTouchPoints: 0, userAgent: 'Mozilla/5.0 Desktop' },
+    configurable: true,
+    writable: true,
+  })
+  globalThis.document = {
+    body: { appendChild() {} },
+    createElement() {
+      const el = {
+        href: '',
+        download: '',
+        rel: '',
+        style: {},
+        click() {
+          downloadedName = el.download
+        },
+        remove() {},
+      }
+      return el
+    },
+  }
+  URL.createObjectURL = (blob) => {
+    downloadedSize = blob.size ?? 0
+    return 'blob:jingluo-opfs-stream'
+  }
+  URL.revokeObjectURL = () => {}
+  try {
+    const res = await deliverArchiveZipStream({
+      fileName: 'deepseek_data-stream.zip',
+      produce: async (onChunk) => {
+        await onChunk(new Uint8Array([0x50, 0x4b, 0x03, 0x04]))
+        await onChunk(new Uint8Array([1, 2, 3, 4, 5, 6]))
+        return { empty: false, value: { sessions: 3 } }
+      },
+    })
+    assert.equal(res.empty, false)
+    assert.equal(res.delivery, 'download')
+    assert.deepEqual(res.value, { sessions: 3 })
+    assert.equal(downloadedName, 'deepseek_data-stream.zip')
+    assert.equal(downloadedSize, 10)
+  } finally {
+    Object.defineProperty(globalThis, 'navigator', {
+      value: prevNav,
+      configurable: true,
+      writable: true,
+    })
+    globalThis.document = prevDoc
+    URL.createObjectURL = prevCreateObjUrl
+    URL.revokeObjectURL = prevRevokeObjUrl
   }
 })

@@ -45,10 +45,21 @@ export type TxnHook = (
   context: { readonly txId: string; readonly operation: HighRiskOperation },
 ) => void | Promise<void>
 
+export type StagedObjectInput =
+  | { readonly id: string; readonly bytes: Uint8Array; readonly readBytes?: undefined }
+  | {
+      readonly id: string
+      readonly bytes?: undefined
+      readonly byteLength?: number
+      readonly sha256?: string
+      readonly readBytes: () => Promise<Uint8Array>
+    }
+
 export type StagedObject = {
   readonly id: string
   readonly path: string
   readonly bytes: Uint8Array
+  readonly byteLength?: number
   readonly sha256: string
 }
 
@@ -71,7 +82,7 @@ export type HighRiskTxn = {
   readonly stagingBase: string
   /** 关键步骤注入点（生产不用；测试用它模拟强杀）。 */
   point(step: TxnStep): Promise<void>
-  stageObjects(objects: readonly { readonly id: string; readonly bytes: Uint8Array }[]): Promise<readonly StagedObject[]>
+  stageObjects(objects: readonly StagedObjectInput[]): Promise<readonly StagedObject[]>
   verifyStaged(staged: readonly StagedObject[]): Promise<void>
   markStaged(input: { readonly objectCount: number; readonly planDigest: string }): Promise<void>
   markApplying(record: UndoRecord): Promise<void>
@@ -275,16 +286,31 @@ export const createHighRiskTxn = (config: HighRiskTxnConfig): HighRiskTxn => {
     await removeTree(files, stagingBase)
   }
 
+  const EMPTY_STAGED_BYTES = new Uint8Array(0)
+
   const stageObjects = async (
-    objects: readonly { readonly id: string; readonly bytes: Uint8Array }[],
+    objects: readonly StagedObjectInput[],
   ): Promise<readonly StagedObject[]> => {
     const staged: StagedObject[] = []
     try {
       for (const object of objects) {
         const path = `${stagingBase}/${staged.length.toString().padStart(4, '0')}.bin`
-        const sha256 = (await config.hash(object.bytes)).toLowerCase()
-        await files.writeBytes(path, object.bytes)
-        staged.push({ id: object.id, path, bytes: object.bytes, sha256 })
+        if (object.bytes !== undefined) {
+          const sha256 = (await config.hash(object.bytes)).toLowerCase()
+          await files.writeBytes(path, object.bytes)
+          staged.push({ id: object.id, path, bytes: object.bytes, byteLength: object.bytes.byteLength, sha256 })
+        } else {
+          const raw = await object.readBytes()
+          if (object.byteLength !== undefined && raw.byteLength !== object.byteLength) {
+            throw new Error(`${object.id}: 懒读取原件长度 ${raw.byteLength} ≠ 预期 ${object.byteLength}`)
+          }
+          const sha256 = (await config.hash(raw)).toLowerCase()
+          if (object.sha256 !== undefined && object.sha256.toLowerCase() !== sha256) {
+            throw new Error(`${object.id}: 懒读取原件 sha256 与解压摘要不符`)
+          }
+          await files.writeBytes(path, raw)
+          staged.push({ id: object.id, path, bytes: EMPTY_STAGED_BYTES, byteLength: raw.byteLength, sha256 })
+        }
       }
     } catch (error) {
       await discardStaging()
@@ -299,10 +325,22 @@ export const createHighRiskTxn = (config: HighRiskTxnConfig): HighRiskTxn => {
   const verifyStaged = async (staged: readonly StagedObject[]): Promise<void> => {
     const problems: string[] = []
     for (const item of staged) {
+      const expectedLength = item.byteLength ?? item.bytes.length
       try {
+        if (typeof files.hashFile === 'function') {
+          const hashed = await files.hashFile(item.path)
+          if (hashed.byteLength !== expectedLength) {
+            problems.push(`${item.id}: 暂存字节数 ${hashed.byteLength} ≠ ${expectedLength}`)
+            continue
+          }
+          if (hashed.sha256.toLowerCase() !== item.sha256) {
+            problems.push(`${item.id}: 暂存 sha256 与计划不符`)
+          }
+          continue
+        }
         const back = await files.readBytes(item.path)
-        if (back.length !== item.bytes.length) {
-          problems.push(`${item.id}: 暂存字节数 ${back.length} ≠ ${item.bytes.length}`)
+        if (back.length !== expectedLength) {
+          problems.push(`${item.id}: 暂存字节数 ${back.length} ≠ ${expectedLength}`)
           continue
         }
         if ((await config.hash(back)).toLowerCase() !== item.sha256) {

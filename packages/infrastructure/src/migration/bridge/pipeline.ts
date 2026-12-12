@@ -46,6 +46,7 @@ import {
   type BridgeFailureCode,
   type BridgePhase,
   type CorruptAttachment,
+  type HealedMigrationAnomaly,
   type ReconcileCheck,
   type ReconcileReport,
   type SourceSnapshot,
@@ -68,6 +69,8 @@ export type BridgePlan = {
   readonly estimate?: StagingSpaceEstimate
   readonly freeBytes?: number
   readonly corruptAttachments?: readonly CorruptAttachment[]
+  readonly quarantinedAttachments?: readonly CorruptAttachment[]
+  readonly healedAnomalies?: readonly HealedMigrationAnomaly[]
   readonly failureCode?: BridgeFailureCode
 }
 
@@ -82,6 +85,8 @@ export type BridgeRunResult = {
   readonly reconcile?: ReconcileReport
   /** staging → 主库实际搬了多少行（W17-Lane1）。 */
   readonly applied?: TargetApplyResult
+  readonly quarantinedAttachments?: readonly CorruptAttachment[]
+  readonly healedAnomalies?: readonly HealedMigrationAnomaly[]
   readonly startedAt: number
   readonly endedAt: number
 }
@@ -198,6 +203,8 @@ export const planBridgeMigration = async (deps: BridgeDeps): Promise<BridgePlan>
     attempts,
     snapshot,
     estimate,
+    ...(snapshot.quarantinedAttachments ? { quarantinedAttachments: snapshot.quarantinedAttachments } : {}),
+    ...(snapshot.healedAnomalies ? { healedAnomalies: snapshot.healedAnomalies } : {}),
   }
 
   if (replay.action === 'done') {
@@ -313,7 +320,9 @@ export const runBridgeMigration = async (deps: BridgeDeps): Promise<BridgeRunRes
 
   try {
     await advance('staging', 'staging')
-    const staged = await stageSnapshot(deps, snapshot)
+    const staged = await stageSnapshot(deps, snapshot, {
+      verifySource: deps.source.hashOriginal !== undefined ? 'cached' : 'rehash',
+    })
     await advance('verifying', 'verifying')
     const report = await reconcileStaged(deps, snapshot)
     if (!report.ok) {
@@ -357,6 +366,8 @@ export const runBridgeMigration = async (deps: BridgeDeps): Promise<BridgeRunRes
       batches: staged.batches,
       reconcile: report,
       applied,
+      ...(snapshot.quarantinedAttachments ? { quarantinedAttachments: snapshot.quarantinedAttachments } : {}),
+      ...(snapshot.healedAnomalies ? { healedAnomalies: snapshot.healedAnomalies } : {}),
       startedAt,
       endedAt: at,
     }

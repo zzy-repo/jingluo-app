@@ -7,6 +7,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceError
@@ -59,6 +60,8 @@ object LegacyIdbWebViewReader {
         "(function(){try{var e=document.getElementById('status');return e===null||e===undefined?'':String(e.textContent);}catch(err){return '';}})()"
     private const val PROBE_INTERVAL_MS = 700L
     private const val LOAD_ERROR_GRACE_MS = 500L
+    private const val ACTIVITY_ATTACH_WAIT_MS = 1500L
+    private const val ACTIVITY_ATTACH_POLL_MS = 50L
 
     private val stageLock = Any()
     private val leaseHandler = Handler(Looper.getMainLooper())
@@ -111,7 +114,15 @@ object LegacyIdbWebViewReader {
 
     fun stagedSpoolBytes(): Long? = activeSpoolBytes
 
-    fun read(context: Context?, activity: Activity?, options: Map<String, Any?>, onResult: (String) -> Unit) {
+    fun read(context: Context?, activity: Activity?, options: Map<String, Any?>, onResult: (String) -> Unit) =
+        read(context, { activity }, options, onResult)
+
+    fun read(
+        context: Context?,
+        activityProvider: () -> Activity?,
+        options: Map<String, Any?>,
+        onResult: (String) -> Unit
+    ) {
         val origin = options.text(OPTION_ORIGIN) ?: ""
         val dbName = options.text(OPTION_DB_NAME) ?: ""
         val locationId = options.text(OPTION_LOCATION_ID) ?: ""
@@ -142,7 +153,7 @@ object LegacyIdbWebViewReader {
             } catch (_: Exception) { busy.set(false); return failFast(CODE_PROTOCOL, "旧库暂存当前不可用") }
         } else null
         if (stage != null) activeSpoolBytes = 0L
-        val session = Session(context, activity, html, origin, dbName, locationId, timeoutMs,
+        val session = Session(context, activityProvider, html, origin, dbName, locationId, timeoutMs,
             maxBatchBytes, maxHeaderBytes, maxAccumulatedBytes, maxBatchCount.toInt().coerceAtLeast(1), stage, onResult) {
             if (stage != null) activeSpoolBytes = null
             busy.set(false)
@@ -151,7 +162,7 @@ object LegacyIdbWebViewReader {
     }
 
     private class Session(
-        val context: Context, val activity: Activity?, val html: String, val origin: String, val dbName: String,
+        val context: Context, val activityProvider: () -> Activity?, val html: String, val origin: String, val dbName: String,
         val locationId: String, val timeoutMs: Long, val maxBatchBytes: Long, val maxHeaderBytes: Long,
         val maxAccumulatedBytes: Long, val maxBatchCount: Int, val stage: LegacyIdbNativeStage?,
         val onResult: (String) -> Unit, val onRelease: () -> Unit
@@ -159,9 +170,11 @@ object LegacyIdbWebViewReader {
         val handler = Handler(Looper.getMainLooper())
         private val lock = Any()
         private val finished = AtomicBoolean(false)
-        private val startedAt = SystemClock.elapsedRealtime()
+        private val waitEnteredAt = SystemClock.elapsedRealtime()
+        @Volatile private var startedAt = waitEnteredAt
         private var view: WebView? = null
         private var container: ViewGroup? = null
+        private var keepScreenOnActivity: Activity? = null
         @Volatile private var attached = false
         private val messages = ArrayList<String>()
         private var stagedResult: String? = null
@@ -189,18 +202,38 @@ object LegacyIdbWebViewReader {
             }
         }
 
+        private fun resolveAttachableActivity(): Activity? {
+            val candidate = runCatching { activityProvider() }.getOrNull() ?: return null
+            if (candidate.isFinishing || candidate.isDestroyed) return null
+            return if (candidate.window?.decorView is ViewGroup) candidate else null
+        }
+
         fun start() {
+            if (finished.get()) return
+            val readyActivity = resolveAttachableActivity()
+            if (readyActivity == null && SystemClock.elapsedRealtime() - waitEnteredAt < ACTIVITY_ATTACH_WAIT_MS) {
+                handler.postDelayed({ start() }, ACTIVITY_ATTACH_POLL_MS)
+                return
+            }
+            launchWebView(readyActivity)
+        }
+
+        private fun launchWebView(hostActivity: Activity?) {
+            if (finished.get()) return
+            startedAt = SystemClock.elapsedRealtime()
             handler.postDelayed(deadline, timeoutMs)
-            val webView = try { createView() } catch (error: Throwable) {
+            val webView = try { createView(hostActivity) } catch (error: Throwable) {
                 finish(failure(CODE_WEBVIEW_UNAVAILABLE, "创建 WebView 失败：${describe(error)}")); return
             }
             view = webView
+            runCatching { webView.onResume() }
+            runCatching { webView.resumeTimers() }
             try { webView.loadDataWithBaseURL(origin, html, "text/html", "UTF-8", null) }
             catch (error: Throwable) { finish(failure(CODE_LOAD_FAILED, "装载页面失败：${describe(error)}")) }
         }
 
-        private fun createView(): WebView {
-            val webView = WebView(context)
+        private fun createView(hostActivity: Activity?): WebView {
+            val webView = WebView(hostActivity ?: context)
             webView.settings.apply {
                 javaScriptEnabled = true; blockNetworkLoads = true; cacheMode = WebSettings.LOAD_NO_CACHE
                 domStorageEnabled = true; javaScriptCanOpenWindowsAutomatically = false; setSupportMultipleWindows(false)
@@ -216,6 +249,8 @@ object LegacyIdbWebViewReader {
             webView.addJavascriptInterface(Bridge { onBridgeMessage(it) }, BRIDGE_NAME)
             webView.webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView, url: String?) {
+                    runCatching { view.onResume() }
+                    runCatching { view.resumeTimers() }
                     handler.removeCallbacks(probe); handler.postDelayed(probe, PROBE_INTERVAL_MS)
                 }
                 override fun onReceivedError(view: WebView, request: WebResourceRequest?, error: WebResourceError?) {
@@ -235,23 +270,43 @@ object LegacyIdbWebViewReader {
                     return true
                 }
             }
-            attach(webView)
+            attach(webView, hostActivity)
             return webView
         }
 
-        private fun attach(webView: WebView) {
-            val current = activity
-            if (current == null || current.isFinishing) return
+        private fun attach(webView: WebView, hostActivity: Activity?) {
+            val current = hostActivity ?: resolveAttachableActivity() ?: return
+            if (current.isFinishing || current.isDestroyed) return
             try {
-                val decor = current.window?.decorView as? ViewGroup ?: return
+                val win = current.window ?: return
+                val decor = win.decorView as? ViewGroup ?: return
+                val hadKeepScreenOn = (win.attributes.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) != 0
+                if (!hadKeepScreenOn) {
+                    runCatching {
+                        win.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        keepScreenOnActivity = current
+                    }
+                }
                 val frame = FrameLayout(current).apply {
                     alpha = 0f; visibility = View.VISIBLE; isClickable = false; isFocusable = false
+                    keepScreenOn = true
                     importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
                     addView(webView, FrameLayout.LayoutParams(1, 1))
                 }
                 decor.addView(frame, ViewGroup.LayoutParams(1, 1))
                 container = frame; attached = true
-            } catch (_: Throwable) { container = null; attached = false }
+            } catch (_: Throwable) {
+                releaseKeepScreenOn()
+                container = null; attached = false
+            }
+        }
+
+        private fun releaseKeepScreenOn() {
+            val host = keepScreenOnActivity
+            keepScreenOnActivity = null
+            if (host != null && !host.isFinishing && !host.isDestroyed) {
+                runCatching { host.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+            }
         }
 
         private fun onBridgeMessage(payload: String?) {
@@ -298,6 +353,10 @@ object LegacyIdbWebViewReader {
             try {
                 val obj = JSONObject(payload)
                 if (obj.opt("ok") == false && index == 0) { messages.add(payload); bytes = size; return false to delivered() }
+                if (obj.opt("ok") == false) {
+                    val code = obj.optString("code", "read-failed")
+                    return false to failure(CODE_PAGE_ERROR, "旧库流式读取中途报告失败：$code")
+                }
                 val seq = obj.opt("seq") as? Number
                 val streaming = obj.opt("kind") == "legacy-idb-stage-v1"
                 check(obj.opt("ok") == true && seq?.toDouble() == index.toDouble())
@@ -334,7 +393,7 @@ object LegacyIdbWebViewReader {
         private fun failure(code: String, detail: String): String =
             envelope(false, code, detail, emptyList(), 0L, attached, origin, elapsed(), dbName, locationId)
 
-        private fun elapsed(): Long = SystemClock.elapsedRealtime() - startedAt
+        private fun elapsed(): Long = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
 
         private fun finish(json: String) {
             if (!finished.compareAndSet(false, true)) return
@@ -345,6 +404,8 @@ object LegacyIdbWebViewReader {
         private fun teardown(json: String) {
             val webView = view; view = null
             val holder = container; container = null
+            runCatching { holder?.keepScreenOn = false }
+            releaseKeepScreenOn()
             runCatching { webView?.stopLoading() }
             runCatching { webView?.removeJavascriptInterface(BRIDGE_NAME) }
             runCatching { (webView?.parent as? ViewGroup)?.removeView(webView) }

@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
 import { useEffect, useState } from 'react'
-import { Keyboard, KeyboardAvoidingView, Platform, type ViewProps } from 'react-native'
+import { Keyboard, KeyboardAvoidingView, Platform, type KeyboardAvoidingViewProps } from 'react-native'
 
 export function useChatKeyboardVisible(): boolean {
   const [visible, setVisible] = useState(() => Platform.OS !== 'web' && Keyboard.isVisible())
@@ -13,6 +13,6 @@ export function useChatKeyboardVisible(): boolean {
   return visible
 }
 
-export function ChatKeyboardViewport(props: ViewProps): ReactNode {
+export function ChatKeyboardViewport(props: KeyboardAvoidingViewProps): ReactNode {
   return <KeyboardAvoidingView {...props} behavior="padding" enabled={Platform.OS !== 'web'} />
 }

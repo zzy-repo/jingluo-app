@@ -38,13 +38,14 @@ import {
 import type { DimensionValue } from 'react-native'
 
 import { Button } from '../components/Button.js'
+import { GlassSurface, useGlassModalBackdropEffect } from '../components/GlassSurface.js'
 import { IconButton } from '../components/IconButton.js'
 import { IconCloseOutline16 } from '../icons/index.js'
 import { testId } from '../testIDs.js'
-import { useTokens } from '../theme/useTokens.js'
+import { useTokens, useUiTheme } from '../theme/useTokens.js'
 
 import { pickTokens } from '../theme/tokens.js'
-import { shadowStyle } from '../theme/elevation.js'
+import { elevationStyle, shadowStyle } from '../theme/elevation.js'
 /** 静态度量（间距 / 字号阶梯与配色无关，深浅两套同值）：模块级 StyleSheet 只能读静态值 */
 const metrics = pickTokens('light')
 
@@ -189,6 +190,8 @@ const STATE_ELEMENT = {
 
 export function UpdateDialog(props: UpdateDialogProps): ReactNode {
   const tokens = useTokens()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
+  const isDark = tokens.scheme === 'dark'
   const { width: windowWidth, height: windowHeight } = useWindowDimensions()
   const dismissible = props.dismissible !== false
   const busy = props.busy === true
@@ -211,6 +214,7 @@ export function UpdateDialog(props: UpdateDialogProps): ReactNode {
   // `--motion-duration-drawer`（240ms）+ `--motion-ease-drawer`（motion.css:26）。
   const progressValue = useRef(new Animated.Value(0)).current
   const [mounted, setMounted] = useState(props.visible)
+  useGlassModalBackdropEffect(isLiquidGlass && mounted)
   const drawerMs = tokens.motion.drawerMs
   const drawerEase = tokens.motion.easeDrawerBezier
   useEffect(() => {
@@ -294,24 +298,43 @@ export function UpdateDialog(props: UpdateDialogProps): ReactNode {
             {
               width: PANEL_WIDTH,
               maxWidth: windowWidth - PANEL_VIEWPORT_GUTTER,
-              // `.dialog` 的上限（`UpdateDialog.module.css:19` / `:31`）
               maxHeight: panelMaxHeight,
-              // `Modal.module.css:48` `padding: 22px 24px`
               paddingVertical: tokens.space.wide,
               paddingHorizontal: tokens.space.xl,
-              // `Modal.module.css:49` `border-radius: 24px`
-              borderRadius: tokens.radius.card,
-              // `Modal.module.css:53` `background-color: var(--dsw-alias-bg-layer-2)`
-              backgroundColor: tokens.color.bgElevated,
-              // `Modal.module.css:55` 第一层 `inset 0 0 0 1px var(--dsw-alias-border-inverted)`
-              borderWidth: 1,
-              borderColor: tokens.color.borderInverted,
-              // `Modal.module.css:56-58` 其余三层叠不了，取最外层 0 12px 32px rgba(0,0,0,.08)
-              ...shadowStyle(tokens.shadow.popover),
+              ...(isLiquidGlass
+                ? {
+                    overflow: 'hidden',
+                    borderRadius: tokens.glass.radius.dialog,
+                    backgroundColor: 'transparent',
+                    ...elevationStyle({
+                      color: isDark ? '#000000' : '#0f172a',
+                      offsetHeight: 14,
+                      radius: 34,
+                      opacity: isDark ? 0.44 : 0.14,
+                      elevation: 0,
+                    }),
+                  }
+                : {
+                    borderRadius: tokens.radius.card,
+                    backgroundColor: tokens.color.bgElevated,
+                    borderWidth: 1,
+                    borderColor: tokens.color.borderInverted,
+                    ...shadowStyle(tokens.shadow.popover),
+                  }),
             },
             panelMotion,
           ]}
         >
+          {isLiquidGlass ? (
+            <GlassSurface
+              variant="dialog"
+              material="regular"
+              surfaceScope="modal-window"
+              radius={tokens.glass.radius.dialog}
+              style={StyleSheet.absoluteFill}
+              pointerEvents="none"
+            />
+          ) : null}
           {/* 对应旧版 `Modal.module.css:100-113` `.header` / `.title` */}
           <View style={[styles.header, { gap: tokens.space.sm, marginBottom: tokens.space.md }]}>
             <RNText style={[styles.title, { color: tokens.color.text }]} accessibilityRole="header">

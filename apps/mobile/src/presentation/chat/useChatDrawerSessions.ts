@@ -5,7 +5,7 @@ import type { SessionGroup } from '../../../../../src/features/sessions/index.js
 import type { SessionSummary } from '../../../../../src/services/chat/index.js'
 
 import type { ChatDrawerPorts } from './chatDrawerPorts.js'
-import { getCachedSummaries, setCachedSummaries } from './chatSessionCache.js'
+import { getCachedSummaries, setCachedSummaries, subscribeCachedSummaries } from './chatSessionCache.js'
 import {
   buildDrawerGroups,
   filterSessionGroups,
@@ -32,6 +32,7 @@ export interface ChatDrawerSessionsApi {
   readonly loadFailed: boolean
 
   readonly reload: () => Promise<void>
+  readonly prefetchSession: (id: string) => void
   readonly groups: ReturnType<typeof buildDrawerGroups>
 
   readonly query: string
@@ -86,6 +87,14 @@ export const useChatDrawerSessions = (input: UseChatDrawerSessionsInput): ChatDr
   const [busy, setBusy] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
 
+  const prefetchSession = useCallback(
+    (id: string): void => {
+      if (ports === null || id === '' || id === 'new') return
+      void ports.openSession(id).catch(() => undefined)
+    },
+    [ports],
+  )
+
   const reload = useCallback(async (): Promise<void> => {
     if (ports === null) {
       if (!hasSessionSnapshot.current) setLoadFailed(true)
@@ -114,12 +123,25 @@ export const useChatDrawerSessions = (input: UseChatDrawerSessionsInput): ChatDr
   }, [ports, summaryScope, viewedSessionId])
 
   useEffect(() => {
+    return subscribeCachedSummaries(summaryScope, (nextSummaries) => {
+      hasSessionSnapshot.current = true
+      setSessions(nextSummaries)
+      setLoadFailed(false)
+    })
+  }, [summaryScope])
+
+  const prevPortsRef = useRef(ports)
+  useEffect(() => {
+    const recoveredFromNull = prevPortsRef.current === null && ports !== null
+    prevPortsRef.current = ports
     const cached = getCachedSummaries(summaryScope)
     if (cached !== null) {
       hasSessionSnapshot.current = true
       setSessions((prev) => prev ?? cached)
-    } else if (ports?.prefetchSessions !== undefined && !drawerOpen) {
-      // 冷启动即后台静默预热历史列表与前 8 条会话，确保首次拉开抽屉与点选切换均 0ms 命中。
+      setLoadFailed(false)
+    } else if (ports !== null && !drawerOpen && (recoveredFromNull || ports.prefetchSessions !== undefined)) {
+      // 冷启动即后台静默预热历史列表与前 8 条会话；若在抽屉关闭时从无端口状态重装恢复，自动补拉一次列表。
+      // （抽屉展开时由下方 `[drawerOpen, reload]` effect 负责拉取，避免同帧双发 `listSummaries`。）
       void reload()
     }
   }, [drawerOpen, ports, reload, summaryScope])
@@ -268,6 +290,7 @@ export const useChatDrawerSessions = (input: UseChatDrawerSessionsInput): ChatDr
     sessions,
     loadFailed,
     reload,
+    prefetchSession,
     groups,
     query,
     setQuery,

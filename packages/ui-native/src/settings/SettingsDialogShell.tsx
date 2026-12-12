@@ -1,227 +1,685 @@
-/** Adaptive settings sheet. Visual metrics come from the shared WhaleFall presentation system.
- * Keep the established return/close callbacks and scroll content; only the presentation changes.
- * Historical exported constants are retained for compatibility, not used as absolute coordinates.
+import { useUiTheme } from '../theme/useTokens.js'
+import { ClassicSettingsDialogShell } from './SettingsDialogShellClassic.js'
+/** Adaptive Liquid Glass 3.0 sheet aligned 1-to-1 with iOS 26 reference aesthetics & motion:
+ *  - Continuous single-piece translucent frosted glass sheet from top 32dp rounded lip to bottom (zero mid-sheet dividing seams!)
+ *  - Symmetrical single-row header: circular Liquid Glass `<` Back Orb (left) + centered title + circular `×` Close Orb (right), both with 1.18x gel press halo bloom
+ *  - Silky 1:1 pull-down / swipe-down gesture to dismiss from the top grabber/header OR anywhere in the sheet body when scrolled to top (`scrollY <= 2`), including Android `ReactScrollView` early pull-lock so native scroll never steals downward dismissal
+ *  - Full-feel directional subpage push/pop glide (cubic bezier 0.22,1,0.36,1)
  */
-import { useCallback, useLayoutEffect, useMemo, useRef, type ComponentRef, type ReactNode } from 'react'
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentRef,
+  type ReactNode,
+} from 'react'
 import { presentation, presentationColors, sheetTopGap } from '@jingluo/design-tokens/presentation'
-import { Animated, Easing, Platform, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions, type NativeScrollEvent, type NativeSyntheticEvent } from 'react-native'
+import {
+  Animated,
+  Easing,
+  PanResponder,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+  useWindowDimensions,
+  type GestureResponderEvent,
+  type LayoutChangeEvent,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
+  type ViewStyle,
+} from 'react-native'
+import Reanimated, {
+  useAnimatedStyle,
+  useReducedMotion,
+  useSharedValue,
+  withSpring,
+} from 'react-native-reanimated'
 
-import { useReducedMotion } from 'react-native-reanimated'
-
+import { useGlassAmbientBackdrop, useGlassControlSheen } from '../components/GlassSurface.js'
+import { useKeyboardInset } from '../components/useKeyboardInset.js'
 import { IconCloseOutline16, IconChevronLeftOutline14 } from '../icons/index.js'
 import { testId } from '../testIDs.js'
+import { elevationStyle, isDomHost } from '../theme/elevation.js'
 import { useTokens } from '../theme/useTokens.js'
-
 import { pickTokens } from '../theme/tokens.js'
-/** 静态度量（间距 / 字号阶梯与配色无关，深浅两套同值）：模块级 StyleSheet 只能读静态值 */
+
 const metrics = pickTokens('light')
 
-/* ── 度量常量（对应旧版无障碍树的实测坐标，改这里之前先回去对 XML）───────────────── */
-
-/** 弹层顶边：Legacy 实测（390×844 / 360×800 双视口）`Dialog bounds` 的 y1 = 192px / 3 = 64dp */
 export const SETTINGS_DIALOG_TOP = 64
-/** 只圆上两角：基准实测 y=280 处遮罩仍占 x 0..25，反解圆角 ≈ 24dp */
-export const SETTINGS_DIALOG_RADIUS = presentation.sheetRadius
-/** 标题行盒相对弹层顶：105 - 88 = 17 */
-export const SETTINGS_TITLE_TOP = 17
-/** 标题行高：129 - 105 = 24 */
+export const SETTINGS_DIALOG_RADIUS = Math.max(presentation.sheetRadius, 32)
+export const SETTINGS_TITLE_TOP = 20
 export const SETTINGS_TITLE_LINE = 24
-/** 关闭钮 30×30 / top 14 / right 12 */
-export const SETTINGS_CLOSE_SIZE = presentation.sheetCloseSize
+export const SETTINGS_CLOSE_SIZE = 34
 export const SETTINGS_CLOSE_TOP = 14
-export const SETTINGS_CLOSE_RIGHT = 12
-/** 关闭钮底色：旧版 `.dialog` 关闭钮实测 `#ebecee`（比 `tokens.color.selectorFill` 深一档） */
+export const SETTINGS_CLOSE_RIGHT = 14
 export const SETTINGS_CLOSE_FILL = presentationColors.light.close
-/** 返回钮 61×32 / left 12 / 相对弹层顶 +54（= 142 - 88） */
-export const SETTINGS_BACK_WIDTH = 61
-export const SETTINGS_BACK_HEIGHT = 32
-export const SETTINGS_BACK_LEFT = 12
-export const SETTINGS_BACK_TOP = 54
-/** 内容区左右各 16（基准 `Settings.module.css` `.dialog { padding: 14px 16px 0 }`；卡片再在卡内缩 16 → 行起于 x=32） */
+export const SETTINGS_BACK_WIDTH = 34
+export const SETTINGS_BACK_HEIGHT = 34
+export const SETTINGS_BACK_LEFT = 14
+export const SETTINGS_BACK_TOP = 14
 export const SETTINGS_CONTENT_PADDING_H = 16
-/** 有返回行时内容从 +94 起（182 - 88）；返回行下沿 +86 → 间隔 8 */
-export const SETTINGS_CONTENT_TOP_WITH_BACK = presentation.sheetContentGap
-/** 没有返回行（主页）时内容从 +55 起 → 标题下沿 41，间隔 14 */
-export const SETTINGS_CONTENT_TOP_NO_BACK = 14
+export const SETTINGS_CONTENT_TOP_WITH_BACK = 10
+export const SETTINGS_CONTENT_TOP_NO_BACK = 10
 
-/**
- * 返回钮的两档外观：`link`（蓝色文字链 `‹ 返回`，无底色，基准 6 页实测都是这一档）/
- * `pill`（61×32 浅底药丸，留作备选 —— 基准截图里没有出现过，别默认开）。
- */
 export type SettingsBackVariant = 'link' | 'pill'
 
+export interface SettingsSheetScrollBinding {
+  readonly fitContent: boolean
+  readonly scrollEnabled: boolean
+  readonly overScrollMode: 'never'
+  readonly bounces: false
+  readonly scrollEventThrottle: 16
+  readonly onLayout: (event: LayoutChangeEvent) => void
+  readonly onContentSizeChange: (width: number, height: number) => void
+  readonly onScroll: (event: NativeSyntheticEvent<NativeScrollEvent>) => void
+  readonly reportScrollOffset: (offsetY: number) => void
+}
+
+const DEFAULT_SCROLL_BINDING: SettingsSheetScrollBinding = {
+  fitContent: false,
+  scrollEnabled: true,
+  overScrollMode: 'never',
+  bounces: false,
+  scrollEventThrottle: 16,
+  onLayout: () => undefined,
+  onContentSizeChange: () => undefined,
+  onScroll: () => undefined,
+  reportScrollOffset: () => undefined,
+}
+
+const SettingsSheetScrollContext = createContext<SettingsSheetScrollBinding>(DEFAULT_SCROLL_BINDING)
+
+/**
+ * 供 `scrollContent={false}` 的自定义内部 `ScrollView`（如认证页、模型页、钱包页）绑定滚动属性与偏移：
+ * 1. 内容未超出面板高度时自动置 `scrollEnabled={false}`，防止 Android 原生 `ReactScrollView` 抢夺垂直触控；
+ * 2. 列表在顶部（`offsetY <= 2`）且手指向下拉动时提前锁定原生滚动，使整张液态玻璃弹层任意位置均可丝滑跟手下拉关闭。
+ */
+export function useSettingsSheetScrollBinding(): SettingsSheetScrollBinding {
+  return useContext(SettingsSheetScrollContext)
+}
+
+/** 兼容仅上报偏移量的轻量钩子。 */
+export function useSettingsSheetScrollReporter(): (offsetY: number) => void {
+  return useContext(SettingsSheetScrollContext).reportScrollOffset
+}
+
 export interface SettingsDialogShellProps {
-  /** 标题（居中，17/24/600） */
   readonly title: string
-  /** 右上关闭钮：旧版是「关掉整个设置」，路由层翻译成 `router.back()` */
   readonly onClose: () => void
-  /** 不传 = 这一页没有返回行（主页 `/settings` 就是这样） */
   readonly onBack?: (() => void) | null
   readonly backVariant?: SettingsBackVariant
-  /** 返回文字（默认「返回」；调用方负责按语言给） */
   readonly backLabel?: string
   readonly backTestID?: string
   readonly closeLabel?: string
-  /** 底部安全区（系统导航条高度）。默认 0：窗口高已经减过就不该再减第二次 */
   readonly bottomInset?: number
   readonly testID?: string
   readonly children: ReactNode
-  /** Own-scroll screens use a flex body, avoiding nested vertical scrollers. */
   readonly scrollContent?: boolean
   readonly opaqueBackdrop?: boolean
   readonly topInset?: number
-  /** Internal page identity, not data revision. Keeps the sheet chrome mounted. */
   readonly contentKey?: string
   readonly contentDirection?: -1 | 1
-  /** Restore each internal page's scroll offset for the lifetime of the sheet. */
   readonly restoreContentScroll?: boolean
+  readonly fitContent?: boolean
 }
 
 export function SettingsDialogShell(props: SettingsDialogShellProps) {
+  const uiTheme = useUiTheme()
+  return uiTheme === 'liquid-glass' ? <LiquidGlassSettingsDialogShell {...props} /> : <ClassicSettingsDialogShell {...props} />
+}
+
+function LiquidGlassSettingsDialogShell(props: SettingsDialogShellProps) {
   const tokens = useTokens()
-  const reducedMotion = useReducedMotion()
+  const isDark = tokens.scheme === 'dark'
+  const reducedMotion = useReducedMotion() === true
+  const sheetAmbient = useGlassAmbientBackdrop(isDark)
+  const orbSheen = useGlassControlSheen(isDark, 'clear')
+  const { width: windowWidth, height: windowHeight } = useWindowDimensions()
+  const fitContent = props.fitContent === true
+  const keyboardInset = useKeyboardInset()
+
   const progress = useRef(new Animated.Value(1)).current
   const previousContentKey = useRef(props.contentKey)
   const direction = props.contentDirection ?? 1
   const pageOffsets = useRef(new Map<string, number>())
+  const scrollOffsetYRef = useRef(0)
+  const viewportHeightRef = useRef(0)
+  const contentHeightRef = useRef(0)
+  const [contentOverflows, setContentOverflows] = useState(true)
+  const [pullScrollLocked, setPullScrollLocked] = useState(false)
+  const pullScrollLockedRef = useRef(false)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  const syncOverflowFlag = useCallback(() => {
+    const vh = viewportHeightRef.current
+    const ch = contentHeightRef.current
+    if (vh <= 0 || ch <= 0) {
+      return
+    }
+    const next = ch > vh + 2
+    setContentOverflows((prev) => (prev === next ? prev : next))
+  }, [])
+
+  const setPullLocked = useCallback((locked: boolean) => {
+    if (pullScrollLockedRef.current === locked) {
+      return
+    }
+    pullScrollLockedRef.current = locked
+    setPullScrollLocked(locked)
+  }, [])
+
   const scrollKey = props.restoreContentScroll === true ? props.contentKey : undefined
-  const initialOffset = useMemo(() => scrollKey === undefined ? undefined : {
-    x: 0,
-    y: pageOffsets.current.get(scrollKey) ?? 0,
-  }, [scrollKey])
-  const restoreWebScroll = useCallback((scrollView: ComponentRef<typeof ScrollView> | null) => {
-    if (initialOffset && initialOffset.y > 0) scrollView?.scrollTo({ y: initialOffset.y, animated: false })
-  }, [initialOffset])
+  const initialOffset = useMemo(
+    () =>
+      scrollKey === undefined
+        ? undefined
+        : {
+            x: 0,
+            y: pageOffsets.current.get(scrollKey) ?? 0,
+          },
+    [scrollKey],
+  )
+
+  const reportScrollOffset = useCallback((offsetY: number) => {
+    scrollOffsetYRef.current = Math.max(0, offsetY)
+  }, [])
+
+  useEffect(() => {
+    scrollOffsetYRef.current = initialOffset?.y ?? 0
+    setPullLocked(false)
+  }, [initialOffset, props.contentKey, setPullLocked])
+
+  const scrollBinding: SettingsSheetScrollBinding = useMemo(
+    () => ({
+      fitContent,
+      scrollEnabled: contentOverflows && !pullScrollLocked,
+      overScrollMode: 'never',
+      bounces: false,
+      scrollEventThrottle: 16,
+      onLayout: (event: LayoutChangeEvent) => {
+        viewportHeightRef.current = event.nativeEvent.layout.height
+        syncOverflowFlag()
+      },
+      onContentSizeChange: (_w: number, height: number) => {
+        contentHeightRef.current = height
+        syncOverflowFlag()
+      },
+      onScroll: (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+        reportScrollOffset(event.nativeEvent.contentOffset.y)
+      },
+      reportScrollOffset,
+    }),
+    [contentOverflows, fitContent, pullScrollLocked, reportScrollOffset, syncOverflowFlag],
+  )
+
+  // 右上角 `×` 与左上角 `<` 对称 34×34 水晶圆钮（无双层外溢光环，切页自动复位缩放防卡死放大）
+  const closeScale = useSharedValue(1)
+  const closeAnimatedStyle = useAnimatedStyle(() => {
+    'worklet'
+    return {
+      transform: [{ scale: closeScale.value }],
+    }
+  }, [closeScale])
+
+  const backScale = useSharedValue(1)
+  const backAnimatedStyle = useAnimatedStyle(() => {
+    'worklet'
+    return {
+      transform: [{ scale: backScale.value }],
+    }
+  }, [backScale])
+
+  const hasBack = (props.onBack ?? null) !== null
+  useEffect(() => {
+    backScale.value = 1
+    closeScale.value = 1
+  }, [backScale, closeScale, hasBack, props.contentKey])
+
+  const restoreWebScroll = useCallback(
+    (scrollView: ComponentRef<typeof ScrollView> | null) => {
+      if (initialOffset && initialOffset.y > 0) {
+        scrollView?.scrollTo({ y: initialOffset.y, animated: false })
+      }
+    },
+    [initialOffset],
+  )
+
   useLayoutEffect(() => {
     const changed = previousContentKey.current !== props.contentKey
     previousContentKey.current = props.contentKey
-    if (reducedMotion) { progress.setValue(1); return }
-    if (!changed) return
-    // Never make the page completely transparent or animate layout dimensions.
+    if (reducedMotion) {
+      progress.setValue(1)
+      return
+    }
+    if (!changed) {
+      return
+    }
     progress.setValue(0)
-    const animation = Animated.timing(progress, { toValue: 1, duration: 160, easing: Easing.out(Easing.cubic), useNativeDriver: true })
+    const animation = Animated.timing(progress, {
+      toValue: 1,
+      duration: 270,
+      easing: Easing.bezier(0.22, 1, 0.36, 1),
+      useNativeDriver: true,
+    })
     animation.start()
     return () => animation.stop()
   }, [props.contentKey, progress, reducedMotion])
-  const motionStyle = props.contentKey === undefined || reducedMotion ? null : {
-    opacity: progress.interpolate({ inputRange: [0, 1], outputRange: [0.94, 1] }),
-    transform: [{ translateX: progress.interpolate({ inputRange: [0, 1], outputRange: [6 * direction, 0] }) }],
-  }
-  const { height: windowHeight } = useWindowDimensions()
+
+  const slideSpan = Math.round(Math.min(136, Math.max(84, windowWidth * 0.34)))
+  const motionStyle =
+    props.contentKey === undefined || reducedMotion
+      ? null
+      : {
+          opacity: progress.interpolate({ inputRange: [0, 0.35, 1], outputRange: [0.18, 0.72, 1] }),
+          transform: [
+            {
+              translateX: progress.interpolate({
+                inputRange: [0, 1],
+                outputRange: [slideSpan * direction, 0],
+              }),
+            },
+          ],
+        }
+
   const bottomInset = props.bottomInset ?? 0
   const onBack = props.onBack ?? null
-  const backVariant = props.backVariant ?? 'link'
-  /**
-   * Use the actual parent flex height rather than forcing a window-sized child.
-   *
-   * **上限封到 `SETTINGS_DIALOG_TOP`（64dp）**：`sheetTopGap` 的比例档（0.20 × 窗高，上限 200）
-   * 在基准窗 760 上算出 152，比基准 `Dialog bounds` 的 y1 = 64 低了 88dp —— 弹层整体下移、
-   * 同时矮 88dp（高度 = 窗高 − topGap − bottomInset）。本文件其余度量（标题行 +17、
-   * 返回行 +54、内容 +55/94）全部是按「顶边 = 64」这个原点量的，比例档一漂，它们就都对不上。
-   * 保留比例档的意义只在**矮窗 / 横屏 / 软键盘顶起**时不把弹层挤出屏幕，所以只封上界、不改下界。
-   */
   const topGap = Math.min(
     SETTINGS_DIALOG_TOP,
     Math.max(props.topInset ?? 0, sheetTopGap(windowHeight, bottomInset)),
   )
-  const backColor = backVariant === 'pill' ? tokens.color.text : tokens.color.brandText
+
+  // ── 1:1 跟手下滑关闭手势（支持顶栏/抓手区任意位置下拉，以及列表处于顶部时全屏任意位置下拉） ──
+  const dragY = useRef(new Animated.Value(0)).current
+  const isDismissingRef = useRef(false)
+  const startedInHeaderRef = useRef(false)
+  const touchProbeRef = useRef<{ x: number; y: number; canPull: boolean } | null>(null)
+  const topGapRef = useRef(topGap)
+  topGapRef.current = topGap
+  const sheetTopYRef = useRef(topGap)
+  const windowHeightRef = useRef(windowHeight)
+  windowHeightRef.current = windowHeight
+  const onCloseRef = useRef(props.onClose)
+  onCloseRef.current = props.onClose
+  const reducedMotionRef = useRef(reducedMotion)
+  reducedMotionRef.current = reducedMotion
+
+  const settleSheetBack = useCallback(() => {
+    setPullLocked(false)
+    Animated.spring(dragY, {
+      toValue: 0,
+      damping: 26,
+      stiffness: 290,
+      mass: 0.82,
+      useNativeDriver: true,
+    }).start()
+  }, [dragY, setPullLocked])
+
+  const dismissSheetDownward = useCallback(() => {
+    if (isDismissingRef.current) {
+      return
+    }
+    isDismissingRef.current = true
+    const targetY = Math.max(440, windowHeightRef.current)
+    if (reducedMotionRef.current) {
+      onCloseRef.current()
+      setTimeout(() => {
+        if (mountedRef.current) {
+          isDismissingRef.current = false
+          setPullLocked(false)
+          dragY.setValue(0)
+        }
+      }, 360)
+      return
+    }
+    Animated.timing(dragY, {
+      toValue: targetY,
+      duration: 185,
+      easing: Easing.bezier(0.32, 0, 0.67, 0),
+      useNativeDriver: true,
+    }).start(({ finished }) => {
+      if (finished) {
+        onCloseRef.current()
+      }
+      // 保持 dragY 停在底部直至路由卸载，杜绝异步 dismiss 过渡帧闪回顶部
+      setTimeout(() => {
+        if (mountedRef.current) {
+          isDismissingRef.current = false
+          setPullLocked(false)
+          dragY.setValue(0)
+        }
+      }, 360)
+    })
+  }, [dragY, setPullLocked])
+
+  const handleTouchStartCapture = useCallback(
+    (evt: GestureResponderEvent) => {
+      const { pageX, pageY } = evt.nativeEvent
+      const localY = pageY - sheetTopYRef.current
+      const inHeader = localY >= -8 && localY <= 68
+      startedInHeaderRef.current = inHeader
+      touchProbeRef.current = {
+        x: pageX,
+        y: pageY,
+        canPull: inHeader || scrollOffsetYRef.current <= 2 || !contentOverflows,
+      }
+    },
+    [contentOverflows],
+  )
+
+  const handleTouchMoveCapture = useCallback(
+    (evt: GestureResponderEvent) => {
+      if (isDismissingRef.current) {
+        return
+      }
+      const probe = touchProbeRef.current
+      if (probe === null || !probe.canPull) {
+        return
+      }
+      const dx = evt.nativeEvent.pageX - probe.x
+      const dy = evt.nativeEvent.pageY - probe.y
+      // 在 Android 原生 ScrollView 达到 8dp mTouchSlop 拦截前提前锁定滚动，确保下拉手势由弹层接管
+      if (dy > 3 && dy > Math.abs(dx) * 1.25) {
+        setPullLocked(true)
+      }
+    },
+    [setPullLocked],
+  )
+
+  const handleTouchFinishCapture = useCallback(() => {
+    touchProbeRef.current = null
+    if (!isDismissingRef.current) {
+      setPullLocked(false)
+    }
+  }, [setPullLocked])
+
+  const sheetPanResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => false,
+        onStartShouldSetPanResponderCapture: (evt) => {
+          const localY = evt.nativeEvent.pageY - sheetTopYRef.current
+          startedInHeaderRef.current = localY >= -8 && localY <= 68
+          return false
+        },
+        onMoveShouldSetPanResponderCapture: (_evt, gestureState) => {
+          if (isDismissingRef.current) {
+            return false
+          }
+          const { dx, dy } = gestureState
+          // 仅拦截明确向下的拖拽手势，绝不干扰点击、输入框聚焦、分段器左右滑动或向上滚屏
+          if (dy <= 8 || dy <= Math.abs(dx) * 1.28) {
+            return false
+          }
+          return startedInHeaderRef.current || scrollOffsetYRef.current <= 2 || pullScrollLockedRef.current
+        },
+        onPanResponderGrant: () => {
+                setPullLocked(true)
+          dragY.stopAnimation()
+        },
+        onPanResponderMove: (_evt, gestureState) => {
+          if (isDismissingRef.current) {
+            return
+          }
+          const { dy } = gestureState
+          if (dy >= 0) {
+            dragY.setValue(dy)
+          } else {
+            // 向上轻拉时提供柔和 iOS 橡皮筋阻尼
+            const dampedUp = -Math.min(16, Math.sqrt(-dy) * 2.1)
+            dragY.setValue(dampedUp)
+          }
+        },
+        onPanResponderRelease: (_evt, gestureState) => {
+          touchProbeRef.current = null
+          const threshold = Math.min(104, Math.max(68, windowHeightRef.current * 0.13))
+          if (gestureState.dy > threshold || (gestureState.dy > 26 && gestureState.vy > 0.65)) {
+            dismissSheetDownward()
+          } else {
+            settleSheetBack()
+          }
+        },
+        onPanResponderTerminate: () => {
+          touchProbeRef.current = null
+          if (!isDismissingRef.current) {
+            settleSheetBack()
+          }
+        },
+      }),
+    [dismissSheetDownward, dragY, setPullLocked, settleSheetBack],
+  )
+
+  const sheetFadeSpan = Math.max(420, windowHeight)
+  const dialogDragOpacity = dragY.interpolate({
+    inputRange: [0, sheetFadeSpan * 0.72, sheetFadeSpan],
+    outputRange: [1, 0.9, 0],
+    extrapolate: 'clamp',
+  })
+
+  const webGlassSheetStyle: ViewStyle | null = isDomHost()
+    ? ({
+        backdropFilter: 'blur(28px) saturate(135%)',
+        WebkitBackdropFilter: 'blur(28px) saturate(135%)',
+      } as unknown as ViewStyle)
+    : null
+
+  const orbFill = isDark ? 'rgba(38, 38, 38, 0.94)' : 'rgba(255, 255, 255, 0.96)'
+  const orbBorder = isDark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(0, 0, 0, 0.04)'
+
+  const effectiveKeyboardInset = fitContent ? keyboardInset : 0
+  const maxFitSheetHeight = Math.max(240, windowHeight - topGap - effectiveKeyboardInset)
 
   return (
-    <View style={[styles.root, props.opaqueBackdrop ? { backgroundColor: tokens.scheme === 'dark' ? '#101011' : '#a3a3a3' } : null]}>
-      <Pressable testID={testId('settings', 'dialogBackdrop')} accessible={false} onPress={props.onClose} style={{ height: topGap }} />
+    <SettingsSheetScrollContext.Provider value={scrollBinding}>
       <View
-        testID={props.testID ?? testId('settings', 'dialog')}
         style={[
-          styles.dialog,
-          {
-            /**
-             * 底部让位 = 弹层**自己的内边距**，不是弹层外面的空隙。
-             *
-             * 以前这里是 `marginBottom: bottomInset`：弹层底边停在系统导航条上沿，弹层与屏幕底之间
-             * 留出 24dp 的空隙；而外层 `root` 在 `opaqueBackdrop` 未传时没有底色，空隙透出的是
-             * `(main)` 透明蒙版栈背后的 `tokens.color.overlay` + 聊天页 —— 视觉上就是一条通栏灰条。
-             * 改成 `paddingBottom` 之后，弹层底色 `sidebarFill` 一路铺到屏幕最底，与弹层主体连成一片；
-             * 内容层（`header` / `back` / `Animated.View → scroll`）随之矮 24dp，
-             * 滚动内容的最后一行仍然停在导航条上沿之上，不会被压住。
-             *
-             * 注意：这条内边距只能加在 `styles.dialog`（底色所在层）上，不能加到外层 `root` ——
-             * `root` 里还有 `topGap` 的 `Pressable`（点空白关闭），垫高它会把遮罩点击区一起推下去。
-             */
-            paddingBottom: Math.max(0, bottomInset),
-            backgroundColor: tokens.color.sidebarFill,
-            borderTopLeftRadius: SETTINGS_DIALOG_RADIUS,
-            borderTopRightRadius: SETTINGS_DIALOG_RADIUS,
-          },
+          styles.root,
+          fitContent ? styles.rootFitContent : null,
+          props.opaqueBackdrop
+            ? { backgroundColor: isDark ? 'rgba(0, 0, 0, 0.44)' : 'rgba(0, 0, 0, 0.16)' }
+            : null,
         ]}
       >
-        <View style={styles.header}>
-          <Text accessibilityRole="header" style={[tokens.type.title, styles.title, { color: tokens.color.text }]}>
-            {props.title}
-          </Text>
-        </View>
-
-        {/* 右上圆形关闭钮：30×30 / #ebecee 底 / 深色 × */}
         <Pressable
-          testID={testId('settings', 'dialogClose')}
-          accessibilityRole="button"
-          accessibilityLabel={props.closeLabel ?? '关闭'}
+          testID={testId('settings', 'dialogBackdrop')}
+          accessible={false}
           onPress={props.onClose}
-          hitSlop={8}
-          style={({ pressed }) => [
-            styles.close,
-            { opacity: pressed ? 0.7 : 1 },
-          ]}
-        >
-          <View style={[styles.closeCircle, { backgroundColor: presentationColors[tokens.scheme].close }]}>
-            <IconCloseOutline16 size={16} color={tokens.color.text} />
-          </View>
-        </Pressable>
-
-        {onBack === null ? null : (
-          <Pressable
-            testID={props.backTestID ?? testId('settings', 'dialogBack')}
-            accessibilityRole="button"
-            accessibilityLabel={props.backLabel ?? '返回'}
-            onPress={onBack}
-            hitSlop={4}
-            style={({ pressed }) => [
-              styles.back,
-              backVariant === 'pill' ? { backgroundColor: tokens.color.selectorFill } : null,
-              pressed ? { opacity: 0.6 } : null,
-            ]}
-          >
-            <IconChevronLeftOutline14 size={14} color={backColor} />
-            <Text style={[styles.backLabel, { color: backColor }]}>
-              {props.backLabel ?? '返回'}
-            </Text>
-          </Pressable>
-        )}
-
-        <Animated.View style={[styles.scroll, motionStyle]}>
-        {props.scrollContent === false ? <View style={styles.body}>{props.children}</View> : <ScrollView
-          key={props.contentKey}
-          {...(scrollKey === undefined ? {} : {
-            ...(Platform.OS === 'web' ? { ref: restoreWebScroll } : { contentOffset: initialOffset }),
-            scrollEventThrottle: 16,
-            onScroll: (event: NativeSyntheticEvent<NativeScrollEvent>) => {
-              pageOffsets.current.set(scrollKey, Math.max(0, event.nativeEvent.contentOffset.y))
-            },
-          })}
-          testID={props.testID === undefined ? testId('settings', 'dialogContent') : undefined}
-          style={styles.scroll}
-          keyboardShouldPersistTaps="handled"
-          contentContainerStyle={[
-            styles.content,
+          style={fitContent ? { flexGrow: 1, flexShrink: 1, minHeight: topGap } : { height: topGap }}
+        />
+        <Animated.View
+          onLayout={(event) => {
+            sheetTopYRef.current = event.nativeEvent.layout.y
+          }}
+          onTouchStartCapture={handleTouchStartCapture}
+          onTouchMoveCapture={handleTouchMoveCapture}
+          onTouchEndCapture={handleTouchFinishCapture}
+          onTouchCancel={handleTouchFinishCapture}
+          {...sheetPanResponder.panHandlers}
+          testID={props.testID ?? testId('settings', 'dialog')}
+          style={[
+            fitContent ? styles.dialogFitContent : styles.dialog,
+            webGlassSheetStyle,
             {
-              paddingTop: onBack === null ? SETTINGS_CONTENT_TOP_NO_BACK : SETTINGS_CONTENT_TOP_WITH_BACK,
+              ...(fitContent
+                ? {
+                    maxHeight: maxFitSheetHeight,
+                    marginBottom: effectiveKeyboardInset,
+                    paddingBottom: effectiveKeyboardInset > 0 ? 10 : Math.max(16, bottomInset + 10),
+                  }
+                : {
+                    paddingBottom: Math.max(0, bottomInset),
+                  }),
+              backgroundColor: isDark ? 'rgba(30, 30, 30, 0.92)' : 'rgba(248, 248, 248, 0.92)',
+              borderTopWidth: StyleSheet.hairlineWidth,
+              borderLeftWidth: StyleSheet.hairlineWidth,
+              borderRightWidth: StyleSheet.hairlineWidth,
+              borderColor: isDark ? 'rgba(255, 255, 255, 0.10)' : 'rgba(255, 255, 255, 0.88)',
+              borderTopLeftRadius: SETTINGS_DIALOG_RADIUS,
+              borderTopRightRadius: SETTINGS_DIALOG_RADIUS,
+              opacity: dialogDragOpacity,
+              transform: [{ translateY: dragY }],
             },
+            elevationStyle({
+              color: isDark ? '#000000' : '#0f172a',
+              offsetHeight: -10,
+              radius: 28,
+              opacity: isDark ? 0.36 : 0.12,
+              elevation: 0,
+            }),
           ]}
         >
-          {props.children}
-        </ScrollView>}
+          {/* 贯通整张液态玻璃面板（含顶栏与主体）的一体式冰晶光泽层，彻底消除顶栏下方的水平分界线 */}
+          <View pointerEvents="none" style={StyleSheet.absoluteFill}>
+            {sheetAmbient}
+          </View>
+
+          {/* 顶部下拉关闭指示胶囊条（Liquid Glass Grabber Pill） */}
+          <View pointerEvents="none" style={styles.grabberRow}>
+            <View
+              style={[
+                styles.grabberPill,
+                {
+                  backgroundColor: isDark ? 'rgba(255, 255, 255, 0.12)' : 'rgba(0, 0, 0, 0.08)',
+                },
+              ]}
+            />
+          </View>
+
+          {/* 单行对称顶栏：左 `<` 水晶返回球 + 居中标题 + 右 `×` 水晶关闭球 */}
+          <View style={styles.header}>
+            <Text accessibilityRole="header" numberOfLines={1} style={[tokens.type.title, styles.title, { color: tokens.color.text }]}>
+              {props.title}
+            </Text>
+          </View>
+
+          {onBack === null ? null : (
+            <Pressable
+              testID={props.backTestID ?? testId('settings', 'dialogBack')}
+              accessibilityRole="button"
+              accessibilityLabel={props.backLabel ?? '返回'}
+              onPress={() => {
+                backScale.value = 1
+                onBack()
+              }}
+              onPressIn={() => {
+                backScale.value = reducedMotion ? 0.95 : withSpring(0.95, tokens.motion.springPress)
+              }}
+              onPressOut={() => {
+                backScale.value = reducedMotion ? 1 : withSpring(1, tokens.motion.springPress)
+              }}
+              hitSlop={8}
+              style={styles.backOrb}
+            >
+              <Reanimated.View
+                style={[
+                  styles.orbCircle,
+                  {
+                    backgroundColor: orbFill,
+                    borderWidth: 1,
+                    borderColor: orbBorder,
+                    overflow: 'hidden',
+                  },
+                  isDark ? null : styles.lightOrbShadow,
+                  backAnimatedStyle,
+                ]}
+              >
+                {orbSheen}
+                <IconChevronLeftOutline14 size={16} color={tokens.color.text} />
+              </Reanimated.View>
+            </Pressable>
+          )}
+
+          <Pressable
+            testID={testId('settings', 'dialogClose')}
+            accessibilityRole="button"
+            accessibilityLabel={props.closeLabel ?? '关闭'}
+            onPress={() => {
+              closeScale.value = 1
+              props.onClose()
+            }}
+            onPressIn={() => {
+              closeScale.value = reducedMotion ? 0.95 : withSpring(0.95, tokens.motion.springPress)
+            }}
+            onPressOut={() => {
+              closeScale.value = reducedMotion ? 1 : withSpring(1, tokens.motion.springPress)
+            }}
+            hitSlop={8}
+            style={styles.closeOrb}
+          >
+            <Reanimated.View
+              style={[
+                styles.orbCircle,
+                {
+                  backgroundColor: orbFill,
+                  borderWidth: 1,
+                  borderColor: orbBorder,
+                  overflow: 'hidden',
+                },
+                isDark ? null : styles.lightOrbShadow,
+                closeAnimatedStyle,
+              ]}
+            >
+              {orbSheen}
+              <IconCloseOutline16 size={16} color={tokens.color.text} />
+            </Reanimated.View>
+          </Pressable>
+
+          <Animated.View style={[fitContent ? styles.scrollFitContent : styles.scroll, motionStyle]}>
+            {props.scrollContent === false ? (
+              <View style={fitContent ? styles.bodyFitContent : styles.body}>{props.children}</View>
+            ) : (
+              <ScrollView
+                key={props.contentKey}
+                scrollEnabled={scrollBinding.scrollEnabled}
+                overScrollMode={scrollBinding.overScrollMode}
+                bounces={scrollBinding.bounces}
+                onLayout={scrollBinding.onLayout}
+                onContentSizeChange={scrollBinding.onContentSizeChange}
+                {...(scrollKey === undefined
+                  ? {
+                      scrollEventThrottle: 16,
+                      onScroll: scrollBinding.onScroll,
+                    }
+                  : {
+                      ...(isDomHost() ? { ref: restoreWebScroll } : { contentOffset: initialOffset }),
+                      scrollEventThrottle: 16,
+                      onScroll: (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+                        const y = Math.max(0, event.nativeEvent.contentOffset.y)
+                        pageOffsets.current.set(scrollKey, y)
+                        reportScrollOffset(y)
+                      },
+                    })}
+                testID={props.testID === undefined ? testId('settings', 'dialogContent') : undefined}
+                style={fitContent ? styles.scrollFitContent : styles.scroll}
+                keyboardShouldPersistTaps="handled"
+                contentContainerStyle={[
+                  styles.content,
+                  {
+                    paddingTop: onBack === null ? SETTINGS_CONTENT_TOP_NO_BACK : SETTINGS_CONTENT_TOP_WITH_BACK,
+                    ...(fitContent ? { paddingBottom: 6 } : {}),
+                  },
+                ]}
+              >
+                {props.children}
+              </ScrollView>
+            )}
+          </Animated.View>
         </Animated.View>
       </View>
-    </View>
+    </SettingsSheetScrollContext.Provider>
   )
 }
 
@@ -229,17 +687,38 @@ const styles = StyleSheet.create({
   root: {
     flex: 1,
   },
+  rootFitContent: {
+    justifyContent: 'flex-end',
+  },
   dialog: {
     flex: 1,
     minHeight: 0,
     width: '100%',
     overflow: 'hidden',
   },
-  // 标题行：paddingTop 17 + 行高 24 = 41，标题盒正好落在 105..129
+  dialogFitContent: {
+    flexGrow: 0,
+    flexShrink: 1,
+    minHeight: 0,
+    width: '100%',
+    overflow: 'hidden',
+  },
+
+  grabberRow: {
+    paddingTop: 8,
+    paddingBottom: 2,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  grabberPill: {
+    width: 38,
+    height: 4.5,
+    borderRadius: 999,
+  },
   header: {
     flexShrink: 0,
-    minHeight: presentation.sheetHeaderHeight,
-    paddingHorizontal: 48,
+    minHeight: 46,
+    paddingHorizontal: 58,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -249,46 +728,61 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     textAlign: 'center',
   },
-  close: {
+  backOrb: {
     position: 'absolute',
-    top: 7,
-    right: 4,
-    width: presentation.touchTarget,
-    height: presentation.touchTarget,
+    top: 13,
+    left: 10,
+    width: 44,
+    height: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+    zIndex: 2,
+  },
+  closeOrb: {
+    position: 'absolute',
+    top: 13,
+    right: 10,
+    width: 44,
+    height: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+    zIndex: 2,
+  },
+  lightOrbShadow: {
+    shadowColor: '#000000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.06,
+    shadowRadius: 8,
+    elevation: 0,
+  },
+  orbCircle: {
+    width: SETTINGS_CLOSE_SIZE,
+    height: SETTINGS_CLOSE_SIZE,
+    borderRadius: SETTINGS_CLOSE_SIZE / 2,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  closeCircle: { width: SETTINGS_CLOSE_SIZE, height: SETTINGS_CLOSE_SIZE, borderRadius: SETTINGS_CLOSE_SIZE / 2, alignItems: 'center', justifyContent: 'center' },
-  // 返回行：left 12 / 相对弹层顶 54（标题下沿 41 → 间距 13），61×32
-  back: {
-    flexShrink: 0,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginTop: 0,
-    marginLeft: metrics.space.sm,
-    minWidth: SETTINGS_BACK_WIDTH,
-    alignSelf: 'flex-start',
-    paddingHorizontal: metrics.space.xxs,
-    minHeight: presentation.sheetBackHeight,
-    marginRight: metrics.space.sm,
-    paddingVertical: metrics.space.xxs,
-    gap: 2,
-  },
-  backLabel: {
-    flexShrink: 1,
-    fontSize: metrics.type.table.fontSize,
-    lineHeight: 20,
-  },
-  body: { flex: 1, minHeight: 0, paddingTop: presentation.sheetContentGap },
   scroll: {
     flex: 1,
+    minHeight: 0,
+  },
+  scrollFitContent: {
+    flexGrow: 0,
+    flexShrink: 1,
+    minHeight: 0,
+  },
+  body: {
+    flex: 1,
+    minHeight: 0,
+  },
+  bodyFitContent: {
+    flexGrow: 0,
+    flexShrink: 1,
+    minHeight: 0,
   },
   content: {
     paddingHorizontal: SETTINGS_CONTENT_PADDING_H,
-    paddingBottom: metrics.space.xl,
-    width: '100%',
-    maxWidth: presentation.contentMaxWidth,
-    alignSelf: 'center',
+    paddingBottom: metrics.space.xxl,
+    gap: 24,
   },
 })

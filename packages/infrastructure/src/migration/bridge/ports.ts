@@ -126,6 +126,10 @@ export type BridgeDeps = {
   readonly staging: StagingPort
   readonly disk: DiskSpacePort
   readonly journalStore: JournalTextStore
+  /** 是否隔离损坏的旧缓存附件（保留全部会话消息与文件名元数据，损坏原件按 absent 降级登记）。 */
+  readonly quarantineCorruptAttachments?: boolean
+  /** 是否在导出阶段对历史悬空消息树指针、旧版异构 branchOf 及孤儿记忆执行确定性自愈。 */
+  readonly sanitizeHistoricalRecords?: boolean
   /**
    * staging → 主库的搬运（W17-Lane1）。
    *
@@ -136,7 +140,10 @@ export type BridgeDeps = {
 }
 
 /** 导出器只需要读旧库、读设置、拿时间与校验。 */
-export type ExportDeps = Pick<BridgeDeps, 'clock' | 'checksum' | 'source' | 'settings'>
+export type ExportDeps = Pick<BridgeDeps, 'clock' | 'checksum' | 'source' | 'settings'> & {
+  readonly quarantineCorruptAttachments?: boolean
+  readonly sanitizeHistoricalRecords?: boolean
+}
 
 /** staging 写入只需要校验、源（重读原件）、staging 端本身、磁盘余量与时钟。 */
 export type StageDeps = Pick<BridgeDeps, 'checksum' | 'source' | 'staging' | 'disk' | 'clock'>

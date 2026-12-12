@@ -28,6 +28,7 @@ interface PreviewProps {
   readonly hasAuthorizedImage: boolean
   readonly theme: 'light' | 'dark'
   readonly width: number
+  readonly pixelScale: number
   readonly heightKey: string
   readonly onFailure: (reason: string) => void
   readonly blockId: string
@@ -40,6 +41,7 @@ function Preview({
   hasAuthorizedImage,
   theme,
   width,
+  pixelScale,
   heightKey,
   onFailure,
   blockId,
@@ -117,6 +119,7 @@ function Preview({
         testID={slot === null ? 'controlled-html-webview' : nativeSlotTestId('controlled-html-webview', slot)}
         style={{ flex: 1, backgroundColor: 'transparent' }}
         containerStyle={{ flex: 1, backgroundColor: 'transparent' }}
+        androidLayerType={height * Math.max(1, pixelScale) <= 4096 ? 'software' : 'none'}
         source={initialSourceRef.current}
         {...controlledPreviewWebViewProps}
         onShouldStartLoadWithRequest={allowControlledPreviewNavigation}
@@ -181,8 +184,26 @@ const ControlledHtmlCard = memo(function ControlledHtmlCard({
   const [viewMode, setViewMode] = useState<'preview' | 'source'>('preview')
   const [copied, setCopied] = useState(false)
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const { width: screenWidth, height: screenHeight, fontScale, scale } = useWindowDimensions()
+  const estimatedRowWidth = useMemo(() => {
+    const pad =
+      screenWidth <= tokens.layout.messageListNarrowMaxWidth
+        ? tokens.layout.messageListPaddingHorizontalNarrow
+        : tokens.layout.messageListPaddingHorizontal
+    return Math.max(0, Math.round(screenWidth - pad * 2))
+  }, [screenWidth, tokens.layout.messageListNarrowMaxWidth, tokens.layout.messageListPaddingHorizontal, tokens.layout.messageListPaddingHorizontalNarrow])
   const [failure, setFailure] = useState<string | null>(null)
-  const [width, setWidth] = useState(0)
+  const [measuredWidth, setWidth] = useState(0)
+  const updateMeasuredWidth = (rawWidth: number) => {
+    const next = Math.round(rawWidth)
+    if (next <= 0) return
+    setWidth((prev) => {
+      if (prev > 0 && Math.abs(prev - next) <= 1) return prev
+      if (prev === 0 && Math.abs(estimatedRowWidth - next) <= 1) return estimatedRowWidth
+      return next
+    })
+  }
+  const width = measuredWidth > 0 ? measuredWidth : estimatedRowWidth
   const [appState, setAppState] = useState<string>(AppState.currentState ?? 'active')
 
   useEffect(() => {
@@ -192,8 +213,6 @@ const ControlledHtmlCard = memo(function ControlledHtmlCard({
       if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current)
     }
   }, [])
-
-  const { width: screenWidth, height: screenHeight, fontScale, scale } = useWindowDimensions()
   const scheme = useColorScheme()
   const [binding, setBinding] = useState<{
     readonly document: unknown
@@ -297,7 +316,7 @@ const ControlledHtmlCard = memo(function ControlledHtmlCard({
   if (!admitted && streamingOpen) {
     return (
       <View
-        onLayout={(event) => setWidth(Math.round(event.nativeEvent.layout.width))}
+        onLayout={(event) => updateMeasuredWidth(event.nativeEvent.layout.width)}
         style={[styles.streamingPlaceholder, { backgroundColor: tokens.color.markdownCodeBlock }]}
         testID={itemTestId('chat', 'htmlBuffer', blockId)}
       />
@@ -307,7 +326,7 @@ const ControlledHtmlCard = memo(function ControlledHtmlCard({
   // 非准入 / WebView 失败 / Web 端降级：无报错文案直接平滑退化为客户端标准代码块卡片
   if (!admitted || webPlatform) {
     return (
-      <View onLayout={(event) => setWidth(Math.round(event.nativeEvent.layout.width))} style={styles.container}>
+      <View onLayout={(event) => updateMeasuredWidth(event.nativeEvent.layout.width)} style={styles.container}>
         <CodeBlockFallback
           testID={itemTestId('chat', 'htmlFallback', blockId)}
           source={sourceText}
@@ -323,7 +342,7 @@ const ControlledHtmlCard = memo(function ControlledHtmlCard({
 
   return (
     <View
-      onLayout={(event) => setWidth(Math.round(event.nativeEvent.layout.width))}
+      onLayout={(event) => updateMeasuredWidth(event.nativeEvent.layout.width)}
       style={[
         styles.card,
         {
@@ -430,6 +449,7 @@ const ControlledHtmlCard = memo(function ControlledHtmlCard({
               hasAuthorizedImage={hasAuthorizedImage}
               theme={resolvedTheme}
               width={width}
+              pixelScale={scale}
               heightKey={identity}
               onFailure={setFailure}
               blockId={blockId}

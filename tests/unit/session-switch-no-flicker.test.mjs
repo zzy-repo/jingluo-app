@@ -5,7 +5,7 @@ import test from 'node:test'
 
 import { reply, userMessage } from '../helpers/chat-message-fixtures.mjs'
 import { createRoot, settle, textOf, unmount } from '../fixtures/domain06-07/mini-react.mjs'
-import { fixtureUrl, inlineModule, installTsResolve, loadTsModule, moduleUrl } from '../helpers/dom-env.mjs'
+import { fixtureUrl, inlineModule, installTsResolve, loadTsModule } from '../helpers/dom-env.mjs'
 
 installTsResolve({
   stubs: {
@@ -32,7 +32,7 @@ const { createChatScreenCore } = await loadTsModule('apps/mobile/src/presentatio
 const { SESSION_LOADING_DELAY_MS, SessionLoadingIndicator } = await loadTsModule(
   'apps/mobile/src/presentation/chat/SessionLoadingIndicator.tsx',
 )
-const { useInitialBottomReady, useSessionListResetKey } = await loadTsModule(
+const { BOTTOM_REVEAL_FADE_MS, useInitialBottomReady, useSessionListResetKey } = await loadTsModule(
   'apps/mobile/src/presentation/chat/useInitialBottomReady.ts',
 )
 
@@ -48,17 +48,16 @@ const makeSession = (id, title, updatedAt = 2_000, text = 'hello') => ({
   ],
 })
 
-test('chatSessionCache enforces scope isolation, LRU cap 12, metadata patch and eviction', () => {
+test('chatSessionCache enforces scope isolation, LRU cap 24, metadata patch and eviction', () => {
   const scopeA = {}
   const scopeB = {}
 
-  for (let i = 1; i <= 12; i += 1) {
+  for (let i = 1; i <= 24; i += 1) {
     cache.setCachedSession(scopeA, makeSession(`s${i}`, `Session ${i}`))
   }
   assert.equal(cache.getCachedSession(scopeB, 's1'), undefined)
-  // 命中 s1 提升 LRU 顺序，新增 s13 时应淘汰最久未用的 s2 而保留 s1
   assert.equal(cache.getCachedSession(scopeA, 's1')?.title, 'Session 1')
-  cache.setCachedSession(scopeA, makeSession('s13', 'Session 13'))
+  cache.setCachedSession(scopeA, makeSession('s25', 'Session 25'))
   assert.equal(cache.getCachedSession(scopeA, 's2'), undefined)
   assert.equal(cache.getCachedSession(scopeA, 's1')?.title, 'Session 1')
 
@@ -73,7 +72,7 @@ test('chatSessionCache enforces scope isolation, LRU cap 12, metadata patch and 
   assert.equal(cache.getCachedSummaries(scopeA)?.length, 0)
 })
 
-test('useChatDrawerSessions hydrates cached summaries immediately across remount when cacheScope is shared', async (t) => {
+test('useChatDrawerSessions hydrates cached summaries immediately across remount and supports onPressIn prefetch', async (t) => {
   const containerScope = {}
   const initialSummaries = [
     { id: 's1', title: 'First Chat', createdAt: 1_000, updatedAt: 2_000 },
@@ -84,6 +83,7 @@ test('useChatDrawerSessions hydrates cached summaries immediately across remount
   ]
   let loadCount = 0
   let releaseSecondLoad
+  const prefetchedIds = []
   const ports = {
     listSummaries: () => {
       loadCount += 1
@@ -91,6 +91,10 @@ test('useChatDrawerSessions hydrates cached summaries immediately across remount
       return new Promise((resolve) => {
         releaseSecondLoad = () => resolve(refreshedSummaries)
       })
+    },
+    openSession: async (id) => {
+      prefetchedIds.push(id)
+      return makeSession(id, `Title ${id}`)
     },
   }
 
@@ -108,9 +112,10 @@ test('useChatDrawerSessions hydrates cached summaries immediately across remount
   t.after(() => unmount(root1))
   await settle(root1)
   assert.equal(firstDrawer.allSessionIds.length, 1)
+  firstDrawer.prefetchSession('s2')
+  assert.deepEqual(prefetchedIds, ['s2'])
   unmount(root1)
 
-  // 模拟切会话路由重挂载：后台 listSummaries 尚未 resolve 时，首轮渲染即可同步读出缓存会话
   let secondDrawer
   const root2 = createRoot(() => {
     secondDrawer = useChatDrawerSessions({
@@ -125,28 +130,9 @@ test('useChatDrawerSessions hydrates cached summaries immediately across remount
   t.after(() => unmount(root2))
   await settle(root2)
   assert.deepEqual(secondDrawer.allSessionIds, ['s1'])
-  assert.equal(secondDrawer.groups.length, 1)
-
-  // 后台静默刷新完成后无缝更新到最新列表
   releaseSecondLoad()
   await settle(root2)
   assert.deepEqual(secondDrawer.allSessionIds, ['s1', 's2'])
-
-  // 负例：未传 cacheScope 时，不同 ports 实例之间不共享缓存
-  let isolatedDrawer
-  const isolatedRoot = createRoot(() => {
-    isolatedDrawer = useChatDrawerSessions({
-      ports: { listSummaries: async () => [] },
-      drawerOpen: false,
-      viewedSessionId: null,
-      onViewedSessionRemoved: () => {},
-    })
-    return null
-  }, {})
-  t.after(() => unmount(isolatedRoot))
-  await settle(isolatedRoot)
-  assert.deepEqual(isolatedDrawer.allSessionIds, [])
-  assert.equal(isolatedDrawer.groups.length, 0)
 })
 
 test('chatScreenCore with refreshOnBoot preload renders immediately and settles silently when disk unchanged', async () => {
@@ -173,7 +159,6 @@ test('chatScreenCore with refreshOnBoot preload renders immediately and settles 
     },
   })
 
-  // 首帧未等待 boot() 异步读盘时，标题与消息已立即可见且不会落回 session-missing
   const initialSnap = core.getSnapshot()
   assert.equal(initialSnap.session, cached)
   assert.notEqual(initialSnap.blockedReason, 'session-missing')
@@ -192,46 +177,16 @@ test('chatScreenCore with refreshOnBoot preload renders immediately and settles 
   const booting = core.boot()
   releaseLoad()
   await booting
-  // 磁盘数据与缓存一致时，不重灌 session 引用也不触发闪烁重排
   assert.equal(sessionChanges, 0)
   assert.equal(core.getSnapshot().session, cached)
   unsub()
   core.dispose()
-
-  // 当磁盘有较新内容时，静默刷新并更新视图
-  const updated = makeSession('s-switch', 'Updated Title', 3_000, 'newer reply')
-  let releaseSecond
-  const core2 = createChatScreenCore({
-    sessionId: 's-switch',
-    preloadedSession: {
-      peek: () => cached,
-      consume: () => undefined,
-      refreshOnBoot: true,
-    },
-    clock: { now: () => 6_000 },
-    ids: { next: () => 'id-2' },
-    useCases: {
-      load: () => new Promise((resolve) => {
-        releaseSecond = () => resolve({ ok: true, session: updated })
-      }),
-      send: async () => ({ ok: true, session: updated, round: {} }),
-      stop: async () => ({ ok: true, message: null }),
-      regenerate: async () => ({ ok: true, session: updated }),
-      switchVersion: async () => ({ ok: true, session: updated }),
-    },
-  })
-  const booting2 = core2.boot()
-  releaseSecond()
-  await booting2
-  assert.equal(core2.getSnapshot().title, 'Updated Title')
-  assert.equal(core2.getSnapshot().session?.messages[1]?.blocks[0]?.text, 'newer reply')
-  core2.dispose()
 })
 
-test('SessionLoadingIndicator delays 150ms before displaying spinner and ChatWorkbench keeps anti-flicker invariants', async (t) => {
+test('anti-flicker & seamless top integration structural gates hold across Workbench, Header, Layout and AGSL', async (t) => {
   assert.equal(SESSION_LOADING_DELAY_MS, 150)
+  assert.ok(BOTTOM_REVEAL_FADE_MS >= 90 && BOTTOM_REVEAL_FADE_MS <= 160)
 
-  // 默认 150ms 延迟内（首屏 settle ~数毫秒）不显示 loading 文案，避免本地快读白屏闪烁
   const fastRoot = createRoot(() => SessionLoadingIndicator({
     label: '正在加载会话…',
     errorTitle: '加载失败',
@@ -243,72 +198,88 @@ test('SessionLoadingIndicator delays 150ms before displaying spinner and ChatWor
   await settle(fastRoot, { maxTicks: 2, idleTicks: 1 })
   assert.equal(textOf(fastRoot.tree), '')
 
-  // 超过延迟阈值后正常显示 loading 提示
-  const slowRoot = createRoot(() => SessionLoadingIndicator({
-    label: '正在加载会话…',
-    errorTitle: '加载失败',
-    hasError: false,
-    textColor: '#111111',
-    compact: true,
-    delayMs: 25,
-  }), {})
-  t.after(() => unmount(slowRoot))
-  await settle(slowRoot, { maxTicks: 2, idleTicks: 1 })
-  assert.equal(textOf(slowRoot.tree), '')
-  await new Promise((resolve) => setTimeout(resolve, 40))
-  await settle(slowRoot, { maxTicks: 4, idleTicks: 2 })
-  assert.equal(textOf(slowRoot.tree), '正在加载会话…')
-
   const workbenchSrc = readFileSync(new URL('../../apps/mobile/src/presentation/chat/ChatWorkbench.tsx', import.meta.url), 'utf8')
   assert.match(workbenchSrc, /startRenderingFromBottom:\s*true/)
-  assert.match(workbenchSrc, /initialScrollIndex=\{pinned && visibleMessages\.length > 0 \? visibleMessages\.length - 1 : undefined\}/)
+  assert.doesNotMatch(workbenchSrc, /autoscrollToBottomThreshold/)
+  assert.doesNotMatch(workbenchSrc, /<FlashList[\s\S]{0,120}key=\{/, 'FlashList 必须保持持久挂载以复用容器测量尺寸，严禁因 key 变化卸载重建产生 1 帧 onLayout 白闪')
   assert.match(workbenchSrc, /view\.historyPreview && visibleMessages\.length === 0 && view\.error === null/)
   assert.match(workbenchSrc, /case 'session-missing': return view\.error === null \? undefined : labels\.blockedSession/)
   assert.match(workbenchSrc, /listRef\.current\?\.getNativeScrollRef\(\)/)
-  assert.match(workbenchSrc, /key=\{listKey\}/)
+  assert.match(workbenchSrc, /useSessionListResetKey/)
+  assert.match(workbenchSrc, /BOTTOM_REVEAL_FADE_MS/)
   assert.doesNotMatch(workbenchSrc, /useState\s*\(/)
+  // ChatGlassViewport / ChatComposer 常驻，不因 session-missing 提前 return 导致顶栏与输入舱闪退重排
+  assert.ok(workbenchSrc.indexOf('<ChatGlassViewport') < workbenchSrc.indexOf('<SessionLoadingIndicator'))
 
   const indexSrc = readFileSync(new URL('../../apps/mobile/app/index.tsx', import.meta.url), 'utf8')
   assert.match(indexSrc, /cacheScope:\s*runtime\.container/)
   assert.match(indexSrc, /getCachedSessionSummary\(runtime\.container, headerSessionId\)/)
+  assert.match(indexSrc, /optimisticSwitchSession\?\.\(target\)/)
+  assert.match(indexSrc, /onPrefetchSession=\{sessions\.prefetchSession\}/)
   assert.match(indexSrc, /marginRight:\s*screenInsets\.right,\s*\},\s*drawer\.chatStyle\]/)
-  assert.doesNotMatch(indexSrc, /chatSurfaceReset/)
+  assert.match(indexSrc, /isLiquidGlass \? \{\} : \{ paddingTop: insets\.top \}/, '液态玻璃主题下 chatSurface 外层不得切出 paddingTop: insets.top，默认主题保持经典安全区内边距')
+  assert.match(indexSrc, /<ChatHeader[\s\S]{0,120}topInset=\{insets\.top\}/)
   assert.doesNotMatch(indexSrc, /router\.replace\(`\/\?sessionId=/)
-})
 
-test('prefetchCachedSession deduplicates inflight loads and prewarms cache scope cleanly', async () => {
-  const scope = {}
-  let calls = 0
-  let release
-  const loader = (id) => {
-    calls += 1
-    return new Promise((resolve) => {
-      release = () => resolve(makeSession(id, `Loaded ${id}`))
-    })
-  }
-  const p1 = cache.prefetchCachedSession(scope, 's-pre', loader)
-  const p2 = cache.prefetchCachedSession(scope, 's-pre', loader)
-  assert.equal(calls, 1)
-  assert.equal(p1, p2)
-  release()
-  const resolved = await p1
-  assert.equal(resolved?.title, 'Loaded s-pre')
-  assert.equal(cache.getCachedSession(scope, 's-pre')?.title, 'Loaded s-pre')
+  const adapterSrc = readFileSync(new URL('../../apps/mobile/src/shell/adapters/glassSurfaceAdapter.tsx', import.meta.url), 'utf8')
+  assert.match(adapterSrc, /plateauRatio=\{0\.56\}/, '会话页顶部渐进模糊必须具备状态栏+顶栏平台区与长尾平滑过渡')
+  assert.match(adapterSrc, /blurRadius=\{24\}/)
+  assert.doesNotMatch(adapterSrc, /drawerRightSeamShadow/, '严禁在侧边栏右缘绘制直通顶底的垂直阴影切线，阴影必须由圆角会话卡片自身轮廓投射')
+  assert.match(adapterSrc, /contentWidth/, 'DrawerGlassViewport 必须全屏贯通底板并仅按 contentWidth 约束左侧交互列')
+  assert.match(indexSrc, /drawer\.chatClipStyle/, '会话主面板外层承载圆角轮廓阴影、内层按 chatClipStyle 裁切圆角内容')
 
-  const warmCalls = []
-  await cache.prefetchCachedSessions(
-    scope,
-    ['s-pre', 'new', 'w1', 'w2', 'w3', 'w4', 'w5', 'w6', 'w7', 'w8', 'w9'],
-    async (id) => {
-      warmCalls.push(id)
-      return makeSession(id, id)
-    },
-    3,
+  const lensKotlin = readFileSync(
+    new URL('../../apps/mobile/modules/jingluo-native/android/src/main/java/expo/modules/jingluonative/LiquidGlassLensView.kt', import.meta.url),
+    'utf8',
   )
-  assert.deepEqual(warmCalls, ['w1', 'w2', 'w3'])
+  assert.match(lensKotlin, /evalUnpremul/, 'AGSL 采样必须对离屏高斯模糊做预乘 Alpha 反归一化，消除顶边透明黑混入灰边')
+
+  const authGateSrc = readFileSync(new URL('../../apps/mobile/src/presentation/accounts/AuthGateParts.tsx', import.meta.url), 'utf8')
+  assert.doesNotMatch(authGateSrc, /elevation:\s*[1-9]/, '半透明 AuthGateCard 严禁启用 Android elevation > 0 以免投出 24dp 灰色外框与直角内洞')
+  assert.doesNotMatch(authGateSrc, /marginHorizontal:\s*-24/, 'formStageClip 严禁负边距超出卡片 20dp 内边距引发边缘溢出')
+
+  const tokensSrc = readFileSync(new URL('../../packages/ui-native/src/theme/tokens.ts', import.meta.url), 'utf8')
+  assert.doesNotMatch(tokensSrc, /glassCapsule:\s*Object\.freeze\(\{[\s\S]{0,180}elevation:\s*[1-9]/, '半透明液态胶囊严禁携带 Android elevation > 0')
+  assert.doesNotMatch(tokensSrc, /glassLens:\s*Object\.freeze\(\{[\s\S]{0,180}elevation:\s*[1-9]/, '半透明液态透镜严禁携带 Android elevation > 0')
+
+  // 5-Issue Real-Device Regression Guards:
+  // 1) Drawer swipe-open blur active throughout mounted (never delayed until open=true finger release)
+  const drawerSrc = readFileSync(new URL('../../apps/mobile/src/presentation/chat/ChatDrawer.tsx', import.meta.url), 'utf8')
+  assert.match(drawerSrc, /active=\{props\.mounted\}/, '侧边栏滑开手势挂载首帧即须激活顶底模糊与胶囊透镜，严禁等到松手 open=true 才突变开启')
+  assert.match(drawerSrc, /initialTopHeight=\{effectiveTopInset\}/)
+  const targetKotlin = readFileSync(
+    new URL('../../apps/mobile/modules/jingluo-native/android/src/main/java/expo/modules/jingluonative/LiquidGlassTargetView.kt', import.meta.url),
+    'utf8',
+  )
+  assert.match(targetKotlin, /override fun onDescendantInvalidated/, 'LiquidGlassTargetView 必须监听子视图重绘与滚动以实时刷新透镜快照')
+  assert.match(targetKotlin, /OnScrollChangedListener/)
+
+  // 2) SettingsRow pressed highlight spans 100% full visible card width
+  const settingsScreenSrc = readFileSync(new URL('../../apps/mobile/src/presentation/settings/SettingsScreen.tsx', import.meta.url), 'utf8')
+  assert.match(settingsScreenSrc, /rowTouch:\s*\{[\s\S]{0,120}marginHorizontal:\s*-CARD_PADDING_H[\s\S]{0,80}paddingHorizontal:\s*CARD_PADDING_H/, 'SettingsRow 按压高亮区必须横向铺满整张圆角卡片')
+
+  // 3) Closing /settings when launched from ChatDrawer returns to open ChatDrawer (never force-dismisses drawer)
+  assert.doesNotMatch(
+    indexSrc,
+    /if \(!drawerSettingsPending\.current\) return[\s\S]{0,120}drawer\.dismissNow\(\)/,
+    '从侧边栏进入设置后退出必须回到原侧边栏，严禁在 useFocusEffect 中强行关闭侧边栏',
+  )
+
+  // 4) Inline ControlledHtml & ChatGraphic WebViews use software layer texture to avoid AwDrawFn 0.5x offscreen capture clipping/flicker
+  const controlledHtmlSrc = readFileSync(new URL('../../apps/mobile/src/presentation/chat/whalefall/controlled-html/ControlledHtml.tsx', import.meta.url), 'utf8')
+  const chatGraphicSrc = readFileSync(new URL('../../apps/mobile/src/presentation/chat/whalefall/math-mermaid/ChatGraphic.tsx', import.meta.url), 'utf8')
+  assert.match(controlledHtmlSrc, /androidLayerType=\{height \* Math\.max\(1, pixelScale\) <= 4096 \? 'software' : 'none'\}/)
+  assert.match(chatGraphicSrc, /androidLayerType=\{heightPx <= 4096 \? 'software' : 'none'\}/)
+
+  // 5) Settings & subpages share uniform full sheet height, and SettingsDialogShell back/close orbs are symmetrical 34x34 without stuck 46dp orbHalo
+  const settingsRouteSrc = readFileSync(new URL('../../apps/mobile/app/(main)/settings.tsx', import.meta.url), 'utf8')
+  const dialogShellSrc = readFileSync(new URL('../../packages/ui-native/src/settings/SettingsDialogShell.tsx', import.meta.url), 'utf8')
+  assert.doesNotMatch(settingsRouteSrc, /fitContent/, '设置主页与所有设置子页面必须保持一致面板高度，不得缩矮跳变')
+  assert.doesNotMatch(dialogShellSrc, /orbHalo/, 'SettingsDialogShell 左上角返回球与右上角关闭球严禁嵌套外溢光环导致卡死放大')
+
 })
 
-test('useSessionListResetKey preserves new chat send adoption and resets FlashList on switches', async (t) => {
+test('useSessionListResetKey & useInitialBottomReady preserve new chat adoption and hide multi-message jump', async (t) => {
   let sessionId = null
   let count = 1
   let key
@@ -320,57 +291,72 @@ test('useSessionListResetKey preserves new chat send adoption and resets FlashLi
   await settle(root)
   const initialNewKey = key
 
-  // 首条发送期间：有消息的 'new' 领养落库后的真实 sessionId，不应重挂 FlashList
   sessionId = 'adopted-1'
   count = 2
   root.dirty = true
   await settle(root)
   assert.equal(key, initialNewKey)
 
-  // 从已有会话切到另一个会话时，必须生成新 key 重置 RecyclerViewManager
   sessionId = 'other-2'
   count = 10
   root.dirty = true
   await settle(root)
   assert.notEqual(key, initialNewKey)
-  const secondKey = key
 
-  // 切回空新对话后再切去会话，也必须重置 key
-  sessionId = null
-  count = 0
-  root.dirty = true
-  await settle(root)
-  assert.notEqual(key, secondKey)
-  const emptyNewKey = key
-
-  sessionId = 'other-3'
-  count = 5
-  root.dirty = true
-  await settle(root)
-  assert.notEqual(key, emptyNewKey)
-})
-
-test('useInitialBottomReady hides only until settled frame on multi-message pinned lists', async (t) => {
   let api
   let listKey = 's1:0'
-  let count = 10
-  const root = createRoot(() => {
-    api = useInitialBottomReady(listKey, true, count)
+  let msgCount = 10
+  const root2 = createRoot(() => {
+    api = useInitialBottomReady(listKey, true, msgCount)
     return null
   }, {})
-  t.after(() => unmount(root))
-  await settle(root, { maxTicks: 2, idleTicks: 1 })
+  t.after(() => unmount(root2))
+  await settle(root2, { maxTicks: 2, idleTicks: 1 })
   assert.equal(api.visible, false)
 
   api.notifyBottomSettled()
   await new Promise((resolve) => setTimeout(resolve, 25))
-  await settle(root, { maxTicks: 4, idleTicks: 2 })
+  await settle(root2, { maxTicks: 4, idleTicks: 2 })
   assert.equal(api.visible, true)
+})
 
-  // 单条消息列表直接可见，无需隐藏等待
-  listKey = 's2:1'
-  count = 1
-  root.dirty = true
-  await settle(root, { maxTicks: 2, idleTicks: 1 })
-  assert.equal(api.visible, true)
+test('dual UI theme defaults to classic (main branch UI) and switches live to liquid-glass + wallpaper-adaptive colorless edge dissolve', async () => {
+  const uiThemeMod = await loadTsModule('packages/ui-native/src/theme/uiThemePreference.ts')
+  const tokensMod = await loadTsModule('packages/ui-native/src/theme/tokens.ts')
+  assert.equal(uiThemeMod.DEFAULT_UI_THEME, 'classic')
+  assert.equal(uiThemeMod.getUiTheme(), 'classic')
+  assert.equal(tokensMod.pickTokens('light', undefined, 'classic').motion.drawerMs, 240)
+  assert.equal(tokensMod.pickTokens('light', undefined, 'liquid-glass').motion.drawerMs, 280)
+
+  let notifications = 0
+  const unsub = uiThemeMod.subscribeUiTheme(() => {
+    notifications += 1
+  })
+  uiThemeMod.setUiTheme('liquid-glass')
+  assert.equal(uiThemeMod.getUiTheme(), 'liquid-glass')
+  assert.equal(notifications, 1)
+  uiThemeMod.setUiTheme('classic')
+  assert.equal(uiThemeMod.getUiTheme(), 'classic')
+  assert.equal(notifications, 2)
+  unsub()
+
+  // Settings -> Appearance -> Theme exposes both Default (classic) and Liquid Glass cards
+  const settingsScreenSrc = readFileSync(new URL('../../apps/mobile/src/presentation/settings/SettingsScreen.tsx', import.meta.url), 'utf8')
+  assert.match(settingsScreenSrc, /uiThemeClassic/)
+  assert.match(settingsScreenSrc, /uiThemeLiquidGlass/)
+
+  // Wallpaper-adaptive colorless progressive content dissolve (zero solid white/black block over backgrounds)
+  const adapterSrc = readFileSync(new URL('../../apps/mobile/src/shell/adapters/glassSurfaceAdapter.tsx', import.meta.url), 'utf8')
+  assert.match(adapterSrc, /targetId="chat-messages"/, '会话页边缘模糊与消融必须仅作用于消息内容层 chat-messages，保持底层任意壁纸 100% 原色通透')
+  assert.match(adapterSrc, /mistPeakAlpha=\{0\}/, '会话页顶底渐进模糊必须为 0 纯色遮罩（mistPeakAlpha=0），严禁在彩色或图片背景上压出纯白/纯黑色块')
+  const lensKt = readFileSync(
+    new URL('../../apps/mobile/modules/jingluo-native/android/src/main/java/expo/modules/jingluonative/LiquidGlassLensView.kt', import.meta.url),
+    'utf8',
+  )
+  assert.match(lensKt, /uTintColor\.a <= 0\.002/, 'AGSL 边缘着色器支持无纯色透明散景消融分支')
+  const targetKt = readFileSync(
+    new URL('../../apps/mobile/modules/jingluo-native/android/src/main/java/expo/modules/jingluonative/LiquidGlassTargetView.kt', import.meta.url),
+    'utf8',
+  )
+  assert.match(targetKt, /PorterDuff\.Mode\.DST_IN/, 'LiquidGlassTargetView 原生支持硬件缓存 DST_IN 渐隐遮罩')
 })

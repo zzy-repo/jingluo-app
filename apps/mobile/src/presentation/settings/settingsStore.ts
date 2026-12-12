@@ -28,8 +28,13 @@
 import { create } from 'zustand'
 
 import { setThemePreference as applyThemeToUiKit } from '@jingluo/ui-native/theme/themePreference'
+import { setUiTheme as applyUiThemeToUiKit } from '@jingluo/ui-native/theme/uiThemePreference'
 
-import { setThemePreference as persistThemePreference, useSettings as useKernelSettings } from '../../../../../src/services/settings.js'
+import {
+  setThemePreference as persistThemePreference,
+  setUiTheme as persistUiTheme,
+  useSettings as useKernelSettings,
+} from '../../../../../src/services/settings.js'
 
 import type { CompactionModelSource } from '@jingluo/contracts/context'
 
@@ -41,7 +46,7 @@ import {
   type CompactionSettingsEvent,
   type CompactionSettingsState,
 } from './compactionSettingsViewModel.js'
-import type { SettingsEvent, SettingsState, ThemePreference } from './settingsViewModel.js'
+import type { SettingsEvent, SettingsState, ThemePreference, UiTheme } from './settingsViewModel.js'
 import { createSettingsState, reduceSettings } from './settingsViewModel.js'
 
 /**
@@ -52,6 +57,7 @@ import { createSettingsState, reduceSettings } from './settingsViewModel.js'
  * Web 上此键只用于兼容改造期的设置（读一次、迁到 localStorage 后清理）。
  */
 export const SETTINGS_THEME_KEY = 'settings.preference.theme'
+export const SETTINGS_UI_THEME_KEY = 'settings.preference.uiTheme'
 
 /**
  * 落盘端口的**结构**形状，与 `src/features/settings/ports` 的 `SettingsStorePort`
@@ -71,7 +77,10 @@ interface SettingsStoreShape {
 
 /** 唯一的进程级实例：主页与 6 个子页订阅的都是这一份。 */
 export const useSettingsStore = create<SettingsStoreShape>((set) => ({
-  state: createSettingsState({ theme: useKernelSettings.getState().themePreference }),
+  state: createSettingsState({
+    theme: useKernelSettings.getState().themePreference,
+    uiTheme: useKernelSettings.getState().uiTheme,
+  }),
   dispatch: (event) => {
     set((prev) => ({ state: reduceSettings(prev.state, event) }))
   },
@@ -86,10 +95,19 @@ const syncTheme = (theme: ThemePreference): void => {
   persistThemePreference(theme)
 }
 
+const syncUiTheme = (uiTheme: UiTheme): void => {
+  applyUiThemeToUiKit(uiTheme)
+  persistUiTheme(uiTheme)
+}
+
 syncTheme(useSettingsStore.getState().state.theme)
+syncUiTheme(useSettingsStore.getState().state.uiTheme)
 useSettingsStore.subscribe((next, prev) => {
   if (next.state.theme !== prev.state.theme) {
     syncTheme(next.state.theme)
+  }
+  if (next.state.uiTheme !== prev.state.uiTheme) {
+    syncUiTheme(next.state.uiTheme)
   }
 })
 
@@ -211,6 +229,9 @@ export const readPersistedCompactionSettings = async (
 const isThemePreference = (raw: string): raw is ThemePreference =>
   raw === 'system' || raw === 'light' || raw === 'dark'
 
+const isUiThemePreference = (raw: string): raw is UiTheme =>
+  raw === 'classic' || raw === 'liquid-glass'
+
 /** 已经订阅的端口：容器每次启动是同一个对象，换端口（独立挂载 / 测试）时重订一次。 */
 let boundPort: SettingsPreferencePort | null = null
 /** 正在进行或已完成的按端口回放 Promise（同步占位防并发重入，INV-10）。 */
@@ -218,6 +239,7 @@ const hydratePromises = new WeakMap<SettingsPreferencePort, Promise<void>>()
 let unsubscribePersistence: (() => void) | null = null
 /** 单调修改版本号：读盘回放期间用户新修改过的字段不被迟到的旧磁盘快照覆盖（INV-10）。 */
 let themeRevision = 0
+let uiThemeRevision = 0
 let compactionEnabledRevision = 0
 let compactionCustomModelRevision = 0
 let compactionModelSourceRevision = 0
@@ -270,6 +292,12 @@ const subscribePersistence = (port: SettingsPreferencePort, themePersistence: Th
         writeQuietly(port, SETTINGS_THEME_KEY, next.state.theme)
       }
     }
+    if (next.state.uiTheme !== prev.state.uiTheme) {
+      uiThemeRevision += 1
+      if (themePersistence === 'native-store') {
+        writeQuietly(port, SETTINGS_UI_THEME_KEY, next.state.uiTheme)
+      }
+    }
   })
   // 压缩设置走同一个端口、同一面「别回写」的旗子：写 `true`/`false` 而不是 JSON，
   // 读回来只认这两档（别的值一律当「没设过」，不猜）
@@ -310,17 +338,20 @@ const hydrateOnce = (port: SettingsPreferencePort, themePersistence: ThemePersis
   let run: Promise<void> | null = null
   const execute = async (): Promise<void> => {
     const startThemeRev = themeRevision
+    const startUiThemeRev = uiThemeRevision
     const startEnabledRev = compactionEnabledRevision
     const startCustomRev = compactionCustomModelRevision
     const startSourceRev = compactionModelSourceRevision
 
     let themeRaw: string | null
+    let uiThemeRaw: string | null
     let compactionEnabledRaw: string | null
     let compactionCustomModelRaw: string | null
     let compactionModelSourceRaw: string | null
     try {
-      ;[themeRaw, compactionEnabledRaw, compactionCustomModelRaw, compactionModelSourceRaw] = await Promise.all([
+      ;[themeRaw, uiThemeRaw, compactionEnabledRaw, compactionCustomModelRaw, compactionModelSourceRaw] = await Promise.all([
         port.read(SETTINGS_THEME_KEY),
+        port.read(SETTINGS_UI_THEME_KEY),
         port.read(COMPACTION_SETTINGS_ENABLED_KEY),
         port.read(COMPACTION_SETTINGS_CUSTOM_MODEL_KEY),
         port.read(COMPACTION_SETTINGS_MODEL_SOURCE_KEY),
@@ -334,6 +365,7 @@ const hydrateOnce = (port: SettingsPreferencePort, themePersistence: ThemePersis
     }
 
     let eraseWebTheme = false
+    let eraseWebUiTheme = false
     // 严格同步包裹 suppressPersistence，绝不跨越任何 await 边界，防止吞写或覆盖并发用户修改（INV-10）。
     suppressPersistence = true
     try {
@@ -349,6 +381,20 @@ const hydrateOnce = (port: SettingsPreferencePort, themePersistence: ThemePersis
           }
         } else if (themePersistence !== 'native-store') {
           eraseWebTheme = true
+        }
+      }
+      if (uiThemeRaw !== null && isUiThemePreference(uiThemeRaw)) {
+        if (uiThemeRevision === startUiThemeRev) {
+          if (themePersistence === 'native-store') {
+            dispatchSettings({ type: 'setUiTheme', uiTheme: uiThemeRaw })
+          } else {
+            if (useKernelSettings.getState().uiTheme === 'classic') {
+              dispatchSettings({ type: 'setUiTheme', uiTheme: uiThemeRaw })
+            }
+            eraseWebUiTheme = true
+          }
+        } else if (themePersistence !== 'native-store') {
+          eraseWebUiTheme = true
         }
       }
       const compaction = decodeCompactionSettings({
@@ -371,6 +417,9 @@ const hydrateOnce = (port: SettingsPreferencePort, themePersistence: ThemePersis
 
     if (eraseWebTheme && typeof port.erase === 'function') {
       await enqueuePersistence(() => port.erase!(SETTINGS_THEME_KEY))
+    }
+    if (eraseWebUiTheme && typeof port.erase === 'function') {
+      await enqueuePersistence(() => port.erase!(SETTINGS_UI_THEME_KEY))
     }
   }
   run = execute()
@@ -427,6 +476,7 @@ export const resetSettingsToDefault = async (): Promise<void> => {
   await enqueuePersistence(async () => {
     const results = await Promise.allSettled([
       eraseAll(SETTINGS_THEME_KEY),
+      eraseAll(SETTINGS_UI_THEME_KEY),
       eraseAll(COMPACTION_SETTINGS_ENABLED_KEY),
       eraseAll(COMPACTION_SETTINGS_CUSTOM_MODEL_KEY),
       eraseAll(COMPACTION_SETTINGS_MODEL_SOURCE_KEY),

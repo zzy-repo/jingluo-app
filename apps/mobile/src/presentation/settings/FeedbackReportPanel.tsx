@@ -1,7 +1,7 @@
 import type { ReactElement } from 'react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { ScrollView, StyleSheet, View } from 'react-native'
-import { AppText, Button, Input, SETTINGS_FEEDBACK_IDS, useTokens } from '@jingluo/ui-native'
+import { AppText, Button, Input, SETTINGS_FEEDBACK_IDS, useTokens, useUiTheme } from '@jingluo/ui-native'
 import { redact } from '../../shell/logging.js'
 import { recentBugDiagnostics } from '../../shell/recentBugDiagnostics.js'
 import {
@@ -66,6 +66,8 @@ const buildInitialDraft = (note: string, nowMs: number): FeedbackDraftShape => {
 export function FeedbackReportPanel(props: FeedbackReportPanelProps): ReactElement {
   const t = useTranslate()
   const tokens = useTokens()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
+  const isDark = tokens.scheme === 'dark'
   const readNow = props.now ?? Date.now
   const [step, setStep] = useState<FeedbackFlowStep>('preview')
   const [note, setNote] = useState('')
@@ -173,13 +175,21 @@ export function FeedbackReportPanel(props: FeedbackReportPanelProps): ReactEleme
             testID={SETTINGS_FEEDBACK_IDS.previewBox}
             style={[
               styles.previewBox,
-              {
-                borderColor: tokens.color.border,
-                backgroundColor: tokens.color.bgSunken,
-                borderRadius: tokens.radius.md,
-                padding: tokens.space.sm,
-                gap: tokens.space.xs,
-              },
+              isLiquidGlass
+                ? {
+                    borderColor: isDark ? 'rgba(216, 230, 255, 0.16)' : 'rgba(15, 23, 42, 0.09)',
+                    backgroundColor: isDark ? 'rgba(255, 255, 255, 0.055)' : 'rgba(255, 255, 255, 0.72)',
+                    borderRadius: 14,
+                    padding: tokens.space.sm,
+                    gap: tokens.space.xs,
+                  }
+                : {
+                    borderColor: tokens.color.border,
+                    backgroundColor: tokens.color.bgSunken,
+                    borderRadius: tokens.radius.md,
+                    padding: tokens.space.sm,
+                    gap: tokens.space.xs,
+                  },
             ]}
           >
             <ScrollView style={styles.previewScroll}>

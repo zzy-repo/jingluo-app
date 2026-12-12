@@ -16,10 +16,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import { sessionIdsOf } from '../data-protection/existingSessions.js'
 import { useShellRuntime } from '../../shell/providers.js'
+import * as ArchiveZip from './archiveZip.js'
 import { unzipArchive, zipArchive } from './archiveZip.js'
 import { createExpoDataManagementIo } from './dataManagementAdapter.js'
-import type { DataManagementIo } from './dataManagementAdapter.js'
+import type { DataManagementIo, StagedZipImportHandle } from './dataManagementAdapter.js'
 import type { DataManagementPorts, ImportMode } from './dataManagementRuntime.js'
+import * as DataRuntime from './dataManagementRuntime.js'
 import {
   describeArchiveError,
   describeHistoryLinkImportError,
@@ -28,14 +30,14 @@ import {
   runArchiveExport,
   runArchiveImport,
 } from './dataManagementRuntime.js'
+import { classifyHistoryImportLink } from './historyZipLink.js'
+import { importSharedConversation, type ShareFetchResponse } from './shareLinkImport.js'
 
 /** 结果横幅：`tone` 决定颜色，`text` 已经是给人读的整句 */
 export interface DataActionStatus {
   readonly tone: 'ok' | 'error' | 'busy'
   readonly text: string
 }
-
-import { parseHistoryZipLink } from './historyZipLink.js'
 
 export type ArchiveImportStage = 'read' | 'download' | 'unzip' | 'chooseMode' | 'validate' | 'write'
 
@@ -53,7 +55,7 @@ export interface DataManagementApi {
   readonly status: DataActionStatus | null
   /** 上传 ZIP 导入 */
   readonly importFromFile: () => void
-  /** 从链接导入（URL 指向 ZIP） */
+  /** 从统一链接入口导入（自动识别 DeepSeek 分享链接 `chat.deepseek.com/share/…` 与备份 ZIP 下载链接） */
   readonly importFromLink: (url: string) => void
   /** 导出全部会话并调用系统分享 / 保存 */
   readonly exportAll: () => void
@@ -64,10 +66,22 @@ export interface DataManagementApi {
   readonly refreshSessions: () => void
 }
 
+export interface UseDataManagementOptions {
+  readonly io?: DataManagementIo
+  /** 链接导入成功落盘后的回调（例如清空输入框；失败时不触发以保留链接供用户修改） */
+  readonly onLinkImported?: () => void
+  /** 识别到官方会话分享链接时的界面委托处理器（如拉起同源确认弹窗 `ShareBrowserDialog`） */
+  readonly onShareLink?: (target: { readonly link: string; readonly shareId: string; readonly page: string }) => void
+  /** 无界面直跑分享链接时的抓取端口注入（测试或无 WebView 场景兜底） */
+  readonly fetchShare?: (shareId: string) => Promise<ShareFetchResponse>
+}
+
 type ContainerLike = {
   readonly features?: {
     readonly history?: Partial<DataManagementPorts['history']>
-    readonly sessions?: Partial<DataManagementPorts['sessions']>
+    readonly sessions?: Partial<DataManagementPorts['sessions']> & {
+      readonly open?: (sessionId: string) => Promise<{ readonly ok?: boolean } | undefined>
+    }
   } | null
 }
 
@@ -94,16 +108,23 @@ export const asPorts = (container: unknown): DataManagementPorts | null => {
  * @param overrides.io 平台适配器（测试注入用）。缺省是 expo 实现；
  *   放在参数里而不是模块顶层常量，是为了让单测能在裸 Node 里换上一个假的 IO。
  */
-export const useDataManagement = (overrides: { readonly io?: DataManagementIo } = {}): DataManagementApi => {
+export const useDataManagement = (overrides: UseDataManagementOptions = {}): DataManagementApi => {
   const runtime = useShellRuntime()
   const io = useMemo<DataManagementIo>(() => overrides.io ?? createExpoDataManagementIo(), [overrides.io])
   const ports = useMemo(() => asPorts(runtime.container), [runtime.container])
+  const openSession = (runtime.container as ContainerLike | null)?.features?.sessions?.open
   const [busy, setBusy] = useState(false)
   const [importStage, setImportStage] = useState<ArchiveImportStage | null>(null)
   const [importWriteProgress, setImportWriteProgress] = useState<DataManagementApi['importWriteProgress']>(null)
   const active = useRef(false)
   const mounted = useRef(false)
   const modeResolver = useRef<((mode: ImportMode | null) => void) | null>(null)
+  const onLinkImportedRef = useRef(overrides.onLinkImported)
+  const onShareLinkRef = useRef(overrides.onShareLink)
+  const fetchShareRef = useRef(overrides.fetchShare)
+  onLinkImportedRef.current = overrides.onLinkImported
+  onShareLinkRef.current = overrides.onShareLink
+  fetchShareRef.current = overrides.fetchShare
 
   const selectImportMode = useCallback((mode: ImportMode | null) => {
     const resolve = modeResolver.current
@@ -151,15 +172,28 @@ export const useDataManagement = (overrides: { readonly io?: DataManagementIo } 
   }, [refreshSessions])
 
   const doImport = useCallback(
-    async (bytes: Uint8Array, fromLink = false) => {
+    async (input: Uint8Array | StagedZipImportHandle, fromLink = false) => {
       if (ports === null) {
+        if (!(input instanceof Uint8Array)) await input.cleanup().catch(() => undefined)
         return
       }
       try {
         setImportWriteProgress(null)
         setImportStage('unzip')
         await paintImportStage()
-        const entries = await unzipArchive(bytes)
+        const entries =
+          input instanceof Uint8Array
+            ? await unzipArchive(input)
+            : typeof ArchiveZip.unzipArchiveSource === 'function'
+              ? await ArchiveZip.unzipArchiveSource(
+                  input.source,
+                  input.spill === undefined ? {} : { spill: input.spill },
+                )
+              : await unzipArchive(await input.source.readSlice(0, input.source.size))
+        if (!(input instanceof Uint8Array)) {
+          // 解压完成后立刻释放源 ZIP 句柄与导入副本，无需陪跑到用户选完策略与写入结束。
+          await input.releaseSource().catch(() => undefined)
+        }
         const official = isOfficialHistoryArchive(entries)
         if (!mounted.current) return
         const mode = official ? 'skip' : await new Promise<ImportMode | null>((resolve) => {
@@ -186,9 +220,15 @@ export const useDataManagement = (overrides: { readonly io?: DataManagementIo } 
             : `100% · 导入完成：新增 ${outcome.added} 个会话、合并 ${outcome.merged} 个、覆盖 ${outcome.replaced} 个、跳过 ${outcome.skipped} 个已存在会话；${outcome.attachments} 个附件原件。`,
         })
         setSessionCount(null)
+        if (fromLink) {
+          onLinkImportedRef.current?.()
+        }
       } catch (error) {
         setStatus({ tone: 'error', text: fromLink ? describeHistoryLinkImportError(error) : `导入失败：${describeArchiveError(error)}` })
       } finally {
+        if (!(input instanceof Uint8Array)) {
+          await input.cleanup().catch(() => undefined)
+        }
         refreshSessions()
       }
     },
@@ -205,8 +245,13 @@ export const useDataManagement = (overrides: { readonly io?: DataManagementIo } 
     setImportStage('read')
     void (async () => {
       try {
-        const bytes = await io.pickZip()
-        if (bytes !== null) await doImport(bytes)
+        if (io.pickZipSource !== undefined && typeof ArchiveZip.unzipArchiveSource === 'function') {
+          const handle = await io.pickZipSource()
+          if (handle !== null) await doImport(handle)
+        } else {
+          const bytes = await io.pickZip()
+          if (bytes !== null) await doImport(bytes)
+        }
       } catch (error) {
         setStatus({ tone: 'error', text: `读取文件失败：${describeArchiveError(error)}` })
       } finally {
@@ -222,19 +267,98 @@ export const useDataManagement = (overrides: { readonly io?: DataManagementIo } 
       if (ports === null || active.current) {
         return
       }
-      const trimmed = parseHistoryZipLink(url)
-      if (trimmed === null) {
-        setStatus({ tone: 'error', text: '请只粘贴完整的 http:// 或 https:// 下载链接，确认链接后没有附带说明文字。' })
+      const classified = classifyHistoryImportLink(url)
+      if (classified.kind === 'invalid') {
+        setStatus({
+          tone: 'error',
+          text: '请只粘贴完整的 DeepSeek 导出 ZIP 下载链接或官方分享链接（https://chat.deepseek.com/share/…），确认链接前后没有附带说明文字。',
+        })
         return
       }
+      if (classified.kind === 'share-invalid') {
+        setStatus({ tone: 'error', text: (typeof DataRuntime.describeShareImportKey === 'function' ? DataRuntime.describeShareImportKey : String)(classified.key) })
+        return
+      }
+      if (classified.kind === 'share') {
+        if (onShareLinkRef.current !== undefined) {
+          setStatus(null)
+          onShareLinkRef.current({ link: classified.link, shareId: classified.shareId, page: classified.page })
+          return
+        }
+        active.current = true
+        setBusy(true)
+        setStatus(null)
+        setImportWriteProgress(null)
+        setImportStage('download')
+        void (async () => {
+          try {
+            let added = 0
+            const fetcher =
+              fetchShareRef.current ?? (await import('./shareFetchAdapter.js')).fetchDeepSeekShare
+            const outcome = await importSharedConversation(
+              {
+                now: Date.now,
+                fetchShare: fetcher,
+                writeEntries: async (entries) => {
+                  setImportStage('validate')
+                  await paintImportStage()
+                  const res = await runArchiveImport(ports, entries, 'skip', async () => {
+                    setImportStage('write')
+                    await paintImportStage()
+                  })
+                  added = res.added
+                },
+              },
+              classified.link,
+            )
+            if (!mounted.current) return
+            if (outcome.ok) {
+              if (typeof openSession === 'function') {
+                const reopened = await openSession(outcome.sessionId)
+                if (!reopened?.ok) {
+                  setStatus({ tone: 'error', text: (typeof DataRuntime.describeShareImportKey === 'function' ? DataRuntime.describeShareImportKey : String)('shareSaveFailed') })
+                  return
+                }
+              }
+              setStatus({
+                tone: 'ok',
+                text: (typeof DataRuntime.describeShareImportKey === 'function' ? DataRuntime.describeShareImportKey : String)(added > 0 ? 'historyImportedOne' : 'shareAlreadyImported'),
+              })
+              setSessionCount(null)
+              if (added > 0) {
+                onLinkImportedRef.current?.()
+              }
+            } else {
+              setStatus({ tone: 'error', text: (typeof DataRuntime.describeShareImportKey === 'function' ? DataRuntime.describeShareImportKey : String)(outcome.key) })
+            }
+          } catch {
+            if (mounted.current) {
+              setStatus({ tone: 'error', text: (typeof DataRuntime.describeShareImportKey === 'function' ? DataRuntime.describeShareImportKey : String)('shareSaveFailed') })
+            }
+          } finally {
+            refreshSessions()
+            setImportStage(null)
+            active.current = false
+            setBusy(false)
+          }
+        })()
+        return
+      }
+
+      const trimmed = classified.url
       active.current = true
       setBusy(true)
       setStatus(null)
       setImportStage('download')
       void (async () => {
         try {
-          const bytes = await io.downloadZip(trimmed)
-          await doImport(bytes, true)
+          if (io.downloadZipSource !== undefined && typeof ArchiveZip.unzipArchiveSource === 'function') {
+            const handle = await io.downloadZipSource(trimmed)
+            await doImport(handle, true)
+          } else {
+            const bytes = await io.downloadZip(trimmed)
+            await doImport(bytes, true)
+          }
         } catch (error) {
           setStatus({ tone: 'error', text: describeHistoryLinkImportError(error) })
         } finally {
@@ -244,7 +368,7 @@ export const useDataManagement = (overrides: { readonly io?: DataManagementIo } 
         }
       })()
     },
-    [doImport, io, ports],
+    [doImport, io, openSession, ports, refreshSessions],
   )
 
   const exportAll = useCallback(() => {
@@ -256,13 +380,53 @@ export const useDataManagement = (overrides: { readonly io?: DataManagementIo } 
     setStatus({ tone: 'busy', text: '正在打包全部会话…' })
     void (async () => {
       try {
+        const name = exportFileName(new Date())
+        if (
+          io.saveZipStream !== undefined &&
+          typeof ArchiveZip.createStreamingZipSink === 'function' &&
+          typeof DataRuntime.runStreamingArchiveExport === 'function'
+        ) {
+          const saved = await io.saveZipStream({
+            fileName: name,
+            produce: async (onChunk) => {
+              const zipSink = ArchiveZip.createStreamingZipSink(onChunk)
+              try {
+                const outcome = await DataRuntime.runStreamingArchiveExport(ports, (entry) =>
+                  zipSink.writeEntry(entry),
+                )
+                if (outcome.entryCount === 0 || outcome.sessions === 0) {
+                  zipSink.terminate()
+                  return { empty: true, value: outcome }
+                }
+                await zipSink.finish()
+                return { empty: false, value: outcome }
+              } finally {
+                zipSink.terminate()
+              }
+            },
+          })
+          if (saved.empty) {
+            setStatus({ tone: 'error', text: '当前没有可导出的对话。' })
+            return
+          }
+          const { shared, fileName = name, value: outcome } = saved
+          const missing =
+            outcome.missingAttachments > 0 ? `；${outcome.missingAttachments} 个附件原件缺失，只写了元数据` : ''
+          setStatus({
+            tone: 'ok',
+            text: shared
+              ? `导出完成：${outcome.sessions} 个会话${missing}。`
+              : `导出完成并已保存到应用缓存：${fileName}${missing}（本机没有可用的分享面板，文件在缓存目录）。`,
+          })
+          return
+        }
+
         const outcome = await runArchiveExport(ports)
         if (outcome.entries.length === 0) {
           setStatus({ tone: 'error', text: '当前没有可导出的对话。' })
           return
         }
         const zipBytes = await zipArchive(outcome.entries)
-        const name = exportFileName(new Date())
         const { shared, fileName = name } = await io.saveZip({ bytes: zipBytes, fileName: name })
         // 缺原件是合法状态，但必须说明，不能让人以为「全部导出了」
         const missing =

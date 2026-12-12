@@ -51,21 +51,22 @@ test('computeEditingEnsureVisibleOffset keeps bottom editor visible on tall mess
   assert.equal(next, null)
 })
 
-test('ChatWorkbench suppresses all bottom auto-scroll paths during inline edit and anchors editor', () => {
+test('ChatWorkbench suppresses all bottom auto-scroll paths during edit and anchors edited bubble', () => {
   const workbench = readFileSync(new URL('../../apps/mobile/src/presentation/chat/ChatWorkbench.tsx', import.meta.url), 'utf8')
-  const bubble = readFileSync(new URL('../../packages/ui-native/src/components/ChatBubble.tsx', import.meta.url), 'utf8')
+  const composer = readFileSync(new URL('../../apps/mobile/src/presentation/chat/ChatComposer.tsx', import.meta.url), 'utf8')
 
   assert.match(workbench, /messageFollow\.syncPinned\(pinned && !editing\)/)
   assert.match(workbench, /if \(!editing\) messageFollow\.request\(\)/)
   assert.match(workbench, /if \(!editingRef\.current && !draggingRef\.current && !momentumRef\.current && !scrollingToFirstRef\.current\)/)
   assert.match(workbench, /if \(editingRef\.current\) \{\s*keyboardFollow\.cancel\(\)\s*scheduleEnsureEditingVisible\(\)\s*return\s*\}/)
   assert.match(workbench, /if \(editingRef\.current\) \{\s*notifyBottomSettled\(\)\s*scheduleEnsureEditingVisible\(\)\s*return\s*\}/)
+  assert.match(workbench, /if \(editingRef\.current\) \{\s*scheduleEnsureEditingVisible\(\)\s*return\s*\}/)
   assert.doesNotMatch(workbench, /autoscrollToBottomThreshold/)
-  assert.match(workbench, /onEditorFocus:\s*scheduleEnsureEditingVisible/)
-  assert.match(workbench, /onEditorSizeChange:\s*scheduleEnsureEditingVisible/)
+  assert.match(workbench, /<ChatComposer[\s\S]*?editing=\{/)
   assert.doesNotMatch(workbench, /useState\s*\(/)
 
-  assert.match(bubble, /onLayout=\{props\.onEditorSizeChange\}/)
-  assert.match(bubble, /onContentSizeChange=\{props\.onEditorSizeChange\}/)
-  assert.match(bubble, /props\.onEditorFocus\?\.\(\)/)
+  assert.match(composer, /TEST_IDS\.chat\.composerEditHeader/)
+  assert.match(composer, /TEST_IDS\.chat\.composerEditCancel/)
+  assert.match(composer, /inputRef\.current\?\.focus\(\)/)
+  assert.match(composer, /\{editingMode \? null : \(/)
 })

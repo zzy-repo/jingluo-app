@@ -387,27 +387,69 @@ test('#219 Web and Android production use the primary and fallback announcement 
 const assembleGateway = async ({
   platform, endpoint, lab,
   sourceId = 'thirdparty', key = 'synthetic-fixture-only', status = 200,
+  routeResponder,
 }) => {
   const { base } = await createHost()
   const calls = []
   const network = {
-    async fetchJson() { throw new Error('Unexpected JSON request in gateway fixture') },
+    async fetchJson({ url, method }) {
+      if (method === 'POST' && new URL(url).pathname === '/api/v1/auth/login') {
+        return {
+          status: 200,
+          headers: {},
+          data: {
+            code: 0,
+            data: {
+              access_token: 'jwt-fixture',
+              refresh_token: 'rt-fixture',
+              expires_in: 3600,
+              user: { id: 'acct-fixture', email: 'f@example.com', username: 'Fixture' },
+            },
+          },
+        }
+      }
+      throw new Error('Unexpected JSON request in gateway fixture')
+    },
     async fetchStream({ url, method, headers, body }) {
-      calls.push({ url, method, authorization: headers.authorization, body: JSON.parse(body) })
-      const sse = 'data: {"type":"response.output_text.delta","delta":"saved reply"}\n\n' +
-        'data: {"type":"response.completed","response":{"id":"synthetic","usage":{}}}\n\n'
+      calls.push({
+        url,
+        method,
+        authorization: headers.authorization,
+        xApiKey: headers['x-api-key'],
+        anthropicVersion: headers['anthropic-version'],
+        body: JSON.parse(body),
+      })
+      if (typeof routeResponder === 'function') {
+        return routeResponder({ url, method, headers, body })
+      }
+      const sse = url.endsWith('/messages')
+        ? 'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_syn","type":"message","role":"assistant","model":"fixture-model","content":[],"usage":{"input_tokens":5,"output_tokens":1}}}\n\n' +
+          'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n' +
+          'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"saved reply"}}\n\n' +
+          'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n' +
+          'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+        : 'data: {"type":"response.output_text.delta","delta":"saved reply"}\n\n' +
+          'data: {"type":"response.completed","response":{"id":"synthetic","usage":{}}}\n\n'
       return {
         status, headers: { 'content-type': 'text/event-stream' }, hadBody: true,
         body: new ReadableStream({ start(stream) { stream.enqueue(utf8(sse)); stream.close() } }),
       }
     },
   }
-  const { ports: { features } } = await assembly.assembleFullMobileEnvironment({
+  const { ports } = await assembly.assembleFullMobileEnvironment({
     ...base, platform, baseUrl: lab?.origin ?? offOrigin,
     legacySource: assembly.createAbsentLegacyIdbSlotPorts(12),
     network: lab === undefined ? network : restrictDualSdkLabNetwork(network, lab.origin),
   })
-  if (key !== null) await features.models.credentials.write(sourceId, key)
+  const { features } = ports
+  if (key !== null) {
+    if (sourceId === 'builtin' || sourceId === 'ours') {
+      await features.accounts.service.login({ email: 'f@example.com', password: 'pw' })
+      await features.accounts.store.writeModelKey('acct-fixture', key)
+    } else {
+      await features.models.credentials.write(sourceId, key)
+    }
+  }
   await features.models.selection.save({
     sourceId, baseUrl: endpoint, model: 'fixture-model', explicitModel: true,
   })
@@ -456,10 +498,12 @@ for (const platform of ['web', 'android']) {
   })
 }
 
-test('#207 unsupported/missing-credential sources fail without an outbound request', async () => {
-  const legacy = await assembleGateway({ platform: 'android', endpoint: offOrigin, sourceId: 'anthropic' })
-  await assert.rejects(legacy.run, /responses-endpoint-unsupported/)
-  assert.deepEqual(legacy.calls, [])
+test('#207 missing-credential or malformed-url sources fail without an outbound request, while third-party anthropic streams via /v1/messages', async () => {
+  const anthropicChannel = await assembleGateway({ platform: 'android', endpoint: offOrigin, sourceId: 'anthropic' })
+  await anthropicChannel.run()
+  assert.equal(anthropicChannel.calls.length, 1)
+  assert.equal(anthropicChannel.calls[0].url, `${offOrigin}/v1/messages`)
+  assert.equal(anthropicChannel.calls[0].xApiKey, 'synthetic-fixture-only')
 
   const missing = await assembleGateway({ platform: 'android', endpoint: offOrigin, key: null })
   await assert.rejects(missing.run, (error) => error.kind === 'http')
@@ -470,10 +514,60 @@ test('#207 unsupported/missing-credential sources fail without an outbound reque
   assert.deepEqual(malformed.calls, [])
 })
 
-test('#207 Responses 404 is surfaced, never retried on legacy chat inference', async () => {
-  const { calls, run } = await assembleGateway({ platform: 'android', endpoint: offOrigin, status: 404 })
-  await assert.rejects(run, (error) => error.kind === 'http' && error.status === 404)
-  assert.deepEqual(calls.map(({ url }) => url), [`${offOrigin}/v1/responses`])
+test('#207 managed builtin Responses 404 is surfaced directly without fallback, while third-party OpenAI auto-falls back to /v1/chat/completions and caches the base', async () => {
+  const managed = await assembleGateway({ platform: 'android', endpoint: offOrigin, sourceId: 'builtin', status: 404 })
+  await assert.rejects(managed.run, (error) => error.kind === 'http' && error.status === 404)
+  assert.deepEqual(managed.calls.map(({ url }) => url), [`${offOrigin}/v1/responses`])
+
+  const both404 = await assembleGateway({ platform: 'android', endpoint: offOrigin, sourceId: 'thirdparty', status: 404 })
+  await assert.rejects(both404.run, (error) => error.kind === 'http' && error.status === 404)
+  assert.deepEqual(both404.calls.map(({ url }) => url), [
+    `${offOrigin}/v1/responses`,
+    `${offOrigin}/v1/chat/completions`,
+  ])
+
+  const relay = await assembleGateway({
+    platform: 'android',
+    endpoint: 'https://relay-chat-only.invalid',
+    sourceId: 'thirdparty',
+    routeResponder: async ({ url }) => {
+      if (url.endsWith('/v1/responses')) {
+        return {
+          status: 404,
+          headers: { 'content-type': 'application/json' },
+          hadBody: true,
+          body: new ReadableStream({
+            start(s) {
+              s.enqueue(utf8('{"error":{"message":"Not Found"}}'))
+              s.close()
+            },
+          }),
+        }
+      }
+      const chatSse =
+        'data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{"content":"relay reply"},"finish_reason":null}]}\n\n' +
+        'data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":6,"completion_tokens":2}}\n\n' +
+        'data: [DONE]\n\n'
+      return {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+        hadBody: true,
+        body: new ReadableStream({
+          start(s) {
+            s.enqueue(utf8(chatSse))
+            s.close()
+          },
+        }),
+      }
+    },
+  })
+  await relay.run()
+  await relay.run()
+  assert.deepEqual(relay.calls.map(({ url }) => url), [
+    'https://relay-chat-only.invalid/v1/responses',
+    'https://relay-chat-only.invalid/v1/chat/completions',
+    'https://relay-chat-only.invalid/v1/chat/completions',
+  ])
 })
 
 test('#207 the isolated lab still rejects off-origin requests independently of production assembly', async () => {

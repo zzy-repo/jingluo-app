@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
-import { Animated, Easing, Modal, View, useWindowDimensions } from 'react-native'
+import { Animated, Easing, Modal, StyleSheet, View, useWindowDimensions } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
 import { WebView } from 'react-native-webview'
-import { AppText, Button, testId, useTokens } from '@jingluo/ui-native'
+import { AppText, Button, GlassSurface, elevationStyle, testId, useGlassModalBackdropEffect, useTokens, useUiTheme } from '@jingluo/ui-native'
 
 import { shareBrowserUserAgent } from './hostCapabilityAdapter.js'
 import { canonicalSharePage, isAllowedShareNavigation, readShareBridge, SHARE_BROWSER_TIMEOUT, shareCaptureScript, shareReadScript } from './shareBrowserBridge.js'
@@ -21,6 +21,9 @@ let nextAttempt = 0
 
 export const ShareBrowserDialog = ({ page, t, stage, onClose, onRead }: Props) => {
   const tokens = useTokens()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
+  const isDark = tokens.scheme === 'dark'
+  useGlassModalBackdropEffect(isLiquidGlass)
   const { height: windowHeight } = useWindowDimensions()
   const web = useRef<WebView<unknown>>(null)
   const active = useRef(false)
@@ -69,7 +72,35 @@ export const ShareBrowserDialog = ({ page, t, stage, onClose, onRead }: Props) =
   return (
     <Modal visible transparent animationType="fade" onRequestClose={close}>
       <SafeAreaView accessibilityViewIsModal style={{ flex: 1, justifyContent: 'center', alignItems: 'center', padding: 16, backgroundColor: tokens.color.overlay }}>
-        <View style={{ width: '100%', maxWidth: 460, padding: 16, gap: 12, borderRadius: 20, backgroundColor: tokens.color.bg, overflow: 'hidden' }}>
+        <View
+          style={[
+            { width: '100%', maxWidth: 460, padding: 16, gap: 12, overflow: 'hidden' },
+            isLiquidGlass
+              ? {
+                  borderRadius: 28,
+                  backgroundColor: 'transparent',
+                  borderWidth: 0,
+                  ...elevationStyle({
+                    color: isDark ? '#000000' : '#0f172a',
+                    offsetHeight: 12,
+                    radius: 30,
+                    opacity: isDark ? 0.42 : 0.13,
+                    elevation: 0,
+                  }),
+                }
+              : { borderRadius: 20, backgroundColor: tokens.color.bg },
+          ]}
+        >
+        {isLiquidGlass ? (
+          <GlassSurface
+            variant="dialog"
+            material="regular"
+            surfaceScope="modal-window"
+            radius={28}
+            style={StyleSheet.absoluteFill}
+            pointerEvents="none"
+          />
+        ) : null}
         <View accessibilityLiveRegion="polite"><AppText>{stageLabel}</AppText></View>
         {loading && <View accessibilityRole="progressbar" accessibilityLabel={stageLabel} style={{ height: 6, borderRadius: 3, overflow: 'hidden', backgroundColor: tokens.color.selectorFill }}>
           <Animated.View style={{ width: '36%', height: 6, borderRadius: 3, backgroundColor: tokens.color.text, transform: [{ translateX: progress.interpolate({ inputRange: [0, 1], outputRange: [-150, 460] }) }] }} />

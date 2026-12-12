@@ -105,6 +105,7 @@ export const createChatRoundRegistry = (): MobileChatRoundRegistry => {
   // 单 Map 令牌状态机（INV-01）：abort 仅标记 aborted 并触发取消，绝不提前移除条目；
   // 只有对应轮次真正收尾调用 end(sessionId) 才释放槽位，从构造上杜绝并发穿入与 inFlight 泄漏。
   const entries = new Map<string, { readonly cancel: Cancellation; aborted: boolean }>()
+  const flushers = new Map<string, () => Promise<void>>()
   const abortOne = (sessionId: string, visiblePrefix?: string): boolean => {
     const entry = entries.get(sessionId)
     if (entry === undefined || entry.aborted) {
@@ -136,8 +137,29 @@ export const createChatRoundRegistry = (): MobileChatRoundRegistry => {
     isActive: (sessionId) => entries.has(sessionId),
     end(sessionId: string): void {
       entries.delete(sessionId)
+      flushers.delete(sessionId)
     },
     abort: abortOne,
+    registerCheckpointFlusher(sessionId: string, flush: () => Promise<void>): () => void {
+      if (entries.has(sessionId)) {
+        flushers.set(sessionId, flush)
+      }
+      return () => {
+        if (flushers.get(sessionId) === flush) {
+          flushers.delete(sessionId)
+        }
+      }
+    },
+    async flushCheckpoints(sessionId?: string): Promise<void> {
+      if (sessionId !== undefined) {
+        const flush = flushers.get(sessionId)
+        if (flush !== undefined) {
+          await flush().catch(() => undefined)
+        }
+        return
+      }
+      await Promise.all([...flushers.values()].map((flush) => flush().catch(() => undefined)))
+    },
   }
 }
 
@@ -634,7 +656,7 @@ export const buildContextPayload = async (args: {
       : undefined
 
   const assembled = assembleContext({
-    // Segment 0（系统默认提示 + 本会话自定义提示词，顺序见 `composeSystemPrompt`）：
+    // Segment 0（系统默认提示 + 本会话的自定义提示词，顺序见 `composeSystemPrompt`）：
     // 进了这里就进 `fixedChars` 预算，并且结构上永不参与裁剪
     ...(systemText === undefined || systemText === '' ? {} : { system: systemText }),
     turns,

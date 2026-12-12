@@ -60,6 +60,7 @@ export type MergedApplyDeps = {
   readonly preserveExisting?: boolean
   readonly stagedWitnessFingerprint?: string
   readonly stagedObjects?: NonNullable<TargetApplyDeps['stagedObjects']>
+  readonly onSessionApplied?: TargetApplyDeps['onSessionApplied']
 }
 
 export type MergeReport = {
@@ -403,6 +404,7 @@ export const applyMergedStagedToTarget = async (deps: MergedApplyDeps): Promise<
     checksum: deps.checksum,
     now: deps.now,
     ...(deps.preserveExisting === true ? { preserveExisting: true } : {}),
+    ...(deps.onSessionApplied === undefined ? {} : { onSessionApplied: deps.onSessionApplied }),
   })
 
   return {

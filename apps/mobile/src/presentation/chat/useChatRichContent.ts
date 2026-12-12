@@ -79,14 +79,13 @@ export const useChatRichContent = (input: UseChatRichContentInput): Partial<Chat
     [ports, sessionId, report],
   )
 
-  if (rich === null) return {}
-
-  return {
-    richText: true,
-    onCopyText: copyToClipboard,
-    onCopyMessage: (text) => copyToClipboard(text),
-    onCopyDiagnostics: (text) => copyToClipboard(text, translateUntrusted('copied')),
-    onDownloadCode: ({ fileName, text }) => {
+  const handleCopyDiagnostics = useCallback(
+    (text: string) => copyToClipboard(text, translateUntrusted('copied')),
+    [copyToClipboard],
+  )
+  const handleDownloadCode = useCallback(
+    ({ fileName, text }: { readonly fileName: string; readonly text: string }) => {
+      if (rich === null) return
       void rich
         .downloadCode({ fileName, text })
         .then((result) => {
@@ -96,6 +95,17 @@ export const useChatRichContent = (input: UseChatRichContentInput): Partial<Chat
           report(translateUntrusted('codeDownloadFailed'))
         })
     },
+    [rich, report],
+  )
+
+  if (rich === null) return {}
+
+  return {
+    richText: true,
+    onCopyText: copyToClipboard,
+    onCopyMessage: (text) => copyToClipboard(text),
+    onCopyDiagnostics: handleCopyDiagnostics,
+    onDownloadCode: handleDownloadCode,
     onRequestBranchFromHere: requestBranchFromHere,
     branchDialog:
       branchTarget === null

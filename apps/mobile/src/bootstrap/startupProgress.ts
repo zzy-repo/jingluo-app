@@ -1,7 +1,7 @@
 type StartupMilestone = 'checking' | 'staging' | 'sealing' | 'migrating' | 'applying' | 'readback' | 'verifying' | 'preparing'
 
 export type StartupProgressStatus = Readonly<
-  { phase: StartupMilestone; processedBytes?: number; totalBytes?: number } |
+  { phase: StartupMilestone; processedBytes?: number; totalBytes?: number; processedItems?: number; totalItems?: number } |
   { phase: 'spool'; processedBytes: number; totalBytes?: number } |
   { phase: 'transfer'; processedBytes: number; totalBytes: number }
 >
@@ -23,7 +23,7 @@ export const startupProgressRatio = (processed?: number, total?: number): number
     ? processed / total
     : undefined
 
-// Fixed stage ticks. Stages that report valid byte counts interpolate within their dedicated span.
+// Fixed stage ticks. Stages that report valid byte or item counts interpolate within their dedicated span.
 const MILESTONES: Record<StartupMilestone | 'spool', number> = {
   checking: 0, staging: 0.08, spool: 0.12, sealing: 0.55, migrating: 0.60,
   applying: 0.66, readback: 0.82, verifying: 0.90, preparing: 0.95,
@@ -55,7 +55,8 @@ export const advanceStartupProgress = (
     }
   }
   const start = MILESTONES[status.phase]
-  const ratio = startupProgressRatio(status.processedBytes, status.totalBytes)
+  const itemRatio = 'processedItems' in status ? startupProgressRatio(status.processedItems, status.totalItems) : undefined
+  const ratio = startupProgressRatio(status.processedBytes, status.totalBytes) ?? itemRatio
   if (ratio !== undefined) {
     const end = STAGE_NEXT_TICKS[status.phase]
     return {

@@ -1,9 +1,24 @@
 import type { FilePort } from '@jingluo/contracts/files'
 import type { RichAttachmentItem } from '../../presentation/chat/chatScreenWiring.js'
 
+export type ComposerEditingDraft = {
+  readonly messageId: string
+  readonly text: string
+}
+
 export type ComposerDraft = {
   readonly text: string
   readonly attachments: readonly RichAttachmentItem[]
+  readonly editing?: ComposerEditingDraft
+}
+
+const normalizeEditingDraft = (value: unknown): ComposerEditingDraft | undefined => {
+  if (value === null || typeof value !== 'object') return undefined
+  const record = value as { readonly messageId?: unknown; readonly text?: unknown }
+  if (typeof record.messageId !== 'string' || record.messageId.length === 0 || typeof record.text !== 'string') {
+    return undefined
+  }
+  return { messageId: record.messageId, text: record.text }
 }
 
 const pending = new WeakMap<FilePort, Map<string, Promise<unknown>>>()
@@ -39,7 +54,12 @@ export const createComposerDraftStore = (files: FilePort, sessionId?: string | n
         if (!await files.exists(path)) return null
         return { ...item, imageBytes: await files.readBytes(path) }
       }))
-      return { text: data.text, attachments: attachments.filter((item) => item !== null) }
+      const editing = normalizeEditingDraft((data as { readonly editing?: unknown }).editing)
+      return {
+        text: data.text,
+        attachments: attachments.filter((item) => item !== null),
+        ...(editing === undefined ? {} : { editing }),
+      }
     }),
     save: (draft: ComposerDraft) => sequence(async () => {
       const attachmentsChanged = lastAttachments !== draft.attachments
@@ -54,10 +74,20 @@ export const createComposerDraftStore = (files: FilePort, sessionId?: string | n
         }
         attachments.push(item)
       }
-      if (draft.text === '' && attachments.length === 0) {
+      const editing = normalizeEditingDraft(draft.editing)
+      if (draft.text === '' && attachments.length === 0 && editing === undefined) {
         await files.remove(manifest)
       } else {
-        await files.writeBytes(manifest, new TextEncoder().encode(JSON.stringify({ text: draft.text, attachments })))
+        await files.writeBytes(
+          manifest,
+          new TextEncoder().encode(
+            JSON.stringify({
+              text: draft.text,
+              attachments,
+              ...(editing === undefined ? {} : { editing }),
+            }),
+          ),
+        )
       }
       if (attachmentsChanged) {
         for (const path of await files.list(dir)) {

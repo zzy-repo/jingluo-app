@@ -12,6 +12,7 @@ import {
   isConnectivityWired,
   isProbeWired,
   modelsScreenView,
+  normalizeProbeBaseUrl,
   planBuiltinClick,
   planLoginAlign,
   probeDecisionOf,
@@ -102,14 +103,22 @@ export default function ModelsRoute(props: ModelsRouteProps = {}): ReactNode {
     void runModelsSourceModels(dispatch, deps)
   }, [deps])
 
-  // 进第三方子页才允许后台探一次（≤3s、同址一次）；通道未接线时一次请求都不发
+  const thirdPartyDraft = view.subPage.row === 'thirdparty' ? view.subPage.draft : null
+  const thirdPartyNormalizedUrl = thirdPartyDraft ? normalizeProbeBaseUrl(thirdPartyDraft.baseUrl) : null
+  const thirdPartyHasProbeKey =
+    Boolean(thirdPartyDraft && thirdPartyDraft.apiKey.trim() !== '') || state.accordion.activeRow === 'thirdparty'
+
+  // 进第三方子页且已具备合法服务地址与可用凭据时才触发 ≤3s 后台探测（防抖 300ms，避免填完地址尚未填 Key 时提前空跑消耗同址一次预算）
   useEffect(() => {
-    if (!probeWired || probeDecision.kind !== 'probe') {
+    if (!probeWired || probeDecision.kind !== 'probe' || thirdPartyNormalizedUrl === null || !thirdPartyHasProbeKey) {
       return
     }
-    void runModelsProbe(state, dispatch, deps)
+    const timer = setTimeout(() => {
+      void runModelsProbe(state, dispatch, deps)
+    }, 300)
+    return () => clearTimeout(timer)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [probeWired, probeDecision.kind, deps])
+  }, [probeWired, probeDecision.kind, thirdPartyNormalizedUrl, thirdPartyHasProbeKey, deps])
 
   // 进页面时把已保存的第三方地址 / 模型预填回草稿（Key 永不回显）
   useEffect(() => {
@@ -295,7 +304,10 @@ export default function ModelsRoute(props: ModelsRouteProps = {}): ReactNode {
         void claim(account.signedIn)
       }}
       onBack={() => dispatch({ type: 'back' })}
-      onEditDraft={(row, patch) => dispatch({ type: 'edit-draft', row, patch })}
+      onEditDraft={(row, patch) => {
+        if (confirmNote !== null) setConfirmNote(null)
+        dispatch({ type: 'edit-draft', row, patch })
+      }}
       onTestConnectivity={() => {
         void runModelsConnectivityTest(state, dispatch, deps)
       }}

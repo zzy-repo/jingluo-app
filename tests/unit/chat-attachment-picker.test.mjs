@@ -17,7 +17,7 @@ installTsResolve({
     'react-native': inlineModule(`export * from ${JSON.stringify(nativeHostStub())}; export const View='view', Text='text', Modal='modal', FlatList='list', Pressable='pressable'`),
     'react-native-safe-area-context': inlineModule(`export const SafeAreaView='safe-area'`),
     'expo-document-picker': picker,
-    '@jingluo/ui-native': inlineModule(`export const AppText='text', FileCard='file-card', CHAT_TOOL_IDS={}, IconButton='button', IconCloseFill14='icon', IconWarningOutline16='icon', fileCardDescription=()=>'', shadowStyle=()=>({}), pickTokens=()=>({space:{},control:{},color:{},type:{}}), useTokens=pickTokens`),
+    '@jingluo/ui-native': inlineModule(`export const AppText='text', FileCard='file-card', GlassSurface='glass-surface', CHAT_TOOL_IDS={}, IconButton='button', IconCloseFill14='icon', IconWarningOutline16='icon', fileCardDescription=()=>'', isDomHost=()=>false, shadowStyle=()=>({}), useGlassModalBackdropEffect=()=>{}, useUiTheme=()=>'classic', pickTokens=()=>({space:{},control:{},color:{},type:{},shadow:{},glass:{surface:{},radius:{}}}), useTokens=pickTokens`),
   },
   onResolve: (specifier, { parentURL }) =>
     /\/(?:AttachmentTray|AttachmentLibrary)\.tsx$/u.test(parentURL ?? '') && (specifier === 'react' || specifier === 'react/jsx-runtime')

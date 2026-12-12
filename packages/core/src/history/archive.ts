@@ -27,6 +27,7 @@ import type {
   ArchiveMessage,
   ArchiveSession,
   JsonObject,
+  LazyArchiveOriginal,
 } from './types.js'
 
 export const ARCHIVE_FORMAT_VERSION = 1
@@ -188,10 +189,10 @@ const sessionToJson = (session: ArchiveSession): Record<string, unknown> =>
  * 这样不可能产出「声明了路径却没有条目」的归档（那种包只有读取侧才发现自己是坏的）。
  * `originals` 里没有的附件就是缺原件（合法状态），不写条目、也不伪造空字节。
  */
-export const encodeArchive = (
+export const encodeArchiveMetadataEntries = (
   doc: ArchiveDocument,
-  originals: ReadonlyMap<string, Uint8Array> = new Map<string, Uint8Array>()
-): readonly ArchiveEntry[] => {
+  presentOriginals: ReadonlySet<string>,
+): readonly [ArchiveEntry, ArchiveEntry] => {
   const manifest: Record<string, unknown> = {
     formatVersion: ARCHIVE_FORMAT_VERSION,
     requiredFeatures: doc.requiredFeatures,
@@ -202,7 +203,9 @@ export const encodeArchive = (
     messages: session.messages.map((message) => ({
       ...message,
       attachments: message.attachments.map((attachment) =>
-        originals.has(attachment.id) ? { ...attachment, originalPath: originalPathFor(attachment.id) } : attachment
+        presentOriginals.has(attachment.id)
+          ? { ...attachment, originalPath: originalPathFor(attachment.id) }
+          : attachment
       ),
     })),
   }))
@@ -218,12 +221,26 @@ export const encodeArchive = (
       }
     }
   }
-  const entries: ArchiveEntry[] = [
+  return [
     { path: MANIFEST_PATH, bytes: bytesOf(canonicalJson(manifest)) },
     { path: DOCUMENT_PATH, bytes: bytesOf(canonicalJson(body)) },
   ]
-  const ids = [...originals.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+}
+
+export const encodeArchive = (
+  doc: ArchiveDocument,
+  originals: ReadonlyMap<string, Uint8Array> = new Map<string, Uint8Array>(),
+  lazyOriginals?: ReadonlyMap<string, LazyArchiveOriginal>,
+): readonly ArchiveEntry[] => {
+  const present = new Set<string>([...originals.keys(), ...(lazyOriginals?.keys() ?? [])])
+  const entries: ArchiveEntry[] = [...encodeArchiveMetadataEntries(doc, present)]
+  const ids = [...present].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
   for (const id of ids) {
+    const lazy = lazyOriginals?.get(id)
+    if (lazy !== undefined) {
+      entries.push({ path: originalPathFor(id), bytes: originals.get(id) ?? new Uint8Array(0), lazy })
+      continue
+    }
     const bytes = originals.get(id)
     if (bytes !== undefined) {
       entries.push({ path: originalPathFor(id), bytes })
@@ -237,6 +254,8 @@ export type DecodedArchive = {
   document: ArchiveDocument
   /** 原件字节（按附件 id） */
   originals: ReadonlyMap<string, Uint8Array>
+  /** 大包落盘懒读取原件（存在时导入事务按需单条读取，不在内存中同时展开全部原件） */
+  lazyOriginals?: ReadonlyMap<string, LazyArchiveOriginal>
 }
 
 const parseJsonEntry = (entry: ArchiveEntry, at: string): unknown => {
@@ -353,7 +372,8 @@ export const decodeArchive = (entries: readonly ArchiveEntry[]): DecodedArchive 
     extras: extrasOf(body, KNOWN_DOCUMENT_KEYS),
   }
   const originals = new Map<string, Uint8Array>()
-  const byPath = new Map(entries.map((entry) => [entry.path, entry.bytes]))
+  const lazyOriginals = new Map<string, LazyArchiveOriginal>()
+  const byPath = new Map(entries.map((entry) => [entry.path, entry]))
   for (const session of sessions) {
     for (const message of session.messages) {
       for (const attachment of message.attachments) {
@@ -367,14 +387,22 @@ export const decodeArchive = (entries: readonly ArchiveEntry[]): DecodedArchive 
             path: attachment.originalPath,
           })
         }
-        const bytes = byPath.get(attachment.originalPath)
-        if (bytes === undefined) {
+        const entry = byPath.get(attachment.originalPath)
+        if (entry === undefined) {
           // 声明了路径却没有条目 = 归档被截断，而不是「缺原件」（缺原件不写路径）
           historyFail('archiveUnreadable', { missing: attachment.originalPath })
         }
-        originals.set(attachment.id, bytes)
+        originals.set(attachment.id, entry.bytes)
+        if (entry.lazy !== undefined) {
+          lazyOriginals.set(attachment.id, entry.lazy)
+        }
       }
     }
   }
-  return { manifest, document: doc, originals }
+  return {
+    manifest,
+    document: doc,
+    originals,
+    ...(lazyOriginals.size === 0 ? {} : { lazyOriginals }),
+  }
 }

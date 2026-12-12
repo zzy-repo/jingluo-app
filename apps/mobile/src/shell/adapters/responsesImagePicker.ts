@@ -48,6 +48,9 @@ const isAvif = (bytes: Uint8Array): boolean => {
 const isBmp = (bytes: Uint8Array): boolean =>
   bytes.length >= 26 && bytes[0] === 0x42 && bytes[1] === 0x4d
 
+const hasJpegSoiHeader = (bytes: Uint8Array): boolean =>
+  bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff
+
 export const computePickedImageSha256Hex = async (bytes: Uint8Array): Promise<string> => {
   const nativeApi = getNativeCryptoHost()?.api
   if (typeof nativeApi?.createHash === 'function') {
@@ -232,6 +235,42 @@ const compressWithNativeManipulator = async (
   }
 }
 
+const transcodeOrCompressPickedImage = async (
+  uri: string,
+  isNativeFile: boolean,
+  rawBytes: Uint8Array,
+  sourceMime: string,
+  options: PickedImageCompressOptions,
+): Promise<{ readonly bytes: Uint8Array; readonly mimeType: string } | undefined> => {
+  try {
+    let result: { readonly bytes: Uint8Array; readonly mimeType: string } | undefined
+    if (options.compressWeb !== undefined) {
+      result = await options.compressWeb(rawBytes, sourceMime, {
+        maxEdge: MAX_RESPONSES_IMAGE_EDGE,
+        quality: RESPONSES_IMAGE_COMPRESS_QUALITY,
+      })
+    } else if (isNativeFile || options.loadManipulator !== undefined) {
+      result = await compressWithNativeManipulator(uri, options)
+    } else {
+      result = await compressWithWebCanvas(
+        rawBytes,
+        sourceMime,
+        MAX_RESPONSES_IMAGE_EDGE,
+        RESPONSES_IMAGE_COMPRESS_QUALITY,
+      )
+    }
+    if (result !== undefined && result.bytes.byteLength > MAX_RESPONSES_IMAGE_BYTES) {
+      throw new PickedImageError('too-large')
+    }
+    return result
+  } catch (error) {
+    if (error instanceof PickedImageError && error.reason === 'too-large') {
+      throw error
+    }
+    return undefined
+  }
+}
+
 /** Consume an image supplied by either picker; never fetch arbitrary URLs. */
 export const readPickedResponsesImage = async (picked: {
   readonly name?: string
@@ -280,40 +319,36 @@ export const readPickedResponsesImage = async (picked: {
           ? 'image/bmp'
           : undefined
     if (rawMime === undefined && rawBytes !== undefined && detectedTranscodeableMime !== undefined) {
-      let transcoded: { readonly bytes: Uint8Array; readonly mimeType: string } | undefined
-      try {
-        if (options.compressWeb !== undefined) {
-          transcoded = await options.compressWeb(rawBytes, detectedTranscodeableMime, {
-            maxEdge: MAX_RESPONSES_IMAGE_EDGE,
-            quality: RESPONSES_IMAGE_COMPRESS_QUALITY,
-          })
-        } else if (isNativeFile || options.loadManipulator !== undefined) {
-          transcoded = await compressWithNativeManipulator(picked.uri, options)
-        } else {
-          transcoded = await compressWithWebCanvas(
-            rawBytes,
-            detectedTranscodeableMime,
-            MAX_RESPONSES_IMAGE_EDGE,
-            RESPONSES_IMAGE_COMPRESS_QUALITY,
-          )
-        }
-      } catch (error) {
-        if (error instanceof PickedImageError && error.reason === 'too-large') {
-          throw error
-        }
-        transcoded = undefined
-      }
+      const transcoded = await transcodeOrCompressPickedImage(
+        picked.uri,
+        isNativeFile,
+        rawBytes,
+        detectedTranscodeableMime,
+        options,
+      )
       if (transcoded === undefined) {
         throw new PickedImageError('unsupported-format')
-      }
-      if (transcoded.bytes.byteLength > MAX_RESPONSES_IMAGE_BYTES) {
-        throw new PickedImageError('too-large')
       }
       const sha256 = await computePickedImageSha256Hex(transcoded.bytes)
       return { bytes: transcoded.bytes, mimeType: transcoded.mimeType, sha256 }
     }
     if (transcodeableHint && rawMime === undefined) {
       throw new PickedImageError('unsupported-format')
+    }
+    // 部分真机相册/社交应用导出的 JPEG 缺少尾标 0xFFD9，宿主图像解码器能正常解出画面；先尝试解码重编码为规范图，解不出来再判损坏
+    if (rawMime === undefined && rawBytes !== undefined && hasJpegSoiHeader(rawBytes) &&
+        (mimeHint === '' || mimeHint === 'application/octet-stream' || mimeHint === 'image/jpeg')) {
+      const rescued = await transcodeOrCompressPickedImage(
+        picked.uri,
+        isNativeFile,
+        rawBytes,
+        'image/jpeg',
+        options,
+      )
+      if (rescued !== undefined) {
+        const sha256 = await computePickedImageSha256Hex(rescued.bytes)
+        return { bytes: rescued.bytes, mimeType: rescued.mimeType, sha256 }
+      }
     }
     if (rawBytes === undefined || rawMime === undefined ||
         (mimeHint !== '' && mimeHint !== 'application/octet-stream' && mimeHint !== rawMime)) {
@@ -329,34 +364,15 @@ export const readPickedResponsesImage = async (picked: {
       const needsResize = maxEdge > MAX_RESPONSES_IMAGE_EDGE
       const needsCompact = rawBytes.byteLength > MAX_RESPONSES_IMAGE_COMPACT_BYTES
       if (needsResize || needsCompact) {
-        let compressed: { readonly bytes: Uint8Array; readonly mimeType: string } | undefined
-        try {
-          if (options.compressWeb !== undefined) {
-            compressed = await options.compressWeb(rawBytes, rawMime, {
-              maxEdge: MAX_RESPONSES_IMAGE_EDGE,
-              quality: RESPONSES_IMAGE_COMPRESS_QUALITY,
-            })
-          } else if (isNativeFile || options.loadManipulator !== undefined) {
-            compressed = await compressWithNativeManipulator(picked.uri, options)
-          } else {
-            compressed = await compressWithWebCanvas(
-              rawBytes,
-              rawMime,
-              MAX_RESPONSES_IMAGE_EDGE,
-              RESPONSES_IMAGE_COMPRESS_QUALITY,
-            )
-          }
-        } catch (error) {
-          if (error instanceof PickedImageError && error.reason === 'too-large') {
-            throw error
-          }
-          // 原图已通过魔数与 20 MiB 校验，压缩失败时安全回退原图，绝不误报损坏
-          compressed = undefined
-        }
+        // 原图已通过魔数与 20 MiB 校验，压缩失败时安全回退原图，绝不误报损坏
+        const compressed = await transcodeOrCompressPickedImage(
+          picked.uri,
+          isNativeFile,
+          rawBytes,
+          rawMime,
+          options,
+        )
         if (compressed !== undefined) {
-          if (compressed.bytes.byteLength > MAX_RESPONSES_IMAGE_BYTES) {
-            throw new PickedImageError('too-large')
-          }
           // 若原图分辨率未超限且重编码反而更大，保留体积更小的原图
           if (needsResize || compressed.bytes.byteLength < rawBytes.byteLength) {
             finalBytes = compressed.bytes

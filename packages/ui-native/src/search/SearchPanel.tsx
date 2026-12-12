@@ -16,7 +16,8 @@ import { IconCloseOutline16 } from '../icons/index.js'
 import { IconButton } from '../components/IconButton.js'
 import { SourceCard, type SourceCardSource } from './SourceCard.js'
 import { itemTestId, testId } from '../testIDs.js'
-import { useTokens } from '../theme/useTokens.js'
+import { isDomHost } from '../theme/elevation.js'
+import { useTokens, useUiTheme } from '../theme/useTokens.js'
 
 /** 旧版 `.panel { max-width: 390px }`（`SearchPanel.module.css:7`） */
 const PANEL_MAX_WIDTH = 390
@@ -48,6 +49,8 @@ export interface SearchPanelProps {
 
 export function SearchPanel(props: SearchPanelProps) {
   const tokens = useTokens()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
+  const isDark = tokens.scheme === 'dark'
   const { width: windowWidth } = useWindowDimensions()
   if (props.visible === false) {
     return null
@@ -70,11 +73,10 @@ export function SearchPanel(props: SearchPanelProps) {
           width: panelWidth ?? '100%',
           maxWidth: compact ? undefined : PANEL_MAX_WIDTH,
           // `@media not all and (min-width: 768px) .panel { border-left: none }`（`:64`）
-          borderLeftWidth: compact ? 0 : 1,
-          // `--dsw-alias-border-l2`（theme.css:128 / 暗色 theme.css:181）
-          borderLeftColor: tokens.color.border,
-          // `--dsw-alias-bg-base`（theme.css:119 / 暗色 theme.css:172）
-          backgroundColor: tokens.color.bg,
+          borderLeftWidth: compact ? 0 : (isLiquidGlass ? StyleSheet.hairlineWidth : 1),
+          borderLeftColor: isLiquidGlass ? (isDark ? 'rgba(220, 236, 255, 0.18)' : 'rgba(15, 23, 42, 0.08)') : tokens.color.border,
+          backgroundColor: isLiquidGlass ? (isDark ? 'rgba(20, 24, 34, 0.80)' : 'rgba(246, 248, 253, 0.82)') : tokens.color.bg,
+          ...(isLiquidGlass && isDomHost() ? ({ backdropFilter: 'blur(24px) saturate(165%)', WebkitBackdropFilter: 'blur(24px) saturate(165%)' } as unknown as ViewStyle) : {}),
         },
         props.style,
       ]}
@@ -90,8 +92,8 @@ export function SearchPanel(props: SearchPanelProps) {
             height: HEADER_HEIGHT,
             paddingLeft: HEADER_PADDING_LEFT,
             paddingRight: HEADER_PADDING_RIGHT,
-            borderBottomWidth: 1,
-            borderBottomColor: tokens.color.border,
+            borderBottomWidth: isLiquidGlass ? StyleSheet.hairlineWidth : 1,
+            borderBottomColor: isLiquidGlass ? (isDark ? 'rgba(220, 236, 255, 0.14)' : 'rgba(15, 23, 42, 0.07)') : tokens.color.border,
           },
         ]}
       >

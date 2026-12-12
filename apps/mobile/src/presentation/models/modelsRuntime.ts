@@ -16,7 +16,7 @@
  */
 import { getConsumeConfig } from '@jingluo/app-config'
 import {
-  PROBE_TIMEOUT_MS,
+  CLAUDE_MODEL_PREFIX, PROBE_TIMEOUT_MS,
   detectProtocol,
   draftOf,
   hostOfBaseUrl,
@@ -128,6 +128,11 @@ export interface ModelsEndpointsLike {
 export const getDefaultConsumeBaseUrl = (): string => getConsumeConfig().baseUrl
 export const DEFAULT_CONSUME_BASE_URL = getDefaultConsumeBaseUrl()
 
+export interface ModelsRuntimeDeps {
+  /** 读取持久化存储中的主机级协议探测缓存 */
+  readonly readProtocolCache?: () => Promise<Readonly<Record<string, ModelProtocol>>> | Readonly<Record<string, ModelProtocol>>
+}
+
 /** 壳容器的最小鸭子类型结构（无需 import `src/shell/**`） */
 export interface ModelsContainerLike {
   readonly modelsRuntime?: ModelsRuntimeDeps | null
@@ -174,6 +179,12 @@ export interface ModelsContainerLike {
         readonly credentials?: {
           read(sourceId: string): Promise<string | null>
           write(sourceId: string, secret: string): Promise<void>
+        }
+      }
+      readonly settings?: {
+        readonly store?: {
+          read(key: string): Promise<string | null>
+          write(key: string, value: string): Promise<void>
         }
       }
     }
@@ -276,34 +287,134 @@ export const normalizeProbeBaseUrl = (raw: string): string | null => {
   return trimmed.replace(/\/+$/, '')
 }
 
-/** 鉴权头：完全按目录事实的 `auth` 决定（与 Legacy `authHeaders` / `spec.auth` 同一口径） */
-export const authHeaderOf = (auth: string, apiKey: string): Record<string, string> =>
-  auth === 'x-api-key' ? { 'x-api-key': apiKey } : { Authorization: `Bearer ${apiKey}` }
+/** 协议探测缓存的持久化设置表键名 */
+export const MODEL_PROTOCOL_CACHE_SETTING_KEY = 'jingluo.models.protocolCache.v1'
+
+const isOfficialAnthropicBase = (baseUrl?: string): boolean => {
+  if (typeof baseUrl !== 'string' || baseUrl.trim() === '') return false
+  const host = hostOfBaseUrl(baseUrl)
+  return host === 'api.anthropic.com' || host.endsWith('.anthropic.com')
+}
+
+/** 鉴权头：按目录事实的 `auth` 决定；直连官方 Anthropic 主机时附带必填的 `anthropic-version` */
+export const authHeaderOf = (auth: string, apiKey: string, baseUrl?: string): Record<string, string> =>
+  auth === 'x-api-key'
+    ? {
+        'x-api-key': apiKey,
+        ...(isOfficialAnthropicBase(baseUrl) ? { 'anthropic-version': '2023-06-01' } : {}),
+      }
+    : { Authorization: `Bearer ${apiKey}` }
 
 /**
  * 模型列表路径：官方渠道是 `{base}/models`（Legacy `deepseek.paths.models`），
- * 其余渠道是 `{base}/v1/models`；地址本身已经以 `/v1` 结尾时不再重复拼一层。
+ * 其余渠道是 `{base}/v1/models`；地址本身已经以 `/v1`、`/v3` 等版本前缀结尾时不再重复拼一层。
  */
 export const modelsPathOfRow = (row: SourceRowId, baseUrl: string): string => {
   if (row === 'deepseek-official') {
     return '/models'
   }
-  return baseUrl.toLowerCase().endsWith('/v1') ? '/models' : '/v1/models'
+  return /\/v\d+$/i.test(baseUrl.trim().replace(/\/+$/, '')) ? '/models' : '/v1/models'
 }
 
 /** 行 → 目录来源 id（三行手风琴与目录 id 同名） */
 export const catalogSourceIdOfRow = (row: SourceRowId): string => row
 
-/** 读一行来源的目录事实；读不到就如实给 null（调用方据此不猜渠道、不发请求） */
-const readFactsOf = async (deps: ModelsRuntimeDeps, row: SourceRowId): Promise<SourceFactsLike | null> => {
+/** 读指定来源 id 的目录事实；读不到就如实给 null */
+const readFactsBySourceId = async (deps: ModelsRuntimeDeps, sourceId: string): Promise<SourceFactsLike | null> => {
   if (typeof deps.readSourceFacts !== 'function') {
     return null
   }
   try {
-    return await deps.readSourceFacts(catalogSourceIdOfRow(row))
+    return await deps.readSourceFacts(sourceId)
   } catch {
     return null
   }
+}
+
+/** 读一行来源的目录事实；第三方行优先按当前已识别协议读取对应目录项（`anthropic` vs `thirdparty`） */
+const readFactsOf = async (
+  deps: ModelsRuntimeDeps,
+  row: SourceRowId,
+  protocol?: ModelProtocol,
+): Promise<SourceFactsLike | null> => {
+  const preferredId =
+    row === 'thirdparty' && protocol === 'anthropic' ? 'anthropic' : catalogSourceIdOfRow(row)
+  const primary = await readFactsBySourceId(deps, preferredId)
+  if (primary !== null) {
+    return primary
+  }
+  if (preferredId !== catalogSourceIdOfRow(row)) {
+    return readFactsBySourceId(deps, catalogSourceIdOfRow(row))
+  }
+  return null
+}
+
+const isAllClaudeModels = (models: readonly string[]): boolean =>
+  models.length > 0 && models.every((item) => item.trim().toLowerCase().startsWith(CLAUDE_MODEL_PREFIX))
+
+/**
+ * 零推理消耗的端点指纹探针：当第三方反代未开放 `GET /v1/models`（返 404/405）时，
+ * 发送空对象 `{}` 触发网关前置 schema 校验，区分 Anthropic Messages（`type: 'error'` + `error.type`）
+ * 与 OpenAI Chat Completions，不产生任何上游模型推理计费。
+ */
+const probeEndpointFingerprint = async (
+  network: NetworkPort | undefined,
+  baseUrl: string,
+  apiKey: string,
+  timeoutMs: number,
+): Promise<ModelProtocol | null> => {
+  if (!network || typeof network.fetchJson !== 'function') return null
+  const base = baseUrl.trim().replace(/\/+$/, '')
+  const versioned = /\/v\d+$/i.test(base)
+  const messagesUrl = versioned ? `${base}/messages` : `${base}/v1/messages`
+  const budget = Math.max(500, Math.min(1_500, timeoutMs))
+  try {
+    const res = await network.fetchJson<unknown>({
+      url: messagesUrl,
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        ...authHeaderOf('x-api-key', apiKey, base),
+        'anthropic-version': '2023-06-01',
+      },
+      body: '{}',
+      timeoutMs: budget,
+    })
+    const data = res.data as Record<string, unknown> | undefined
+    if (res.status !== 404 && res.status !== 405 && data && data.type === 'error' && typeof data.error === 'object') {
+      return 'anthropic'
+    }
+  } catch (err: unknown) {
+    const status = (err as { status?: unknown } | null)?.status
+    const message = err instanceof Error ? err.message : String(err)
+    if (status === 400 && /anthropic|messages.*required|max_tokens.*required|invalid_request_error/i.test(message)) {
+      return 'anthropic'
+    }
+  }
+  const chatUrl = versioned ? `${base}/chat/completions` : `${base}/v1/chat/completions`
+  try {
+    const res = await network.fetchJson<unknown>({
+      url: chatUrl,
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        ...authHeaderOf('bearer', apiKey, base),
+      },
+      body: '{}',
+      timeoutMs: budget,
+    })
+    if (res.status !== 404 && res.status !== 405) {
+      return 'openai-compatible'
+    }
+  } catch (err: unknown) {
+    const status = (err as { status?: unknown } | null)?.status
+    if (status === 400 || status === 422) {
+      return 'openai-compatible'
+    }
+  }
+  return null
 }
 
 /** 探测结果 → ViewModel 的结论形状（null 一律收敛成 null，界面不用再判 undefined） */
@@ -474,13 +585,62 @@ export const createModelsRuntimeDeps = (
    * 传输走 `src/services/net/probe.ts` 的 NetProbe 端口 —— 它已经把「超时 / 断网 / 网页 /
    * 非 JSON / 非 2xx」归一成 Legacy 那七档 `reason`，界面只是把 `reason` 翻成一句话。
    */
+  const settingsStore = container?.ports?.features?.settings?.store
+
+  const parseProtocolCacheJson = (raw: string | null): Record<string, ModelProtocol> => {
+    if (!raw) return {}
+    try {
+      const parsed: unknown = JSON.parse(raw)
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+      const out: Record<string, ModelProtocol> = {}
+      for (const [host, proto] of Object.entries(parsed as Record<string, unknown>)) {
+        const cleanHost = host.trim().toLowerCase()
+        if (cleanHost !== '' && (proto === 'anthropic' || proto === 'openai-compatible')) {
+          out[cleanHost] = proto
+        }
+      }
+      return out
+    } catch {
+      return {}
+    }
+  }
+
+  const autoReadProtocolCache: ModelsRuntimeDeps['readProtocolCache'] | undefined =
+    overrides.readProtocolCache ??
+    fromContainer.readProtocolCache ??
+    (settingsStore !== undefined && typeof settingsStore.read === 'function'
+      ? async () => {
+          const raw = await settingsStore.read(MODEL_PROTOCOL_CACHE_SETTING_KEY).catch(() => null)
+          return parseProtocolCacheJson(raw)
+        }
+      : undefined)
+
+  const autoSaveProtocolCache: ModelsRuntimeDeps['saveProtocolCache'] | undefined =
+    overrides.saveProtocolCache ??
+    fromContainer.saveProtocolCache ??
+    (settingsStore !== undefined &&
+    typeof settingsStore.read === 'function' &&
+    typeof settingsStore.write === 'function'
+      ? async (host, protocol) => {
+          const cleanHost = host.trim().toLowerCase()
+          if (cleanHost === '' || (protocol !== 'anthropic' && protocol !== 'openai-compatible')) return
+          const raw = await settingsStore.read(MODEL_PROTOCOL_CACHE_SETTING_KEY).catch(() => null)
+          const current = parseProtocolCacheJson(raw)
+          delete current[cleanHost]
+          current[cleanHost] = protocol
+          const entries = Object.entries(current)
+          const bounded = entries.length > 64 ? Object.fromEntries(entries.slice(entries.length - 64)) : current
+          await settingsStore.write(MODEL_PROTOCOL_CACHE_SETTING_KEY, JSON.stringify(bounded)).catch(() => undefined)
+        }
+      : undefined)
+
   const autoProbeConnectivity: ModelsRuntimeDeps['probeConnectivity'] =
     overrides.probeConnectivity ??
     fromContainer.probeConnectivity ??
     (async (input) => {
       const probe = createWebNetProbe({
         modelsPath: input.modelsPath,
-        headers: ({ apiKey }) => authHeaderOf(input.auth, apiKey),
+        headers: ({ apiKey }) => authHeaderOf(input.auth, apiKey, input.baseUrl),
       })
       const result = await probe.probe({
         baseUrl: input.baseUrl,
@@ -490,33 +650,94 @@ export const createModelsRuntimeDeps = (
       return result
     })
 
+  const autoReadSelection: ModelsRuntimeDeps['readSelection'] | undefined =
+    overrides.readSelection ??
+    fromContainer.readSelection ??
+    (typeof modelsFeature?.current === 'function' ? () => modelsFeature.current!() : undefined)
+
   /**
-   * 协议探测（≤3s、进子页时静默跑一次）：**现在带鉴权头**（#68）。
-   *
-   * 以前这里是一条**不带任何鉴权头**的 `GET /v1/models`，失败静默 `return null` —— 401/403 与
-   * 「地址写错」在界面上完全无法区分，那条请求给出的「协议结论」其实是不可信的。现在：
-   *   · 没有 Key 就**一次请求都不发**（无鉴权的探测换不来结论，只会误导判定）；
-   *   · 有 Key 时按目录事实带鉴权头，只有真的拿到模型列表才把本地启发式结论当成已确认。
+   * 真实网络协议探测（≤3s）：
+   *   · 无可用 Key（草稿未填且同主机无已保存第三方凭证）时零网络返回 `null`；
+   *   · 域名含 `anthropic` 时用 `x-api-key` 验证；
+   *   · 自定义域名先用 `Bearer` 探 `/models`，若返回全 `claude-*` 模型判 `anthropic`；
+   *     若 `Bearer` 401/403 则自动换 `x-api-key` 复探，200 即实锤 `anthropic`；
+   *     若 `/models` 404/405 则发送零推理消耗的参数指纹校验区分 `anthropic` 与 `openai-compatible`。
    */
   const autoProbeProtocol: NonNullable<ModelsRuntimeDeps['probeProtocol']> | undefined =
     overrides.probeProtocol ??
     fromContainer.probeProtocol ??
     (typeof autoProbeConnectivity === 'function' && autoReadSourceFacts !== undefined
       ? async ({ baseUrl, timeoutMs, apiKey }) => {
-          const typed = (apiKey ?? '').trim()
           const normalized = normalizeProbeBaseUrl(baseUrl)
-          if (typed === '' || normalized === null) {
+          if (normalized === null) {
             return null
           }
-          const facts = await autoReadSourceFacts('thirdparty')
-          const result = await autoProbeConnectivity({
+          let effectiveKey = (apiKey ?? '').trim()
+          if (effectiveKey === '' && credentials !== undefined && autoReadSelection !== undefined) {
+            try {
+              const saved = await autoReadSelection()
+              if (
+                saved !== null &&
+                (saved.sourceId === 'thirdparty' || saved.sourceId === 'anthropic' || saved.sourceId === 'openai') &&
+                hostOfBaseUrl(saved.baseUrl) !== '' &&
+                hostOfBaseUrl(saved.baseUrl) === hostOfBaseUrl(normalized)
+              ) {
+                effectiveKey = ((await credentials.read(saved.sourceId)) ?? '').trim()
+              }
+            } catch {
+              effectiveKey = ''
+            }
+          }
+          if (effectiveKey === '') {
+            return null
+          }
+          const modelsPath = modelsPathOfRow('thirdparty', normalized)
+          const localGuess = detectProtocol({ baseUrl: normalized, model: '' })
+          if (localGuess === 'anthropic') {
+            const anthropicFacts = await autoReadSourceFacts('anthropic')
+            const res = await autoProbeConnectivity({
+              baseUrl: normalized,
+              apiKey: effectiveKey,
+              auth: anthropicFacts?.auth ?? 'x-api-key',
+              modelsPath,
+              timeoutMs,
+            })
+            if (res.ok) return 'anthropic'
+            if (res.status === 404 || res.status === 405) {
+              return (await probeEndpointFingerprint(network, normalized, effectiveKey, timeoutMs)) ?? 'anthropic'
+            }
+            return null
+          }
+
+          const thirdPartyFacts = await autoReadSourceFacts('thirdparty')
+          const primaryAuth = thirdPartyFacts?.auth ?? 'bearer'
+          const first = await autoProbeConnectivity({
             baseUrl: normalized,
-            apiKey: typed,
-            auth: facts?.auth ?? 'bearer',
-            modelsPath: modelsPathOfRow('thirdparty', normalized),
+            apiKey: effectiveKey,
+            auth: primaryAuth,
+            modelsPath,
             timeoutMs,
           })
-          return result.ok ? detectProtocol({ baseUrl, model: '' }) : null
+          if (first.ok) {
+            return isAllClaudeModels(first.models) ? 'anthropic' : 'openai-compatible'
+          }
+          if (first.status === 401 || first.status === 403) {
+            const altAuth = primaryAuth === 'x-api-key' ? 'bearer' : 'x-api-key'
+            const second = await autoProbeConnectivity({
+              baseUrl: normalized,
+              apiKey: effectiveKey,
+              auth: altAuth,
+              modelsPath,
+              timeoutMs: Math.max(800, Math.floor(timeoutMs / 2)),
+            })
+            if (second.ok) {
+              return altAuth === 'x-api-key' ? 'anthropic' : 'openai-compatible'
+            }
+          }
+          if (first.status === 404 || first.status === 405) {
+            return probeEndpointFingerprint(network, normalized, effectiveKey, timeoutMs)
+          }
+          return null
         }
       : undefined)
 
@@ -531,40 +752,52 @@ export const createModelsRuntimeDeps = (
           }
           try {
             const typed = (input.apiKey ?? '').trim()
-            // 不需要用户 Key 的来源（目录里 `locked`：builtin / ours）：Key 是登录后托管下发的，
-            // 存在账号的 modelKey 里、从不进凭证槽；对它们要求「槽里已有 Key」会让保存恒失败。
-            // 判定读目录事实，不在这里写死来源 id。
             const facts = catalog === undefined ? undefined : await catalog.get(input.sourceId)
             const managed = facts?.locked === true
             if (typed === '' && !managed) {
-              // 没填新 Key：必须该来源槽里已经有一把，否则聊天侧会回落到别的凭证（串号），宁可不保存
-              const existing = await credentials.read(input.sourceId)
+              let existing = await credentials.read(input.sourceId)
+              // 同一第三方服务主机下仅切换模型导致协议在 thirdparty <-> anthropic 间自动切换时，
+              // 自动继承先前已确认保存的同主机兄弟槽位凭证，无需用户重复粘贴同一把 Key；不同主机或其它渠道严禁借用。
+              if (
+                (existing === null || existing.trim() === '') &&
+                (input.sourceId === 'thirdparty' || input.sourceId === 'anthropic') &&
+                typeof input.baseUrl === 'string' &&
+                hostOfBaseUrl(input.baseUrl) !== '' &&
+                typeof modelsFeature.current === 'function'
+              ) {
+                const prev = await modelsFeature.current().catch(() => null)
+                if (
+                  prev !== null &&
+                  (prev.sourceId === 'thirdparty' || prev.sourceId === 'anthropic' || prev.sourceId === 'openai') &&
+                  prev.sourceId !== input.sourceId &&
+                  hostOfBaseUrl(prev.baseUrl) === hostOfBaseUrl(input.baseUrl)
+                ) {
+                  const siblingKey = await credentials.read(prev.sourceId)
+                  if (siblingKey !== null && siblingKey.trim() !== '') {
+                    await credentials.write(input.sourceId, siblingKey.trim())
+                    existing = siblingKey.trim()
+                  }
+                }
+              }
               if (existing === null || existing.trim() === '') {
                 return { ok: false, reason: 'credential-missing' }
               }
             }
-            // 先写 Key 再切选择：反过来的话 Key 写失败时「当前选择」已指向新来源、槽里却没有它的 Key，
-            // 聊天侧会回落到别的凭证去打这个来源的地址（串号）。
             if (typed !== '' && !managed) {
               await credentials.write(input.sourceId, typed)
             }
             await select.call(modelsFeature, {
               sourceId: input.sourceId,
-              ...(input.baseUrl === undefined ? {} : { baseUrl: input.baseUrl }),
-              ...(input.model === undefined ? {} : { model: input.model }),
+              ...(input.baseUrl === undefined ? {} : { baseUrl: input.baseUrl.trim() }),
+              ...(input.model === undefined ? {} : { model: input.model.trim() }),
             })
             return { ok: true }
           } catch (error: unknown) {
-            // 只看错误码类别，不回显 message：它可能带地址，更不能带 Key
             const code = (error as { code?: unknown } | null)?.code
             return { ok: false, reason: code === 'field-required' || code === 'field-not-allowed' ? 'invalid' : 'failed' }
           }
         }
       : undefined)
-  const autoReadSelection: ModelsRuntimeDeps['readSelection'] | undefined =
-    overrides.readSelection ??
-    fromContainer.readSelection ??
-    (typeof modelsFeature?.current === 'function' ? () => modelsFeature.current!() : undefined)
 
   return {
     ...fromContainer,
@@ -576,6 +809,8 @@ export const createModelsRuntimeDeps = (
     ...(readAuthSnapshot === undefined ? {} : { readAuthSnapshot }),
     ...(autoIssueManagedKey === undefined ? {} : { issueManagedKey: autoIssueManagedKey }),
     ...(autoProbeProtocol === undefined ? {} : { probeProtocol: autoProbeProtocol }),
+    ...(autoSaveProtocolCache === undefined ? {} : { saveProtocolCache: autoSaveProtocolCache }),
+    ...(autoReadProtocolCache === undefined ? {} : { readProtocolCache: autoReadProtocolCache }),
   }
 }
 
@@ -853,7 +1088,7 @@ export const runModelsProbe = async (
   deps: ModelsRuntimeDeps = {},
 ): Promise<RunModelsProbeOutcome> => {
   const decision = probeDecisionOf(state)
-  const baseUrl = draftOf(state.accordion, 'thirdparty').baseUrl
+  const baseUrl = draftOf(state.accordion, 'thirdparty').baseUrl.trim()
   const host = hostOfBaseUrl(baseUrl)
 
   const probeFn = deps.probeProtocol
@@ -917,13 +1152,8 @@ const resolveTarget = async (
     return { ok: false, reason: 'no-row' }
   }
   const draft = draftOf(state.accordion, row)
-  const facts = await readFactsOf(deps, row)
-  // 内置 / 官方渠道的地址是内置值：草稿空着就用目录事实的 defaults.baseUrl（Legacy 的 getBaseUrl 同义）
-  /**
-   * #146 第 5 处：**校验顺序**，不是文案。第三方行的地址只能来自用户输入 —— 空着就是空着，
-   * 不能用目录缺省值兜底，否则「空点测试」会跳过地址校验、直接报「请先填写 API Key」。
-   * 内置 / 官方行的地址本来就是内置值（`facts.defaults.baseUrl`），照旧兜底。
-   */
+  const detectedProtocol = row === 'thirdparty' ? state.detect.protocol : undefined
+  const facts = await readFactsOf(deps, row, detectedProtocol)
   const baseUrlFallback = row === 'thirdparty' ? '' : (facts?.defaults.baseUrl ?? '')
   const baseUrl = normalizeProbeBaseUrl(draft.baseUrl.trim() || baseUrlFallback)
   if (baseUrl === null) {
@@ -933,26 +1163,83 @@ const resolveTarget = async (
   if (apiKey === '') {
     return { ok: false, reason: 'api-key-required' }
   }
+  const expectedSourceId = row === 'thirdparty' ? sourceIdOfRow(row, state.detect.protocol) : row
+  const resolvedAuth =
+    row === 'thirdparty'
+      ? facts?.sourceId === expectedSourceId
+        ? facts.auth
+        : state.detect.protocol === 'anthropic'
+          ? 'x-api-key'
+          : (facts?.auth ?? 'bearer')
+      : (facts?.auth ?? 'bearer')
   return {
     ok: true,
     target: {
       row,
       baseUrl,
       apiKey,
-      auth: facts?.auth ?? 'bearer',
+      auth: resolvedAuth,
       modelsPath: modelsPathOfRow(row, baseUrl),
     },
   }
 }
 
-/**
- * 显式「测试」：`GET {baseUrl}{modelsPath}`，带该渠道的鉴权头，结果**就地**写进 ViewModel。
- *
- * 与 Legacy `ConnectionTestField.test()` 逐条对齐：
- *   · 地址非法 → 本地拦下（`invalid` 档文案），不发请求；
- *   · 没填 Key → 本地拦下（只会有空鉴权的 401，拦下来更省事）；
- *   · 真的发了 → 七档结论按 `reason` 显示，成功时报告状态码与候选模型前 5 个。
- */
+const probeConnectivityWithProtocolCalibration = async (
+  target: ConnectivityTarget,
+  probeConnectivity: NonNullable<ModelsRuntimeDeps['probeConnectivity']>,
+  dispatch: ModelsDispatch,
+  deps: ModelsRuntimeDeps,
+): Promise<ConnectivityResult> => {
+  const first = toConnectivityResult(
+    await probeConnectivity({
+      baseUrl: target.baseUrl,
+      apiKey: target.apiKey,
+      auth: target.auth,
+      modelsPath: target.modelsPath,
+      timeoutMs: CONNECTIVITY_TIMEOUT_MS,
+    }),
+  )
+  if (target.row !== 'thirdparty') {
+    return first
+  }
+  const host = hostOfBaseUrl(target.baseUrl)
+  const commitCalibration = async (protocol: ModelProtocol): Promise<void> => {
+    dispatch({ type: 'probe-finished', protocol })
+    if (host !== '') {
+      try {
+        await deps.saveProtocolCache?.(host, protocol)
+      } catch {
+        // 缓存写入失败不影响连通性结论
+      }
+    }
+  }
+  if (first.ok) {
+    if (target.auth === 'x-api-key' || isAllClaudeModels(first.models)) {
+      await commitCalibration('anthropic')
+    }
+    return first
+  }
+  // 自定义域名第三方中转在未填 claude 前缀模型时默认走 Bearer，若上游是只认 x-api-key 的 Anthropic 中转会回 401/403，
+  // 此处自动翻转鉴权头复测一次并在成功时校准协议与持久化缓存。
+  if (first.status === 401 || first.status === 403) {
+    const altAuth = target.auth === 'x-api-key' ? 'bearer' : 'x-api-key'
+    const second = toConnectivityResult(
+      await probeConnectivity({
+        baseUrl: target.baseUrl,
+        apiKey: target.apiKey,
+        auth: altAuth,
+        modelsPath: target.modelsPath,
+        timeoutMs: CONNECTIVITY_TIMEOUT_MS,
+      }),
+    )
+    if (second.ok) {
+      await commitCalibration(altAuth === 'x-api-key' ? 'anthropic' : 'openai-compatible')
+      return second
+    }
+  }
+  return first
+}
+
 export const runModelsConnectivityTest = async (
   state: ModelsState,
   dispatch: ModelsDispatch,
@@ -972,17 +1259,13 @@ export const runModelsConnectivityTest = async (
   dispatch({ type: 'test-started' })
   let result: ConnectivityResult
   try {
-    result = toConnectivityResult(
-      await deps.probeConnectivity({
-        baseUrl: target.target.baseUrl,
-        apiKey: target.target.apiKey,
-        auth: target.target.auth,
-        modelsPath: target.target.modelsPath,
-        timeoutMs: CONNECTIVITY_TIMEOUT_MS,
-      }),
+    result = await probeConnectivityWithProtocolCalibration(
+      target.target,
+      deps.probeConnectivity,
+      dispatch,
+      deps,
     )
   } catch (error: unknown) {
-    // 端口契约是「失败以结果返回」，走到这里说明端口自己炸了：按「无法连接」如实报，不当成功
     result = {
       ok: false,
       status: null,
@@ -995,10 +1278,6 @@ export const runModelsConnectivityTest = async (
   return { tested: true, blocked: null, result }
 }
 
-/**
- * 「刷新」候选（#69）：同一条请求，但**只**更新候选三态，不动上一次的测试结论。
- * 本地拦下（空地址 / 空 Key）时落 `error` 三态 —— 界面那行字是「模型列表加载失败，可直接手动输入。」
- */
 export const runModelsCandidatesRefresh = async (
   state: ModelsState,
   dispatch: ModelsDispatch,
@@ -1010,14 +1289,11 @@ export const runModelsCandidatesRefresh = async (
     if (target.ok) {
       dispatch({ type: 'candidates-started' })
       try {
-        result = toConnectivityResult(
-          await deps.probeConnectivity({
-            baseUrl: target.target.baseUrl,
-            apiKey: target.target.apiKey,
-            auth: target.target.auth,
-            modelsPath: target.target.modelsPath,
-            timeoutMs: CONNECTIVITY_TIMEOUT_MS,
-          }),
+        result = await probeConnectivityWithProtocolCalibration(
+          target.target,
+          deps.probeConnectivity,
+          dispatch,
+          deps,
         )
       } catch (error: unknown) {
         result = {
@@ -1261,24 +1537,33 @@ export const runModelsConfirm = async (
   const draft = draftOf(state.accordion, row)
   const sourceId = sourceIdOfRow(row, state.detect.protocol)
   let input: SaveSourceInput
+  const trimmedBaseUrl = draft.baseUrl.trim()
+  const trimmedModel = draft.model.trim()
+  const trimmedApiKey = draft.apiKey.trim()
   if (row === 'builtin') {
     input = { sourceId }
   } else if (row === 'thirdparty') {
-    const baseUrl = draft.baseUrl.trim()
-    const model = draft.model.trim()
-    if (baseUrl === '' || model === '') {
+    if (trimmedBaseUrl === '' || trimmedModel === '') {
       return { status: 'failed', reason: 'invalid' }
     }
-    input = { sourceId, baseUrl, model, apiKey: draft.apiKey }
+    input = { sourceId, baseUrl: trimmedBaseUrl, model: trimmedModel, apiKey: trimmedApiKey }
   } else {
-    input = { sourceId, apiKey: draft.apiKey }
+    input = { sourceId, apiKey: trimmedApiKey }
   }
   const result = await deps.saveSource(input)
   if (!result.ok) {
     return { status: 'failed', reason: result.reason }
   }
+  const postSavePatch: { apiKey?: string; baseUrl?: string; model?: string } = {}
   if (draft.apiKey !== '') {
-    dispatch({ type: 'edit-draft', row, patch: { apiKey: '' } })
+    postSavePatch.apiKey = ''
+  }
+  if (row === 'thirdparty') {
+    if (draft.baseUrl !== trimmedBaseUrl) postSavePatch.baseUrl = trimmedBaseUrl
+    if (draft.model !== trimmedModel) postSavePatch.model = trimmedModel
+  }
+  if (Object.keys(postSavePatch).length > 0) {
+    dispatch({ type: 'edit-draft', row, patch: postSavePatch })
   }
   /**
    * #145：保存成功 = 用户确认采用这个来源 → 标记落到这一行。
@@ -1294,8 +1579,20 @@ export const runModelsHydrate = async (
   dispatch: ModelsDispatch,
   deps: ModelsRuntimeDeps = {},
 ): Promise<void> => {
+  let cachedProtocols: Readonly<Record<string, ModelProtocol>> = {}
+  if (typeof deps.readProtocolCache === 'function') {
+    try {
+      cachedProtocols = (await deps.readProtocolCache()) ?? {}
+    } catch {
+      cachedProtocols = {}
+    }
+  }
+  const hasCachedProtocols = Object.keys(cachedProtocols).length > 0
+
   if (typeof deps.readSelection !== 'function') {
-    // #200：没有读端口也算「读完了」（这一仓没有可读的选择来源），否则自动选中会被永久挡在门外
+    if (hasCachedProtocols) {
+      dispatch({ type: 'hydrate-protocol-context', cache: cachedProtocols })
+    }
     dispatch({ type: 'hydrated' })
     return
   }
@@ -1303,19 +1600,38 @@ export const runModelsHydrate = async (
   try {
     saved = await deps.readSelection()
   } catch {
+    if (hasCachedProtocols) {
+      dispatch({ type: 'hydrate-protocol-context', cache: cachedProtocols })
+    }
     dispatch({ type: 'hydrated' })
     return
   }
+  const existingProtocol: ModelProtocol | null =
+    saved?.sourceId === 'anthropic'
+      ? 'anthropic'
+      : saved?.sourceId === 'thirdparty' || saved?.sourceId === 'openai'
+        ? 'openai-compatible'
+        : null
+
   if (saved !== null) {
     const row = rowOfSavedSource(saved.sourceId)
     if (row !== null) {
       if (row === 'thirdparty') {
         dispatch({ type: 'edit-draft', row, patch: { baseUrl: saved.baseUrl, model: saved.model } })
       }
-      /** #145：已保存的选择 = 用户当初确认过的那一行 → 重新打开时标记回到那里；没保存过就保持三行全无标记 */
+      if (hasCachedProtocols || existingProtocol === 'anthropic') {
+        dispatch({
+          type: 'hydrate-protocol-context',
+          ...(hasCachedProtocols ? { cache: cachedProtocols } : {}),
+          ...(existingProtocol !== null ? { existing: existingProtocol } : {}),
+        })
+      }
       dispatch({ type: 'select-row', row })
+    } else if (hasCachedProtocols) {
+      dispatch({ type: 'hydrate-protocol-context', cache: cachedProtocols })
     }
+  } else if (hasCachedProtocols) {
+    dispatch({ type: 'hydrate-protocol-context', cache: cachedProtocols })
   }
-  /** #200：读完了（无论有没有东西）—— 这条标志位是「自动选中内置服务」的门 */
   dispatch({ type: 'hydrated' })
 }

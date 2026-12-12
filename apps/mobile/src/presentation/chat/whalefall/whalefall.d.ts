@@ -363,3 +363,8 @@ declare module '@whalefall/renderer/native' {
   }
   export function toPlatformElement(node: unknown, primitives: Record<string, unknown>): any
 }
+
+declare module '*/platformProjectionCache.js' {
+  import type { ReactNode } from 'react'
+  export function projectCachedPlatformNode(node: unknown, rowPrimitives: object): ReactNode
+}

@@ -151,6 +151,7 @@ export function Tooltip(props: TooltipProps) {
 
   // 暗色：`Tooltip.module.css:18-24` `[data-ds-dark-theme] &` 把字色改成 label-primary 并加三层阴影
   const isDark = tokens.scheme === 'dark'
+  const isLiquidGlass = tokens.uiTheme === 'liquid-glass'
 
   return (
     <>
@@ -169,13 +170,14 @@ export function Tooltip(props: TooltipProps) {
       >
         {props.children}
       </Pressable>
-      <RNModal
-        visible={open}
-        transparent
-        statusBarTranslucent
-        animationType="none"
-        onRequestClose={() => schedule(false, 0)}
-      >
+      {open ? (
+        <RNModal
+          visible
+          transparent
+          statusBarTranslucent
+          animationType="none"
+          onRequestClose={() => schedule(false, 0)}
+        >
         <View pointerEvents="none" style={styles.layer}>
           {/* 对应旧版 `Tooltip.module.css:5-24` `.tooltip`：
               position fixed / z-index 2000 / max-width calc(100vw - 28px) / padding 4px 8px /
@@ -198,10 +200,16 @@ export function Tooltip(props: TooltipProps) {
                 // `:10` padding: 4px 8px
                 paddingVertical: tokens.space.xs,
                 paddingHorizontal: tokens.space.sm,
-                // `:11` border-radius: 10px
-                borderRadius: tokens.radius.md,
-                // `:12` background-color: var(--dsw-alias-tooltip-bg)
-                backgroundColor: tokens.color.tooltipBg,
+                borderRadius: isLiquidGlass ? 12 : tokens.radius.md,
+                backgroundColor: isLiquidGlass
+                  ? (isDark ? 'rgba(28, 32, 42, 0.92)' : 'rgba(255, 255, 255, 0.94)')
+                  : tokens.color.tooltipBg,
+                ...(isLiquidGlass
+                  ? {
+                      borderWidth: StyleSheet.hairlineWidth,
+                      borderColor: isDark ? 'rgba(220, 236, 255, 0.22)' : 'rgba(15, 23, 42, 0.10)',
+                    }
+                  : {}),
                 // `:20-24` 暗色三层阴影（RN 只能一层，取最外层 0 9px 28px 8px rgba(0,0,0,.05)；
                 // alpha 0.05 取不到语义令牌，用 tokens.shadow.popover 的形状 + 旧版 alpha）
                 ...(isDark
@@ -225,7 +233,7 @@ export function Tooltip(props: TooltipProps) {
               style={[
                 styles.text,
                 {
-                  color: isDark ? tokens.color.text : tokens.color.labelPrimaryInverted,
+                  color: isLiquidGlass || isDark ? tokens.color.text : tokens.color.labelPrimaryInverted,
                 },
               ]}
             >
@@ -233,7 +241,8 @@ export function Tooltip(props: TooltipProps) {
             </Text>
           </View>
         </View>
-      </RNModal>
+        </RNModal>
+      ) : null}
     </>
   )
 }

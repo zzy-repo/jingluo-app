@@ -24,6 +24,7 @@ import { Pressable, ScrollView, StyleSheet, Text as RNText, View } from 'react-n
 
 import { IconCheckOutline16, IconCopyOutline16, IconDownloadOutline16 } from '../icons/index.js'
 import { useTokens } from '../theme/useTokens.js'
+import { useUiTheme } from '../theme/useTokens.js'
 import { CHAT_TOOL_IDS, codeGutterId, codeLineId } from './chatToolIds.js'
 
 import { pickTokens } from '../theme/tokens.js'
@@ -130,6 +131,7 @@ function ToolbarButton(props: {
 
 export const CodeBlockCard = memo(function CodeBlockCard(props: CodeBlockCardProps): ReactNode {
   const tokens = useTokens()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
   const [copied, setCopied] = useState(false)
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   useEffect(() => {
@@ -214,7 +216,7 @@ export const CodeBlockCard = memo(function CodeBlockCard(props: CodeBlockCardPro
         {
           // 对应旧版 markdown.css:332-341 `.md-code-block`：
           // background: markdown-code-block / border-radius: 12px（无描边）
-          backgroundColor: tokens.color.markdownCodeBlock,
+          ...(isLiquidGlass ? { backgroundColor: tokens.scheme === 'dark' ? 'rgba(20, 22, 29, 0.72)' : 'rgba(248, 250, 255, 0.82)', borderWidth: StyleSheet.hairlineWidth, borderColor: tokens.scheme === 'dark' ? 'rgba(216, 230, 255, 0.12)' : 'rgba(15, 23, 42, 0.08)' } : { backgroundColor: tokens.color.markdownCodeBlock }),
           borderRadius: tokens.radius.panel,
         },
       ]}

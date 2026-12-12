@@ -390,3 +390,6 @@ export const findAll = (tree, predicate) => {
 
 export const byTestId = (tree, testId) =>
   findAll(tree, (node) => node.props['data-testid'] === testId)[0] ?? null
+
+export const useSyncExternalStore = (subscribe, getSnapshot) => getSnapshot()
+export default { useState, useReducer, useRef, useEffect, useMemo, useCallback, useSyncExternalStore, createElement, Fragment }

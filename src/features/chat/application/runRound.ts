@@ -169,7 +169,7 @@ export const executeRound = async (
   ports: ChatPorts,
   plan: RoundPlan,
   registeredCancel: Cancellation,
-  onInitialPersisted?: () => void,
+  onInitialPersisted?: (persisted: { readonly session: Session; readonly reply: AssistantMessage }) => void,
   streamRoundIdOrBeforeSettles?: string | BeforeRoundSettles,
   externalCancellation?: Cancellation,
   roundMeta?: RunRoundMeta,
@@ -203,6 +203,7 @@ export const executeRound = async (
     roundCancel.abort()
   }
 
+  let unregisterFlusher: (() => void) | undefined
   try {
     let started: ChatResult<Session>
     try {
@@ -228,12 +229,13 @@ export const executeRound = async (
       return started
     }
     try {
-      onInitialPersisted?.()
+      onInitialPersisted?.({ session: plan.session, reply: plan.reply })
     } catch {
       // A UI observer cannot veto a round whose question is already stored.
     }
 
     let reply = plan.reply
+    let lastCheckpointedReply: AssistantMessage = plan.reply
     const blockIndexes = new Map<number, number>()
     let failure: AssistantMessage['error']
     let checkpointAt = ports.plan.clock.now()
@@ -275,11 +277,22 @@ export const executeRound = async (
       if (roundCancel.cancelled) {
         return
       }
+      lastCheckpointedReply = current
       checkpointAt = ports.plan.clock.now()
       checkpointChars = 0
       queuedCheckpoint = current
       checkpointWriter ??= Promise.resolve().then(writeCheckpoints)
     }
+
+    const flushPendingCheckpoint = async (): Promise<void> => {
+      if (!roundCancel.cancelled && reply !== lastCheckpointedReply) {
+        checkpoint(reply)
+      }
+      if (checkpointWriter !== undefined) {
+        await checkpointWriter
+      }
+    }
+    unregisterFlusher = ports.registry.registerCheckpointFlusher?.(sessionId, flushPendingCheckpoint)
 
     let stream: AsyncIterable<ChatStreamEvent> | undefined
     let sawMessageStart = false
@@ -340,8 +353,12 @@ export const executeRound = async (
             }
             reply = applyEvent({ clock: ports.plan.clock }, { reply, event, blockIndexes })
             checkpointChars +=
-              event.type === 'content_block_delta' && event.delta.type === 'text_delta'
-                ? event.delta.text.length
+              event.type === 'content_block_delta'
+                ? event.delta.type === 'text_delta'
+                  ? event.delta.text.length
+                  : event.delta.type === 'thinking_delta'
+                    ? event.delta.thinking.length
+                    : 0
                 : 0
             if (
               checkpointChars >= CHECKPOINT_CHARS ||
@@ -368,6 +385,8 @@ export const executeRound = async (
       }
     }
 
+    unregisterFlusher?.()
+    unregisterFlusher = undefined
     // No old streaming snapshot may complete after the authoritative terminal save.
     if (checkpointWriter !== undefined) {
       await checkpointWriter
@@ -499,6 +518,7 @@ export const executeRound = async (
       ...(persistenceNotice === undefined ? {} : { persistenceNotice }),
     })
   } finally {
+    unregisterFlusher?.()
     roundCancel.dispose()
     unsubscribeRegistry?.()
     unsubscribeExternal?.()
@@ -508,7 +528,7 @@ export const executeRound = async (
 export const runRound = (
   ports: ChatPorts,
   plan: RoundPlan,
-  onInitialPersisted?: () => void,
+  onInitialPersisted?: (persisted: { readonly session: Session; readonly reply: AssistantMessage }) => void,
   streamRoundIdOrBeforeSettles?: string | BeforeRoundSettles,
   cancellation?: Cancellation,
   roundMeta?: RunRoundMeta,

@@ -106,6 +106,7 @@ export type TargetApplyDeps = {
   readonly now: () => number
   /** Live-library imports may reference an existing attachment, but must not rewrite it. */
   readonly preserveExisting?: boolean
+  readonly onSessionApplied?: (processedSessions: number, totalSessions: number) => void
   /** Opt-in sealed source paths in the content store's FilePort namespace. */
   readonly stagedObjects?: {
     readonly store: Pick<import('@jingluo/contracts/files').ContentAddressedStorePort, 'putObject' | 'verifyObject'>
@@ -247,9 +248,8 @@ const branchColumnsOf = (value: unknown, sessionId: string): { sessionId: string
 /**
  * 事务内的执行面（见 `preparedStatements.ts`）。
  *
- * 保留「三个薄封装 + 每个写入点原样写自己的 SQL」这个形状是刻意的：这次只换
- * **句柄怎么来**（同一句 SQL 只 prepare 一次），SQL 文本、参数顺序、语句先后一律不动 ——
- * 于是行为差异只剩一个：往返次数变少。
+ * 保留「三个薄封装 + 每个写入点原样写自己的 SQL」这个形状是刻意的：同一句 SQL 只 prepare 一次，
+ * SQL 文本、参数顺序、语句先后一律不动 —— 行为差异只剩往返次数变少。
  */
 const all = async (db: ScopeStatements, sql: string, params: SqlParams = []) => db.all(sql, params)
 
@@ -257,6 +257,39 @@ const get = async (db: ScopeStatements, sql: string, params: SqlParams = []) => 
 
 const run = async (db: ScopeStatements, sql: string, params: SqlParams = []) => {
   await db.run(sql, params)
+}
+
+const HISTORY_TIP_FIELD = '__activeHistoryTipV1'
+
+const stampHistoryTip = (envelope: LegacyRow, messages: readonly LegacyRow[]): LegacyRow => {
+  const byId = new Map<string, LegacyRow>()
+  for (const message of messages) {
+    if (typeof message.id === 'string' && message.id.length > 0) {
+      byId.set(message.id, message)
+    }
+  }
+  if (byId.size !== messages.length) {
+    delete envelope[HISTORY_TIP_FIELD]
+    return envelope
+  }
+  let id = envelope.rootMessageId
+  let parent: unknown = null
+  delete envelope[HISTORY_TIP_FIELD]
+  if (id === null && messages.length === 0) {
+    envelope[HISTORY_TIP_FIELD] = null
+    return envelope
+  }
+  while (typeof id === 'string' && id.length > 0) {
+    const message = byId.get(id)
+    if (message === undefined || (message.parentId ?? null) !== parent) return envelope
+    byId.delete(id)
+    parent = id
+    id = message.selectedChildId
+  }
+  if (parent !== null && (id === undefined || id === null)) {
+    envelope[HISTORY_TIP_FIELD] = parent
+  }
+  return envelope
 }
 
 /** 会话、消息、块、附件引用的主键集合（供记忆/正文行的前置校验用）。 */
@@ -361,10 +394,20 @@ export const applyStagedToTarget = async (deps: TargetApplyDeps): Promise<Target
   /** 消息里引用到的附件元数据（先写它，`message_attachments` 的外键才立得住）。 */
   const referencedMeta = new Map<string, LegacyRow>()
 
+  const totalStagedSessions = deps.onSessionApplied !== undefined
+    ? await staging.count('sessions').catch(() => 0)
+    : 0
+  const EMPTY_KEY_SET: ReadonlySet<string> = new Set<string>()
   const binaryWitness: StagedTargetBinaryWitness[] = []
   await deps.driver.transaction(async (scope) => {
     // 句柄按 SQL 文本复用，生命周期 = 本次事务（理由见 `preparedStatements.ts` 文件头）。
     const db = createScopeStatements(scope)
+    // 空目标库快速通道：首启升级时四张核心表均为空，免除每会话/每消息的重复存在性探测与派生行空删。
+    const targetInitiallyEmpty =
+      (await get(db, 'SELECT id FROM sessions LIMIT 1')) === undefined &&
+      (await get(db, 'SELECT message_key FROM messages LIMIT 1')) === undefined &&
+      (await get(db, 'SELECT id FROM attachment_meta LIMIT 1')) === undefined &&
+      (await get(db, 'SELECT attachment_id FROM file_objects LIMIT 1')) === undefined
     /**
      * 本事务里的两本「已问过」小账：`attachment_meta` 的存在性和 `sha256 → 附件 id` 的回落查询。
      *
@@ -558,7 +601,7 @@ export const applyStagedToTarget = async (deps: TargetApplyDeps): Promise<Target
         const previous = referencedMeta.get(id)
         if (previous === undefined) {
           referencedMeta.set(id, attachment)
-          await writeAttachmentMeta(id, attachment)
+          await writeAttachmentMeta(id, attachment, targetInitiallyEmpty ? written.attachmentIds.has(id) : undefined)
         } else if (jsonOf(previous) !== jsonOf(attachment)) {
           // 同一 id 两份不同元数据：以哪份为准都是猜，拒绝（不猜）。
           fail(
@@ -608,9 +651,10 @@ export const applyStagedToTarget = async (deps: TargetApplyDeps): Promise<Target
         branch.messageId,
         messages.length,
         sessionVersions.sessions,
-        jsonOf(sessionEnvelopeOf(session)),
+        jsonOf(stampHistoryTip(sessionEnvelopeOf(session), messages)),
       ] as const
-      const existing = await get(db, 'SELECT id FROM sessions WHERE id = ?', [id])
+      const fastFreshSession = targetInitiallyEmpty && !written.sessionIds.has(id)
+      const existing = fastFreshSession ? undefined : await get(db, 'SELECT id FROM sessions WHERE id = ?', [id])
       if (existing !== undefined && deps.preserveExisting === true) {
         fail('sessions', 'id', id, '目标会话已存在：取消导入以保留本机记录')
       }
@@ -634,72 +678,63 @@ export const applyStagedToTarget = async (deps: TargetApplyDeps): Promise<Target
       }
       written.sessionIds.add(id)
 
-      // 覆盖写三步（与仓储同序）：先删不再出现的消息，再把现存消息的 ordinal 挪进停泊区，
-      // 最后写最终 ordinal。少了中间这一步，一次「消息重排」会在逐条 UPDATE 中途撞
-      // `UNIQUE (session_id, ordinal)`。
-      const keep = new Set(messages.map((message, index) => textOf(message.id) ?? `#${index}`))
-      const existingMessages = await all(db, 'SELECT message_key, ordinal FROM messages WHERE session_id = ?', [id])
-      const retainedKeys: string[] = []
-      let parkingBase = messages.length
-      for (const row of existingMessages) {
-        const messageKey = textOf(row.message_key)
-        if (messageKey === null) {
-          fail('messages', 'message_key', id, '目标消息主键不是 TEXT')
-        }
-        const messageId = messageKey.slice(id.length + MESSAGE_KEY_SEPARATOR.length)
-        if (messageKey.startsWith(`${id}${MESSAGE_KEY_SEPARATOR}`) && keep.has(messageId)) {
-          const ordinal = integerOf(row.ordinal)
-          if (ordinal === null || !Number.isSafeInteger(ordinal)) {
-            fail('messages', 'ordinal', messageKey, '目标消息序号不是安全整数')
+      // 覆盖写三步（与仓储同序）：空目标库且本事务首次写该 session 时天然无旧消息，跳过冗余查询与空删。
+      if (!fastFreshSession) {
+        const keep = new Set(messages.map((message, index) => textOf(message.id) ?? `#${index}`))
+        const existingMessages = await all(db, 'SELECT message_key, ordinal FROM messages WHERE session_id = ?', [id])
+        const retainedKeys: string[] = []
+        let parkingBase = messages.length
+        for (const row of existingMessages) {
+          const messageKey = textOf(row.message_key)
+          if (messageKey === null) {
+            fail('messages', 'message_key', id, '目标消息主键不是 TEXT')
           }
-          retainedKeys.push(messageKey)
-          parkingBase = Math.max(parkingBase, ordinal + 1)
-          continue
+          const messageId = messageKey.slice(id.length + MESSAGE_KEY_SEPARATOR.length)
+          if (messageKey.startsWith(`${id}${MESSAGE_KEY_SEPARATOR}`) && keep.has(messageId)) {
+            const ordinal = integerOf(row.ordinal)
+            if (ordinal === null || !Number.isSafeInteger(ordinal)) {
+              fail('messages', 'ordinal', messageKey, '目标消息序号不是安全整数')
+            }
+            retainedKeys.push(messageKey)
+            parkingBase = Math.max(parkingBase, ordinal + 1)
+            continue
+          }
+          await run(db, 'DELETE FROM message_blocks WHERE message_key = ?', [messageKey])
+          await run(db, 'DELETE FROM message_attachments WHERE message_key = ?', [messageKey])
+          await run(db, 'DELETE FROM messages WHERE message_key = ?', [messageKey])
         }
-        await run(db, 'DELETE FROM message_blocks WHERE message_key = ?', [messageKey])
-        await run(db, 'DELETE FROM message_attachments WHERE message_key = ?', [messageKey])
-        await run(db, 'DELETE FROM messages WHERE message_key = ?', [messageKey])
-      }
-      // Park above both existing and final ordinals. Bound updates work on the Web driver's SQL subset.
-      if (retainedKeys.length > 0) {
-        const lastParkedOrdinal = parkingBase + (retainedKeys.length - 1)
-        if (!Number.isSafeInteger(lastParkedOrdinal)) {
-          fail('messages', 'ordinal', id, '目标消息没有安全的临时序号区间')
-        }
-        const park = await db.prepare('UPDATE messages SET ordinal = ? WHERE message_key = ?')
-        for (const [index, key] of retainedKeys.entries()) {
-          await park.run([parkingBase + index, key])
+        // Park above both existing and final ordinals. Bound updates work on the Web driver's SQL subset.
+        if (retainedKeys.length > 0) {
+          const lastParkedOrdinal = parkingBase + (retainedKeys.length - 1)
+          if (!Number.isSafeInteger(lastParkedOrdinal)) {
+            fail('messages', 'ordinal', id, '目标消息没有安全的临时序号区间')
+          }
+          const park = await db.prepare('UPDATE messages SET ordinal = ? WHERE message_key = ?')
+          for (const [index, key] of retainedKeys.entries()) {
+            await park.run([parkingBase + index, key])
+          }
         }
       }
 
-      // 一次 `IN` 批读替代「每条消息一次 SELECT」：本轮对这张表还没写过（删/停泊不增行），
-      // 所以「哪些消息主键已存在」在写第一条之前就能整体问清。批读与逐读在同一事务里等价 ——
-      // 少掉的是每消息一次往返。
-      //
-      // 主键重复（同 id 的两条消息）时**退回逐条探测**：那种数据下「先 INSERT 再 UPDATE」与
-      // 「两条都按不存在处理」结果不同（后者会撞主键），不能为了省往返改变失败面。
       const writableKeys = messages
         .map((message) => textOf(message.id))
         .filter((messageId): messageId is string => messageId !== null && messageId.length > 0)
         .map((messageId) => messageKeyOf(id, messageId))
-      const batched =
-        new Set(writableKeys).size === writableKeys.length
-          ? {
-              existingKeys: await selectExistingIds(
-                db,
-                'SELECT message_key FROM messages WHERE message_key IN ',
-                'message_key',
-                writableKeys,
-              ),
-            }
-          : undefined
+      const uniqueMessageKeys = new Set(writableKeys).size === writableKeys.length
+      const batched = uniqueMessageKeys
+        ? {
+            existingKeys: fastFreshSession
+              ? EMPTY_KEY_SET
+              : await selectExistingIds(
+                  db,
+                  'SELECT message_key FROM messages WHERE message_key IN ',
+                  'message_key',
+                  writableKeys,
+                ),
+          }
+        : undefined
 
-      // 派生行的「先删后写」整段提到逐消息写入之前：删的是**这批消息主键**上的派生行，
-      // 与「每条消息先删自己的派生行再写」在同一事务里的最终状态完全相同（块/附件引用都由
-      // 这条消息派生，彼此不共享键），但把 `2 × 消息数` 次语句压成 `2 × ceil(消息数/256)` 次批删。
-      // 主键重复时退回逐条（见上面 `batched` 的判定）：那种数据下批删与逐删**不等价**的做法
-      // 一律不采用。
-      if (batched !== undefined) {
+      if (batched !== undefined && !fastFreshSession) {
         for (const chunk of chunksOf(writableKeys, SQL_BIND_BATCH_LIMIT)) {
           const placeholders = chunk.map(() => '?').join(', ')
           await run(db, `DELETE FROM message_blocks WHERE message_key IN (${placeholders})`, chunk)
@@ -720,6 +755,16 @@ export const applyStagedToTarget = async (deps: TargetApplyDeps): Promise<Target
         fail('sessions', strayBinary, rowIdOf(row, 'id'), '会话行里有二进制字段，主库该字段没有落点（无法无损搬运）')
       }
       await writeSession(row, index)
+      if (deps.onSessionApplied !== undefined && totalStagedSessions > 0) {
+        const processed = index + 1
+        if (processed === 1 || processed === totalStagedSessions || processed % 4 === 0) {
+          try {
+            deps.onSessionApplied(processed, totalStagedSessions)
+          } catch {
+            /* display observer */
+          }
+        }
+      }
     }
 
     // ② 旧 `files` store 的行：只用来发现「有行但在快照里没有对应账目」的异常。
@@ -742,7 +787,9 @@ export const applyStagedToTarget = async (deps: TargetApplyDeps): Promise<Target
     const attachmentMetaIds = attachmentMetaRows.map((entry) => entry.id)
     const existingAttachmentMeta =
       new Set(attachmentMetaIds).size === attachmentMetaIds.length
-        ? await selectExistingIds(db, 'SELECT id FROM attachment_meta WHERE id IN ', 'id', attachmentMetaIds)
+        ? (targetInitiallyEmpty
+            ? EMPTY_KEY_SET
+            : await selectExistingIds(db, 'SELECT id FROM attachment_meta WHERE id IN ', 'id', attachmentMetaIds))
         : undefined
     for (const { row, id } of attachmentMetaRows) {
       if (written.attachmentIds.has(id)) {
@@ -766,12 +813,14 @@ export const applyStagedToTarget = async (deps: TargetApplyDeps): Promise<Target
     const ledgerFileIds = [...ledgerById.keys()]
     const existingOriginalIds =
       deps.preserveExisting === true
-        ? await selectExistingIds(
-            db,
-            'SELECT attachment_id FROM file_objects WHERE attachment_id IN ',
-            'attachment_id',
-            ledgerFileIds,
-          )
+        ? (targetInitiallyEmpty
+            ? EMPTY_KEY_SET
+            : await selectExistingIds(
+                db,
+                'SELECT attachment_id FROM file_objects WHERE attachment_id IN ',
+                'attachment_id',
+                ledgerFileIds,
+              ))
         : undefined
     for (const [fileId, record] of ledgerById) {
       const origin = textOf(record.origin)

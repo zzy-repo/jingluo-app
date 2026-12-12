@@ -175,7 +175,7 @@ class JingluoNativeModule : Module() {
 
         AsyncFunction("legacyIdbEvidence") { LegacyIdbEvidence.collect(appContext.reactContext?.applicationContext) }
         AsyncFunction("legacyIdbRead") { options: Map<String, Any?>, promise: Promise ->
-            LegacyIdbWebViewReader.read(appContext.reactContext?.applicationContext, appContext.currentActivity, options) { promise.resolve(it) }
+            LegacyIdbWebViewReader.read(appContext.reactContext?.applicationContext, { appContext.currentActivity }, options) { promise.resolve(it) }
         }
         AsyncFunction("legacyIdbSpoolBytes") { LegacyIdbWebViewReader.stagedSpoolBytes() }
         AsyncFunction("legacyIdbPullFrame") { handle: String, seq: Int -> LegacyIdbWebViewReader.pullStagedFrame(handle, seq) }
@@ -198,6 +198,11 @@ class JingluoNativeModule : Module() {
         AsyncFunction("publishBackupRestoreStage") { path: String, stage: String, version: Int -> LegacyBackupPublication.publish(requireContext(), path, stage, version) }
         AsyncFunction("discardBackupRestoreStage") { path: String, stage: String -> LegacyBackupPublication.discard(requireContext(), path, stage) }
         AsyncFunction("legacyFilesDir") { requireContext().filesDir.absolutePath }
+        AsyncFunction("legacyUsableSpaceBytes") {
+            val dir = appContext.reactContext?.applicationContext?.filesDir ?: requireContext().filesDir
+            val usable = dir.usableSpace
+            if (usable >= 0L) usable.toDouble() else null
+        }
         AsyncFunction("legacyBackupList") { filesDir: String -> LegacyBackupArchiveReader.list(filesDir) }
         AsyncFunction("legacyBackupRead") { filesDir: String, name: String -> LegacyBackupArchiveReader.read(filesDir, name) }
         AsyncFunction("legacyBackupSha256") { filesDir: String, name: String -> LegacyBackupArchiveReader.sha256(filesDir, name) }
@@ -675,9 +680,18 @@ class JingluoNativeModule : Module() {
         if (length >= 16 && String(head, 0, 4, Charsets.US_ASCII) == "RIFF" && String(head, 8, 7, Charsets.US_ASCII) == "WEBPVP8") return "image/webp"
         if (length >= 6 && String(head, 0, 6, Charsets.US_ASCII).let { it == "GIF87a" || it == "GIF89a" }) return "image/gif"
         if (length >= 12 && String(head, 4, 4, Charsets.US_ASCII) == "ftyp") {
-            val brand = String(head, 8, 4, Charsets.US_ASCII)
-            if (brand == "avif" || brand == "avis") return "image/avif"
-            if (brand in HEIC_BRANDS) return "image/heic"
+            val major = String(head, 8, 4, Charsets.US_ASCII)
+            if (major == "avif" || major == "avis") return "image/avif"
+            val rawBoxSize = ((head[0].toInt() and 0xFF) shl 24) or ((head[1].toInt() and 0xFF) shl 16) or
+                ((head[2].toInt() and 0xFF) shl 8) or (head[3].toInt() and 0xFF)
+            val boxLimit = if (rawBoxSize in 16..length) rawBoxSize else length
+            var offset = 16
+            while (offset + 4 <= boxLimit) {
+                val brand = String(head, offset, 4, Charsets.US_ASCII)
+                if (brand == "avif" || brand == "avis") return "image/avif"
+                offset += 4
+            }
+            if (major in HEIC_BRANDS) return "image/heic"
         }
         if (length >= 26 && head[0] == 0x42.toByte() && head[1] == 0x4D.toByte()) return "image/bmp"
         return null

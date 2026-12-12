@@ -435,3 +435,48 @@ test('文件入口选中实际为 WebP 的 .jpg 图时按魔数识别真实格�
   )
   assert.equal(prepared.mimeType, 'image/webp')
 })
+
+test('readPickedResponsesImage 对缺少尾标 0xFFD9 的 JPEG 在解码器可解码时重编码放行，真截断仍报 corrupt', async () => {
+  const noEoiJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46])
+  const rescuedJpegOut = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0xff, 0xd9])
+
+  const rescued = await responsesImagePicker.readPickedResponsesImage(
+    { name: '2348.jpg', uri: 'file:///app/cache/picked-images/2348.jpg', size: noEoiJpeg.byteLength, mimeType: 'image/jpeg' },
+    true,
+    {
+      readUri: async (uri) => (uri.endsWith('2348.jpg') ? noEoiJpeg : rescuedJpegOut),
+      removeUri: async () => undefined,
+      loadManipulator: async () => ({
+        SaveFormat: { WEBP: 'webp', JPEG: 'jpeg' },
+        ImageManipulator: {
+          manipulate: () => ({
+            renderAsync: async () => ({
+              width: 800,
+              height: 600,
+              saveAsync: async () => ({ uri: 'file:///app/cache/rescued.jpg' }),
+              release() {},
+            }),
+            release() {},
+          }),
+        },
+      }),
+    },
+  )
+  assert.equal(rescued.mimeType, 'image/jpeg')
+  assert.deepEqual(rescued.bytes, rescuedJpegOut)
+
+  await assert.rejects(
+    responsesImagePicker.readPickedResponsesImage(
+      { name: 'broken.jpg', uri: 'file:///app/cache/picked-images/broken.jpg', size: noEoiJpeg.byteLength, mimeType: 'image/jpeg' },
+      true,
+      {
+        readUri: async () => noEoiJpeg,
+        removeUri: async () => undefined,
+        loadManipulator: async () => {
+          throw new Error('decode failed')
+        },
+      },
+    ),
+    { reason: 'corrupt' },
+  )
+})

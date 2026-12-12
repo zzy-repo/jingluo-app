@@ -1017,7 +1017,7 @@ test('静态：组合态必须真的挂到输入框上（不是只写注释）',
   assert.match(adapter, /addEventListener\('compositionstart', start\)/)
   assert.match(adapter, /addEventListener\('compositionend', end\)/)
   assert.match(adapter, /shouldSubmitWebEnter\(/)
-  assert.match(source, /onSubmitEditing=\{nativeSubmit \? props.onSubmit : undefined\}/)
+  assert.match(source, /onSubmitEditing=\{nativeSubmit \? (?:props\.onSubmit|handleSubmit) : undefined\}/)
   assert.doesNotMatch(source, /onKeyPress=/)
 })
 

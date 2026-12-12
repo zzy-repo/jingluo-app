@@ -21,11 +21,55 @@ export const ADAPTIVE_DRAIN_CONFIG = Object.freeze({
   maxBoundaryWaitTicks: MAX_BOUNDARY_WAIT_TICKS,
 });
 
-function graphemeSegments(text) {
-  if (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
-    const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
-    return Array.from(segmenter.segment(text), ({ segment, index }) => ({ segment, index }));
+const SHARED_GRAPHEME_SEGMENTER =
+  typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
+    ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+    : null;
+
+function isSimpleStandaloneBmp(code) {
+  // Printable ASCII (0x0020..0x007E) and CJK Unified Ideographs (0x4E00..0x9FFF) all have
+  // UAX #29 Grapheme_Cluster_Break = Other; Other ÷ Other ALWAYS breaks in O(1).
+  return (code >= 0x0020 && code <= 0x007e) || (code >= 0x4e00 && code <= 0x9fff);
+}
+
+function snapToGraphemeBoundary(text, candidateEnd, safeLength) {
+  if (candidateEnd <= 0 || candidateEnd >= safeLength) return candidateEnd;
+  const prevCode = text.charCodeAt(candidateEnd - 1);
+  const nextCode = text.charCodeAt(candidateEnd);
+  if (isSimpleStandaloneBmp(prevCode) && isSimpleStandaloneBmp(nextCode)) {
+    return candidateEnd;
   }
+  // Walk window start back to a clean standalone base boundary so regional indicators / ZWJ runs stay intact
+  let winStart = Math.max(0, candidateEnd - 32);
+  while (winStart > 0 && !isSimpleStandaloneBmp(text.charCodeAt(winStart - 1)) && text.charCodeAt(winStart - 1) !== 0x000a) {
+    winStart -= 1;
+  }
+  const winEnd = Math.min(safeLength, candidateEnd + 32);
+  const slice = text.slice(winStart, winEnd);
+  const relTarget = candidateEnd - winStart;
+
+  if (SHARED_GRAPHEME_SEGMENTER !== null) {
+    for (const { segment, index } of SHARED_GRAPHEME_SEGMENTER.segment(slice)) {
+      if (index >= relTarget) break;
+      if (index < relTarget && index + segment.length > relTarget) {
+        return winStart + index;
+      }
+    }
+    return candidateEnd;
+  }
+
+  const segments = graphemeSegmentsFallback(slice);
+  for (let i = 0; i < segments.length; i += 1) {
+    const item = segments[i];
+    if (item.index >= relTarget) break;
+    if (item.index < relTarget && item.index + item.segment.length > relTarget) {
+      return winStart + item.index;
+    }
+  }
+  return candidateEnd;
+}
+
+function graphemeSegmentsFallback(text) {
   const segments = [];
   let index = 0;
   for (const point of text) {
@@ -223,8 +267,7 @@ export function createPresentationScheduler({
     if (safeLength <= 0) return '';
     let end = Math.min(safeLength, limit);
     if (end < safeLength) {
-      const split = graphemeSegments(pending.slice(0, safeLength)).find(({ index, segment }) => index < end && index + segment.length > end);
-      if (split) end = split.index;
+      end = snapToGraphemeBoundary(pending, end, safeLength);
       if (!finalize) {
         const adjusted = adjustSafeSliceEnd(end);
         if (adjusted.waited) boundaryWaitTicks += 1;

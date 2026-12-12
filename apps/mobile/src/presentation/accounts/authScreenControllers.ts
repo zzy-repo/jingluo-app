@@ -102,6 +102,32 @@ export interface RegisterNavigation {
   readonly onToLogin: () => void
 }
 
+/** 构建认证子路由共享的登录导航适配器（不改变单文件契约断言）。 */
+export const createAuthRouteLoginNavigation = (input: {
+  readonly origin: string
+  readonly dismissTo: (href: string) => void
+  readonly push: (href: string) => void
+  readonly onToRegister: () => void
+  readonly onToLogin: () => void
+}): AuthNavigation => ({
+  onSignedIn: (destination) => input.dismissTo(signedInHrefOf(destination ?? { origin: input.origin })),
+  onToRegister: input.onToRegister,
+  onToLogin: input.onToLogin,
+  onForgotPassword: () =>
+    input.push(
+      input.origin === '' ? '/forgot-password' : `/forgot-password?from=${encodeURIComponent(input.origin)}`,
+    ),
+  onRequireTwoFactor: ({ email, challengeToken }) => {
+    const query =
+      challengeToken !== undefined && challengeToken !== ''
+        ? `email=${encodeURIComponent(email)}&challengeToken=${encodeURIComponent(challengeToken)}`
+        : `email=${encodeURIComponent(email)}`
+    input.push(
+      input.origin === '' ? `/two-factor?${query}` : `/two-factor?${query}&from=${encodeURIComponent(input.origin)}`,
+    )
+  },
+})
+
 export interface LoginController {
   readonly view: LoginViewState
   readonly handlers: {
@@ -113,6 +139,8 @@ export interface LoginController {
     readonly onForgotPassword: () => void
     readonly onToRegister: () => void
     readonly onCopyRequestId: (requestId: string) => Promise<boolean>
+    readonly onBackToLoginFromRegister: (email: string) => void
+    readonly onReset: () => void
   }
 }
 
@@ -172,6 +200,8 @@ export const useLoginController = (
       onForgotPassword: nav.onForgotPassword,
       onToRegister: nav.onToRegister,
       onCopyRequestId,
+      onBackToLoginFromRegister: (email) => dispatch({ type: 'backToLogin', email }),
+      onReset: () => dispatch({ type: 'reset' }),
     },
   }
 }
@@ -207,6 +237,7 @@ export interface RegisterController {
     readonly onSubmit: () => void
     readonly onToLogin: () => void
     readonly onCopyRequestId: (requestId: string) => Promise<boolean>
+    readonly onReset: () => void
   }
 }
 
@@ -298,6 +329,7 @@ export const useRegisterController = (
       onSubmit,
       onToLogin: nav.onToLogin,
       onCopyRequestId,
+      onReset: () => dispatch({ type: 'reset', nowMs: Date.now() }),
     },
   }
 }

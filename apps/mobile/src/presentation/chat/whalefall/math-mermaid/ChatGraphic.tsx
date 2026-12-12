@@ -444,6 +444,7 @@ export function ChatGraphic({
               key={viewerKey}
               testID={nativeSlotTestId(`chat-graphic-viewer-${blockId}`, viewerId)}
               style={{ width: '100%', height, backgroundColor: theme === 'dark' ? '#121316' : '#FFFFFF' }}
+              androidLayerType={heightPx <= 4096 ? 'software' : 'none'}
               source={viewerSource}
               {...isolatedGraphicsProps}
               javaScriptEnabled={false}

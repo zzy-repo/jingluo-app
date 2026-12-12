@@ -1,6 +1,10 @@
 {
   "platforms": ["android"],
   "android": {
-    "modules": ["expo.modules.jingluonative.JingluoNativeModule"]
+    "modules": [
+      "expo.modules.jingluonative.JingluoNativeModule",
+      "expo.modules.jingluonative.LiquidGlassTargetModule",
+      "expo.modules.jingluonative.LiquidGlassLensModule"
+    ]
   }
 }

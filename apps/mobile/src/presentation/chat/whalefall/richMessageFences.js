@@ -1,6 +1,6 @@
 import { admitControlledDocument } from './controlled-html/admission.mjs';
 
-const PREVIEW_DOCUMENT_CACHE_LIMIT = 32;
+const PREVIEW_DOCUMENT_CACHE_LIMIT = 256;
 const previewDocumentCache = new Map();
 
 export function previewDocument(type, source, options) {

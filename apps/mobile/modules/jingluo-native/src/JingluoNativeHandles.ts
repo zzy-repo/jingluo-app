@@ -23,6 +23,7 @@ type JingluoNativeRuntime = {
   readonly legacyIdbPullFrame?: (handle: string, seq: number) => Promise<string>
   readonly legacyIdbReleaseFrames?: (handle: string) => Promise<boolean>
   readonly legacyFilesDir?: () => Promise<unknown>
+  readonly legacyUsableSpaceBytes?: () => Promise<unknown>
   readonly inspectMainDatabase?: (path: string, schemaVersion: number) => Promise<unknown>
   readonly inspectBackupRestoreTarget?: (path: string, schemaVersion: number) => Promise<unknown>
   readonly createBackupRestoreStage?: (path: string) => Promise<string>
@@ -92,6 +93,7 @@ export type JingluoNativeHandles = {
   readonly photoPicker?: JingluoPhotoPickerHandle
   readonly legacyIdb?: JingluoLegacyIdbHandle
   readonly legacyBackup?: JingluoLegacyBackupHandle
+  readonly legacyUsableSpaceBytes?: () => Promise<number | null>
   readonly inspectMainDatabase?: (path: string, schemaVersion: number) => Promise<unknown>
   readonly inspectBackupRestoreTarget?: (path: string, schemaVersion: number) => Promise<unknown>
   readonly createBackupRestoreStage?: (path: string) => Promise<string>
@@ -243,7 +245,7 @@ export const loadJingluoNativeHandles = (runtime?: unknown): JingluoNativeHandle
     } : {}),
   } : undefined
 
-  const { legacyFilesDir, legacyBackupList, legacyBackupRead, legacyBackupSha256 } = native
+  const { legacyFilesDir, legacyBackupList, legacyBackupRead, legacyBackupSha256, legacyUsableSpaceBytes } = native
   const legacyBackup: JingluoLegacyBackupHandle | undefined =
     typeof legacyFilesDir === 'function' && typeof legacyBackupList === 'function' &&
     typeof legacyBackupRead === 'function' && typeof legacyBackupSha256 === 'function' ? {
@@ -253,8 +255,20 @@ export const loadJingluoNativeHandles = (runtime?: unknown): JingluoNativeHandle
       sha256: async (dir: string, name: string) => { const v = await bind(legacyBackupSha256)(dir, name); return typeof v === 'string' ? v : null },
     } : undefined
 
+  const usableSpace = typeof legacyUsableSpaceBytes === 'function'
+    ? async (): Promise<number | null> => {
+        try {
+          const v = await bind(legacyUsableSpaceBytes)()
+          return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : null
+        } catch {
+          return null
+        }
+      }
+    : undefined
+
   return {
     deviceIdentity, checkout, appUpdate, ...optionalBinds(native),
     ...(photoPicker ? { photoPicker } : {}), ...(legacyIdb ? { legacyIdb } : {}), ...(legacyBackup ? { legacyBackup } : {}),
+    ...(usableSpace ? { legacyUsableSpaceBytes: usableSpace } : {}),
   }
 }

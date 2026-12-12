@@ -6,7 +6,7 @@ const RETAIN = 3
 const DAY = 86_400_000
 const STEPS = ['assemble', 'read-persistence', 'migrate', 'enter-ui'] as const
 const OUTCOMES = ['ready', 'blocked', 'recovering', 'version-too-new'] as const
-const CODES = ['assembly-contract', 'assembly-failed', 'missing-port', 'unknown-platform', 'main-database-unverified', 'migration-failed', 'legacy-migration-refused', 'legacy-migration-failed', 'recovery-failed', 'legacy-migration-incomplete', 'legacy-migration-interrupted', 'legacy-migration-interrupted-backup-available'] as const
+const CODES = ['assembly-contract', 'assembly-failed', 'missing-port', 'unknown-platform', 'main-database-unverified', 'migration-failed', 'legacy-migration-refused', 'legacy-migration-failed', 'recovery-failed', 'legacy-migration-incomplete', 'legacy-migration-interrupted', 'legacy-migration-interrupted-backup-available', 'sqlite-open-failed', 'sqlite-pragma-failed', 'sqlite-verify-failed'] as const
 export interface StartupFeedbackPort {
   get(key: string): Promise<string | null>
   set(key: string, value: string): Promise<void>

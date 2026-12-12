@@ -1,6 +1,7 @@
-/** 登录页渲染层：SettingsPageFrame 外壳 + SharedAuthCard 映射。 */
+/** 登录页渲染层：SettingsPageFrame 半透明液态玻璃外壳 + SharedAuthCard 映射。 */
 import type { ReactNode } from 'react'
 
+import { useUiTheme } from '@jingluo/ui-native'
 import { SettingsPageFrame } from '../settings/SettingsPageFrame.js'
 import { AuthScrollContainer, SharedAuthCard } from './AuthGateParts.js'
 import { ACCOUNT_TEST_IDS, testId } from '@jingluo/ui-native/testIDs'
@@ -30,9 +31,10 @@ export interface LoginScreenProps {
 
 export function LoginScreen(props: LoginScreenProps): ReactNode {
   const { view, t } = props
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
   const errorKey = loginErrorCopyKey(view)
   return (
-    <SettingsPageFrame title={t('auth.sheet.title')} backdrop="opaque">
+    <SettingsPageFrame title={t('auth.sheet.title')} backdrop={isLiquidGlass ? 'transparent' : 'opaque'} fitContent={isLiquidGlass}>
       <AuthScrollContainer testID={ACCOUNT_TEST_IDS.loginScreen} insets={props.insets}>
         <SharedAuthCard
           mode="login"

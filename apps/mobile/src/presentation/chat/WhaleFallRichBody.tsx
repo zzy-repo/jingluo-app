@@ -1,12 +1,13 @@
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Pressable, StyleSheet, useWindowDimensions, View } from 'react-native'
 import { SvgXml } from 'react-native-svg'
-import { createContentSurface, toPlatformElement } from '@whalefall/renderer/native'
+import { createContentSurface } from '@whalefall/renderer/native'
 import { itemTestId, useTokens } from '@jingluo/ui-native'
 
 import type { RichCopyPayload } from './RichMessageBody.js'
 import { openExternalUrl } from './chatPlatformAdapter.js'
 import { compileMessageBlocks } from './whalefall/compileMessageBlocks.js'
+import { projectCachedPlatformNode } from './whalefall/platformProjectionCache.js'
 import { ControlledHtml } from './whalefall/controlled-html/ControlledHtml.js'
 import { computeContainBox } from './whalefall/fitLayoutMath.mjs'
 import { FullscreenZoomModal } from './whalefall/FullscreenZoomModal.js'
@@ -25,6 +26,7 @@ export interface WhaleFallRichBodyProps {
   readonly text: string
   readonly streaming: boolean
   readonly visible?: boolean
+  readonly initialContentWidth?: number
   readonly onCopy: (payload: RichCopyPayload) => void
   readonly onDownloadCode: (payload: { readonly fileName: string; readonly text: string }) => void
 }
@@ -285,53 +287,116 @@ const SurfaceSliceGroup = memo(function SurfaceSliceGroup({
     readonly renderBlockItem?: (blockId: string, opts: Record<string, unknown>) => unknown
   } | null
 
+  const appliedRangeRef = useRef<{ handle: unknown; blockCount: number; sliceCount: number }>({
+    handle: null,
+    blockCount: -1,
+    sliceCount: -1,
+  })
+
+  const blockIds = handle === null ? [] : handle.getBlockIds()
+  const sliceItems = handle === null ? [] : handle.getSliceRowItems()
+  const blockCount = blockIds.length
+  const sliceCount = sliceItems.length
+
   useLayoutEffect(() => {
     if (handle === null || rawHandle === null) return
-    const ids = handle.getBlockIds()
-    if (ids.length > 0 && typeof rawHandle.setViewportRange === 'function') {
-      rawHandle.setViewportRange(0, ids.length - 1, 4)
+    if (blockCount > 0 && typeof rawHandle.setViewportRange === 'function') {
+      if (appliedRangeRef.current.handle !== handle || appliedRangeRef.current.blockCount !== blockCount) {
+        rawHandle.setViewportRange(0, blockCount - 1, 4)
+        appliedRangeRef.current.blockCount = blockCount
+      }
     }
-    const slices = handle.getSliceRowItems()
-    if (slices.length > 0 && typeof rawHandle.setSliceViewportRange === 'function') {
-      rawHandle.setSliceViewportRange(0, slices.length - 1, 8)
+    if (sliceCount > 0 && typeof rawHandle.setSliceViewportRange === 'function') {
+      if (appliedRangeRef.current.handle !== handle || appliedRangeRef.current.sliceCount !== sliceCount) {
+        rawHandle.setSliceViewportRange(0, sliceCount - 1, 8)
+        appliedRangeRef.current.sliceCount = sliceCount
+      }
     }
+    appliedRangeRef.current.handle = handle
+  }, [handle, rawHandle, blockCount, sliceCount])
+
+  const rowPrimitives = useMemo(
+    () =>
+      graphicsRuntime
+        ? {
+            ...primitives,
+            renderChatGraphic: (candidate: Record<string, any>) =>
+              React.createElement(ChatGraphic, {
+                key: candidate.nodeId,
+                type: candidate.type,
+                active: visible,
+                prepaint: visible && widthReady,
+                host: graphicsRuntime.host,
+                stage: graphicsRuntime.stage,
+                cacheIndex: graphicsRuntime.cache,
+                source: candidate.source,
+                keyIdentity: candidate.keyIdentity,
+                epoch: candidate.epoch,
+                blockId: candidate.blockId,
+                revision: candidate.revision,
+                theme: candidate.theme,
+                widthPx: candidate.widthPx,
+                heightPx: candidate.heightPx,
+                fontScale: 1,
+                onCopy: copyTextHandler,
+                onDownloadCode,
+              }),
+          }
+        : primitives,
+    [primitives, graphicsRuntime, visible, widthReady, copyTextHandler, onDownloadCode],
+  )
+
+  const projectionOptions = useMemo(
+    () => ({ viewport: 'host' as const, requestAssets: visible }),
+    [visible],
+  )
+
+  const blockRowsCacheRef = useRef<{
+    handle: unknown
+    rowPrimitives: unknown
+    contentWidth: number
+    surfaceTheme: unknown
+    visible: boolean
+    entries: Map<string, { block: Record<string, unknown>; sliceCount: number; rows: readonly ReactNode[] }>
+  }>({
+    handle: null,
+    rowPrimitives: null,
+    contentWidth: -1,
+    surfaceTheme: null,
+    visible: false,
+    entries: new Map(),
   })
 
   if (handle === null || rawHandle === null) return null
 
-  const blockIds = handle.getBlockIds()
-  const sliceItems = handle.getSliceRowItems()
+  const rowCache = blockRowsCacheRef.current
+  if (
+    rowCache.handle !== handle ||
+    rowCache.rowPrimitives !== rowPrimitives ||
+    rowCache.contentWidth !== contentWidth ||
+    rowCache.surfaceTheme !== surfaceTheme ||
+    rowCache.visible !== visible
+  ) {
+    rowCache.handle = handle
+    rowCache.rowPrimitives = rowPrimitives
+    rowCache.contentWidth = contentWidth
+    rowCache.surfaceTheme = surfaceTheme
+    rowCache.visible = visible
+    rowCache.entries.clear()
+  }
 
-  const rowPrimitives = graphicsRuntime
-    ? {
-        ...primitives,
-        renderChatGraphic: (candidate: Record<string, any>) =>
-          React.createElement(ChatGraphic, {
-            key: candidate.nodeId,
-            type: candidate.type,
-            active: visible,
-            prepaint: visible && widthReady,
-            host: graphicsRuntime.host,
-            stage: graphicsRuntime.stage,
-            cacheIndex: graphicsRuntime.cache,
-            source: candidate.source,
-            keyIdentity: candidate.keyIdentity,
-            epoch: candidate.epoch,
-            blockId: candidate.blockId,
-            revision: candidate.revision,
-            theme: candidate.theme,
-            widthPx: candidate.widthPx,
-            heightPx: candidate.heightPx,
-            fontScale: 1,
-            onCopy: copyTextHandler,
-            onDownloadCode,
-          }),
-      }
-    : primitives
+  const inputBlockById = new Map<string, Record<string, unknown>>()
+  for (let i = 0; i < blocks.length; i += 1) {
+    const blk = blocks[i]!
+    if (typeof blk.id === 'string') {
+      inputBlockById.set(blk.id, blk)
+    }
+  }
 
-  const projectionOptions = { viewport: 'host', requestAssets: visible }
+
   const slicesByBlockId = new Map<string, typeof sliceItems[number][]>()
-  for (const sliceItem of sliceItems) {
+  for (let i = 0; i < sliceItems.length; i += 1) {
+    const sliceItem = sliceItems[i]!
     const group = slicesByBlockId.get(sliceItem.blockId)
     if (group !== undefined) {
       group.push(sliceItem)
@@ -341,27 +406,51 @@ const SurfaceSliceGroup = memo(function SurfaceSliceGroup({
   }
 
   const renderedRows: ReactNode[] = []
-  for (const blockId of blockIds) {
+  for (let b = 0; b < blockIds.length; b += 1) {
+    const blockId = blockIds[b]!
+    const inputBlock = inputBlockById.get(blockId)
     const blockSlices = slicesByBlockId.get(blockId)
-    if (blockSlices !== undefined && blockSlices.length > 0 && typeof rawHandle.renderSliceItem === 'function') {
-      for (const sliceItem of blockSlices) {
-        const sliceNode = rawHandle.renderSliceItem(sliceItem.sliceId, projectionOptions)
-        if (sliceNode !== null && sliceNode !== undefined) {
-          renderedRows.push(
-            <View key={sliceItem.sliceId}>{toPlatformElement(sliceNode, rowPrimitives) as ReactNode}</View>,
-          )
-        }
+    const sliceCount = blockSlices?.length ?? 0
+    const cachedBlockRows = inputBlock !== undefined ? rowCache.entries.get(blockId) : undefined
+    if (
+      cachedBlockRows !== undefined &&
+      cachedBlockRows.block === inputBlock &&
+      cachedBlockRows.sliceCount === sliceCount &&
+      cachedBlockRows.rows.length > 0
+    ) {
+      for (let r = 0; r < cachedBlockRows.rows.length; r += 1) {
+        renderedRows.push(cachedBlockRows.rows[r]!)
       }
       continue
     }
-    const viewNode =
-      typeof rawHandle.renderBlockItem === 'function'
-        ? rawHandle.renderBlockItem(blockId, projectionOptions)
-        : handle.getBlockNode(blockId)
-    if (viewNode !== null && viewNode !== undefined) {
-      renderedRows.push(
-        <View key={blockId}>{toPlatformElement(viewNode, rowPrimitives) as ReactNode}</View>,
-      )
+
+    const blockRows: ReactNode[] = []
+    if (blockSlices !== undefined && sliceCount > 0 && typeof rawHandle.renderSliceItem === 'function') {
+      for (let s = 0; s < sliceCount; s += 1) {
+        const sliceItem = blockSlices[s]!
+        const sliceNode = rawHandle.renderSliceItem(sliceItem.sliceId, projectionOptions)
+        if (sliceNode !== null && sliceNode !== undefined) {
+          blockRows.push(
+            <View key={sliceItem.sliceId}>{projectCachedPlatformNode(sliceNode, rowPrimitives)}</View>,
+          )
+        }
+      }
+    } else {
+      const viewNode =
+        typeof rawHandle.renderBlockItem === 'function'
+          ? rawHandle.renderBlockItem(blockId, projectionOptions)
+          : handle.getBlockNode(blockId)
+      if (viewNode !== null && viewNode !== undefined) {
+        blockRows.push(
+          <View key={blockId}>{projectCachedPlatformNode(viewNode, rowPrimitives)}</View>,
+        )
+      }
+    }
+    if (inputBlock !== undefined && blockRows.length > 0) {
+      rowCache.entries.set(blockId, { block: inputBlock, sliceCount, rows: blockRows })
+    }
+    for (let r = 0; r < blockRows.length; r += 1) {
+      renderedRows.push(blockRows[r]!)
     }
   }
 
@@ -438,13 +527,18 @@ export const WhaleFallRichBody = memo(function WhaleFallRichBody({
   text,
   streaming,
   visible = true,
+  initialContentWidth,
   onCopy,
   onDownloadCode,
 }: WhaleFallRichBodyProps): ReactNode {
   const tokens = useTokens()
   const { width: windowWidth, height: windowHeight } = useWindowDimensions()
   const [measuredWidth, setMeasuredWidth] = useState(0)
-  const contentWidth = measuredWidth > 0 ? measuredWidth : Math.max(240, Math.round(windowWidth - 48))
+  const fallbackWidth =
+    typeof initialContentWidth === 'number' && initialContentWidth > 0
+      ? initialContentWidth
+      : Math.max(240, Math.round(windowWidth - 48))
+  const contentWidth = measuredWidth > 0 ? measuredWidth : fallbackWidth
   const maxInlineSvgHeight = Math.round(Math.min(480, Math.max(240, windowHeight * 0.54)))
 
   const themeMode: 'light' | 'dark' =
@@ -482,7 +576,7 @@ export const WhaleFallRichBody = memo(function WhaleFallRichBody({
       }}
       testID={itemTestId('chat', 'whalefallBody', messageId)}
     >
-      {compiled.sections.map((section: any) => {
+      {compiled.sections.map((section: any, sectionIndex: number) => {
         if (section.kind === 'html-or-svg') {
           const doc = section.document as {
             readonly html?: string
@@ -530,12 +624,12 @@ export const WhaleFallRichBody = memo(function WhaleFallRichBody({
 
         return (
           <SurfaceSliceGroup
-            key={section.key}
+            key={`surface-${sectionIndex}`}
             documentId={`${sessionId}:${section.key}`}
             blocks={section.blocks}
             streaming={streaming}
             contentWidth={contentWidth}
-            widthReady={measuredWidth > 0}
+            widthReady={measuredWidth > 0 || (typeof initialContentWidth === 'number' && initialContentWidth > 0)}
             themeMode={themeMode}
             visible={visible}
             onCopy={onCopy}

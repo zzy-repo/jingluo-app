@@ -1,3 +1,5 @@
+import { useUiTheme } from '../theme/useTokens.js'
+import { ClassicToast } from './ToastClassic.js'
 /**
  * 轻提示（Toast）。**纯展示**：没有定时器、没有自动消失。
  *
@@ -21,12 +23,21 @@
  *   · 入场 `:24` + `:72-77`：`animation: enter 0.2s var(--ds-ease-in-out)`，
  *     keyframes `from { opacity: 0; transform: translateY(-8px) }`
  */
-import { useEffect, useRef } from 'react'
-import { Animated, Easing, Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native'
+import { useEffect } from 'react'
+import { Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native'
+import Reanimated, {
+  Easing,
+  useAnimatedStyle,
+  useReducedMotion,
+  useSharedValue,
+  withSpring,
+  withTiming,
+} from 'react-native-reanimated'
 
 import { IconToastError16 } from '../icons/index.js'
 import { TEST_IDS } from '../testIDs.js'
 import { useTokens } from '../theme/useTokens.js'
+import { GlassSurface } from './GlassSurface.js'
 
 import { pickTokens } from '../theme/tokens.js'
 import { elevationStyle } from '../theme/elevation.js'
@@ -91,14 +102,17 @@ const warnMissingTopInset = (component: string): void => {
 }
 
 export function Toast(props: ToastProps) {
+  const uiTheme = useUiTheme()
+  return uiTheme === 'liquid-glass' ? <LiquidGlassToast {...props} /> : <ClassicToast {...props} />
+}
+
+function LiquidGlassToast(props: ToastProps) {
   const tokens = useTokens()
+  const reducedMotion = useReducedMotion() === true
   const tone = props.tone ?? 'info'
   const isDanger = tone === 'danger'
   const { width: windowWidth } = useWindowDimensions()
   const showAction = props.actionLabel !== undefined && props.onAction !== undefined
-  // 顶部安全区由调用方传（`useScreenInsets().top` / `useSafeAreaInsets().top`）：本包取不到 `env()`，
-  // 而「哪套 API 可用」是宿主能力、不是平台身份 —— 按 `Platform.OS` 猜会把 Web 恒算成 0。
-  // 缺省**不叠**（不是叠 0）：假的 0 会把「漏传」伪装成「宿主 inset 就是 0」，见 warnMissingTopInset。
   const topInset = props.topInset
   useEffect(() => {
     if (topInset === undefined) {
@@ -106,29 +120,38 @@ export function Toast(props: ToastProps) {
     }
   }, [topInset])
 
-  // 入场：0 = 起点（透明 + 上移 8px），1 = 静止态。message 变化时重播（新的提示又是"刚出现的一次"）。
-  const enter = useRef(new Animated.Value(0)).current
+  // 入场：Liquid Glass Toast 弹簧缩放（0.8 → 1）+ 淡入上滑，减弱动态时直接落终态
+  const opacity = useSharedValue(reducedMotion ? 1 : 0)
+  const translateY = useSharedValue(reducedMotion ? 0 : -8)
+  const scale = useSharedValue(reducedMotion ? 1 : tokens.motion.toastEnterScale)
   const easeStandard = tokens.motion.easeStandardBezier
   const enterMs = tokens.motion.transitionMs
+
   useEffect(() => {
-    enter.setValue(0)
-    const animation = Animated.timing(enter, {
-      toValue: 1,
-      // `Toast.module.css:24` `animation: enter 0.2s`（= theme.css:24 --ds-transition-duration 0.2s）
+    if (reducedMotion) {
+      opacity.value = 1
+      translateY.value = 0
+      scale.value = 1
+      return
+    }
+    opacity.value = 0
+    translateY.value = -8
+    scale.value = tokens.motion.toastEnterScale
+    const timingCfg = {
       duration: enterMs,
-      // `var(--ds-ease-in-out)` = cubic-bezier(0.4, 0, 0.2, 1)（theme.css:17）
       easing: Easing.bezier(easeStandard[0], easeStandard[1], easeStandard[2], easeStandard[3]),
-      useNativeDriver: true,
-    })
-    animation.start()
-    return () => animation.stop()
-  }, [enter, enterMs, easeStandard, props.message])
+    }
+    opacity.value = withTiming(1, timingCfg)
+    translateY.value = withTiming(0, timingCfg)
+    scale.value = withSpring(1, tokens.motion.springToast)
+  }, [opacity, translateY, scale, enterMs, easeStandard, props.message, reducedMotion, tokens.motion.springToast, tokens.motion.toastEnterScale])
+
+  const toastAnimatedStyle = useAnimatedStyle(() => ({
+    opacity: opacity.value,
+    transform: [{ translateY: translateY.value }, { scale: scale.value }],
+  }))
 
   return (
-    // 定位层 `Toast.module.css:1-10`：fixed / left 0 / right 0 / margin 0 auto（水平居中）。
-    // RN 用绝对定位铺满宽 + alignItems center 取代 `margin: 0 auto`。
-    // `pointer-events`：旧版整条 `.toast` 是 `none`（`:25`），只有链接/动作可点（`:49` / `:65`）→
-    // RN 用 `box-none`（自身不拦、子节点可点）。
     <View
       style={[
         styles.anchor,
@@ -136,84 +159,66 @@ export function Toast(props: ToastProps) {
       ]}
       pointerEvents="box-none"
     >
-      <Animated.View
+      <Reanimated.View
         testID={props.testID ?? TEST_IDS.common.toast}
-        /**
-         * 基准 `92b87a2` 的 `Toast.tsx:45`：容器是 `<div role="status">`。
-         * `accessibilityLiveRegion` 在 react-native-web 上只落成 `aria-live`，**不产生 `role`** ——
-         * 少了它，读屏只播报「有新内容」而拿不到「这是一条状态」，验收脚本也取不到 `role`。
-         * `role` 是 RN 0.72+ 的一等 prop（与 `AuthSegment` 的 `role="tablist"` 同一套），原生端忽略。
-         */
         role="status"
         accessibilityLiveRegion={isDanger ? 'assertive' : 'polite'}
         pointerEvents="box-none"
         style={[
-          styles.toast,
           {
-            // `Toast.module.css:9` `max-width: min(calc(100vw - 28px), 480px)`
             maxWidth: Math.min(windowWidth - TOAST_VIEWPORT_GUTTER, TOAST_MAX_WIDTH),
-            // `padding: 12px 18px`（`:11`）
-            paddingVertical: tokens.space.md,
-            paddingHorizontal: tokens.space.snug,
-            // `border-radius: 12px`（`:12`）
-            borderRadius: tokens.radius.panel,
-            // `border: 1px solid var(--dsw-alias-border-inverted)`（`:13`）
-            borderWidth: 1,
-            borderColor: tokens.color.borderInverted,
-            // `background-color: var(--dsw-alias-toast-bg)`（`:20`）—— 三种语气同一个底
-            backgroundColor: tokens.color.toastBg,
-            // `box-shadow`（`:21-23`）第二层 `0 4px 16px rgba(0,0,0,.1)` 为主，RN 单层近似；
-            // 阴影色取 token（tokens.shadow.popover.shadowColor = #000000），不写字面 hex。
-            // 走 elevationStyle：同一组参数同时产出 RN 五件套与 Web 的 `boxShadow`（R-N-Web 不渲染前四个）。
+            borderRadius: tokens.glass.radius.toast,
             ...elevationStyle({
               color: tokens.shadow.popover.shadowColor,
               offsetHeight: 4,
-              // blur 16 → RN shadowRadius 8（RN 的 radius ≈ CSS blur / 2）
               radius: 8,
               opacity: 0.1,
-              elevation: 6,
+              elevation: 0,
             }),
-            opacity: enter,
-            // keyframes `from { transform: translateY(-8px) }`（`:74-76`）
-            transform: [{ translateY: enter.interpolate({ inputRange: [0, 1], outputRange: [-8, 0] }) }],
           },
+          toastAnimatedStyle,
         ]}
       >
-        {/* 对应 `Toast.module.css:34-43` `.icon`：16×16 / flex-shrink 0 / margin-right 7px /
-            margin-top 3px / `color: var(--dsw-alias-state-error-primary)`。
-            图标本体是 icons 集的 IconToastError16（旧版 `icons.tsx:567`）。 */}
-        {isDanger ? (
-          <View style={styles.icon}>
-            <IconToastError16 size={16} color={tokens.color.danger} />
-          </View>
-        ) : null}
-        {/* 对应 `.toast` 的文字属性（`:14-19`）：14px / 22px / 居中对齐 / color neutral-100；
-            `.error`（`:29-32`）额外把 `text-align` 改成 left。
-            用 RN Text 而不是 AppText：旧版字色是 `--dsw-static-neutral-100`（#f5f5f5），
-            AppText 的 `tone='onAccent'` 是 bluish-00（#ffffff），差一档。 */}
-        <Text
+        <GlassSurface
+          variant="toast"
+          material="regular"
+          surfaceScope="same-window"
+          radius={tokens.glass.radius.toast}
+          pointerEvents="box-none"
           style={[
-            styles.message,
-            { color: tokens.color.toastText, textAlign: isDanger ? 'left' : 'center' },
+            styles.toast,
+            {
+              paddingVertical: tokens.space.md,
+              paddingHorizontal: tokens.space.snug,
+            },
           ]}
-          selectable
         >
-          {props.message}
-        </Text>
-        {showAction ? (
-          // 对应 `Toast.module.css:56-70` `.action`：margin-left 8px / padding 0 / border 0 /
-          // font: inherit（14px/22px）/ `color: var(--dsw-static-blue-400)` / 无底色 / 可点。
-          // 旧版角色是 `<button>`（`Toast.tsx:22`），这里用 Pressable + Text 表达同一个"应用内动作"。
-          <Pressable
-            testID={TEST_IDS.common.toastAction}
-            accessibilityRole="button"
-            style={{ marginLeft: ACTION_MARGIN_LEFT }}
-            onPress={props.onAction ?? (() => undefined)}
+          {isDanger ? (
+            <View style={styles.icon}>
+              <IconToastError16 size={16} color={tokens.color.danger} />
+            </View>
+          ) : null}
+          <Text
+            style={[
+              styles.message,
+              { color: tokens.color.toastText, textAlign: isDanger ? 'left' : 'center' },
+            ]}
+            selectable
           >
-            <Text style={[styles.action, { color: tokens.palette.blue400 }]}>{props.actionLabel ?? ''}</Text>
-          </Pressable>
-        ) : null}
-      </Animated.View>
+            {props.message}
+          </Text>
+          {showAction ? (
+            <Pressable
+              testID={TEST_IDS.common.toastAction}
+              accessibilityRole="button"
+              style={{ marginLeft: ACTION_MARGIN_LEFT }}
+              onPress={props.onAction ?? (() => undefined)}
+            >
+              <Text style={[styles.action, { color: tokens.palette.blue400 }]}>{props.actionLabel ?? ''}</Text>
+            </Pressable>
+          ) : null}
+        </GlassSurface>
+      </Reanimated.View>
     </View>
   )
 }

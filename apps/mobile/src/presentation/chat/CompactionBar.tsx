@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react'
 import { Pressable, StyleSheet, Text, View } from 'react-native'
 
+import { useTokens, useUiTheme } from '@jingluo/ui-native'
 import { COMPACTION_IDS, compactionSectionId } from '@jingluo/ui-native/testIDs'
 import type { CompactionBarActionId, CompactionBarView } from './compactionVisibleState.js'
 
@@ -11,12 +12,31 @@ export interface CompactionBarProps {
 }
 
 export function CompactionBar(props: CompactionBarProps): ReactNode {
+  const tokens = useTokens()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
+  const isDark = tokens.scheme === 'dark'
   const view = props.view
   if (!view.visible) {
     return null
   }
+  const labelColor = isLiquidGlass ? tokens.color.text : LABEL
+  const subColor = isLiquidGlass ? tokens.color.textSecondary : SUB
+  const accentColor = isLiquidGlass ? tokens.color.brandText : ACCENT
+  const borderColor = isLiquidGlass ? (isDark ? 'rgba(216, 230, 255, 0.16)' : 'rgba(15, 23, 42, 0.09)') : BORDER
   return (
-    <View testID={COMPACTION_IDS.bar} style={styles.bar}>
+    <View
+      testID={COMPACTION_IDS.bar}
+      style={[
+        styles.bar,
+        isLiquidGlass
+          ? {
+              borderRadius: 16,
+              borderColor,
+              backgroundColor: isDark ? 'rgba(255, 255, 255, 0.055)' : 'rgba(255, 255, 255, 0.72)',
+            }
+          : null,
+      ]}
+    >
       <Pressable
         testID={COMPACTION_IDS.toggle}
         accessibilityRole="button"
@@ -24,34 +44,34 @@ export function CompactionBar(props: CompactionBarProps): ReactNode {
         onPress={props.onToggleExpanded}
         style={styles.header}
       >
-        <Text style={styles.headline} numberOfLines={1}>
+        <Text style={[styles.headline, { color: labelColor }]} numberOfLines={1}>
           {view.headline}
         </Text>
-        <Text style={styles.toggle}>{view.toggleLabel}</Text>
+        <Text style={[styles.toggle, { color: accentColor }]}>{view.toggleLabel}</Text>
       </Pressable>
       {view.expanded ? (
-        <View style={styles.body}>
-          <Text style={styles.disclosure}>{view.disclosure}</Text>
+        <View style={[styles.body, { borderTopColor: borderColor }]}>
+          <Text style={[styles.disclosure, { color: subColor }]}>{view.disclosure}</Text>
           {view.technical === null ? null : (
-            <Text testID={COMPACTION_IDS.technical} style={styles.technical} numberOfLines={2}>
+            <Text testID={COMPACTION_IDS.technical} style={[styles.technical, { color: subColor }]} numberOfLines={2}>
               {view.technical.label}
             </Text>
           )}
           {view.sections.map((section) => (
             <View key={section.id} testID={compactionSectionId(section.id)} style={styles.section}>
-              <Text style={styles.sectionTitle}>{section.title}</Text>
+              <Text style={[styles.sectionTitle, { color: labelColor }]}>{section.title}</Text>
               {section.empty ? (
-                <Text style={styles.itemEmpty}>{section.emptyHint}</Text>
+                <Text style={[styles.itemEmpty, { color: subColor }]}>{section.emptyHint}</Text>
               ) : (
                 section.items.map((item, index) => (
-                  <Text key={`${section.id}-${index}`} style={styles.item}>
+                  <Text key={`${section.id}-${index}`} style={[styles.item, { color: labelColor }]}>
                     {item}
                   </Text>
                 ))
               )}
             </View>
           ))}
-          <Text style={styles.correctionHint}>{view.correctionHint}</Text>
+          <Text style={[styles.correctionHint, { color: subColor }]}>{view.correctionHint}</Text>
           <View style={styles.actions}>
             {view.actions.map((action) => (
               <Pressable
@@ -61,9 +81,19 @@ export function CompactionBar(props: CompactionBarProps): ReactNode {
                 accessibilityState={{ disabled: action.disabled }}
                 disabled={action.disabled}
                 onPress={() => props.onAction(action.id)}
-                style={action.disabled ? [styles.action, styles.actionDisabled] : styles.action}
+                style={[
+                  styles.action,
+                  isLiquidGlass
+                    ? {
+                        borderRadius: 999,
+                        borderColor,
+                        backgroundColor: isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(15, 23, 42, 0.05)',
+                      }
+                    : null,
+                  action.disabled ? styles.actionDisabled : null,
+                ]}
               >
-                <Text style={styles.actionLabel}>{action.label}</Text>
+                <Text style={[styles.actionLabel, { color: accentColor }]}>{action.label}</Text>
               </Pressable>
             ))}
           </View>

@@ -5,6 +5,8 @@
 import { Slot, Stack, useGlobalSearchParams, usePathname, useRouter } from 'expo-router'
 import type { ReactNode } from 'react'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useTokens, useUiTheme } from '@jingluo/ui-native'
+import { GestureHandlerRootView } from 'react-native-gesture-handler'
 import { useReducedMotion } from 'react-native-reanimated'
 import Constants from 'expo-constants'
 import { AppState, Appearance, BackHandler, Image, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native'
@@ -40,18 +42,19 @@ import { translateUntrusted } from '../../../src/i18n/index.js'
 import { readPersistedTombstones } from '../../../src/services/chat/protection/tombstoneStore.js'
 import { mayRenderMainUi, runStartupSequence, type BootState, type StartupSequenceResult } from '../src/bootstrap/index.js'
 import { createStartupChatHandoff, verifyStartupSessionReadiness, type StartupChatHandoff } from '../src/bootstrap/startupSequence.js'
+import { runWithTransientSqliteRetry } from '../src/bootstrap/transientAssembleRetry.js'
 import { advanceStartupProgress, completeStartupProgress, initialStartupProgress, type StartupProgressReporter } from '../src/bootstrap/startupProgress.js'
 import { ChatScreenPortsProvider } from '../src/presentation/chat/chatScreenPortsContext.js'
 import { getCachedSession } from '../src/presentation/chat/chatSessionCache.js'
 import { BackNavigationProvider } from '../src/shell/backNavigationContext.js'
 import { useSettingsStore } from '../src/presentation/settings/settingsStore.js'
 import { createChatScreenPorts } from '../src/presentation/chat/chatScreenWiring.js'
-import { assembleFullMobileEnvironment, createAbsentLegacyIdbSlotPorts, createMobileObjectBinding, runWebLegacyBridgeAtBoot } from '../src/shell/adapters/productionAssembly.js'
+import { activateNativeCryptoSha256, assembleFullMobileEnvironment, createAbsentLegacyIdbSlotPorts, createMobileObjectBinding, runWebLegacyBridgeAtBoot } from '../src/shell/adapters/productionAssembly.js'
 import type { FullMobileHostInput } from '../src/shell/adapters/productionAssembly.js'
 import { BootDatabaseRefusedError, createBootPorts, describeBootPortDecisions, readLegacyTombstonesForHost } from '../src/shell/adapters/bootPorts.js'
 import { createLegacyMigrationMarkerStore, LEGACY_MIGRATION_MARKER_KEY } from '../src/shell/adapters/legacyMigrationBridge.js'
 import { SHELL_DEVICE_SCOPE_ID } from '../src/shell/deletionTombstoneWiring.js'
-import { createLegacyIdbReadOnlyAccessFromNative } from '../src/shell/adapters/legacyIdbReadOnlyWiring.js'
+import { LEGACY_IDB_PREFER_STAGED_BYTES, createLegacyIdbReadOnlyAccessFromNative } from '../src/shell/adapters/legacyIdbReadOnlyWiring.js'
 import { LegacyStageError } from '../src/shell/adapters/legacyStageError.js'
 import { auditOversizeLegacyStartup, prepareOversizeLegacyStartup } from '../src/shell/adapters/legacyIdbStartupAudit.js'
 import { createSqlSettingsStore } from '../src/shell/adapters/settingsDeps.js'
@@ -202,7 +205,7 @@ const assembleWebEnvironment = async (
   }
   const webLegacySettled = webLegacyProbe.absent || webLegacyMigration?.status === 'migrated' || webLegacyMigration?.status === 'already-migrated'
   const environment = await assembleFullMobileEnvironment({
-    platform: resolveMobilePlatform(),
+    platform: resolveMobilePlatform(), appState: AppState,
     ...(webLegacySettled ? { legacySource: createAbsentLegacyIdbSlotPorts(LEGACY_ABSENT_SOURCE_VERSION) } : {}),
     driver, network, secureStore, files, durableFiles, adapters,
     compactionEndpoints: lab === undefined ? resolveWebCompactionEndpoints(endpointsConfig.contextCompaction) : endpointsConfig.contextCompaction,
@@ -240,6 +243,7 @@ const assembleNativeRecoveryWorkspace = async (
   onSessionLost: () => void, onDegraded: (key: string) => void,
 ): Promise<Awaited<ReturnType<typeof assembleFullMobileEnvironment>>> => {
   const nativeCryptoHost = (await import('../src/infrastructure/platform/native/quickCryptoNative.js')).createQuickCryptoHost()
+  activateNativeCryptoSha256(nativeCryptoHost)
   const driver = await createExpoSqliteDriver({ databaseName: RECOVERY_WORKSPACE_DB })
   try {
     await prepareRecoveryWorkspaceSchema(driver)
@@ -271,8 +275,13 @@ const assembleNativeEnvironment = async (
   const legacyMigrationMarker = createLegacyMigrationMarkerStore(kvOf(LEGACY_MIGRATION_MARKER_KEY))
   const freshInstallMarker = createFreshInstallMarkerStore(kvOf(FRESH_INSTALL_MARKER_KEY))
 
+  // 迁移前即完成原生 C++ SHA-256 流式宿主注册，大幅加速暂存校验、对账指纹与读回摘要。
+  const nativeCryptoHost = (await import('../src/infrastructure/platform/native/quickCryptoNative.js')).createQuickCryptoHost()
+  registerNativeCryptoHost(nativeCryptoHost)
+  activateNativeCryptoSha256(nativeCryptoHost)
+
   const nativeHandles = loadJingluoNativeHandles()
-  const publishStaged = Platform.OS === 'android' && process.env.EXPO_PUBLIC_LEGACY_STAGED_STARTUP_PUBLISH === '1'
+  const publishStaged = Platform.OS === 'android' && process.env.EXPO_PUBLIC_LEGACY_STAGED_STARTUP_PUBLISH !== '0'
   const staged = Platform.OS === 'android' && (publishStaged || process.env.EXPO_PUBLIC_LEGACY_STAGED_STARTUP_AUDIT === '1')
     ? nativeHandles.legacyIdb?.staged : undefined
   let sealedSource: Awaited<ReturnType<typeof prepareOversizeLegacyStartup>> | undefined
@@ -283,6 +292,7 @@ const assembleNativeEnvironment = async (
     exchange: null, webViewOrigin: LEGACY_IDB_WEBVIEW_ORIGIN,
     ...(publishStaged ? { onIdentityEvidence: (identity, locations) => console.warn('[boot] staged legacy identity', { ...identity, locationStates: locations.map((l) => l.status) }) } : {}),
     ...(staged ? { onOversize: (source: Parameters<typeof auditOversizeLegacyStartup>[1]) => { oversizedSource = source } } : {}),
+    ...(publishStaged && staged ? { preferStagedAboveBytes: LEGACY_IDB_PREFER_STAGED_BYTES } : {}),
     timeout: { after: (ms, onTimeout) => { const h = setTimeout(onTimeout, ms); return { cancel: () => clearTimeout(h) } } },
   }))
 
@@ -335,75 +345,78 @@ const assembleNativeEnvironment = async (
     throw BootDatabaseRefusedError.fromFirstRunGate(gate, legacyReadProbe.outcome())
   }
   const driver = gate.driver
-
-  let nativeBridge: FullMobileHostInput['nativeBridge']
-  if (gate.path === 'already-migrated') {
-    reportProgress({ phase: 'verifying' })
-    const marker = gate.preflight.marker?.marker
-    if (marker === undefined) throw new Error('native-bridge-marker-missing')
-    nativeBridge = { sourceVersion: marker.sourceVersion, markerAttemptId: marker.attemptId }
-  } else if (gate.path === 'legacy-data-found') {
-    const source = sealedSource?.source ?? (legacyOutcome?.state === 'found' ? createLegacyReadSourcePort(legacyOutcome.source) : undefined)
-    const settings = sealedSource?.settings ?? (legacyOutcome?.state === 'found' ? { readAll: async () => legacyOutcome.source.settings } : undefined)
-    if (!source || !settings) throw new Error('native-bridge-source-missing')
-    const objects = sealedSource && createMobileObjectBinding({ durableFiles: files }, { hash: sealedSource.checksum.sha256, now: Date.now, readScopeId: () => SHELL_DEVICE_SCOPE_ID })
-    if (sealedSource && !objects) throw new Error('native-staged-object-store-missing')
-    const activeSettings = createSqlSettingsStore(driver, Date.now)
-    reportProgress({ phase: 'migrating' })
-    const migration = await migrateLegacySourceToMainOnNative({
-      driver, source, settings, onTargetPhase: (phase) => reportProgress({ phase }),
-      ...(sealedSource && objects ? {
-        objects, stagedObjects: { ...objects, logicalPathOf: sealedSource.logicalPathOf }, checksum: sealedSource.checksum,
-        settingsTarget: { async writeSetting(key, value) {
-          const targetKey = key === 'chat-demo:theme-preference' ? 'settings.preference.theme' : key
-          if (await activeSettings.read(targetKey) == null) await activeSettings.write(targetKey, value)
-        } },
-      } : {}),
-      scopeId: SHELL_DEVICE_SCOPE_ID,
-    })
-    await sealedSource?.clean().catch(() => undefined)
-    if (migration.status === 'refused' || migration.status === 'failed') {
-      await driver.close().catch(() => undefined)
-      throw new BootDatabaseRefusedError({
-        code: `legacy-migration-${migration.status}`,
-        reason: `旧库迁移${migration.status === 'refused' ? '被拒绝' : '失败'}（${migration.code}）：${migration.message}。旧数据还在手机上，没有被删除。`,
-        preflight: gate.preflight, trace: gate.trace,
+  try {
+    let nativeBridge: FullMobileHostInput['nativeBridge']
+    if (gate.path === 'already-migrated') {
+      reportProgress({ phase: 'verifying' })
+      const marker = gate.preflight.marker?.marker
+      if (marker === undefined) throw new Error('native-bridge-marker-missing')
+      nativeBridge = { sourceVersion: marker.sourceVersion, markerAttemptId: marker.attemptId }
+    } else if (gate.path === 'legacy-data-found') {
+      const source = sealedSource?.source ?? (legacyOutcome?.state === 'found' ? createLegacyReadSourcePort(legacyOutcome.source) : undefined)
+      const settings = sealedSource?.settings ?? (legacyOutcome?.state === 'found' ? { readAll: async () => legacyOutcome.source.settings } : undefined)
+      if (!source || !settings) throw new Error('native-bridge-source-missing')
+      const objects = sealedSource && createMobileObjectBinding({ durableFiles: files }, { hash: sealedSource.checksum.sha256, now: Date.now, readScopeId: () => SHELL_DEVICE_SCOPE_ID })
+      if (sealedSource && !objects) throw new Error('native-staged-object-store-missing')
+      const activeSettings = createSqlSettingsStore(driver, Date.now)
+      reportProgress({ phase: 'migrating' })
+      const migration = await migrateLegacySourceToMainOnNative({
+        driver, source, settings, onTargetPhase: (phase) => reportProgress({ phase }),
+        onTargetProgress: (progress) => reportProgress(progress),
+        ...(nativeHandles.legacyUsableSpaceBytes ? { fallbackUsableSpaceBytes: nativeHandles.legacyUsableSpaceBytes } : {}),
+        ...(sealedSource && objects ? {
+          objects, stagedObjects: { ...objects, logicalPathOf: sealedSource.logicalPathOf }, checksum: sealedSource.checksum,
+          settingsTarget: { async writeSetting(key, value) {
+            const targetKey = key === 'chat-demo:theme-preference' ? 'settings.preference.theme' : key
+            if (await activeSettings.read(targetKey) == null) await activeSettings.write(targetKey, value)
+          } },
+        } : {}),
+        scopeId: SHELL_DEVICE_SCOPE_ID,
       })
+      await sealedSource?.clean().catch(() => undefined)
+      if (migration.status === 'refused' || migration.status === 'failed') {
+        throw new BootDatabaseRefusedError({
+          code: `legacy-migration-${migration.status}`,
+          reason: `旧库迁移${migration.status === 'refused' ? '被拒绝' : '失败'}（${migration.code}）：${migration.message}。旧数据还在手机上，没有被删除。`,
+          preflight: gate.preflight, trace: gate.trace,
+        })
+      }
+      reportProgress({ phase: 'verifying' })
+      const migratedIds = migration.merge?.sessionDecisions.filter(({ kind }) => kind !== 'skip-tombstoned').map(({ targetId }) => targetId)
+      if (migratedIds !== undefined) expectSessions(migratedIds)
+      nativeBridge = await commitVerifiedNativeMigrationReceipt(driver, {
+        sourceVersion: sealedSource?.version ?? await source.version(),
+        ...(migration.status === 'migrated' && migration.attemptId !== undefined ? { markerAttemptId: migration.attemptId } : {}),
+      }, legacyMigrationMarker)
+      console.warn(`[boot] 旧库迁移：${migration.status}` + (migration.status === 'already-migrated' ? `（recovered=${String(migration.recovered)}，journalRepaired=${String(migration.journalRepaired)}）` : ''))
     }
-    reportProgress({ phase: 'verifying' })
-    const migratedIds = migration.merge?.sessionDecisions.filter(({ kind }) => kind !== 'skip-tombstoned').map(({ targetId }) => targetId)
-    if (migratedIds !== undefined) expectSessions(migratedIds)
-    nativeBridge = await commitVerifiedNativeMigrationReceipt(driver, {
-      sourceVersion: sealedSource?.version ?? await source.version(),
-      ...(migration.status === 'migrated' && migration.attemptId !== undefined ? { markerAttemptId: migration.attemptId } : {}),
-    }, legacyMigrationMarker)
-    console.warn(`[boot] 旧库迁移：${migration.status}` + (migration.status === 'already-migrated' ? `（recovered=${String(migration.recovered)}，journalRepaired=${String(migration.journalRepaired)}）` : ''))
-  }
 
-  const adapterAppState = {
-    currentState: () => AppState.currentState,
-    addListener: (event: 'change', listener: (state: unknown) => void) => AppState.addEventListener(event, listener),
+    const adapterAppState = {
+      currentState: () => AppState.currentState,
+      addListener: (event: 'change', listener: (state: unknown) => void) => AppState.addEventListener(event, listener),
+    }
+    const checkoutWiring = createNativeWorkspaceCheckout(adapterAppState)
+    if (lab?.attachment !== false) {
+      const { requireOptionalNativeModule } = await import('expo-modules-core')
+      const { createSpecializedAttachmentHost } = await import('../src/shell/adapters/specializedAttachmentHost.js')
+      const module = requireOptionalNativeModule<import('../src/shell/adapters/specializedAttachmentHost.js').SpecializedAttachmentModule>('JingluoSpecializedAttachment')
+      registerNativeAttachmentHost(createSpecializedAttachmentHost(module) ?? null)
+    } else { registerNativeAttachmentHost(null) }
+    setAttachmentSdkEnabled(lab?.attachment ?? true)
+    return await assembleFullMobileEnvironment({
+      platform: resolveMobilePlatform(), appState: AppState, registry: productionPortRegistry,
+      ...(gate.path === 'fresh-install-record' ? { legacySource: createAbsentLegacyIdbSlotPorts(LEGACY_ABSENT_SOURCE_VERSION) } : {}),
+      ...(nativeBridge === undefined ? {} : { nativeBridge }),
+      driver, network, secureStore, files, exportCache: createNativeExportCacheIo(), ...checkoutWiring,
+      backupCryptoHost: nativeCryptoHost, baseUrl: lab?.origin ?? resolveConsumeBaseUrl(),
+      announcementBaseUrls: [endpointsConfig.download.primaryBase, endpointsConfig.download.fallbackBase],
+      translate: (key) => translateUntrusted(key), onSessionLost, onDegraded,
+      compactionEndpoints: endpointsConfig.contextCompaction, ...bootPorts.hostInputs,
+    })
+  } catch (error) {
+    await driver.close().catch(() => undefined)
+    throw error
   }
-  const checkoutWiring = createNativeWorkspaceCheckout(adapterAppState)
-  const nativeCryptoHost = (await import('../src/infrastructure/platform/native/quickCryptoNative.js')).createQuickCryptoHost()
-  registerNativeCryptoHost(nativeCryptoHost)
-  if (lab?.attachment !== false) {
-    const { requireOptionalNativeModule } = await import('expo-modules-core')
-    const { createSpecializedAttachmentHost } = await import('../src/shell/adapters/specializedAttachmentHost.js')
-    const module = requireOptionalNativeModule<import('../src/shell/adapters/specializedAttachmentHost.js').SpecializedAttachmentModule>('JingluoSpecializedAttachment')
-    registerNativeAttachmentHost(createSpecializedAttachmentHost(module) ?? null)
-  } else { registerNativeAttachmentHost(null) }
-  setAttachmentSdkEnabled(lab?.attachment ?? true)
-  return assembleFullMobileEnvironment({
-    platform: resolveMobilePlatform(), appState: AppState, registry: productionPortRegistry,
-    ...(gate.path === 'fresh-install-record' ? { legacySource: createAbsentLegacyIdbSlotPorts(LEGACY_ABSENT_SOURCE_VERSION) } : {}),
-    ...(nativeBridge === undefined ? {} : { nativeBridge }),
-    driver, network, secureStore, files, exportCache: createNativeExportCacheIo(), ...checkoutWiring,
-    backupCryptoHost: nativeCryptoHost, baseUrl: lab?.origin ?? resolveConsumeBaseUrl(),
-    announcementBaseUrls: [endpointsConfig.download.primaryBase, endpointsConfig.download.fallbackBase],
-    translate: (key) => translateUntrusted(key), onSessionLost, onDegraded,
-    compactionEndpoints: endpointsConfig.contextCompaction, ...bootPorts.hostInputs,
-  })
 }
 
 const createProductionHostLoader = (
@@ -413,11 +426,11 @@ const createProductionHostLoader = (
   const host = resolveHostKind()
   let isolated = false
   const environment = host === 'web'
-    ? await assembleWebEnvironment(onSessionLost, onDegraded)
+    ? await runWithTransientSqliteRetry(() => assembleWebEnvironment(onSessionLost, onDegraded))
     : Platform.OS === 'android'
       ? await openSelectedWorkspace({
           control: recoveryWorkspaceControl(),
-          primary: () => assembleNativeEnvironment(onSessionLost, onDegraded, reportProgress, expectSessions),
+          primary: () => runWithTransientSqliteRetry(() => assembleNativeEnvironment(onSessionLost, onDegraded, reportProgress, expectSessions)),
           isolated: () => assembleNativeRecoveryWorkspace(onSessionLost, onDegraded),
           onPrimaryFailure: (error) => {
             if (!(error instanceof BootDatabaseRefusedError) || !canUseRecoveryWorkspaceFor(error.code)) return false
@@ -510,6 +523,15 @@ const readSessionIdParam = (raw: string | string[] | undefined): string | null =
 
 const Shell = (): ReactNode => null
 
+const ThemeRootSurface = ({ children }: { readonly children: ReactNode }): ReactNode => {
+  const tokens = useTokens()
+  return (
+    <GestureHandlerRootView style={[styles.flex, { backgroundColor: tokens.color.bg }]}>
+      <View collapsable={false} style={styles.flex}>{children}</View>
+    </GestureHandlerRootView>
+  )
+}
+
 const LoadingScreen = ({ snapshot, reducedMotion }: { readonly snapshot: typeof initialStartupProgress; readonly reducedMotion: boolean }): ReactNode => (
   <View style={[styles.centered, styles.startupSurface]} testID="boot.loading">
     <Image source={require('../assets/startup-whale.png')} style={styles.startupArtwork} resizeMode="contain" accessible={false} />
@@ -529,14 +551,36 @@ function AppShellLayout(): ReactNode {
   const params = useGlobalSearchParams<{ sessionId?: string }>()
   const pathname = usePathname()
   const reducedMotion = useReducedMotion()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
   const routeSessionId = readSessionIdParam(params.sessionId)
+  const [optimisticSwitch, setOptimisticSwitch] = useState<{
+    readonly fromRoute: string | null
+    readonly target: string | null
+  } | null>(null)
+  const effectiveRouteSessionId =
+    pathname === '/' && optimisticSwitch !== null && optimisticSwitch.fromRoute === routeSessionId
+      ? optimisticSwitch.target
+      : routeSessionId
+  useLayoutEffect(() => {
+    if (optimisticSwitch !== null && optimisticSwitch.fromRoute !== routeSessionId) {
+      setOptimisticSwitch(null)
+    }
+  }, [optimisticSwitch, routeSessionId])
+  const handleOptimisticSessionSwitch = useCallback(
+    (target: string | null): void => {
+      const normalized = target === null || target === '' || target === 'new' ? null : target
+      if (normalized === routeSessionId) return
+      setOptimisticSwitch({ fromRoute: routeSessionId, target: normalized })
+    },
+    [routeSessionId],
+  )
   const lastChatSessionId = useRef<string | null>(null)
-  const activeSessionId = resolveActiveChatSession(pathname, routeSessionId, lastChatSessionId.current)
+  const activeSessionId = resolveActiveChatSession(pathname, effectiveRouteSessionId, lastChatSessionId.current)
   const initialSession = useRef(activeSessionId)
   useLayoutEffect(() => {
     initialSession.current = activeSessionId
-    if (pathname === '/') lastChatSessionId.current = routeSessionId
-  }, [activeSessionId, pathname, routeSessionId])
+    if (pathname === '/') lastChatSessionId.current = effectiveRouteSessionId
+  }, [activeSessionId, pathname, effectiveRouteSessionId])
   const insets = useScreenInsets()
   const fullscreenBlurTargetRef = useRef<BlurTargetRef | null>(null)
   const [attempt, setAttempt] = useState(0)
@@ -562,7 +606,6 @@ function AppShellLayout(): ReactNode {
 
   useEffect(() => {
     let alive = true
-    void runStartupRecovery().then((next) => { if (alive) setReport(next) })
     const collectedPhases: BootPhase[] = []
     const onPhase = (phase: BootPhase): void => { collectedPhases.push(phase) }
     const preRegisteredSlots = describePortSlots().filter((slot) => slot.state === 'registered').map((slot) => slot.slot)
@@ -701,11 +744,17 @@ function AppShellLayout(): ReactNode {
     readOnly: gateReadOnly || updateGate.forced || (result !== null && result.state !== 'ready'),
     startupRecovery: report,
     updateGate,
+    retryBoot: retry,
   }
 
   const committedChatPorts = useRef<{ sequence: typeof sequenceResult; insets: typeof insets; sessionId: string | null; ports: ReturnType<typeof resolveChatScreenPorts> } | null>(null)
   const chatPorts = useMemo(() => {
     const previous = committedChatPorts.current
+    if (!runtime.readOnly && previous !== null &&
+        previous.sequence === sequenceResult && previous.insets === insets &&
+        previous.sessionId === activeSessionId && previous.ports !== null) {
+      return previous.ports
+    }
     if (!runtime.readOnly && activeSessionId !== null && previous !== null &&
         previous.sequence === sequenceResult && previous.insets === insets &&
         (previous.sessionId === null || previous.sessionId === activeSessionId) &&
@@ -737,8 +786,8 @@ function AppShellLayout(): ReactNode {
           <VersionTooNewScreen onRetry={retry} />
         ) : null}
         {bootState?.kind !== 'version-too-new' ? (
-          <ChatScreenPortsProvider ports={isReady ? chatPorts : null}>
-            <View style={styles.flex}>
+          <ChatScreenPortsProvider ports={isReady ? chatPorts : null} onOptimisticSessionSwitch={handleOptimisticSessionSwitch}>
+            <ThemeRootSurface>
               <BlurTargetView ref={fullscreenBlurTargetRef} style={styles.flex}>
                 {/*
                   根导航用 Stack，不是 Slot：Slot 没有导航栈，切分组就会把聊天页整个卸掉 —— 背后只剩一片白，
@@ -762,12 +811,20 @@ function AppShellLayout(): ReactNode {
                   />
                   {/* The auxiliary groups are opaque: one native transition, not stacked transparent sheets. */}
                   <Stack.Screen name="(screen)" options={{ animation: reducedMotion ? 'none' : 'fade', animationDuration: 180 }} />
-                  <Stack.Screen name="(auth)" options={{ animation: reducedMotion ? 'none' : 'fade', animationDuration: 180 }} />
+                  <Stack.Screen
+                    name="(auth)"
+                    options={{
+                      presentation: 'transparentModal',
+                      animation: reducedMotion ? 'none' : 'fade',
+                      animationDuration: isLiquidGlass ? 200 : 180,
+                      contentStyle: { backgroundColor: 'transparent' },
+                    }}
+                  />
                 </Stack>
                 <LazyMathWorkHostSlot />
               </BlurTargetView>
               <FullscreenZoomHost blurTarget={fullscreenBlurTargetRef} />
-            </View>
+            </ThemeRootSurface>
           </ChatScreenPortsProvider>
         ) : null}
       </ShellRuntimeProvider>

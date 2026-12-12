@@ -1,4 +1,25 @@
 export { AppText, type AppTextProps, type TextTone, type TextVariant } from './Text.js'
+export {
+  GlassPopoverHost,
+  GlassPopoverScope,
+  GlassProvider,
+  GlassSurface,
+  useGlassHost,
+  useGlassAmbientBackdrop,
+  useGlassControlSheen,
+  useGlassModalBackdropEffect,
+  useGlassPopoverPortal,
+  useGlassViewportInsets,
+  type GlassBackdropRenderParams,
+  type GlassControlSheenParams,
+  type GlassControlSheenTone,
+  type GlassHostAdapter,
+  type GlassPopoverPortal,
+  type GlassProviderProps,
+  type GlassSurfaceProps,
+  type GlassSurfaceScope,
+  type GlassViewportInsets,
+} from './GlassSurface.js'
 export { Button, type ButtonProps, type ButtonVariant } from './Button.js'
 // 纯图标按钮：三档 28/36/44，对齐旧版 IconButton.module.css:52-65。
 // 之前顶栏与输入区各自手写了一份圆按钮，尺寸语法散在两处；统一收口到这里。

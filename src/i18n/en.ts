@@ -68,6 +68,7 @@ export const en = {
   scrollToBottom: 'Back to bottom',
   scrollToBottomHasNew: 'Back to bottom (new content)',
   editMessage: 'Edit message',
+  editInput: 'Edit input',
   regenerate: 'Regenerate',
   continueGenerating: 'Continue',
   waitingForNetwork: 'Waiting for a network connection',
@@ -223,6 +224,8 @@ export const en = {
   settingsLocationRegion: 'Select country or region',
   settingDialogAsideDataOptionLabel: 'Data',
   avatarMenuSettingsDialogThemeItemLabel: 'Theme',
+  settingsUiThemeClassicOption: 'Default',
+  settingsUiThemeLiquidGlassOption: 'Liquid Glass',
   avatarMenuSettingsDialogThemeSelectLightOption: 'Light',
   avatarMenuSettingsDialogThemeSelectDarkOption: 'Dark',
   avatarMenuSettingsDialogThemeSelectSystemOption: 'System',
@@ -264,11 +267,6 @@ export const en = {
   historyExportSelected: 'Export selected',
   historyExportedSelectedCount: 'Exported {count} chats',
   historyImportedOne: 'Imported 1 chat',
-  // Sharing a conversation in (baseline `en.ts:23-25` shareImport keys)
-  shareImport: 'Import shared conversation',
-  shareImportDescription:
-    'Paste a DeepSeek share link — you can keep editing it locally afterwards.',
-  shareImportAction: 'Import',
   shareBrowserConfirm: 'Import this share',
   shareBrowserDescription: 'Import this DeepSeek share to this device?',
   shareProgressOpen: 'Opening the official share link…',
@@ -276,7 +274,6 @@ export const en = {
   shareProgressValidate: 'Validating the conversation and import…',
   shareProgressWrite: 'Saving the conversation…',
   shareAlreadyImported: 'This share was already imported. No conversation was added.',
-  shareLink: 'Official DeepSeek conversation share link',
   shareLoading: 'Importing…',
   shareInvalid: 'Enter a complete HTTPS link with the path /share/share-id.',
   shareUnofficial: 'Only official share links from chat.deepseek.com are supported.',
@@ -289,7 +286,7 @@ export const en = {
   historyImportFromUrl: 'Import from link',
   historyImportUrlStart: 'Import link',
   historyImportUrlDescription:
-    'Paste the DeepSeek export ZIP link; the app downloads it directly (Android app only).',
+    'Paste a DeepSeek export ZIP link or official conversation share link to auto-detect and import.',
   historyImportUrlRestarted:
     'This link does not support resuming, so the download restarted from the beginning.',
   historyImportUrlResumed: 'Resumed from where the last attempt stopped ({done} downloaded).',

@@ -5,6 +5,7 @@
 import { lightTokens, darkTokens } from '@jingluo/design-tokens/tokens'
 import { darkPalette, lightPalette, type PaletteColors } from '@jingluo/design-tokens/palette'
 import { presentation, presentationColors } from '@jingluo/design-tokens/presentation'
+import { getUiTheme, type UiTheme } from './uiThemePreference.js'
 
 // Shared colors are expressed as CSS rgb strings; retain the native hex representation.
 const nativeColor = (value: string): string => value.replace(/^rgb\((\d+),\s*(\d+),\s*(\d+)\)$/, (_, r: string, g: string, b: string) =>
@@ -399,11 +400,126 @@ export interface ShadowTokens {
   readonly inputSession: ShadowToken
   /** 弹层：菜单 / 下拉 / 弹窗（`theme.css:224-226` `--dsw-shadow-lv3`） */
   readonly popover: ShadowToken
+  /** 液态玻璃悬浮大胶囊漫反射阴影（深浅模式均保持悬浮空间感） */
+  readonly glassCapsule: ShadowToken
+  /** 液态玻璃水滴透镜 / 悬浮球紧凑阴影 */
+  readonly glassLens: ShadowToken
   /** 无阴影：暗色输入卡 `box-shadow: none`（`ChatInput.module.css:29-31`） */
   readonly none: ShadowToken
 }
 
+export interface SpringConfig {
+  readonly mass: number
+  readonly stiffness: number
+  readonly damping: number
+}
+
+export type GlassVariant = 'capsule' | 'control' | 'popup' | 'dialog' | 'toast'
+export type GlassMaterial = 'clear' | 'regular' | 'tinted'
+
+export interface GlassLensOptics {
+  /** 实时高斯模糊半径（dp，低半径可保留边缘折射细节） */
+  readonly blurDp: number
+  /** 透镜边缘折射厚度带宽度（dp） */
+  readonly bevelDp: number
+  /** 边缘最大向内折叠折射位移（dp） */
+  readonly refractionDp: number
+  /** RGB 三通道微色散系数（0 ~ 0.25） */
+  readonly dispersion: number
+  /** 背景色彩饱和度提亮倍率（抵消模糊发灰，1.65 ~ 1.85） */
+  readonly saturation: number
+  /** 双对角菲涅尔镜面亮环强度 */
+  readonly rimIntensity: number
+}
+
+export interface GlassSurfacePalette {
+  /** Tier 1（无实时模糊时）半透明光学冰霜底色 */
+  readonly tier1Bg: string
+  /** Tier 1 抽屉/弹窗大面板冰霜底色 */
+  readonly tier1SheetBg: string
+  /** Tier 1 Toast 深色磨砂底色 */
+  readonly tier1ToastBg: string
+  /** Clear 高透水晶透镜叠层色（顶栏悬浮岛、水滴滑块、回底球） */
+  readonly clearTint: string
+  /** Regular 常规浮层玻璃叠层色（输入主舱、设置浮层、抽屉） */
+  readonly tier2Tint: string
+  /** Tinted 着色宝石蓝玻璃胶囊底色（选中态深度思考 / 智能搜索） */
+  readonly tintedChipTint: string
+  /** Tinted 主行动宝石蓝玻璃球底色（发送 / 停止球） */
+  readonly tintedOrbTint: string
+  /** Tier 2 Toast 实时模糊叠层底色 */
+  readonly tier2ToastTint: string
+  /** 左上迎光侧镜面渐变起始色 */
+  readonly specularTop: string
+  /** 右下背光内反射渐变结束色 */
+  readonly specularBottom: string
+  /** 玻璃基础柔边色 */
+  readonly border: string
+  /** 左上迎光 45° 锐利镜面亮边色 */
+  readonly borderTopHighlight: string
+  /** 右下内反射 45° 次级亮边色 */
+  readonly borderBottomHighlight: string
+  /** 侧向过渡柔边色 */
+  readonly borderSideMuted: string
+  /** 宝石蓝着色玻璃专属高光边色 */
+  readonly tintedBorderHighlight: string
+  /** 凹陷轨道底色（用于分段控制器外槽与内嵌搜索槽） */
+  readonly recessedTrackBg: string
+  /** 首页默认极简弥散光晕主色 */
+  readonly ambientOrbPrimary: string
+  /** 首页默认极简弥散光晕辅色 */
+  readonly ambientOrbSecondary: string
+}
+
+export interface GlassTokens {
+  /** 独立相邻玻璃控件防粘连最小间距 8px（Liquid Glass 规范 >= 8px） */
+  readonly minControlGap: number
+  /** 各浮层/容器对应 Liquid Glass 圆角阶梯 */
+  readonly radius: {
+    readonly toast: number
+    readonly popup: number
+    readonly popover: number
+    readonly card: number
+    readonly dialog: number
+    readonly pill: number
+  }
+  /** Tier 2 expo-blur 兜底强度档位（压低模糊强度以避免洗灰） */
+  readonly blurIntensity: {
+    readonly control: number
+    readonly capsule: number
+    readonly popup: number
+    readonly toast: number
+  }
+  /** Tier 3 / 原生 RenderNode 光学透镜物理参数 */
+  readonly optics: {
+    readonly clear: GlassLensOptics
+    readonly regular: GlassLensOptics
+    readonly tinted: GlassLensOptics
+  }
+  readonly surface: GlassSurfacePalette
+}
+
 export interface MotionTokens {
+  /** Liquid Glass 按压弹簧（omega: 16, zeta: 0.6, mass: 1 等效） */
+  readonly springPress: SpringConfig
+  /** Liquid Glass 滑动透镜弹簧（omega: 14, zeta: 0.75, mass: 1 等效） */
+  readonly springSlide: SpringConfig
+  /** Liquid Glass 水滴膨胀与融合高响应弹簧 */
+  readonly springLiquid: SpringConfig
+  /** Liquid Glass Toast 入场弹簧（mass: 1, stiffness: 256, damping: 19.2） */
+  readonly springToast: SpringConfig
+  /** 普通扁平按钮按压微缩倍率 0.97 */
+  readonly pressScale: number
+  /** 液态玻璃控件按压凝胶鼓起倍率 1.05（对标原站 Press Swell） */
+  readonly pressSwellScale: number
+  /** Dialog 入场初始缩放 0.92 / 退场目标缩放 0.97 / 退场时长 150ms */
+  readonly dialogEnterScale: number
+  readonly dialogExitScale: number
+  readonly dialogExitMs: number
+  /** Toast 入场初始缩放 0.8 / 退场目标缩放 1.03 / 退场时长 150ms */
+  readonly toastEnterScale: number
+  readonly toastExitScale: number
+  readonly toastExitMs: number
   /** 按压反馈 110ms（`motion.css:27` `--motion-duration-press`）；与 `pressMs` 同值，保留旧名给既有消费点 */
   readonly pressDurationMs: number
   /** 按压反馈 110ms（`motion.css:27` `--motion-duration-press`） */
@@ -649,6 +765,7 @@ export interface ReadingTypeSet {
 
 export interface Tokens {
   readonly scheme: ColorScheme
+  readonly uiTheme: UiTheme
   readonly color: ColorTokens
   /** 原始调色板梯级（旧版 `--dsw-static-*`），只在 alias 里没有对应语义时才用 */
   readonly palette: PaletteTokens
@@ -662,6 +779,7 @@ export interface Tokens {
   readonly control: ControlTokens
   readonly shadow: ShadowTokens
   readonly motion: MotionTokens
+  readonly glass: GlassTokens
 }
 
 /**
@@ -850,6 +968,20 @@ const shadowLight: ShadowTokens = Object.freeze({
     shadowRadius: 16,
     elevation: 12,
   }),
+  glassCapsule: Object.freeze({
+    shadowColor: '#000000',
+    shadowOffset: Object.freeze({ width: 0, height: 8 }),
+    shadowOpacity: 0.06,
+    shadowRadius: 20,
+    elevation: 0,
+  }),
+  glassLens: Object.freeze({
+    shadowColor: '#000000',
+    shadowOffset: Object.freeze({ width: 0, height: 2 }),
+    shadowOpacity: 0.055,
+    shadowRadius: 10,
+    elevation: 0,
+  }),
   /** 无阴影：暗色输入卡 `box-shadow: none`（`ChatInput.module.css:29-31`）用这个 */
   none: Object.freeze({
     shadowColor: nativeColor(paletteLight.black),
@@ -867,10 +999,36 @@ const shadowDark: ShadowTokens = Object.freeze({
   inputSession: shadowLight.inputSession,
   /** `--dsw-shadow-lv3` 定义在 `body` 上，暗色块（theme.css:169-218）没有覆盖它，沿用浅色值 */
   popover: shadowLight.popover,
+  glassCapsule: Object.freeze({
+    shadowColor: '#000000',
+    shadowOffset: Object.freeze({ width: 0, height: 12 }),
+    shadowOpacity: 0.42,
+    shadowRadius: 22,
+    elevation: 0,
+  }),
+  glassLens: Object.freeze({
+    shadowColor: '#000000',
+    shadowOffset: Object.freeze({ width: 0, height: 6 }),
+    shadowOpacity: 0.36,
+    shadowRadius: 12,
+    elevation: 0,
+  }),
   none: shadowLight.none,
 })
 
 const motion: MotionTokens = Object.freeze({
+  springPress: Object.freeze({ mass: 1, stiffness: 256, damping: 19.2 }),
+  springSlide: Object.freeze({ mass: 1, stiffness: 196, damping: 21 }),
+  springLiquid: Object.freeze({ mass: 0.9, stiffness: 280, damping: 18 }),
+  springToast: Object.freeze({ mass: 1, stiffness: 256, damping: 19.2 }),
+  pressScale: 0.97,
+  pressSwellScale: 1.05,
+  dialogEnterScale: 0.92,
+  dialogExitScale: 0.97,
+  dialogExitMs: 150,
+  toastEnterScale: 0.8,
+  toastExitScale: 1.03,
+  toastExitMs: 150,
   // motion.css:27 --motion-duration-press: 110ms
   pressDurationMs: 110,
   // motion.css:27 --motion-duration-press: 110ms
@@ -878,7 +1036,7 @@ const motion: MotionTokens = Object.freeze({
   // motion.css:28 --motion-duration-fade: 180ms
   fadeMs: 180,
   // motion.css:30 --motion-duration-drawer: 240ms（:31-32 base/slow 同为 240ms）
-  drawerMs: 240,
+  drawerMs: 280,
   // theme.css:24 --ds-transition-duration: 0.2s
   transitionMs: 200,
   // theme.css:25 --ds-transition-duration-slow: 0.3s
@@ -888,7 +1046,7 @@ const motion: MotionTokens = Object.freeze({
   // motion.css:15 --motion-ease-ios
   easeIos: 'cubic-bezier(0.32,0.72,0,1)',
   // motion.css:26 --motion-ease-drawer
-  easeDrawer: 'cubic-bezier(0.25,0.46,0.15,1)',
+  easeDrawer: 'cubic-bezier(0.22,1,0.36,1)',
   // RN 侧新增，旧版无对应令牌（旧版靠 CSS animation，没有时长令牌可引）
   cursorPulseMs: 900,
   // RN 侧新增，旧版无对应令牌（Toast 时长由 ViewModel 计时）
@@ -906,7 +1064,104 @@ const motion: MotionTokens = Object.freeze({
   // motion.css:15 --motion-ease-ios 的四点展开
   easeIosBezier: Object.freeze([0.32, 0.72, 0, 1] as const),
   // motion.css:26 --motion-ease-drawer 的四点展开
-  easeDrawerBezier: Object.freeze([0.25, 0.46, 0.15, 1] as const),
+  easeDrawerBezier: Object.freeze([0.22, 1, 0.36, 1] as const),
+})
+
+const glassRadius = Object.freeze({
+  toast: 22,
+  popup: 24,
+  popover: 26,
+  card: 28,
+  dialog: 38,
+  pill: 4096,
+})
+
+const glassBlurIntensity = Object.freeze({
+  control: 18,
+  capsule: 26,
+  popup: 34,
+  toast: 30,
+})
+
+const glassOptics = Object.freeze({
+  clear: Object.freeze({
+    blurDp: 11,
+    bevelDp: 18,
+    refractionDp: 24,
+    dispersion: 0.085,
+    saturation: 1.78,
+    rimIntensity: 0.96,
+  }),
+  regular: Object.freeze({
+    blurDp: 14,
+    bevelDp: 20,
+    refractionDp: 17,
+    dispersion: 0.06,
+    saturation: 1.72,
+    rimIntensity: 0.88,
+  }),
+  tinted: Object.freeze({
+    blurDp: 7.5,
+    bevelDp: 16,
+    refractionDp: 16,
+    dispersion: 0.065,
+    saturation: 1.75,
+    rimIntensity: 0.92,
+  }),
+})
+
+const glassLight: GlassTokens = Object.freeze({
+  minControlGap: 8,
+  radius: glassRadius,
+  blurIntensity: glassBlurIntensity,
+  optics: glassOptics,
+  surface: Object.freeze({
+    tier1Bg: 'rgba(255, 255, 255, 0.86)',
+    tier1SheetBg: 'rgba(248, 248, 248, 0.92)',
+    tier1ToastBg: 'rgba(38, 38, 40, 0.88)',
+    clearTint: 'rgba(255, 255, 255, 0.78)',
+    tier2Tint: 'rgba(255, 255, 255, 0.86)',
+    tintedChipTint: 'rgba(0, 0, 0, 0.055)',
+    tintedOrbTint: 'rgba(57, 100, 254, 0.92)',
+    tier2ToastTint: 'rgba(34, 34, 36, 0.78)',
+    specularTop: 'rgba(255, 255, 255, 0)',
+    specularBottom: 'rgba(255, 255, 255, 0)',
+    border: 'rgba(0, 0, 0, 0.055)',
+    borderTopHighlight: 'rgba(255, 255, 255, 0.88)',
+    borderBottomHighlight: 'rgba(0, 0, 0, 0.05)',
+    borderSideMuted: 'rgba(0, 0, 0, 0.045)',
+    tintedBorderHighlight: 'rgba(0, 0, 0, 0.12)',
+    recessedTrackBg: 'rgba(0, 0, 0, 0.045)',
+    ambientOrbPrimary: 'rgba(0, 0, 0, 0)',
+    ambientOrbSecondary: 'rgba(0, 0, 0, 0)',
+  }),
+})
+
+const glassDark: GlassTokens = Object.freeze({
+  minControlGap: 8,
+  radius: glassRadius,
+  blurIntensity: glassBlurIntensity,
+  optics: glassOptics,
+  surface: Object.freeze({
+    tier1Bg: 'rgba(38, 38, 38, 0.84)',
+    tier1SheetBg: 'rgba(30, 30, 30, 0.92)',
+    tier1ToastBg: 'rgba(46, 46, 48, 0.90)',
+    clearTint: 'rgba(38, 38, 38, 0.76)',
+    tier2Tint: 'rgba(34, 34, 34, 0.84)',
+    tintedChipTint: 'rgba(255, 255, 255, 0.12)',
+    tintedOrbTint: 'rgba(86, 134, 254, 0.90)',
+    tier2ToastTint: 'rgba(42, 42, 44, 0.82)',
+    specularTop: 'rgba(255, 255, 255, 0)',
+    specularBottom: 'rgba(255, 255, 255, 0)',
+    border: 'rgba(255, 255, 255, 0.12)',
+    borderTopHighlight: 'rgba(255, 255, 255, 0.14)',
+    borderBottomHighlight: 'rgba(255, 255, 255, 0.08)',
+    borderSideMuted: 'rgba(255, 255, 255, 0.08)',
+    tintedBorderHighlight: 'rgba(255, 255, 255, 0.20)',
+    recessedTrackBg: 'rgba(255, 255, 255, 0.07)',
+    ambientOrbPrimary: 'rgba(0, 0, 0, 0)',
+    ambientOrbSecondary: 'rgba(0, 0, 0, 0)',
+  }),
 })
 
 
@@ -1395,8 +1650,46 @@ const darkColor: ColorTokens = Object.freeze({
   cursor: nativeColor(darkTokens.color.accentText),
 })
 
-const LIGHT: Tokens = Object.freeze({
+const classicMotion: MotionTokens = Object.freeze({
+  ...motion,
+  drawerMs: 240,
+  easeDrawer: 'cubic-bezier(0.25,0.46,0.15,1)',
+  easeDrawerBezier: Object.freeze([0.25, 0.46, 0.15, 1] as const),
+})
+
+const CLASSIC_LIGHT: Tokens = Object.freeze({
   scheme: 'light' as const,
+  uiTheme: 'classic' as const,
+  color: lightColor,
+  palette: paletteLight,
+  space,
+  layout,
+  radius,
+  type,
+  reading,
+  control,
+  shadow: shadowLight,
+  motion: classicMotion,
+  glass: glassLight,
+})
+const CLASSIC_DARK: Tokens = Object.freeze({
+  scheme: 'dark' as const,
+  uiTheme: 'classic' as const,
+  color: darkColor,
+  palette: paletteDark,
+  space,
+  layout,
+  radius,
+  type,
+  reading,
+  control,
+  shadow: shadowDark,
+  motion: classicMotion,
+  glass: glassDark,
+})
+const LIQUID_LIGHT: Tokens = Object.freeze({
+  scheme: 'light' as const,
+  uiTheme: 'liquid-glass' as const,
   color: lightColor,
   palette: paletteLight,
   space,
@@ -1407,9 +1700,11 @@ const LIGHT: Tokens = Object.freeze({
   control,
   shadow: shadowLight,
   motion,
+  glass: glassLight,
 })
-const DARK: Tokens = Object.freeze({
+const LIQUID_DARK: Tokens = Object.freeze({
   scheme: 'dark' as const,
+  uiTheme: 'liquid-glass' as const,
   color: darkColor,
   palette: paletteDark,
   space,
@@ -1420,6 +1715,7 @@ const DARK: Tokens = Object.freeze({
   control,
   shadow: shadowDark,
   motion,
+  glass: glassDark,
 })
 
 /**
@@ -1442,8 +1738,8 @@ const readingTokenCache = new Map<string, Tokens>()
  *
  * 行内代码 / 代码块（`monoInline` / `mono`）也不变：`reading.css:17` 明写两者不参与缩放。
  */
-const withReading = (base: Tokens, selection: ReadingSelection): Tokens => {
-  const key = `${base.scheme}|${selection.size}|${selection.weight}|${selection.line}`
+const withReading = (base: Tokens, selection: ReadingSelection, uiTheme: UiTheme): Tokens => {
+  const key = `${uiTheme}|${base.scheme}|${selection.size}|${selection.weight}|${selection.line}`
   const cached = readingTokenCache.get(key)
   if (cached !== undefined) {
     return cached
@@ -1477,9 +1773,16 @@ const withReading = (base: Tokens, selection: ReadingSelection): Tokens => {
  * 第二个入参是用户的阅读设置：**不给就是旧口径**（`reading` 默认档 = `type` 里那套静态值），
  * 所以模块级 `pickTokens('light')` 的既有调用点行为一字未变。
  */
-export const pickTokens = (scheme: ColorScheme, reading?: ReadingSelection): Tokens => {
-  const base = scheme === 'dark' ? DARK : LIGHT
-  return reading === undefined ? base : withReading(base, reading)
+export const pickTokens = (
+  scheme: ColorScheme,
+  reading?: ReadingSelection,
+  uiTheme: UiTheme = getUiTheme(),
+): Tokens => {
+  const isLiquid = uiTheme === 'liquid-glass'
+  const base = scheme === 'dark'
+    ? (isLiquid ? LIQUID_DARK : CLASSIC_DARK)
+    : (isLiquid ? LIQUID_LIGHT : CLASSIC_LIGHT)
+  return reading === undefined ? base : withReading(base, reading, uiTheme)
 }
 
 /** 系统 `useColorScheme()` 可能返回 null；null 必须按浅色处理（与系统默认外观一致，不许崩） */

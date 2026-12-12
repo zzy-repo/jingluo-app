@@ -15,6 +15,7 @@ export type TxnFileStore = {
   writeBytes(path: string, bytes: Uint8Array): Promise<void>
   remove(path: string): Promise<void>
   list(prefix?: string): Promise<readonly string[]>
+  hashFile?(path: string): Promise<{ readonly byteLength: number; readonly sha256: string }>
 }
 
 /** 原子改名端口（生产 = `createFilePortRename`）。 */

@@ -27,7 +27,7 @@ import {
   restoreRecoveryPoint,
 } from '@jingluo/core/data-protection'
 import { previewFeedback, submitFeedback } from '../../../../src/features/feedback/index.js'
-import { commitImport, exportHistory, inspectArchive, mergeSessions, planImport } from '@jingluo/core/history'
+import { commitImport, exportHistory, exportHistoryStream, inspectArchive, mergeSessions, planImport } from '@jingluo/core/history'
 import { clearSession, recall, update as updateMemory } from '../../../../src/features/memory/index.js'
 import {
   appendMessage,
@@ -223,6 +223,10 @@ export const assembleFeatureContainers = (ports: FeaturePorts) => {
 
   const history = {
     export: (options: Parameters<typeof exportHistory>[1]) => exportHistory(ports.history.export, options),
+    exportStream: (
+      sink: Parameters<typeof exportHistoryStream>[1],
+      options?: Parameters<typeof exportHistoryStream>[2],
+    ) => exportHistoryStream(ports.history.export, sink, options),
     inspect: (entries: Parameters<typeof inspectArchive>[0], limits: Parameters<typeof inspectArchive>[1]) =>
       inspectArchive(entries, limits),
     plan: (

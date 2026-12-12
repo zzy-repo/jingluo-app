@@ -21,7 +21,7 @@
 import { useEffect, useRef, useState, type ReactElement, type ReactNode } from 'react'
 import { Animated, Easing, Image, Pressable, StyleSheet, Text, View } from 'react-native'
 
-import { useTokens } from '../theme/useTokens.js'
+import { useTokens, useUiTheme } from '../theme/useTokens.js'
 import { IconCloseFill14, IconRefreshOutline16, IconWarningOutline16 } from '../icons/index.js'
 import type { Tokens } from '../theme/tokens.js'
 import { CHAT_TOOL_IDS } from './chatToolIds.js'
@@ -347,6 +347,8 @@ export interface FileCardProps {
  */
 export function FileCard(props: FileCardProps): ReactElement {
   const tokens = useTokens()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
+  const isDark = tokens.scheme === 'dark'
   const status = props.status ?? 'done'
   const [brokenThumbnail, setBrokenThumbnail] = useState<string>()
   const thumbnail = props.thumbnailUri !== brokenThumbnail ? props.thumbnailUri : undefined
@@ -387,7 +389,25 @@ export function FileCard(props: FileCardProps): ReactElement {
         style={[
           styles.card,
           {
-            backgroundColor: background,
+            backgroundColor:
+              isLiquidGlass && variant !== 'message'
+                ? status === 'failed'
+                  ? (isDark ? 'rgba(239, 68, 68, 0.16)' : 'rgba(239, 68, 68, 0.09)')
+                  : status === 'pending' || status === 'cancelled'
+                    ? tokens.glass.surface.recessedTrackBg
+                    : props.expanded === true
+                      ? (isDark ? 'rgba(255, 255, 255, 0.12)' : 'rgba(255, 255, 255, 0.88)')
+                      : (isDark ? 'rgba(255, 255, 255, 0.07)' : 'rgba(255, 255, 255, 0.74)')
+                : background,
+            ...(isLiquidGlass && variant !== 'message'
+              ? {
+                  borderWidth: StyleSheet.hairlineWidth,
+                  borderColor:
+                    status === 'failed'
+                      ? (isDark ? 'rgba(255, 122, 122, 0.34)' : 'rgba(239, 68, 68, 0.24)')
+                      : (isDark ? 'rgba(216, 230, 255, 0.18)' : 'rgba(15, 23, 42, 0.09)'),
+                }
+              : {}),
             borderRadius: tokens.radius.lg,
             paddingLeft: PADDING_LEFT,
             paddingRight: props.onRemove === undefined ? PADDING_RIGHT : PADDING_RIGHT_EDITABLE,

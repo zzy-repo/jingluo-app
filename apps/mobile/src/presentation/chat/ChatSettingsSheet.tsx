@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   AccessibilityInfo,
   Animated,
   Easing,
   Image,
   Modal as RNModal,
+  PanResponder,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -25,7 +26,10 @@ import {
   chatBackgroundStyleTestId,
   elevationStyle,
   pickTokens,
+  useGlassAmbientBackdrop,
+  useGlassModalBackdropEffect,
   useTokens,
+  useUiTheme,
 } from '@jingluo/ui-native'
 import { useSettings } from '../../../../../src/services/settings.js'
 import { blurStyleOf, GradientArt, isPresetBackgroundStyle } from './ChatBackgroundLayer.js'
@@ -44,7 +48,7 @@ const BACKGROUND_BLUR_MIN = 0
 const BACKGROUND_BLUR_MAX = 20
 export const DEFAULT_BACKGROUND_BLUR = 0
 
-export const CHAT_BACKGROUND_STYLE_KEYS = ['default', 'mountain', 'sunset', 'forest'] as const
+export const CHAT_BACKGROUND_STYLE_KEYS = ['default', 'mountain', 'sunset', 'forest', 'aurora'] as const
 export type ChatBackgroundStyleKey = (typeof CHAT_BACKGROUND_STYLE_KEYS)[number] | 'custom'
 
 const SHEET_PAGE = Object.freeze({ list: 'list', prompt: 'prompt', background: 'background' } as const)
@@ -87,6 +91,7 @@ const LABELS = {
     chatBackgroundStyleMountain: '远山',
     chatBackgroundStyleSunset: '渐变',
     chatBackgroundStyleForest: '森林',
+    chatBackgroundStyleAurora: '流光',
     chatBackgroundStyleCustom: '自定义',
     chatBackgroundUpload: '上传自定义图片',
     chatBackgroundUploadHint: '只保存在本机，最长边压缩到 1600px',
@@ -123,6 +128,7 @@ const LABELS = {
     chatBackgroundStyleMountain: 'Mountain',
     chatBackgroundStyleSunset: 'Gradient',
     chatBackgroundStyleForest: 'Forest',
+    chatBackgroundStyleAurora: 'Aurora',
     chatBackgroundStyleCustom: 'Custom',
     chatBackgroundUpload: 'Upload a custom image',
     chatBackgroundUploadHint: 'Stored on this device only; longest edge compressed to 1600px',
@@ -144,6 +150,7 @@ const backgroundStyleLabel = (style: ChatBackgroundStyleKey, labels: ChatSetting
     case 'mountain': return labels.chatBackgroundStyleMountain
     case 'sunset': return labels.chatBackgroundStyleSunset
     case 'forest': return labels.chatBackgroundStyleForest
+    case 'aurora': return labels.chatBackgroundStyleAurora
     case 'custom': return labels.chatBackgroundStyleCustom
     default: return labels.chatBackgroundStyleDefault
   }
@@ -196,6 +203,7 @@ function SheetButton(props: {
   readonly onPress: () => void
 }) {
   const tokens = useTokens()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
   const isPrimary = props.tone === 'primary'
   return (
     <Pressable
@@ -215,8 +223,12 @@ function SheetButton(props: {
           borderRadius: tokens.radius.pill,
           backgroundColor: isPrimary
             ? (pressed ? tokens.color.primaryHover : tokens.color.accent)
-            : (pressed ? tokens.color.interactiveHover : tokens.color.bgElevated),
-          borderColor: isPrimary ? 'transparent' : tokens.color.border,
+            : isLiquidGlass
+              ? (pressed ? tokens.glass.surface.recessedTrackBg : (tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.08)' : 'rgba(255, 255, 255, 0.78)'))
+              : (pressed ? tokens.color.interactiveHover : tokens.color.bgElevated),
+          borderColor: isLiquidGlass
+            ? (isPrimary ? 'rgba(182, 210, 255, 0.55)' : (tokens.scheme === 'dark' ? 'rgba(216, 230, 255, 0.18)' : 'rgba(15, 23, 42, 0.10)'))
+            : (isPrimary ? 'transparent' : tokens.color.border),
           opacity: props.disabled ? 0.45 : 1,
           transform: [{ scale: pressed && !props.disabled ? 0.96 : 1 }],
         },
@@ -277,15 +289,17 @@ function SettingsSlider(props: {
         onResponderMove={onResponder}
         style={[styles.sliderTouch, props.disabled ? styles.disabled : null]}
       >
-        <View style={[styles.sliderTrack, { backgroundColor: tokens.color.interactiveHover }]} />
+        <View style={[styles.sliderTrack, { backgroundColor: tokens.glass.surface.recessedTrackBg }]}>
+          <View style={{ width: `${Math.round(ratio * 100)}%`, height: '100%', borderRadius: SLIDER_TRACK / 2, backgroundColor: tokens.color.accent }} />
+        </View>
         <View
           style={[
             styles.sliderThumb,
             {
               left: Math.max(0, ratio * trackWidth - SLIDER_THUMB / 2),
-              backgroundColor: tokens.palette.bluish00,
-              borderColor: tokens.color.borderThin,
-              shadowColor: tokens.palette.bluish1000,
+              backgroundColor: tokens.scheme === 'dark' ? '#eef4ff' : '#ffffff',
+              borderColor: tokens.scheme === 'dark' ? 'rgba(156, 192, 255, 0.7)' : 'rgba(57, 100, 254, 0.28)',
+              shadowColor: tokens.color.accent,
             },
           ]}
         />
@@ -317,6 +331,8 @@ function TileCheckBadge() {
 export function ChatSettingsSheet(props: ChatSettingsSheetProps): ReactNode {
   const I18N = useChatSettingsLabels()
   const tokens = useTokens()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
+  const sheetAmbient = useGlassAmbientBackdrop(tokens.scheme === 'dark')
   const { width: windowWidth } = useWindowDimensions()
   const narrow = windowWidth <= 360
   const panelWidth = Math.min(windowWidth, PANEL_MAX_WIDTH)
@@ -328,6 +344,7 @@ export function ChatSettingsSheet(props: ChatSettingsSheetProps): ReactNode {
 
   const progress = useRef(new Animated.Value(0)).current
   const [mounted, setMounted] = useState(props.visible)
+  useGlassModalBackdropEffect(mounted)
   const drawerMs = tokens.motion.drawerMs
   const drawerEase = tokens.motion.easeDrawerBezier
   useEffect(() => {
@@ -349,11 +366,21 @@ export function ChatSettingsSheet(props: ChatSettingsSheetProps): ReactNode {
     return () => animation.stop()
   }, [props.visible, mounted, progress, drawerMs, drawerEase, tokens.motion.reducedMs])
 
+  const dragY = useRef(new Animated.Value(0)).current
+  const scrollOffsetYRef = useRef(0)
+  const startedInHeaderRef = useRef(false)
+  useEffect(() => {
+    if (props.visible) {
+      dragY.setValue(0)
+      scrollOffsetYRef.current = 0
+    }
+  }, [dragY, props.visible])
+
   const panelMotion = {
     opacity: progress,
     transform: [
-      { translateY: progress.interpolate({ inputRange: [0, 1], outputRange: [8, 0] }) },
-      { scale: progress.interpolate({ inputRange: [0, 1], outputRange: [0.97, 1] }) },
+      { translateY: Animated.add(progress.interpolate({ inputRange: [0, 1], outputRange: [42, 0] }), dragY) },
+      { scale: progress.interpolate({ inputRange: [0, 1], outputRange: [0.985, 1] }) },
     ],
   }
 
@@ -387,6 +414,58 @@ export function ChatSettingsSheet(props: ChatSettingsSheetProps): ReactNode {
     if (page === SHEET_PAGE.background) background.onDiscard?.()
     props.onClose()
   }
+  const closeRef = useRef(close)
+  closeRef.current = close
+  const busyRef = useRef(promptBusy || backgroundBusy)
+  busyRef.current = promptBusy || backgroundBusy
+
+  const sheetPanResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => false,
+        onMoveShouldSetPanResponderCapture: (_evt, gs) => {
+          if (busyRef.current) return false
+          if (gs.dy <= 8 || gs.dy <= Math.abs(gs.dx) * 1.32) return false
+          return startedInHeaderRef.current || scrollOffsetYRef.current <= 2
+        },
+        onPanResponderGrant: () => {
+          dragY.stopAnimation()
+        },
+        onPanResponderMove: (_evt, gs) => {
+          dragY.setValue(gs.dy >= 0 ? gs.dy : -Math.min(12, Math.sqrt(-gs.dy) * 1.8))
+        },
+        onPanResponderRelease: (_evt, gs) => {
+          if (gs.dy > 84 || (gs.dy > 26 && gs.vy > 0.65)) {
+            Animated.timing(dragY, {
+              toValue: 560,
+              duration: 180,
+              easing: Easing.bezier(0.32, 0, 0.67, 0),
+              useNativeDriver: true,
+            }).start(({ finished }) => {
+              if (finished) closeRef.current()
+            })
+          } else {
+            Animated.spring(dragY, {
+              toValue: 0,
+              damping: 26,
+              stiffness: 290,
+              mass: 0.82,
+              useNativeDriver: true,
+            }).start()
+          }
+        },
+        onPanResponderTerminate: () => {
+          Animated.spring(dragY, {
+            toValue: 0,
+            damping: 26,
+            stiffness: 290,
+            mass: 0.82,
+            useNativeDriver: true,
+          }).start()
+        },
+      }),
+    [dragY],
+  )
 
   const back = (): void => {
     if (promptBusy || backgroundBusy) return
@@ -401,6 +480,19 @@ export function ChatSettingsSheet(props: ChatSettingsSheetProps): ReactNode {
     })
   }
 
+  const isDark = tokens.scheme === 'dark'
+  const orbStyle = isLiquidGlass
+    ? {
+        width: 34,
+        height: 34,
+        borderRadius: 17,
+        backgroundColor: isDark ? 'rgba(38, 38, 38, 0.94)' : 'rgba(255, 255, 255, 0.96)',
+        borderWidth: isDark ? 1 : StyleSheet.hairlineWidth,
+        borderColor: isDark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(0, 0, 0, 0.04)',
+      }
+    : null
+  if (!mounted && !props.visible) return null
+
   return (
     <RNModal
       visible={mounted}
@@ -414,6 +506,7 @@ export function ChatSettingsSheet(props: ChatSettingsSheetProps): ReactNode {
         <Pressable style={StyleSheet.absoluteFill} accessibilityRole="button" accessibilityLabel={I18N.close} disabled={promptBusy || backgroundBusy} onPress={close} />
         <ChatKeyboardViewport pointerEvents="box-none" style={styles.keyboardArea}>
           <Animated.View
+            {...sheetPanResponder.panHandlers}
             style={[
               styles.panel,
               {
@@ -422,19 +515,40 @@ export function ChatSettingsSheet(props: ChatSettingsSheetProps): ReactNode {
                 maxWidth: PANEL_MAX_WIDTH,
                 flexShrink: 1,
                 paddingBottom: panelBottomPadding,
-                backgroundColor: tokens.color.bgElevated,
-                borderTopWidth: 1,
-                borderTopColor: tokens.color.borderSoft,
-                ...elevationStyle({ color: tokens.palette.bluish1000, offsetHeight: -8, radius: 16, opacity: 0.16, elevation: 16 }),
+                ...(isLiquidGlass
+                  ? {
+                      borderTopLeftRadius: 28,
+                      borderTopRightRadius: 28,
+                      backgroundColor: tokens.glass.surface.tier1SheetBg,
+                      borderTopWidth: 1,
+                      borderLeftWidth: 1,
+                      borderRightWidth: 1,
+                      borderTopColor: tokens.glass.surface.borderTopHighlight,
+                      borderLeftColor: tokens.glass.surface.borderTopHighlight,
+                      borderRightColor: tokens.glass.surface.borderSideMuted,
+                      ...elevationStyle({ color: tokens.palette.bluish1000, offsetHeight: -8, radius: 16, opacity: 0.16, elevation: 0 }),
+                    }
+                  : {
+                      borderTopLeftRadius: 20,
+                      borderTopRightRadius: 20,
+                      backgroundColor: tokens.color.bgElevated,
+                      borderTopWidth: 1,
+                      borderTopColor: tokens.color.borderSoft,
+                      ...elevationStyle({ color: tokens.palette.bluish1000, offsetHeight: -8, radius: 16, opacity: 0.16, elevation: 16 }),
+                    }),
               },
               panelMotion,
             ]}
           >
+            {sheetAmbient}
             <View style={styles.panelContent}>
               {page === SHEET_PAGE.background ? null : (
                 <View style={[styles.grabber, { backgroundColor: tokens.color.textMuted }]} />
               )}
               <View
+                onTouchStart={() => { startedInHeaderRef.current = true }}
+                onTouchEnd={() => { startedInHeaderRef.current = false }}
+                onTouchCancel={() => { startedInHeaderRef.current = false }}
                 style={[
                   styles.head,
                   page === SHEET_PAGE.list ? null : styles.headWithBack,
@@ -448,7 +562,7 @@ export function ChatSettingsSheet(props: ChatSettingsSheetProps): ReactNode {
                     accessibilityLabel={I18N.back}
                     onPress={back}
                     hitSlop={tokens.control.hitSlop}
-                    style={({ pressed }) => [styles.headBack, { backgroundColor: pressed ? tokens.color.interactiveHover : 'transparent' }]}
+                    style={({ pressed }) => [styles.headBack, orbStyle, pressed ? { opacity: 0.78 } : (!isLiquidGlass ? { backgroundColor: 'transparent' } : null)]}
                   >
                     <IconChevronLeftOutline14 size={14} color={tokens.color.text} />
                   </Pressable>
@@ -463,14 +577,23 @@ export function ChatSettingsSheet(props: ChatSettingsSheetProps): ReactNode {
                 accessibilityLabel={I18N.close}
                 onPress={close}
                 hitSlop={tokens.control.hitSlop}
-                style={({ pressed }) => [styles.headClose, { backgroundColor: pressed ? tokens.color.interactiveHover : 'transparent' }]}
+                style={({ pressed }) => [styles.headClose, orbStyle, pressed ? { opacity: 0.78 } : (!isLiquidGlass ? { backgroundColor: 'transparent' } : null)]}
               >
                 <IconCloseOutline16 size={14} color={tokens.color.text} />
               </Pressable>
 
-              <ScrollView key={page} style={styles.scroll} keyboardShouldPersistTaps="handled">
+              <ScrollView
+                key={page}
+                style={styles.scroll}
+                overScrollMode="never"
+                bounces={false}
+                scrollEventThrottle={16}
+                onScroll={(e) => { scrollOffsetYRef.current = Math.max(0, e.nativeEvent.contentOffset.y) }}
+                onTouchStart={() => { startedInHeaderRef.current = false }}
+                keyboardShouldPersistTaps="handled"
+              >
                 {page === SHEET_PAGE.list ? (
-                  <View style={styles.list}>
+                  <View style={[styles.list, isLiquidGlass ? { marginHorizontal: tokens.space.md, paddingHorizontal: 0, borderRadius: 18, borderWidth: StyleSheet.hairlineWidth, borderColor: tokens.scheme === 'dark' ? 'rgba(216, 230, 255, 0.14)' : 'rgba(15, 23, 42, 0.08)', backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.05)' : 'rgba(255, 255, 255, 0.62)', overflow: 'hidden' } : null]}>
                     <Pressable
                       testID={CHAT_SETTINGS_IDS.promptRow}
                       accessibilityRole="button"
@@ -519,7 +642,7 @@ export function ChatSettingsSheet(props: ChatSettingsSheetProps): ReactNode {
                       {I18N.promptDescription}
                     </Text>
                     <View style={[styles.personaBody, { paddingHorizontal: bodyPadding }]}>
-                      <View style={[styles.card, { borderColor: cardFocused ? tokens.color.borderStrong : tokens.color.border, backgroundColor: tokens.color.inputBg }]}>
+                      <View style={[styles.card, isLiquidGlass ? { borderRadius: 20, borderWidth: StyleSheet.hairlineWidth, borderColor: cardFocused ? tokens.color.accent : (isDark ? 'rgba(216, 230, 255, 0.16)' : 'rgba(15, 23, 42, 0.09)'), backgroundColor: isDark ? 'rgba(255, 255, 255, 0.055)' : 'rgba(255, 255, 255, 0.76)' } : { borderColor: cardFocused ? tokens.color.borderStrong : tokens.color.border, backgroundColor: tokens.color.inputBg }]}>
                         <TextInput
                           testID={CHAT_SETTINGS_IDS.promptInput}
                           value={props.prompt.draft}
@@ -588,7 +711,7 @@ export function ChatSettingsSheet(props: ChatSettingsSheetProps): ReactNode {
                       accessible
                       accessibilityRole="image"
                       accessibilityLabel={I18N.chatBackgroundPreview}
-                      style={[styles.preview, { borderColor: tokens.color.borderSoft, backgroundColor: tokens.color.bgElevated }]}
+                      style={[styles.preview, isLiquidGlass ? { borderRadius: 18, borderWidth: StyleSheet.hairlineWidth, borderColor: isDark ? 'rgba(216, 230, 255, 0.16)' : 'rgba(15, 23, 42, 0.08)', backgroundColor: isDark ? 'rgba(255, 255, 255, 0.05)' : 'rgba(255, 255, 255, 0.68)' } : { borderColor: tokens.color.borderSoft, backgroundColor: tokens.color.bgElevated }]}
                     >
                       {previewHasLayer && background.imageUri !== null ? (
                         <Image source={{ uri: background.imageUri }} resizeMode="cover" blurRadius={background.blur} style={StyleSheet.absoluteFill} />
@@ -624,7 +747,7 @@ export function ChatSettingsSheet(props: ChatSettingsSheetProps): ReactNode {
                               accessibilityLabel={backgroundStyleLabel(style, I18N)}
                               disabled={!backgroundEnabled}
                               onPress={() => background.onSelectStyle(style)}
-                              style={({ pressed }) => [styles.tile, { width: tileWidth, borderColor: active ? tokens.color.text : 'transparent', opacity: pressed && backgroundEnabled ? 0.85 : 1 }]}
+                              style={({ pressed }) => [styles.tile, { width: tileWidth, borderColor: active ? tokens.color.accent : (isLiquidGlass ? (isDark ? 'rgba(216, 230, 255, 0.12)' : 'rgba(15, 23, 42, 0.07)') : tokens.color.borderSoft), backgroundColor: isLiquidGlass ? (active ? (isDark ? 'rgba(86, 134, 254, 0.18)' : 'rgba(57, 100, 254, 0.08)') : (isDark ? 'rgba(255, 255, 255, 0.04)' : 'rgba(255, 255, 255, 0.56)')) : tokens.color.bgElevated, opacity: pressed && backgroundEnabled ? 0.88 : 1 }]}
                             >
                               <View style={[styles.tileArt, { backgroundColor: tokens.color.interactiveHover }]}>
                                 <GradientArt style={style} width={Math.max(0, tileWidth - 4)} height={64} radius={9} defaultFrom={tokens.color.bgElevated} defaultTo={tokens.color.interactiveHover} />
@@ -646,7 +769,9 @@ export function ChatSettingsSheet(props: ChatSettingsSheetProps): ReactNode {
                         style={({ pressed }) => [
                           styles.upload,
                           {
-                            borderColor: background.style === 'custom' ? tokens.color.text : tokens.color.borderSoft,
+                            borderRadius: isLiquidGlass ? 16 : 12,
+                            borderColor: background.style === 'custom' ? (isLiquidGlass ? tokens.color.accent : tokens.color.text) : (isLiquidGlass ? (isDark ? 'rgba(216, 230, 255, 0.18)' : 'rgba(15, 23, 42, 0.12)') : tokens.color.borderSoft),
+                            backgroundColor: isLiquidGlass ? (isDark ? 'rgba(255, 255, 255, 0.04)' : 'rgba(255, 255, 255, 0.54)') : 'transparent',
                             borderStyle: background.style === 'custom' ? ('solid' as const) : ('dashed' as const),
                             opacity: (background.onUpload === undefined ? 0.45 : 1) * (pressed ? 0.85 : 1),
                           },
@@ -748,7 +873,7 @@ export function ChatSettingsSheet(props: ChatSettingsSheetProps): ReactNode {
 const styles = StyleSheet.create({
   overlay: { flex: 1, justifyContent: 'flex-end' },
   keyboardArea: { width: '100%', flex: 1, justifyContent: 'flex-end', paddingTop: PANEL_TOP_GUTTER },
-  panel: { flexDirection: 'column', overflow: 'hidden', borderTopLeftRadius: 20, borderTopRightRadius: 20 },
+  panel: { flexDirection: 'column', overflow: 'hidden', borderTopLeftRadius: 28, borderTopRightRadius: 28 },
   panelContent: { flexDirection: 'column', flexShrink: 1, minHeight: 0 },
   grabber: { width: 40, height: 4, marginTop: metrics.space.sm, borderRadius: 2, opacity: 0.5, alignSelf: 'center' },
   head: { flexDirection: 'row', alignItems: 'center', marginTop: metrics.space.gap, marginBottom: metrics.space.tight, marginLeft: metrics.space.roomy, marginRight: 52 },

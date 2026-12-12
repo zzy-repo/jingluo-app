@@ -8,7 +8,7 @@ import type { ReactNode } from 'react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { ActivityIndicator, Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
 
-import { useTokens, type Tokens } from '@jingluo/ui-native'
+import { useGlassAmbientBackdrop, useTokens, useUiTheme, type Tokens } from '@jingluo/ui-native'
 import { IconPinOutline16 } from '@jingluo/ui-native/icons'
 
 import { translateUntrusted } from '../../../../src/i18n/index.js'
@@ -42,7 +42,9 @@ export default function SessionsScreen(): ReactNode {
   const runtime = useShellRuntime()
   const router = useRouter()
   const tokens = useTokens()
-  const styles = useMemo(() => createStyles(tokens), [tokens])
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
+  const sessionsAmbient = useGlassAmbientBackdrop(tokens.scheme === 'dark')
+  const styles = useMemo(() => createStyles(tokens, isLiquidGlass), [tokens, isLiquidGlass])
   const activeTextColor = tokens.scheme === 'dark' ? tokens.palette.bluish00 : tokens.color.accent
 
   const params = useLocalSearchParams<{ current?: string; query?: string }>()
@@ -159,14 +161,17 @@ export default function SessionsScreen(): ReactNode {
 
   return (
     <View style={[styles.page, { paddingTop: insets.top, paddingBottom: insets.bottom, backgroundColor: tokens.color.bg }]}>
+      {sessionsAmbient}
       <View style={styles.headerRow}>
         <Text style={styles.title}>会话</Text>
         <View style={styles.rowActions}>
           <Pressable style={styles.action} onPress={onStartNewSession}>
             <Text style={styles.actionText}>{translateUntrusted('newChat')}</Text>
           </Pressable>
-          <Link href="/">
-            <Text style={styles.actionText}>返回聊天</Text>
+          <Link href="/" asChild>
+            <Pressable style={styles.action}>
+              <Text style={styles.actionText}>返回聊天</Text>
+            </Pressable>
           </Link>
         </View>
       </View>
@@ -174,6 +179,7 @@ export default function SessionsScreen(): ReactNode {
       <TextInput
         style={styles.search}
         placeholder="搜索会话（全文）"
+        placeholderTextColor={tokens.color.textMuted}
         value={searchInput}
         onChangeText={(text) => {
           setSearchInput(text)
@@ -238,7 +244,7 @@ export default function SessionsScreen(): ReactNode {
             <View
               style={[
                 styles.row,
-                { backgroundColor: active ? tokens.color.sidebarNavActiveAccent : 'transparent' },
+                !isLiquidGlass ? { backgroundColor: active ? tokens.color.sidebarNavActiveAccent : 'transparent' } : active ? { backgroundColor: tokens.scheme === 'dark' ? 'rgba(86, 134, 254, 0.22)' : 'rgba(57, 100, 254, 0.11)', borderWidth: StyleSheet.hairlineWidth, borderColor: tokens.scheme === 'dark' ? 'rgba(156, 192, 255, 0.34)' : 'rgba(57, 100, 254, 0.22)' } : { backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.04)' : 'rgba(255, 255, 255, 0.62)', borderWidth: StyleSheet.hairlineWidth, borderColor: tokens.scheme === 'dark' ? 'rgba(216, 230, 255, 0.10)' : 'rgba(15, 23, 42, 0.06)' },
               ]}
             >
               <View style={styles.rowMain}>
@@ -335,7 +341,7 @@ export default function SessionsScreen(): ReactNode {
   )
 }
 
-const createStyles = (tokens: Tokens) =>
+const createStyles = (tokens: Tokens, isLiquidGlass: boolean) =>
   StyleSheet.create({
     page: { flex: 1, backgroundColor: tokens.color.bg },
     headerRow: {
@@ -354,22 +360,31 @@ const createStyles = (tokens: Tokens) =>
       height: 44,
       marginHorizontal: 16,
       marginTop: 8,
-      paddingHorizontal: 10,
+      marginBottom: 4,
+      paddingHorizontal: 14,
       borderRadius: 100,
-      backgroundColor: tokens.color.inputFill,
+      ...(isLiquidGlass
+        ? {
+            borderWidth: StyleSheet.hairlineWidth,
+            borderColor: tokens.scheme === 'dark' ? 'rgba(216, 230, 255, 0.16)' : 'rgba(15, 23, 42, 0.08)',
+            backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.065)' : 'rgba(255, 255, 255, 0.74)',
+          }
+        : {
+            backgroundColor: tokens.color.inputFill,
+          }),
       color: tokens.color.text,
       fontSize: 16,
       lineHeight: 22,
     },
     groupHeader: {
-      paddingTop: 4,
-      paddingBottom: 3,
+      paddingTop: 8,
+      paddingBottom: 4,
       paddingHorizontal: 22,
       fontSize: 14,
       lineHeight: 22,
       fontWeight: '500',
       color: tokens.color.textMuted,
-      backgroundColor: tokens.color.bg,
+      backgroundColor: isLiquidGlass ? 'transparent' : tokens.color.bg,
     },
     row: {
       flexDirection: 'row',
@@ -393,21 +408,32 @@ const createStyles = (tokens: Tokens) =>
       justifyContent: 'flex-end',
       flexShrink: 0,
       marginLeft: 4,
-      gap: 2,
+      gap: isLiquidGlass ? 8 : 2,
     },
-    inline: { flexDirection: 'row', alignItems: 'center', gap: 4, paddingTop: 4 },
+    inline: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingTop: 4 },
     inlineInput: {
       flex: 1,
       height: 44,
       paddingHorizontal: 12,
       borderRadius: 16,
-      borderWidth: 1,
+      borderWidth: isLiquidGlass ? StyleSheet.hairlineWidth : 1,
       borderColor: tokens.color.accent,
-      backgroundColor: tokens.color.inputBg,
+      backgroundColor: isLiquidGlass
+        ? (tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.08)' : 'rgba(255, 255, 255, 0.84)')
+        : tokens.color.inputBg,
       color: tokens.color.text,
       fontSize: 16,
     },
-    action: { paddingHorizontal: 6, paddingVertical: 4, borderRadius: 8 },
+    action: isLiquidGlass
+      ? {
+          paddingHorizontal: 12,
+          paddingVertical: 6,
+          borderRadius: 999,
+          backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.08)' : 'rgba(255, 255, 255, 0.78)',
+          borderWidth: StyleSheet.hairlineWidth,
+          borderColor: tokens.scheme === 'dark' ? 'rgba(216, 230, 255, 0.20)' : 'rgba(15, 23, 42, 0.10)',
+        }
+      : { paddingHorizontal: 6, paddingVertical: 4, borderRadius: 8 },
     actionDisabled: { opacity: 0.6 },
     actionText: { fontSize: 14, lineHeight: 20, color: tokens.color.brandText },
     dangerActionText: { fontSize: 14, lineHeight: 20, color: tokens.color.danger },

@@ -14,7 +14,14 @@
  * 普通导入通过 `features.history.prepareImport` 获取目标视图及受保护的提交入口，官方 ZIP 走 append。
  */
 import { MANIFEST_PATH, historyFail, type AppendImportInput, type AppendImportResult, type ArchiveInspection } from '@jingluo/core/history'
-import type { ArchiveEntry, ExistingTarget, ImportPlan } from '@jingluo/core/history'
+import type {
+  ArchiveEntry,
+  ExistingTarget,
+  ExportStreamResult,
+  ExportStreamSink,
+  ImportPlan,
+  LazyArchiveOriginal,
+} from '@jingluo/core/history'
 
 import { receiptCountsOf } from '../data-protection/existingSessions.js'
 import type { PrepareHistoryImport } from '../../shell/featurePorts.js'
@@ -48,11 +55,20 @@ export interface DataManagementPorts {
       readonly stats?: { readonly sessions?: number; readonly messages?: number }
       readonly warnings?: readonly { readonly code: string }[]
     }>
+    readonly exportStream?: (
+      sink: ExportStreamSink,
+      options?: { sessionIds?: readonly string[] },
+    ) => Promise<ExportStreamResult>
     readonly inspect: (entries: readonly ArchiveEntry[]) => ArchiveInspection
     readonly append?: (input: AppendImportInput) => Promise<AppendImportResult>
     readonly plan: (inspection: ArchiveInspection, existing: ExistingTarget, options: { strategy: ImportMode }) => ImportPlan
     readonly prepareImport?: PrepareHistoryImport
-    readonly commit: (input: { plan: ImportPlan; document: ArchiveInspection['document']; originals: ReadonlyMap<string, Uint8Array> }) => Promise<unknown>
+    readonly commit: (input: {
+      plan: ImportPlan
+      document: ArchiveInspection['document']
+      originals: ReadonlyMap<string, Uint8Array>
+      lazyOriginals?: ReadonlyMap<string, LazyArchiveOriginal>
+    }) => Promise<unknown>
   }
   readonly sessions: {
     readonly list: () => Promise<unknown>
@@ -131,7 +147,10 @@ export const runArchiveImport = async (
   if (official) {
     if (ports.history.append === undefined) historyFail('historyImportUnprotected', { reason: 'missing-append-transaction' })
     await beforeWrite?.()
-    const outcome = await ports.history.append({ document: inspection.document, originals: inspection.originals,
+    const outcome = await ports.history.append({
+      document: inspection.document,
+      originals: inspection.originals,
+      ...(inspection.lazyOriginals === undefined ? {} : { lazyOriginals: inspection.lazyOriginals }),
       ...(onSessionProcessed === undefined ? {} : { onSessionProcessed }),
     })
     return { ...outcome, sessions: inspection.document.sessions.length, merged: 0, replaced: 0 }
@@ -142,7 +161,11 @@ export const runArchiveImport = async (
   const prepared = await ports.history.prepareImport(inspection.document, mode)
   const plan = ports.history.plan(inspection, prepared.existing, { strategy: mode })
   await beforeWrite?.()
-  await prepared.commit({ plan, originals: inspection.originals })
+  await prepared.commit({
+    plan,
+    originals: inspection.originals,
+    ...(inspection.lazyOriginals === undefined ? {} : { lazyOriginals: inspection.lazyOriginals }),
+  })
   const skipped = plan.sessions.filter((session) => session.action === 'skip').length
   const replaced = plan.sessions.filter((session) => session.action === 'replace').length
   const { added, merged } = receiptCountsOf(plan)
@@ -170,6 +193,43 @@ export const runArchiveExport = async (ports: DataManagementPorts): Promise<Expo
     entries: result.entries,
     sessions: result.stats?.sessions ?? 0,
     missingAttachments: warnings.filter((warning) => warning.code === 'original-missing').length,
+  }
+}
+
+export interface StreamingExportOutcome {
+  readonly entryCount: number
+  readonly sessions: number
+  readonly missingAttachments: number
+}
+
+/** 流式有界内存导出：逐条向 `sink` 推送条目，不在 JS 堆构造整份 `ArchiveEntry[]`。 */
+export const runStreamingArchiveExport = async (
+  ports: DataManagementPorts,
+  sink: ExportStreamSink,
+  options?: { readonly sessionIds?: readonly string[] },
+): Promise<StreamingExportOutcome> => {
+  if (ports.history.exportStream === undefined) {
+    const fallback = await ports.history.export(options)
+    for (const entry of fallback.entries) {
+      await sink({
+        path: entry.path,
+        bytes: entry.bytes,
+        byteLength: entry.bytes.byteLength,
+        compress: !entry.path.startsWith('originals/'),
+      })
+    }
+    const warnings = fallback.warnings ?? []
+    return {
+      entryCount: fallback.entries.length,
+      sessions: fallback.stats?.sessions ?? 0,
+      missingAttachments: warnings.filter((warning) => warning.code === 'original-missing').length,
+    }
+  }
+  const result = await ports.history.exportStream(sink, options)
+  return {
+    entryCount: result.stats.entryCount,
+    sessions: result.stats.sessions,
+    missingAttachments: result.warnings.filter((warning) => warning.code === 'original-missing').length,
   }
 }
 
@@ -229,6 +289,19 @@ export const describeArchiveError = (error: unknown): string => {
   }
   return message
 }
+
+export const describeShareImportKey = (
+  key:
+    | 'shareInvalid'
+    | 'shareUnofficial'
+    | 'shareUnavailable'
+    | 'shareUnreadable'
+    | 'shareFetchFailed'
+    | 'shareRateLimited'
+    | 'shareSaveFailed'
+    | 'historyImportedOne'
+    | 'shareAlreadyImported',
+): string => translate(key)
 
 /** Link failures use approved localized copy; never expose URLs or raw exceptions. */
 export const describeHistoryLinkImportError = (error: unknown): string => {

@@ -56,16 +56,21 @@ export const SQLITE_DRIVER_USER_VERSION: number = BRIDGE_TARGET_SCHEMA_VERSION
 /** 打开阶段在哪一步失败。运行期 SQL 失败不用它（原样抛调用方的错误，端口合同如此）。 */
 export type ExpoSqliteOpenStage = 'open' | 'pragma' | 'verify'
 
+/** 打开失败归因码：供启动诊断区分 open / pragma / verify，不再统一落成 unknown。 */
+export type ExpoSqliteOpenErrorCode = `sqlite-${ExpoSqliteOpenStage}-failed`
+
 /**
  * 打开失败：**不返回半可用连接**。
  * 分 stage 而不是靠 message 匹配 —— 用例要断言「是打开失败还是 PRAGMA 没生效」。
  */
 export class ExpoSqliteOpenError extends Error {
+  readonly code: ExpoSqliteOpenErrorCode
   readonly stage: ExpoSqliteOpenStage
 
   constructor(stage: ExpoSqliteOpenStage, detail: string) {
     super(`expo-sqlite 打开失败（${stage}）：${detail}`)
     this.name = 'ExpoSqliteOpenError'
+    this.code = `sqlite-${stage}-failed`
     this.stage = stage
   }
 }
@@ -162,6 +167,27 @@ const firstColumn = (rows: readonly unknown[]): unknown => {
  * 任何一步失败都**抛**（`ExpoSqliteOpenError`），调用方拿不到实例：没有「先返回个能用的，回头再修」。
  */
 export const getExpoSqliteDefaultDirectory = (): string | undefined => expoSQLite.defaultDatabaseDirectory
+
+const DISPOSABLE_TEMP_DB_PATTERN = /^legacy-staged-[a-z0-9-]+\.db$/u
+
+export const deleteTemporaryExpoSqliteDatabase = async (
+  databaseName: string,
+  options?: {
+    readonly directory?: string
+    readonly deleteDatabase?: (name: string, directory?: string) => Promise<void>
+  },
+): Promise<void> => {
+  if (!DISPOSABLE_TEMP_DB_PATTERN.test(databaseName)) {
+    throw new Error(`拒绝删除非临时暂存 SQLite 库：${databaseName}`)
+  }
+  const remove = options?.deleteDatabase ?? ((name: string, dir?: string) =>
+    dir === undefined ? expoSQLite.deleteDatabaseAsync(name) : expoSQLite.deleteDatabaseAsync(name, dir))
+  try {
+    await remove(databaseName, options?.directory)
+  } catch {
+    /* missing temp file or host without file deletion is harmless after close */
+  }
+}
 
 export const createExpoSqliteDriver = async (options: ExpoSqliteDriverOptions): Promise<SqliteDriverPort> => {
   const open = options.openDatabase ?? ((databaseName: string) =>
@@ -286,14 +312,28 @@ export const createExpoSqliteDriver = async (options: ExpoSqliteDriverOptions): 
     // expo-sqlite 的 `runAsync` / `getAllAsync` 内部就是「prepare → bind → step → finalize」，
     // 参数走绑定而不是拼串（注入防线在驱动这一层就成立）。这里不自己缓存语句句柄：
     // 端口上的 `SqliteStatement` 没有 finalize，缓存原生句柄等于把它泄露到 close()。
+    const retryBusy = async <T>(op: () => Promise<T>): Promise<T> => {
+      const delays = [12, 30, 70, 150]
+      for (let attempt = 0; ; attempt += 1) {
+        assertOpen()
+        try {
+          return await op()
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error)
+          const transientBusy = /database (?:table )?is locked|SQLITE_BUSY|SQLITE_LOCKED/i.test(msg)
+          if (!transientBusy || closed || attempt >= delays.length) {
+            throw error
+          }
+          await new Promise<void>((resolve) => setTimeout(resolve, delays[attempt]))
+        }
+      }
+    }
     const select = async (params: SqlParams): Promise<SqlRow[]> => {
-      assertOpen()
-      const rows = await executor.getAllAsync(sql, ...params)
+      const rows = await retryBusy(() => executor.getAllAsync(sql, ...params))
       return rows as SqlRow[]
     }
     const run = async (params: SqlParams = []): Promise<SqliteRunResult> => {
-      assertOpen()
-      const result = await executor.runAsync(sql, ...params)
+      const result = await retryBusy(() => executor.runAsync(sql, ...params))
       return { changes: result.changes, lastInsertRowId: result.lastInsertRowId }
     }
     return {

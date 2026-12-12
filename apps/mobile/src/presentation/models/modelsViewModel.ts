@@ -29,6 +29,7 @@ import {
   detectProtocolWithReason,
   draftOf,
   editSlot,
+  hostOfBaseUrl,
   initialAccordionState,
   initialManagedKeyState,
   initialProtocolDraft,
@@ -147,6 +148,10 @@ export type ModelsState = {
    * `accordion.activeRow` 恒为 `null`，此时若抢先选中内置就会把用户存过的第三方选择覆盖掉。
    */
   readonly hydrated: boolean
+  /** 按主机持久化的协议探测缓存（第三档 `cached` 判据来源） */
+  readonly protocolCache: Readonly<Record<string, ModelProtocol>>
+  /** 已保存配置的既有协议（第四档 `existing` 判据来源，如上次保存为 `anthropic`） */
+  readonly existingProtocol: ModelProtocol | null
 }
 
 /**
@@ -183,6 +188,8 @@ export const createModelsState = (overrides: Partial<ModelsState> = {}): ModelsS
   sourceModels: {},
   claim: IDLE_CLAIM,
   hydrated: false,
+  protocolCache: {},
+  existingProtocol: null,
   ...overrides,
 })
 
@@ -235,6 +242,12 @@ export type ModelsEvent =
     }
   /** #200：「已保存的选择」读完了（无论有没有读回东西）。自动选中内置服务以它为门 */
   | { readonly type: 'hydrated' }
+  /** 从持久化存储恢复主机级协议探测缓存与既有保存协议（补齐五档判据第 3、4 档） */
+  | {
+      readonly type: 'hydrate-protocol-context'
+      readonly cache?: Readonly<Record<string, ModelProtocol>>
+      readonly existing?: ModelProtocol | null
+    }
   /** 点某一行 → 进该行子页（手风琴只有一层） */
   | { readonly type: 'open-row'; readonly row: SourceRowId }
   | { readonly type: 'back' }
@@ -307,8 +320,21 @@ const applyAlign = (
   }
 }
 
-const detectOf = (draft: SourceDraft, cached: ModelProtocol | null): ProtocolDetectResult =>
-  detectProtocolWithReason({ baseUrl: draft.baseUrl, model: draft.model, cached })
+const detectOf = (
+  draft: SourceDraft,
+  probed: ModelProtocol | null,
+  protocolCache: Readonly<Record<string, ModelProtocol>> = {},
+  existingProtocol: ModelProtocol | null = null,
+): ProtocolDetectResult => {
+  const host = hostOfBaseUrl(draft.baseUrl)
+  const cached = probed ?? (host !== '' ? (protocolCache[host] ?? null) : null)
+  return detectProtocolWithReason({
+    baseUrl: draft.baseUrl,
+    model: draft.model,
+    cached,
+    existing: existingProtocol,
+  })
+}
 
 /**
  * 探测结果 → 候选三态。Legacy `ModelField` 的口径：
@@ -362,21 +388,33 @@ export const reduceModels = (state: ModelsState, event: ModelsEvent): ModelsStat
       return { ...state, accordion: accordionReducer(state.accordion, { type: 'back' }) }
 
     case 'edit-draft': {
+      const prevHost = hostOfBaseUrl(draftOf(state.accordion, 'thirdparty').baseUrl)
       const accordion = accordionReducer(state.accordion, {
         type: 'edit-draft',
         row: event.row,
         patch: event.patch,
       })
+      const nextThirdParty = draftOf(accordion, 'thirdparty')
+      const nextHost = hostOfBaseUrl(nextThirdParty.baseUrl)
+      const probe = event.row === 'thirdparty' && event.patch.baseUrl !== undefined && nextHost !== prevHost
+        ? IDLE_PROBE
+        : state.probe
       // 第三方行同时写进协议槽位：槽位是「切协议时搬家」的那份数据，不写就会搬空
-      const protocol =
+      const editedProtocol =
         event.row === 'thirdparty'
           ? editSlot(state.protocol, { baseUrl: event.patch.baseUrl, model: event.patch.model })
           : state.protocol
+      const detect = detectOf(nextThirdParty, probe.protocol, state.protocolCache, state.existingProtocol)
+      const protocol =
+        event.row === 'thirdparty' && detect.protocol !== editedProtocol.active
+          ? applyProtocolChange(editedProtocol, detect.protocol)
+          : editedProtocol
       return {
         ...state,
         accordion,
         protocol,
-        detect: detectOf(draftOf(accordion, 'thirdparty'), state.probe.protocol),
+        probe,
+        detect,
         // 地址 / Key 一改，旧的测试结论就过期了（Legacy 换渠道时也是直接清空 probe）
         connectivity: IDLE_CONNECTIVITY,
       }
@@ -387,7 +425,13 @@ export const reduceModels = (state: ModelsState, event: ModelsEvent): ModelsStat
       return {
         ...state,
         accordion,
-        detect: detectOf(draftOf(accordion, 'thirdparty'), state.probe.protocol),
+        probe: event.row === 'thirdparty' ? IDLE_PROBE : state.probe,
+        detect: detectOf(
+          draftOf(accordion, 'thirdparty'),
+          event.row === 'thirdparty' ? null : state.probe.protocol,
+          state.protocolCache,
+          state.existingProtocol,
+        ),
       }
     }
 
@@ -480,11 +524,18 @@ export const reduceModels = (state: ModelsState, event: ModelsEvent): ModelsStat
           patch: { baseUrl: slot.baseUrl, model: slot.model },
         })
       }
+      const thirdPartyDraft = draftOf(accordion, 'thirdparty')
+      const host = hostOfBaseUrl(thirdPartyDraft.baseUrl)
+      const protocolCache =
+        commit.cacheWrite !== null && host !== ''
+          ? { ...state.protocolCache, [host]: commit.cacheWrite }
+          : state.protocolCache
       return {
         ...state,
         accordion,
         protocol,
-        detect: detectOf(draftOf(accordion, 'thirdparty'), commit.cacheWrite),
+        protocolCache,
+        detect: detectOf(thirdPartyDraft, commit.cacheWrite, protocolCache, state.existingProtocol),
         probe: { phase: 'done', protocol: commit.protocol, reason: null },
         hint: commit.configChanged
           ? { kind: 'protocol-changed', protocol: commit.protocol }
@@ -532,6 +583,24 @@ export const reduceModels = (state: ModelsState, event: ModelsEvent): ModelsStat
     // #200：只翻一个标志位，不碰选择 —— 「读完了」之后由 `planBuiltinAutoSelect` 决定要不要选
     case 'hydrated':
       return state.hydrated ? state : { ...state, hydrated: true }
+
+    case 'hydrate-protocol-context': {
+      const protocolCache = event.cache === undefined ? state.protocolCache : { ...state.protocolCache, ...event.cache }
+      const existingProtocol = event.existing === undefined ? state.existingProtocol : event.existing
+      const thirdPartyDraft = draftOf(state.accordion, 'thirdparty')
+      const detect = detectOf(thirdPartyDraft, state.probe.protocol, protocolCache, existingProtocol)
+      const protocol =
+        detect.protocol !== state.protocol.active
+          ? applyProtocolChange(state.protocol, detect.protocol)
+          : state.protocol
+      return {
+        ...state,
+        protocolCache,
+        existingProtocol,
+        protocol,
+        detect,
+      }
+    }
 
     default:
       return state
@@ -694,8 +763,28 @@ export type ModelsRowView = {
   readonly isActive: boolean
   readonly isOpen: boolean
   readonly hasDraft: boolean
+  /** 必填草稿字段是否已填写完整（避免第三方仅填 Key 缺地址/模型时误标「已配置」） */
+  readonly isConfigured: boolean
   /** 是否需要用户自己维护 Key（内置服务为 false —— 那一行子页里没有 Key 区） */
   readonly userManagedKey: boolean
+}
+
+export const isRowDraftComplete = (row: SourceRowId, draft: { readonly baseUrl: string; readonly model: string; readonly apiKey: string }): boolean => {
+  if (row === 'thirdparty') {
+    return draft.baseUrl.trim() !== '' && draft.model.trim() !== ''
+  }
+  if (row === 'deepseek-official') {
+    return draft.apiKey.trim() !== ''
+  }
+  return false
+}
+
+export const canConfirmSubPage = (sub: SubPageView): boolean => {
+  if (!sub.visible || sub.row === null) return false
+  if (sub.row === 'thirdparty') {
+    return (sub.draft?.baseUrl.trim() ?? '') !== '' && (sub.draft?.model.trim() ?? '') !== ''
+  }
+  return true
 }
 
 /**
@@ -705,15 +794,19 @@ export type ModelsRowView = {
  * 「第一行是内置服务」是行为，不是样式。
  */
 export const modelsRowViews = (state: ModelsState): readonly ModelsRowView[] =>
-  rowsView(state.accordion).map((row) => ({
-    id: row.id,
-    titleKey: ROW_LABEL_KEYS[row.id].titleKey,
-    subtitleKey: ROW_LABEL_KEYS[row.id].subtitleKey,
-    isActive: row.isActive,
-    isOpen: row.isOpen,
-    hasDraft: row.hasDraft,
-    userManagedKey: sourceMetaOf(row.id)?.userManagedKey ?? true,
-  }))
+  rowsView(state.accordion).map((row) => {
+    const draft = draftOf(state.accordion, row.id)
+    return {
+      id: row.id,
+      titleKey: ROW_LABEL_KEYS[row.id].titleKey,
+      subtitleKey: ROW_LABEL_KEYS[row.id].subtitleKey,
+      isActive: row.isActive,
+      isOpen: row.isOpen,
+      hasDraft: row.hasDraft,
+      isConfigured: isRowDraftComplete(row.id, draft),
+      userManagedKey: sourceMetaOf(row.id)?.userManagedKey ?? true,
+    }
+  })
 
 /**
  * #200：**自动选中内置服务**的判定（纯函数，零网络，不发任何请求）。

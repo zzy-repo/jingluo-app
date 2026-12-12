@@ -1,7 +1,9 @@
-import { translateOpenAIStream } from '../../../../../src/services/api/openaiAdapter.js'
+import { OpenAIStreamError, translateOpenAIStream } from '../../../../../src/services/api/openaiAdapter.js'
 import { readMessageEvent } from '../../../../../src/services/api/parseEvent.js'
-import { readServerSentEvents } from '../../../../../src/services/api/sse.js'
-import type { ResponsesGateway } from '../../../../../src/services/api/responses/index.js'
+import { readServerSentEvents, StreamIdleTimeoutError } from '../../../../../src/services/api/sse.js'
+import type { AttemptEvidence, FetchLike, ResponsesGateway, ResponsesInputItem, ResponsesRequest, RoundResult } from '../../../../../src/services/api/responses/index.js'
+export { OpenAIStreamError, readMessageEvent, readServerSentEvents, StreamIdleTimeoutError, translateOpenAIStream }
+export type { AttemptEvidence, FetchLike, ResponsesGateway, ResponsesInputItem, ResponsesRequest, RoundResult }
 
 export type TestChatProtocol = 'openai-chat' | 'claude' | 'deepseek'
 

@@ -56,7 +56,7 @@ import type { BridgeDeps, DiskSpacePort, JournalTextStore, LegacySettingsPort, L
 import { BridgeReadBackError, verifyTargetReadBack, type ReadBackReport } from './readBack.js'
 import { createFileObjectIdentityResolver } from './verificationReuse.js'
 import { applyLegacySettingsMapping, type NativeSettingsWritePort, type SettingsApplyReport } from './settingsMapping.js'
-import { STAGING_META_KEYS, type BridgeFailureCode, type TargetApplyResult } from './types.js'
+import { STAGING_META_KEYS, type BridgeFailureCode, type CorruptAttachment, type HealedMigrationAnomaly, type TargetApplyResult } from './types.js'
 
 export type NativeBridgeRuntimeOptions = {
   /** 主库连接（staging 表与主库共用它）。 */
@@ -77,8 +77,18 @@ export type NativeBridgeRuntimeOptions = {
   readonly disk?: DiskSpacePort
   /** 旧设置写到原生落点用的端口（不给 = 设置如实报告为未迁）。 */
   readonly settingsTarget?: NativeSettingsWritePort
-  /** Display-only stage events; no counts or estimates, and observer failures cannot affect migration. */
+  /** Display-only stage events; observer failures cannot affect migration. */
   readonly onTargetPhase?: (phase: 'applying' | 'readback') => void
+  /** 会话级细粒度写入/读回进度通知（抛错不影响迁移）。 */
+  readonly onTargetProgress?: (progress: {
+    readonly phase: 'applying' | 'readback'
+    readonly processedItems: number
+    readonly totalItems: number
+  }) => void
+  /** 是否隔离损坏附件（默认 false；移动端生产入口默认开启）。 */
+  readonly quarantineCorruptAttachments?: boolean
+  /** 是否在导出期对历史脏树与异构 branchOf 执行确定性自愈（默认 false；移动端生产入口默认开启）。 */
+  readonly sanitizeHistoricalRecords?: boolean
   readonly stagedObjects?: NonNullable<MergedApplyDeps['stagedObjects']>
   /** 互斥端口。缺省 = 进程内串行队列（启动 / 重试 / 后台共用同一入口时必须共用一个实例）。 */
   readonly lock?: MigrationLockPort
@@ -97,6 +107,8 @@ export type NativeMigrationOutcome =
       readonly readBack: ReadBackReport
       readonly settings?: SettingsApplyReport
       readonly attemptId?: string
+      readonly quarantinedAttachments?: readonly CorruptAttachment[]
+      readonly healedAnomalies?: readonly HealedMigrationAnomaly[]
     }
   | {
       readonly status: 'already-migrated'
@@ -207,13 +219,22 @@ export const createNativeBridgeRuntime = async (options: NativeBridgeRuntimeOpti
   const reportTargetPhase = (phase: Parameters<NonNullable<NativeBridgeRuntimeOptions['onTargetPhase']>>[0]): void => {
     try { options.onTargetPhase?.(phase) } catch { /* Display feedback must not interrupt migration. */ }
   }
+  const reportTargetProgress = (phase: 'applying' | 'readback', processedItems: number, totalItems: number): void => {
+    try { options.onTargetProgress?.({ phase, processedItems, totalItems }) } catch { /* Display feedback must not interrupt migration. */ }
+  }
 
   const target: TargetApplier = async (input) => {
     reportTargetPhase('applying')
     const stagedWitnessFingerprint = options.stagedObjects ? await input.staging.readMeta(STAGING_META_KEYS.sourceFingerprint) : undefined
     if (options.stagedObjects && !stagedWitnessFingerprint) throw new Error('Missing staged source fingerprint')
-    const merged = await applyMergedStagedToTarget({ ...mergedDeps, staging: input.staging, now: input.now,
+    const merged = await applyMergedStagedToTarget({
+      ...mergedDeps,
+      staging: input.staging,
+      now: input.now,
       ...(stagedWitnessFingerprint ? { stagedWitnessFingerprint } : {}),
+      ...(options.onTargetProgress === undefined
+        ? {}
+        : { onSessionApplied: (processed, total) => reportTargetProgress('applying', processed, total) }),
     })
     reportTargetPhase('readback')
     if (stagedWitnessFingerprint && !await verifyStagedBinaries(stagedWitnessFingerprint)) throw new Error('Missing staged target witness')
@@ -223,7 +244,12 @@ export const createNativeBridgeRuntime = async (options: NativeBridgeRuntimeOpti
       throw new BridgeRefusedError('unknown', '账号作用域已被整体擦除（scope 墓碑在案）：拒绝把旧数据写回')
     }
     const readBack = await verifyTargetReadBack({
-      reuse: { physicalObjectOf },
+      reuse: {
+        physicalObjectOf,
+        ...(options.onTargetProgress === undefined
+          ? {}
+          : { onSessionProgress: (processed, total) => reportTargetProgress('readback', processed, total) }),
+      },
       readBack: options.readBack,
       checksum: input.checksum,
       expected: {
@@ -256,6 +282,8 @@ export const createNativeBridgeRuntime = async (options: NativeBridgeRuntimeOpti
     staging: options.staging,
     disk: options.disk ?? unknownDiskSpace(),
     journalStore: options.journalStore,
+    ...(options.quarantineCorruptAttachments === undefined ? {} : { quarantineCorruptAttachments: options.quarantineCorruptAttachments }),
+    ...(options.sanitizeHistoricalRecords === undefined ? {} : { sanitizeHistoricalRecords: options.sanitizeHistoricalRecords }),
     target,
   }
 
@@ -399,7 +427,12 @@ export const createNativeBridgeRuntime = async (options: NativeBridgeRuntimeOpti
         }
         if (inspected?.complete) {
           recoveredReport = await verifyTargetReadBack({
-            reuse: { physicalObjectOf },
+            reuse: {
+              physicalObjectOf,
+              ...(options.onTargetProgress === undefined
+                ? {}
+                : { onSessionProgress: (processed, total) => reportTargetProgress('readback', processed, total) }),
+            },
             readBack: options.readBack,
             checksum,
             expected: inspected.expected,
@@ -483,6 +516,8 @@ export const createNativeBridgeRuntime = async (options: NativeBridgeRuntimeOpti
           readBack,
           ...(settings === undefined ? {} : { settings }),
           ...(result.attemptId === undefined ? {} : { attemptId: result.attemptId }),
+          ...(result.quarantinedAttachments ? { quarantinedAttachments: result.quarantinedAttachments } : {}),
+          ...(result.healedAnomalies ? { healedAnomalies: result.healedAnomalies } : {}),
         } as const
       } catch (error) {
         return { status: 'failed', code: codeOfError(error), message: messageOfError(error) } as const

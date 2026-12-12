@@ -282,8 +282,8 @@ test('Wave 2 INV-09: ShareBrowser 二次 JSON 转义超 BRIDGE_TEXT_LIMIT 时主
   const location = { href: page }
   const window = { ReactNativeWebView: { postMessage: (data) => messages.push(data) } }
   window.top = window
-  // 构造未超 2MiB 原始长度、但每字节都被 JSON.stringify 膨胀成 6 字符（\u0001）的超长负载
-  const rawControlText = '\u0001'.repeat(1_000_000)
+  // 构造未超 SHARE_BROWSER_LIMIT 原始长度、但每字节都被 JSON.stringify 膨胀成 6 字符（\u0001）从而超 BRIDGE_TEXT_LIMIT 的负载
+  const rawControlText = '\u0001'.repeat(Math.floor(SHARE_BROWSER_LIMIT / 2))
   const script = shareReadScript(page, 'att-1').replace(/^void /, '').replace(/; true;$/, '')
   await runInNewContext(script, {
     window,

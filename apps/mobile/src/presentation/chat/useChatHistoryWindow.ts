@@ -1,5 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { CHAT_HISTORY_PAGE_SIZE, chatHistoryStart } from './chatHistoryWindow.js'
+import { CHAT_HISTORY_PAGE_SIZE } from './chatHistoryWindow.js'
+
+const resolveStartWithIndex = (
+  messagesLength: number,
+  indexById: ReadonlyMap<string, number>,
+  firstLoadedId: string | null | undefined,
+): number => {
+  if (firstLoadedId === null) return 0
+  const preservedIndex = firstLoadedId === undefined ? undefined : indexById.get(firstLoadedId)
+  return preservedIndex !== undefined ? preservedIndex : Math.max(0, messagesLength - CHAT_HISTORY_PAGE_SIZE)
+}
 
 export const useChatHistoryWindow = <Message extends { readonly id: string }>(
   messages: readonly Message[],
@@ -12,20 +22,37 @@ export const useChatHistoryWindow = <Message extends { readonly id: string }>(
   const olderPages = loadOlderPage !== undefined && olderPagesState.sessionId === sessionId ? olderPagesState.pages : []
   const hasMorePages = olderPagesState.sessionId === sessionId ? olderPagesState.hasMore : true
   const pageRequest = useRef<Promise<void> | null>(null)
+  const pendingLocalStepRef = useRef<string | null | undefined>(undefined)
   const currentSession = useRef(sessionId)
   if (currentSession.current !== sessionId) {
     currentSession.current = sessionId
     pageRequest.current = null
+    pendingLocalStepRef.current = undefined
   }
   useEffect(() => {
     setOlderPagesState({ sessionId, pages: [], hasMore: true })
   }, [sessionId])
   const [window, setWindow] = useState<{ sessionId: typeof sessionId; firstLoadedId: string | null }>()
 
-  const historyStart = useMemo(() => chatHistoryStart(
-    messages,
-    window?.sessionId === sessionId ? window?.firstLoadedId : undefined,
-  ), [messages, sessionId, window])
+  // 预建 O(1) id -> index 索引映射，消除 5,000+ 可见消息会话在每次分页/滚动时的线性 findIndex 扫描。
+  const indexById = useMemo(() => {
+    const map = new Map<string, number>()
+    for (let i = 0; i < messages.length; i += 1) {
+      map.set(messages[i]!.id, i)
+    }
+    return map
+  }, [messages])
+
+  const activeFirstLoadedId = window?.sessionId === sessionId ? window?.firstLoadedId : undefined
+  if (pendingLocalStepRef.current !== undefined && activeFirstLoadedId === pendingLocalStepRef.current) {
+    pendingLocalStepRef.current = undefined
+  }
+
+  const historyStart = useMemo(() => resolveStartWithIndex(
+    messages.length,
+    indexById,
+    activeFirstLoadedId,
+  ), [messages.length, indexById, activeFirstLoadedId])
   useEffect(() => {
     const firstLoaded = messages[historyStart]
     setWindow((current) => {
@@ -40,13 +67,13 @@ export const useChatHistoryWindow = <Message extends { readonly id: string }>(
     if (olderPages.length > 0) {
       for (const page of olderPages) {
         for (const msg of page) {
-          const index = messages.findIndex((candidate) => candidate.id === msg.id)
-          if (index >= 0) return Math.min(index, historyStart)
+          const index = indexById.get(msg.id)
+          if (index !== undefined) return Math.min(index, historyStart)
         }
       }
     }
     return historyStart
-  }, [authoritative, historyStart, messages, olderPages, sessionId, window])
+  }, [authoritative, historyStart, indexById, olderPages, sessionId, window])
   const visibleMessages = useMemo(() => {
     // 权威会话载入后统一以内存连续后缀 M[k..n-1] 为单一真源，不再把固定 slice(-40) 与磁盘 olderPages 硬拼（INV-05）。
     if (authoritative) {
@@ -66,14 +93,19 @@ export const useChatHistoryWindow = <Message extends { readonly id: string }>(
   }, [messages, historyStart, authoritativeStart, olderPages, loadOlderPage, window, authoritative, hasMorePages])
   const loadOlderHistory = useCallback((): Promise<void> | void => {
     if (authoritative) {
-      if (authoritativeStart <= 0) return
+      if (authoritativeStart <= 0 || pendingLocalStepRef.current !== undefined) return
       const previousStart = Math.max(0, authoritativeStart - CHAT_HISTORY_PAGE_SIZE)
-      setWindow({ sessionId, firstLoadedId: messages[previousStart]?.id ?? null })
+      const nextId = messages[previousStart]?.id ?? null
+      pendingLocalStepRef.current = nextId
+      setWindow({ sessionId, firstLoadedId: nextId })
       return
     }
     if ((loadOlderPage === undefined || !hasMorePages) && historyStart > 0) {
+      if (pendingLocalStepRef.current !== undefined) return
       const previousStart = Math.max(0, historyStart - CHAT_HISTORY_PAGE_SIZE)
-      setWindow({ sessionId, firstLoadedId: messages[previousStart]?.id ?? null })
+      const nextId = messages[previousStart]?.id ?? null
+      pendingLocalStepRef.current = nextId
+      setWindow({ sessionId, firstLoadedId: nextId })
       return
     }
     if (loadOlderPage !== undefined && hasMorePages) {
@@ -99,18 +131,23 @@ export const useChatHistoryWindow = <Message extends { readonly id: string }>(
       pageRequest.current = request
       return request
     }
-    if (historyStart === 0) return
+    if (historyStart === 0 || pendingLocalStepRef.current !== undefined) return
     const previousStart = Math.max(0, historyStart - CHAT_HISTORY_PAGE_SIZE)
-    setWindow({ sessionId, firstLoadedId: messages[previousStart]?.id ?? null })
+    const nextId = messages[previousStart]?.id ?? null
+    pendingLocalStepRef.current = nextId
+    setWindow({ sessionId, firstLoadedId: nextId })
   }, [authoritative, authoritativeStart, hasMorePages, loadOlderPage, sessionId, historyStart, messages])
   const revealAllHistory = useCallback(async (): Promise<void> => {
     const requestedSession = sessionId
+    pendingLocalStepRef.current = undefined
     setRevealingAll(true)
     setWindow({ sessionId: requestedSession, firstLoadedId: null })
     try {
       if (authoritative || loadOlderPage === undefined) return
-      // 若存在磁盘更早分页（权威会话尚未加载完），循环拉完再交回调用方滚顶。
+      // 双击回顶批量拉取全部更早分页并在末尾一次性合并提交，避免最多 64 次连续 setState 重排。
       const MAX_REVEAL_PAGES = 64
+      const collected: (readonly Message[])[] = []
+      let reachedEnd = false
       for (let step = 0; step < MAX_REVEAL_PAGES; step += 1) {
         if (currentSession.current !== requestedSession) return
         const pending = pageRequest.current
@@ -122,16 +159,25 @@ export const useChatHistoryWindow = <Message extends { readonly id: string }>(
         try {
           page = await loadOlderPage()
         } catch {
-          return
+          break
         }
         if (currentSession.current !== requestedSession) return
         if (page.length === 0) {
-          setOlderPagesState((current) => current.sessionId === requestedSession ? { ...current, hasMore: false } : current)
-          return
+          reachedEnd = true
+          break
         }
-        setOlderPagesState((current) => current.sessionId === requestedSession
-          ? { ...current, pages: [page, ...current.pages] }
-          : { sessionId: requestedSession, pages: [page], hasMore: true })
+        collected.unshift(page)
+      }
+      if (currentSession.current !== requestedSession) return
+      if (collected.length > 0 || reachedEnd) {
+        setOlderPagesState((current) => {
+          const basePages = current.sessionId === requestedSession ? current.pages : []
+          return {
+            sessionId: requestedSession,
+            pages: collected.length > 0 ? [...collected, ...basePages] : basePages,
+            hasMore: reachedEnd ? false : (current.sessionId === requestedSession ? current.hasMore : true),
+          }
+        })
       }
     } finally {
       if (currentSession.current === requestedSession) setRevealingAll(false)

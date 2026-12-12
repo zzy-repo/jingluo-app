@@ -90,7 +90,7 @@ test('main input, viewport and drawer button wire the timed follow and keyboard 
   assert.match(workbench, /onScrollBeginDrag=\{\(\) => \{[\s\S]*?keyboardFollow\.cancel\(\)/)
   assert.match(drawer, /const openDrawer = useCallback\(\(\) => \{\s*dismissKeyboard\(\)\s*requestOpen\(\)/)
   assert.doesNotMatch(drawer.slice(drawer.indexOf('const makePan'), drawer.indexOf('const openDrawer')), /dismissKeyboard/)
-  assert.match(route, /persistentSidebar \? \{\} : \{ onOpenMenu: drawer\.openDrawer \}/)
+  assert.match(route, /persistentSidebar\s*\?\s*\{\}\s*:\s*\{[\s\S]*?onOpenMenu:[\s\S]*?drawer\.openDrawer\(\)/)
   assert.match(route, /drawerSwipeEnabled=\{!persistentSidebar && !settingsOpen && !drawer\.open && !keyboardVisible\}/)
 })
 
@@ -100,7 +100,7 @@ test('keyboard avoidance pads instead of shrinking itself, on both platforms', (
   const route = source('app/index.tsx')
   const viewport = source('src/presentation/chat/ChatKeyboardViewport.tsx')
   const sheet = source('src/presentation/chat/ChatSettingsSheet.tsx')
-  assert.match(workbench, /<ChatKeyboardViewport\b/)
+  assert.match(workbench, /<ChatKeyboardViewport\b[\s\S]*?keyboardVerticalOffset=\{props\.insets\.top\}/)
   assert.match(sheet, /<ChatKeyboardViewport\b/)
   assert.match(viewport, /behavior="padding" enabled=\{Platform\.OS !== 'web'\}/)
   assert.doesNotMatch(sheet, /keyboardInset|panelMaxHeight/)

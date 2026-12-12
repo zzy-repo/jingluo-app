@@ -51,6 +51,7 @@ export default {
   },
   android: {
     package: applicationId,
+    softwareKeyboardLayoutMode: 'resize',
     icon: `${launcherArtwork}/ic_launcher.png`,
     adaptiveIcon: {
       foregroundImage: `${launcherArtwork}/ic_launcher_foreground.png`,

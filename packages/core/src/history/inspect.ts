@@ -22,6 +22,7 @@ import type {
   ArchiveSession,
   ArchiveStats,
   ArchiveWarning,
+  LazyArchiveOriginal,
 } from './types.js'
 import { DEFAULT_ARCHIVE_LIMITS } from './types.js'
 
@@ -29,6 +30,7 @@ export type ArchiveInspection = {
   manifest: ArchiveManifest
   document: ArchiveDocument
   originals: ReadonlyMap<string, Uint8Array>
+  lazyOriginals?: ReadonlyMap<string, LazyArchiveOriginal>
   stats: ArchiveStats
   warnings: readonly ArchiveWarning[]
 }
@@ -159,15 +161,16 @@ export const inspectArchive = (
       historyFail('archiveEntryDuplicated', { path: entry.path })
     }
     seen.add(entry.path)
-    if (entry.bytes.byteLength > resolved.maxEntryBytes) {
-      // 先拒绝，不先读进内存：`bytes` 已经是读好的，但这里保证「绝不继续解码」
+    const entryBytes = entry.lazy?.byteLength ?? entry.bytes.byteLength
+    if (entryBytes > resolved.maxEntryBytes) {
+      // 先拒绝，不先读进内存：`bytes` 已经是读好的（或懒原件仅带元数据），这里保证「绝不继续解码」
       historyFail('archiveEntryTooLarge', {
         path: entry.path,
-        bytes: entry.bytes.byteLength,
+        bytes: entryBytes,
         limit: resolved.maxEntryBytes,
       })
     }
-    totalBytes += entry.bytes.byteLength
+    totalBytes += entryBytes
     if (totalBytes > resolved.maxTotalBytes) {
       historyFail('archiveTooLarge', { bytes: totalBytes, limit: resolved.maxTotalBytes })
     }
@@ -221,5 +224,12 @@ export const inspectArchive = (
     originals: originals.size,
     missingOriginals: warnings.filter((warning) => warning.code === 'original-missing').length,
   }
-  return { manifest: decoded.manifest, document: doc, originals, stats, warnings }
+  return {
+    manifest: decoded.manifest,
+    document: doc,
+    originals,
+    ...(decoded.lazyOriginals === undefined ? {} : { lazyOriginals: decoded.lazyOriginals }),
+    stats,
+    warnings,
+  }
 }

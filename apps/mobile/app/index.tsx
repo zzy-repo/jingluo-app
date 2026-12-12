@@ -3,7 +3,7 @@ import { useFocusEffect, useIsFocused, useLocalSearchParams, useRouter, type Hre
 import type { ComponentRef, ReactNode } from 'react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Platform, Pressable, StyleSheet, View, useWindowDimensions } from 'react-native'
-import { GestureDetector, GestureHandlerRootView } from 'react-native-gesture-handler'
+import { GestureDetector } from 'react-native-gesture-handler'
 import Animated from 'react-native-reanimated'
 import {
   ANNOUNCEMENT_LABELS_EN,
@@ -14,6 +14,7 @@ import {
   formatAnnouncementTime,
   useScreenInsets,
   useTokens,
+  useUiTheme,
 } from '@jingluo/ui-native'
 
 import { translateUntrusted } from '../../../src/i18n/index.js'
@@ -24,6 +25,7 @@ import type { ChatComposerAttachmentPanelProps } from '../src/presentation/chat/
 import { ChatDrawer, DRAWER_MASK_ID } from '../src/presentation/chat/ChatDrawer.js'
 import { ChatDrawerDialogs } from '../src/presentation/chat/ChatDrawerDialogs.js'
 import { ChatHeader } from '../src/presentation/chat/ChatHeader.js'
+import { ChatRouteBlurTarget, RootModalGlassProvider } from '../src/shell/adapters/glassSurfaceAdapter.js'
 import { useChatKeyboardVisible } from '../src/presentation/chat/ChatKeyboardViewport.js'
 import { ChatReadAloudButton } from '../src/presentation/chat/ChatReadAloudButton.js'
 import { ChatSettingsSheet } from '../src/presentation/chat/ChatSettingsSheet.js'
@@ -39,7 +41,11 @@ import { realSessionId } from '../src/presentation/chat/chatDrawerViewModel.js'
 import { subscribeToDrawerHardwareBack } from '../src/presentation/chat/chatPlatformAdapter.js'
 import type { ChatScreenActions } from '../src/presentation/chat/chatScreenCore.js'
 import { useWorkbenchI18n } from '../src/presentation/chat/chatScreenLabels.js'
-import { useChatScreenPortsOptional, type ChatScreenPortsWithExtras } from '../src/presentation/chat/chatScreenPortsContext.js'
+import {
+  useChatScreenPortsOptional,
+  useOptimisticSessionSwitch,
+  type ChatScreenPortsWithExtras,
+} from '../src/presentation/chat/chatScreenPortsContext.js'
 import { resolveChatWindowLayout } from '../src/presentation/chat/chatWindowLayout.js'
 import { updateRequiredVerdict } from '../src/presentation/chat/sendGuard.js'
 import { pickSessionBackgroundImage } from '../src/presentation/chat/sessionBackgroundPickAdapter.js'
@@ -64,12 +70,14 @@ import { useShellRuntime } from '../src/shell/providers.js'
 
 export default function ChatWorkbenchRoute(): ReactNode {
   const tokens = useTokens()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
   const router = useRouter()
   const runRouteAction = useRouteAction()
   const { width: windowWidth } = useWindowDimensions()
 
   const runtime = useShellRuntime()
   const basePorts = useChatScreenPortsOptional() as ChatScreenPortsWithExtras | null
+  const optimisticSwitchSession = useOptimisticSessionSwitch()
   const [newChatNonce, setNewChatNonce] = useState(0)
   const sessionMissingRef = useRef<(missingId: string) => void>(() => undefined)
   const requestSessionSwitchRef = useRef<((target: string) => void) | null>(null)
@@ -156,14 +164,22 @@ export default function ChatWorkbenchRoute(): ReactNode {
   const knownSessionId = realSessionId(ports?.currentSessionId?.() ?? ports?.sessionId ?? null)
   const activeSessionId = knownSessionId ?? routedSessionId
 
-  useEffect(() => {
-    if (knownSessionId === null || routedSessionId !== null || view.streaming) return
-    requestSessionSwitchRef.current?.(knownSessionId)
-  }, [knownSessionId, routedSessionId, view.streaming])
-
   const screenFocused = useIsFocused()
   const drawer = useChatDrawerTransition(persistentSidebar ? 0 : drawerWidth, windowWidth, screenFocused && !persistentSidebar, false)
   const { dismissNow, closeDrawer } = drawer
+  useEffect(() => {
+    if (
+      (!persistentSidebar && (drawer.open || drawer.mounted)) ||
+      switchControllerRef.current.pendingTarget !== null ||
+      departingRouteRef.current !== null
+    ) {
+      return
+    }
+    if (knownSessionId === null || routedSessionId !== null || view.streaming) return
+    requestSessionSwitchRef.current?.(knownSessionId)
+  }, [knownSessionId, routedSessionId, view.streaming, persistentSidebar, drawer.open, drawer.mounted])
+
+
   useEffect(() => {
     if (persistentSidebar) dismissNow()
   }, [persistentSidebar, dismissNow])
@@ -190,9 +206,10 @@ export default function ChatWorkbenchRoute(): ReactNode {
       if (departingRouteRef.current?.source === routeSessionToken) return
       if (!switchControllerRef.current.request(target)) return
       drawer.dismissNow()
+      optimisticSwitchSession?.(target)
       setSwitchTick((tick) => tick + 1)
     },
-    [drawer.dismissNow, routeSessionToken],
+    [drawer.dismissNow, optimisticSwitchSession, routeSessionToken],
   )
   useEffect(() => {
     if (drawer.mounted) return
@@ -238,8 +255,7 @@ export default function ChatWorkbenchRoute(): ReactNode {
   useFocusEffect(useCallback(() => {
     if (!drawerSettingsPending.current) return
     drawerSettingsPending.current = false
-    drawer.dismissNow()
-  }, [drawer.dismissNow]))
+  }, []))
 
   const openDrawerSettings = (): void => {
     runRouteAction(() => {
@@ -256,7 +272,8 @@ export default function ChatWorkbenchRoute(): ReactNode {
 
   const go = (href: Href): void => {
     runRouteAction(() => {
-      drawer.closeDrawer()
+      if (switchControllerRef.current.pendingTarget !== null || departingRouteRef.current !== null) return
+      if (!persistentSidebar && drawer.mounted) drawer.dismissNow()
       router.push(href)
     })
   }
@@ -430,8 +447,8 @@ export default function ChatWorkbenchRoute(): ReactNode {
   }), [thinkingDisplay, go])
   const { replyExtras, onToggleExpanded } = useChatReplyExtras({
     session: view.session,
-    streamingMessageId: view.streamingMessageId,
-    liveReasoning: view.liveReasoning,
+    streamingMessageId: core !== null ? null : view.streamingMessageId,
+    liveReasoning: core !== null ? undefined : view.liveReasoning,
     messages: view.messages,
     thinkingDisplay,
     noticeHandlers: extrasNoticeHandlers,
@@ -474,14 +491,44 @@ export default function ChatWorkbenchRoute(): ReactNode {
     : sessions.sessions?.find((session) => session.id === headerSessionId)?.title
       || getCachedSessionSummary(runtime.container, headerSessionId)?.title
       || ''
+  const resolvedHeaderTitle = headerSessionId === null
+    ? view.title
+    : cachedHeaderTitle
+      || (view.session?.id === headerSessionId ? view.title : '')
+      || (view.blockedReason === 'session-missing' ? '' : translateUntrusted('untitledChat'))
+  const backdropElement = <ChatBackdrop resolved={backdrop} dark={tokens.scheme === 'dark'} />
+  const headerWithBranchElement = (
+    <>
+      <ChatHeader
+        topInset={insets.top}
+        title={resolvedHeaderTitle}
+        {...(persistentSidebar ? {} : { onOpenMenu: () => drawer.openDrawer() })}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onStartNewChat={startNewChat}
+        onTitleDoubleTap={requestScrollToFirstMessage}
+      />
+      {view.branchOrigin && view.branchOrigin.sessionId !== knownSessionId && shellPorts ? (
+        <CreativeBranchSource
+          key={view.branchOrigin.sessionId}
+          sourceId={view.branchOrigin.sessionId}
+          ports={shellPorts}
+          summaries={sessions.sessions}
+          onReturn={requestSessionSwitch}
+        />
+      ) : null}
+    </>
+  )
 
   return (
-    <GestureHandlerRootView style={[styles.page, { backgroundColor: tokens.color.bg }]}>
+    <RootModalGlassProvider>
+    <ChatRouteBlurTarget style={styles.page}>
+    <View collapsable={false} style={[styles.page, { backgroundColor: !persistentSidebar && drawer.mounted ? (tokens.scheme === 'dark' ? '#0f1116' : '#fdfefe') : tokens.color.bg }]}>
       <ChatDrawer
         historyScope={runtime.container ?? undefined}
         open={sidebarMounted || overlayDrawerOpen}
         mounted={sidebarMounted || (!persistentSidebar && drawer.mounted)}
         persistent={persistentSidebar}
+        panelStyle={persistentSidebar ? undefined : drawer.drawerPanelStyle}
         leftInset={screenInsets.left}
         makeClosePan={drawer.makePan}
         width={drawerWidth}
@@ -505,6 +552,13 @@ export default function ChatWorkbenchRoute(): ReactNode {
         onCancelRename={sessions.cancelRename}
         unreadAnnouncements={announcements.unread}
         sessionBusy={sessions.busy}
+        onRetryLoad={() => {
+          if (shellPorts === null) {
+            runtime.retryBoot?.()
+            return
+          }
+          void sessions.reload()
+        }}
         onClose={drawer.closeDrawer}
         onStartNewChat={startNewChat}
         onOpenSettings={openDrawerSettings}
@@ -513,6 +567,7 @@ export default function ChatWorkbenchRoute(): ReactNode {
         onSelectAll={sessions.selectAll}
         onToggleSelected={sessions.toggleSelected}
         onSwitchSession={switchSession}
+        onPrefetchSession={sessions.prefetchSession}
         onTogglePin={sessions.togglePinned}
         onRename={sessions.openRename}
         onDelete={sessions.openDelete}
@@ -520,33 +575,24 @@ export default function ChatWorkbenchRoute(): ReactNode {
 
       <Animated.View pointerEvents={overlayDrawerOpen ? 'none' : 'auto'} style={[styles.chatSurface, {
         backgroundColor: tokens.color.bg,
-        paddingTop: insets.top,
+        ...(isLiquidGlass ? {} : { paddingTop: insets.top }),
+        ...(isLiquidGlass && !persistentSidebar && drawer.mounted
+          ? (tokens.scheme === 'dark' ? styles.floatingChatCardDark : styles.floatingChatCardLight)
+          : null),
         marginLeft: screenInsets.left + (persistentSidebar ? drawerWidth : 0),
         marginRight: screenInsets.right,
       }, drawer.chatStyle]}>
-        <View ref={chatSurfaceRef} style={styles.page} accessibilityElementsHidden={overlayDrawerOpen} importantForAccessibility={overlayDrawerOpen ? 'no-hide-descendants' : 'auto'} aria-hidden={overlayDrawerOpen}>
-          <ChatBackdrop resolved={backdrop} dark={tokens.scheme === 'dark'} />
-          <ChatHeader
-            title={headerSessionId === null
-              ? view.title
-              : cachedHeaderTitle
-                || (view.session?.id === headerSessionId ? view.title : '')
-                || (view.blockedReason === 'session-missing' ? '' : translateUntrusted('untitledChat'))}
-            {...(persistentSidebar ? {} : { onOpenMenu: drawer.openDrawer })}
-            onOpenSettings={() => setSettingsOpen(true)}
-            onStartNewChat={startNewChat}
-            onTitleDoubleTap={requestScrollToFirstMessage}
-          />
-          {view.branchOrigin && view.branchOrigin.sessionId !== knownSessionId && shellPorts ? (
-            <CreativeBranchSource
-              key={view.branchOrigin.sessionId}
-              sourceId={view.branchOrigin.sessionId}
-              ports={shellPorts}
-              summaries={sessions.sessions}
-              onReturn={requestSessionSwitch}
-            />
-          ) : null}
+        <Animated.View collapsable={false} style={[styles.page, drawer.chatClipStyle]}>
+        <View collapsable={false} ref={chatSurfaceRef} style={styles.page} accessibilityElementsHidden={overlayDrawerOpen} importantForAccessibility={overlayDrawerOpen ? 'no-hide-descendants' : 'auto'} aria-hidden={overlayDrawerOpen}>
+          {isLiquidGlass ? null : (
+            <>
+              {backdropElement}
+              {headerWithBranchElement}
+            </>
+          )}
           <ChatWorkbench
+            backdropSlot={isLiquidGlass ? backdropElement : undefined}
+            headerSlot={isLiquidGlass ? headerWithBranchElement : undefined}
             core={core}
             liveReplyOptions={liveReplyOptions}
             enterKeyMode={enterKeyMode}
@@ -589,9 +635,16 @@ export default function ChatWorkbenchRoute(): ReactNode {
             accessibilityElementsHidden
             importantForAccessibility="no-hide-descendants"
             aria-hidden
-            style={[StyleSheet.absoluteFill, { backgroundColor: tokens.scheme === 'dark' ? 'rgba(0,0,0,0.5)' : 'rgba(0,0,0,0.28)' }, drawer.maskStyle]}
+            style={[
+              StyleSheet.absoluteFill,
+              {
+                backgroundColor: isLiquidGlass ? (tokens.scheme === 'dark' ? 'rgba(10, 14, 22, 0.48)' : 'rgba(255, 255, 255, 0.78)') : tokens.color.overlay,
+              },
+              drawer.maskStyle,
+            ]}
           />
         )}
+        </Animated.View>
       </Animated.View>
       {!persistentSidebar && drawer.open && (
         <GestureDetector gesture={drawer.makePan(-1, drawer.open)}>
@@ -692,11 +745,31 @@ export default function ChatWorkbenchRoute(): ReactNode {
           onRequestClose={() => { announcements.closePopup(false) }}
         />
       )}
-    </GestureHandlerRootView>
+    </View>
+    </ChatRouteBlurTarget>
+    </RootModalGlassProvider>
   )
 }
 
 const styles = StyleSheet.create({
   page: { flex: 1, overflow: 'hidden' },
   chatSurface: { flex: 1, zIndex: 1 },
+  floatingChatCardLight: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(15, 23, 42, 0.048)',
+    shadowColor: '#0f172a',
+    shadowOffset: { width: -4, height: 6 },
+    shadowOpacity: 0.078,
+    shadowRadius: 24,
+    elevation: 10,
+  },
+  floatingChatCardDark: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255, 255, 255, 0.09)',
+    shadowColor: '#000000',
+    shadowOffset: { width: -6, height: 8 },
+    shadowOpacity: 0.52,
+    shadowRadius: 28,
+    elevation: 14,
+  },
 })

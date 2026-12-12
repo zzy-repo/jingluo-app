@@ -6,9 +6,49 @@
  * 单条长小说回复即使超过 50 个自然段或混排多个块，气泡内也不会额外做分页上拉；
  * 因此本适配器显式突破 50 上限，默认一次性暴露整条消息的全部 `SourceBlock`
  * （`windowBlocks >= 512` 且随 `blocks.length` 自动扩容）。
+ *
+ * 性能护栏 2（零无效 AST 重建）：
+ * - 全量引用恒等时零 `Map` 分配直接短路；
+ * - 尾部单块增量追加（99%+ 流式帧）走 $O(1)$ 尾块快速通道；
+ * - 即使上游传入新对象引用但 `payload` 完全未变，也绝不误发 `replaceBlock` 导致已闭合前缀块 AST 被销毁重排。
  */
 
 export const MESSAGE_SOURCE_WINDOW_MIN = 512;
+
+function isSingleTextPayload(payload) {
+  if (!payload || typeof payload !== 'object' || typeof payload.text !== 'string') return false;
+  let count = 0;
+  for (const k in payload) {
+    if (Object.prototype.hasOwnProperty.call(payload, k)) count += 1;
+    if (count > 1) return false;
+  }
+  return count === 1;
+}
+
+function isSingleSourcePayload(payload) {
+  if (!payload || typeof payload !== 'object' || typeof payload.source !== 'string') return false;
+  let count = 0;
+  for (const k in payload) {
+    if (Object.prototype.hasOwnProperty.call(payload, k)) count += 1;
+    if (count > 1) return false;
+  }
+  return count === 1;
+}
+
+function payloadsIdentical(before, block) {
+  if (before === block) return true;
+  if (before.type !== block.type || before.version !== block.version) return false;
+  const pA = before.payload;
+  const pB = block.payload;
+  if (pA === pB) return true;
+  if (block.type === 'markdown' && isSingleTextPayload(pA) && isSingleTextPayload(pB)) {
+    return pA.text === pB.text;
+  }
+  if ((block.type === 'html' || block.type === 'svg') && isSingleSourcePayload(pA) && isSingleSourcePayload(pB)) {
+    return pA.source === pB.source;
+  }
+  return false;
+}
 
 function replacementOp(before, block) {
   const oldText = before?.payload?.text;
@@ -21,8 +61,8 @@ function replacementOp(before, block) {
     typeof nextText === 'string' &&
     nextText.length > oldText.length &&
     nextText.startsWith(oldText) &&
-    Object.keys(before.payload).length === 1 &&
-    Object.keys(block.payload).length === 1
+    isSingleTextPayload(before.payload) &&
+    isSingleTextPayload(block.payload)
   ) {
     return {
       op: 'appendText',
@@ -134,35 +174,86 @@ export function createMessageDocumentSource({
     },
     commitBlocks(nextBlocks, { flush = false } = {}) {
       const previous = currentBlocks;
-      const oldMap = new Map(previous.map((block) => [block.id, block]));
-      const nextMap = new Map(nextBlocks.map((block) => [block.id, block]));
+      const prevLen = previous.length;
+      const nextLen = nextBlocks.length;
+
+      // Fast-path 1: Same length — check prefix identity without Map allocations
+      if (prevLen === nextLen) {
+        let firstDiff = -1;
+        for (let i = 0; i < prevLen; i += 1) {
+          if (previous[i] !== nextBlocks[i]) {
+            firstDiff = i;
+            break;
+          }
+        }
+        if (firstDiff === -1) {
+          if (!flush) return null;
+          const baseRevision = currentRevision;
+          currentRevision += 1;
+          return emitPatch([], baseRevision, currentRevision, true);
+        }
+        // Fast-path 2: Only the tail block changed (common streaming tick)
+        if (firstDiff === prevLen - 1 && previous[firstDiff].id === nextBlocks[firstDiff].id) {
+          const beforeTail = previous[firstDiff];
+          const nextTail = nextBlocks[firstDiff];
+          if (payloadsIdentical(beforeTail, nextTail)) {
+            if (!flush) return null;
+            const baseRevision = currentRevision;
+            currentRevision += 1;
+            return emitPatch([], baseRevision, currentRevision, true);
+          }
+          const op = replacementOp(beforeTail, nextTail);
+          const nextStored = previous.slice();
+          nextStored[firstDiff] = nextTail;
+          currentBlocks = nextStored;
+          const baseRevision = currentRevision;
+          currentRevision += 1;
+          return emitPatch([op], baseRevision, currentRevision, flush);
+        }
+      }
+
+      const oldMap = new Map();
+      for (let i = 0; i < prevLen; i += 1) {
+        oldMap.set(previous[i].id, previous[i]);
+      }
+      const nextMap = new Map();
+      for (let i = 0; i < nextLen; i += 1) {
+        nextMap.set(nextBlocks[i].id, nextBlocks[i]);
+      }
       const ops = [];
 
-      for (const before of previous) {
+      for (let i = 0; i < prevLen; i += 1) {
+        const before = previous[i];
         if (!nextMap.has(before.id)) {
           ops.push({ op: 'removeBlock', blockId: before.id, baseBlockRevision: before.revision });
         }
       }
 
-      for (let index = 0; index < nextBlocks.length; index += 1) {
+      const mergedBlocks = new Array(nextLen);
+      for (let index = 0; index < nextLen; index += 1) {
         const block = nextBlocks[index];
         const before = oldMap.get(block.id);
         if (before !== undefined) {
-          if (before !== block) {
+          if (payloadsIdentical(before, block)) {
+            // Keep `before` so its revision stays aligned with ContentSurface's internal block revision
+            mergedBlocks[index] = before;
+          } else {
             ops.push(replacementOp(before, block));
+            mergedBlocks[index] = block;
           }
         } else {
-          const prevBlock = index > 0 ? nextBlocks[index - 1] : null;
+          const prevBlock = index > 0 ? mergedBlocks[index - 1] : null;
           ops.push({
             op: 'insertAfter',
             afterBlockId: prevBlock ? prevBlock.id : null,
             block,
           });
+          mergedBlocks[index] = block;
         }
       }
 
       const baseRevision = currentRevision;
-      currentBlocks = [...nextBlocks];
+      currentBlocks = mergedBlocks;
       if (ops.length === 0 && !flush) {
         return null;
       }

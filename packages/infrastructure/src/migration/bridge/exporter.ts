@@ -52,6 +52,7 @@ import {
   legacyPrimaryKeyOf,
   type AttachmentRecord,
   type CorruptAttachment,
+  type HealedMigrationAnomaly,
   type LegacyRow,
   type SnapshotBinary,
   type SnapshotStore,
@@ -300,6 +301,239 @@ const normalizeBinaryRows = async (
 /**
  * 导出旋钮（C 工作包）。全部可选 —— 一个都不给的调用方拿到的是改动前的语义。
  */
+
+const normalizeHistoricalBranchValue = (
+  rawBranch: unknown,
+  sessionId: string,
+  storeName: string,
+  anomalies: HealedMigrationAnomaly[],
+): { readonly changed: boolean; readonly value: unknown } => {
+  if (rawBranch === undefined || rawBranch === null) {
+    return { changed: false, value: rawBranch }
+  }
+  if (typeof rawBranch === 'string') {
+    const trimmed = rawBranch.trim()
+    if (trimmed.length === 0) {
+      anomalies.push({ kind: 'branch-normalized', id: sessionId, detail: `${storeName}.branchOf 空字符串已归一为 null` })
+      return { changed: true, value: null }
+    }
+    anomalies.push({
+      kind: 'branch-normalized',
+      id: sessionId,
+      detail: `${storeName}.branchOf 旧版字符串 "${trimmed}" 已升级为对象形态`,
+    })
+    return { changed: true, value: { sessionId: trimmed, messageId: null } }
+  }
+  if (!isRecord(rawBranch)) {
+    anomalies.push({
+      kind: 'branch-normalized',
+      id: sessionId,
+      detail: `${storeName}.branchOf 非对象脏值（${typeof rawBranch}）已归一为 null`,
+    })
+    return { changed: true, value: null }
+  }
+  const rawSid = rawBranch.sessionId
+  if (typeof rawSid !== 'string' || rawSid.trim().length === 0) {
+    anomalies.push({
+      kind: 'branch-normalized',
+      id: sessionId,
+      detail: `${storeName}.branchOf.sessionId 为空或非字符串，已归一为 null`,
+    })
+    return { changed: true, value: null }
+  }
+  const sid = rawSid.trim()
+  const rawMid = rawBranch.messageId
+  if (rawMid === undefined || rawMid === null) {
+    if (sid === rawSid && Object.keys(rawBranch).every((k) => k === 'sessionId' || k === 'messageId')) {
+      if (rawMid === undefined) {
+        anomalies.push({
+          kind: 'branch-normalized',
+          id: sessionId,
+          detail: `${storeName}.branchOf.messageId 缺省已显式补齐为 null`,
+        })
+        return { changed: true, value: { sessionId: sid, messageId: null } }
+      }
+      return { changed: false, value: rawBranch }
+    }
+    return { changed: sid !== rawSid, value: sid !== rawSid ? { ...rawBranch, sessionId: sid, messageId: null } : rawBranch }
+  }
+  if (typeof rawMid === 'string') {
+    const mid = rawMid.trim()
+    if (mid.length === 0) {
+      anomalies.push({
+        kind: 'branch-normalized',
+        id: sessionId,
+        detail: `${storeName}.branchOf.messageId 空串已归一为 null`,
+      })
+      return { changed: true, value: { ...rawBranch, sessionId: sid, messageId: null } }
+    }
+    if (sid !== rawSid || mid !== rawMid) {
+      anomalies.push({
+        kind: 'branch-normalized',
+        id: sessionId,
+        detail: `${storeName}.branchOf 首尾空白已修剪`,
+      })
+      return { changed: true, value: { ...rawBranch, sessionId: sid, messageId: mid } }
+    }
+    return { changed: false, value: rawBranch }
+  }
+  const coercedMid = typeof rawMid === 'number' && Number.isFinite(rawMid) ? String(rawMid) : null
+  anomalies.push({
+    kind: 'branch-normalized',
+    id: sessionId,
+    detail: `${storeName}.branchOf.messageId 非字符串（${typeof rawMid}）已归一为 ${String(coercedMid)}`,
+  })
+  return { changed: true, value: { ...rawBranch, sessionId: sid, messageId: coercedMid } }
+}
+
+const healHistoricalSessionRow = (
+  session: LegacyRow,
+  anomalies: HealedMigrationAnomaly[],
+): LegacyRow => {
+  const sessionId = typeof session.id === 'string' ? session.id : ''
+  if (sessionId.length === 0) {
+    return session
+  }
+  let patched: LegacyRow = session
+  const branchNorm = normalizeHistoricalBranchValue(session.branchOf, sessionId, 'sessions', anomalies)
+  if (branchNorm.changed) {
+    patched = { ...patched, branchOf: branchNorm.value }
+  }
+
+  const rawMessages = patched.messages
+  if (!Array.isArray(rawMessages)) {
+    return patched
+  }
+  const messageRows: LegacyRow[] = []
+  const byId = new Map<string, LegacyRow>()
+  for (const item of rawMessages) {
+    if (!isRecord(item) || typeof item.id !== 'string' || item.id.length === 0 || byId.has(item.id)) {
+      // 主键缺失或重复属于结构硬错误，留给既有校验显式报错，不在此掩盖。
+      return patched
+    }
+    messageRows.push(item)
+    byId.set(item.id, item)
+  }
+
+  const effectiveParent = new Map<string, string | null>()
+  const parentOverrides = new Map<string, null>()
+  for (const msg of messageRows) {
+    const mid = msg.id as string
+    const rawParent = msg.parentId
+    if (rawParent === undefined || rawParent === null) {
+      effectiveParent.set(mid, null)
+      continue
+    }
+    if (typeof rawParent !== 'string' || rawParent.length === 0 || !byId.has(rawParent) || rawParent === mid) {
+      effectiveParent.set(mid, null)
+      parentOverrides.set(mid, null)
+      anomalies.push({
+        kind: 'dangling-parent',
+        id: `${sessionId}#${mid}`,
+        detail: `消息 ${mid} 的 parentId=${String(rawParent)} 悬空或自指，已提升为根节点保留正文`,
+      })
+      continue
+    }
+    effectiveParent.set(mid, rawParent)
+  }
+
+  // 检测并断开历史环路（如 A.parentId=B 且 B.parentId=A）。
+  for (const msg of messageRows) {
+    const startId = msg.id as string
+    const chain = new Set<string>([startId])
+    let curr = effectiveParent.get(startId) ?? null
+    while (curr !== null) {
+      if (chain.has(curr)) {
+        effectiveParent.set(curr, null)
+        parentOverrides.set(curr, null)
+        anomalies.push({
+          kind: 'parent-cycle',
+          id: `${sessionId}#${curr}`,
+          detail: `消息 ${curr} 存在历史父链环路，已在回边处断开为根节点`,
+        })
+        break
+      }
+      chain.add(curr)
+      curr = effectiveParent.get(curr) ?? null
+    }
+  }
+
+  const childrenByParent = new Map<string, string[]>()
+  for (const msg of messageRows) {
+    const mid = msg.id as string
+    const pid = effectiveParent.get(mid) ?? null
+    if (pid !== null) {
+      const list = childrenByParent.get(pid)
+      if (list === undefined) {
+        childrenByParent.set(pid, [mid])
+      } else {
+        list.push(mid)
+      }
+    }
+  }
+
+  const childOverrides = new Map<string, string | null>()
+  for (const msg of messageRows) {
+    const mid = msg.id as string
+    const rawSelected = msg.selectedChildId
+    if (rawSelected === undefined || rawSelected === null) {
+      continue
+    }
+    if (
+      typeof rawSelected !== 'string' ||
+      rawSelected.length === 0 ||
+      !byId.has(rawSelected) ||
+      effectiveParent.get(rawSelected) !== mid
+    ) {
+      const actualChildren = childrenByParent.get(mid)
+      const fallbackChild = actualChildren !== undefined && actualChildren.length > 0
+        ? (actualChildren[actualChildren.length - 1] ?? null)
+        : null
+      childOverrides.set(mid, fallbackChild)
+      anomalies.push({
+        kind: 'dangling-selected-child',
+        id: `${sessionId}#${mid}`,
+        detail: `消息 ${mid} 的 selectedChildId=${String(rawSelected)} 无效，已自愈为 ${String(fallbackChild)}`,
+      })
+    }
+  }
+
+  if (parentOverrides.size > 0 || childOverrides.size > 0) {
+    patched = {
+      ...patched,
+      messages: messageRows.map((msg) => {
+        const mid = msg.id as string
+        const hasParentFix = parentOverrides.has(mid)
+        const hasChildFix = childOverrides.has(mid)
+        if (!hasParentFix && !hasChildFix) {
+          return msg
+        }
+        return {
+          ...msg,
+          ...(hasParentFix ? { parentId: parentOverrides.get(mid) ?? null } : {}),
+          ...(hasChildFix ? { selectedChildId: childOverrides.get(mid) ?? null } : {}),
+        }
+      }),
+    }
+  }
+
+  const rawRoot = patched.rootMessageId
+  if (rawRoot !== undefined && rawRoot !== null) {
+    if (typeof rawRoot !== 'string' || rawRoot.length === 0 || !byId.has(rawRoot)) {
+      const firstRoot = messageRows.find((msg) => (effectiveParent.get(msg.id as string) ?? null) === null)
+      const repairedRoot = typeof firstRoot?.id === 'string' ? firstRoot.id : null
+      patched = { ...patched, rootMessageId: repairedRoot }
+      anomalies.push({
+        kind: 'dangling-root',
+        id: sessionId,
+        detail: `会话 ${sessionId} 的 rootMessageId=${String(rawRoot)} 指向不存在的消息，已自愈为 ${String(repairedRoot)}`,
+      })
+    }
+  }
+
+  return patched
+}
+
 export type ExportOptions = {
   /** 重叠度。默认 `DEFAULT_IMPORT_CONCURRENCY`；`1` = 纯串行（等价性对拍用）。 */
   readonly concurrency?: number
@@ -310,6 +544,10 @@ export type ExportOptions = {
    * 进入导出一律清空，见 `exportLegacySnapshot` 里的说明。
    */
   readonly cache?: SourceContentCache
+  /** 是否将损坏的附件原件隔离降级为 absent（保留全部聊天正文、完好附件与文件名元数据）。 */
+  readonly quarantineCorruptAttachments?: boolean
+  /** 是否对历史悬空消息节点、旧版异构 branchOf 及孤儿窗口记忆执行确定性自愈。 */
+  readonly sanitizeHistoricalRecords?: boolean
 }
 
 /**
@@ -359,8 +597,10 @@ export const exportLegacySnapshot = async (deps: ExportDeps, options: ExportOpti
   // 这条断言被缓存悄悄瓦解。清空是这条不变式唯一的执行点，且对「导出 → staging 共用一份」的
   // 正常用法没有任何影响（staging 在导出之后）。
   cache.clear('export-start')
+  const quarantineCorruptAttachments = options.quarantineCorruptAttachments ?? deps.quarantineCorruptAttachments ?? false
+  const sanitizeHistoricalRecords = options.sanitizeHistoricalRecords ?? deps.sanitizeHistoricalRecords ?? false
   try {
-    return await exportSnapshot(deps, { concurrency, cache })
+    return await exportSnapshot(deps, { concurrency, cache, quarantineCorruptAttachments, sanitizeHistoricalRecords })
   } catch (error) {
     // 导出失败 = 这次导入结束：缓存立刻走掉（「源变了」这类失败之后，旧摘要一个字都不能留）。
     if (ownsCache) {
@@ -372,9 +612,14 @@ export const exportLegacySnapshot = async (deps: ExportDeps, options: ExportOpti
 
 const exportSnapshot = async (
   deps: ExportDeps,
-  options: { readonly concurrency: number; readonly cache: SourceContentCache },
+  options: {
+    readonly concurrency: number
+    readonly cache: SourceContentCache
+    readonly quarantineCorruptAttachments: boolean
+    readonly sanitizeHistoricalRecords: boolean
+  },
 ): Promise<SourceSnapshot> => {
-  const { concurrency, cache } = options
+  const { concurrency, cache, quarantineCorruptAttachments, sanitizeHistoricalRecords } = options
   const sourceVersion = await deps.source.version()
   if (!BRIDGE_SUPPORTED_SOURCE_VERSIONS.includes(sourceVersion)) {
     throw new BridgeRefusedError(
@@ -409,15 +654,82 @@ const exportSnapshot = async (
   }
 
   const originals = new Map<string, OriginalDigest>()
-  const corruptAttachments: CorruptAttachment[] = []
+  const detectedCorrupt: CorruptAttachment[] = []
+  const healedAnomalies: HealedMigrationAnomaly[] = []
   const binaries: SnapshotBinary[] = []
   const stores: SnapshotStore[] = []
   let sessionRows: readonly LegacyRow[] = []
+  const normalizedSessionsById = new Map<string, LegacyRow>()
+
+  const sanitizeRawStoreRows = (name: string, raw: readonly LegacyRow[]): readonly LegacyRow[] => {
+    if (!sanitizeHistoricalRecords) {
+      return raw
+    }
+    if (name === 'sessions') {
+      const healed = raw.map((row) => healHistoricalSessionRow(row, healedAnomalies))
+      for (const row of healed) {
+        if (typeof row.id === 'string' && row.id.length > 0) {
+          normalizedSessionsById.set(row.id, row)
+        }
+      }
+      return healed
+    }
+    if (name === 'sessionSummaries') {
+      return raw.map((summary) => {
+        const sid = typeof summary.id === 'string' ? summary.id : ''
+        if (sid.length === 0) return summary
+        let nextSummary = summary
+        const norm = normalizeHistoricalBranchValue(summary.branchOf, sid, 'sessionSummaries', healedAnomalies)
+        if (norm.changed) {
+          nextSummary = { ...nextSummary, branchOf: norm.value }
+        }
+        const authSession = normalizedSessionsById.get(sid)
+        if (authSession !== undefined) {
+          const authBranch = authSession.branchOf ?? null
+          const sumBranch = nextSummary.branchOf ?? null
+          if (canonicalOf(authBranch, 'branchOf') !== canonicalOf(sumBranch, 'branchOf')) {
+            healedAnomalies.push({
+              kind: 'branch-summary-aligned',
+              id: sid,
+              detail: `sessionSummaries.branchOf 与 sessions.branchOf 不一致，已以 sessions 权威记录为准对齐`,
+            })
+            if (authSession.branchOf === undefined) {
+              const { branchOf: _dropped, ...withoutBranch } = nextSummary
+              nextSummary = withoutBranch
+            } else {
+              nextSummary = { ...nextSummary, branchOf: authSession.branchOf }
+            }
+          }
+        }
+        return nextSummary
+      })
+    }
+    if (name === 'sessionMemory' && normalizedSessionsById.size >= 0 && stores.some((s) => s.name === 'sessions')) {
+      return raw.filter((row) => {
+        const rawId = typeof row.id === 'string' ? row.id : ''
+        const colon = rawId.indexOf(':')
+        const sid = typeof row.sessionId === 'string' && row.sessionId.length > 0
+          ? row.sessionId
+          : (colon > 0 ? rawId.slice(0, colon) : '')
+        if (sid.length > 0 && !normalizedSessionsById.has(sid)) {
+          healedAnomalies.push({
+            kind: 'orphan-session-memory',
+            id: rawId || sid,
+            detail: `窗口记忆 ${rawId || sid} 指向已删除的历史会话 ${sid}，已自动清理孤儿记忆`,
+          })
+          return false
+        }
+        return true
+      })
+    }
+    return raw
+  }
 
   /** 读一张表 → 规范化 → 记账。`files` 之外的表还要把二进制摘成「描述 + 字节清单」。 */
-  const pushStore = async (name: string, raw: readonly LegacyRow[]): Promise<void> => {
+  const pushStore = async (name: string, rawInput: readonly LegacyRow[]): Promise<void> => {
+    const raw = sanitizeRawStoreRows(name, rawInput)
     const records = name === 'files'
-      ? await normalizeFiles(raw, deps, originals, corruptAttachments, { concurrency, cache })
+      ? await normalizeFiles(raw, deps, originals, detectedCorrupt, { concurrency, cache })
       : await normalizeBinaryRows(name, raw, deps, binaries, { concurrency, cache })
     if (name === 'sessions') {
       sessionRows = raw
@@ -486,8 +798,12 @@ const exportSnapshot = async (
     startReads()
   }
 
+  const quarantinedAttachments: readonly CorruptAttachment[] = quarantineCorruptAttachments ? detectedCorrupt : []
+  const corruptAttachments: readonly CorruptAttachment[] = quarantineCorruptAttachments ? [] : detectedCorrupt
+
   const refs = collectAttachmentRefs(sessionRows)
-  const fileIds = [...new Set([...originals.keys(), ...refs.keys()])].sort()
+  const quarantinedIds = quarantinedAttachments.map((item) => item.fileId)
+  const fileIds = [...new Set([...originals.keys(), ...refs.keys(), ...quarantinedIds])].sort()
   const attachments: AttachmentRecord[] = fileIds.map((fileId) => {
     const digest = originals.get(fileId)
     const referencedBy = refs.get(fileId) ?? []
@@ -527,6 +843,8 @@ const exportSnapshot = async (
     stores,
     attachments,
     corruptAttachments,
+    ...(quarantinedAttachments.length > 0 ? { quarantinedAttachments } : {}),
+    ...(healedAnomalies.length > 0 ? { healedAnomalies } : {}),
     // 二进制字节的搬运清单（`files.blob` 之外）：staging 会重读源、核 sha256 后落盘。
     binaries,
     settings: { entries, semantics },

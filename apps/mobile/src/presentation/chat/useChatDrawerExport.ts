@@ -3,8 +3,8 @@ import { useCallback, useState } from 'react'
 import { translateUntrusted } from './chatI18n.js'
 import { useShellRuntime } from '../../shell/providers.js'
 import { exportFileName } from '../settings/dataManagementRuntime.js'
-import { zipArchive } from '../settings/archiveZip.js'
-import { deliverArchiveZip } from './chatArchiveDeliveryAdapter.js'
+import { createStreamingZipSink, zipArchive } from '../settings/archiveZip.js'
+import { deliverArchiveZip, deliverArchiveZipStream } from './chatArchiveDeliveryAdapter.js'
 
 export type ChatDrawerExportStatus = {
   readonly tone: 'ok' | 'error'
@@ -50,6 +50,37 @@ export const useChatDrawerExport = (): ChatDrawerExportApi => {
       setExporting(true)
       setStatus(null)
       try {
+        const exportStream = (container.features.history as {
+          readonly exportStream?: typeof container.features.history.exportStream
+        }).exportStream
+        if (typeof exportStream === 'function') {
+          const delivered = await deliverArchiveZipStream({
+            fileName: exportFileName(new Date()),
+            produce: async (onChunk) => {
+              const zipSink = createStreamingZipSink(onChunk)
+              try {
+                const streamed = await exportStream((entry) => zipSink.writeEntry(entry), { sessionIds: ids })
+                if (streamed.stats.entryCount === 0 || streamed.stats.sessions === 0) {
+                  zipSink.terminate()
+                  return { empty: true, value: streamed.stats }
+                }
+                await zipSink.finish()
+                return { empty: false, value: streamed.stats }
+              } finally {
+                zipSink.terminate()
+              }
+            },
+          })
+          if (delivered.empty) {
+            setStatus({ tone: 'error', text: EMPTY_ARCHIVE_TEXT })
+            return false
+          }
+          setStatus({
+            tone: 'ok',
+            text: translateUntrusted('historyExportedSelectedCount', { count: delivered.value.sessions }),
+          })
+          return true
+        }
         const result = await container.features.history.export({ sessionIds: ids })
         if (result.entries.length === 0) {
           setStatus({ tone: 'error', text: EMPTY_ARCHIVE_TEXT })

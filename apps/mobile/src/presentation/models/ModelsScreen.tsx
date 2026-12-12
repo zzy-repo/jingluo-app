@@ -32,11 +32,13 @@ import {
   pickTokens,
   testId,
   useTokens,
+  useUiTheme,
 } from '@jingluo/ui-native'
 
+import { useSettingsSheetScrollBinding } from '@jingluo/ui-native/settings'
 import { SettingsPageFrame } from '../settings/SettingsPageFrame.js'
 import { MODELS_IDS, modelsRowId } from './modelsTestIds.js'
-import { managedKeyPanelOf, type ModelsHint, type ModelsScreenView } from './modelsViewModel.js'
+import { canConfirmSubPage, managedKeyPanelOf, type ModelsHint, type ModelsScreenView } from './modelsViewModel.js'
 
 /** 静态度量（间距 / 圆角与配色无关，两种外观下相同） */
 const metrics = pickTokens('light')
@@ -111,6 +113,18 @@ const hintTextOf = (hint: ModelsHint, t: (key: string) => string, alignWired: bo
 }
 
 /** 表单输入行：标签 + 输入框（输入框样式走 tokens，脚本靠 `fieldXxx` 这组既有 testID 定位） */
+const fieldSurfaceOf = (tokens: ReturnType<typeof useTokens>, isLiquidGlass: boolean) =>
+  isLiquidGlass
+    ? {
+        borderWidth: StyleSheet.hairlineWidth,
+        borderColor: tokens.scheme === 'dark' ? 'rgba(216, 230, 255, 0.15)' : 'rgba(15, 23, 42, 0.09)',
+        backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.065)' : 'rgba(255, 255, 255, 0.76)',
+      }
+    : {
+        borderColor: 'transparent',
+        backgroundColor: tokens.color.inputFill,
+      }
+
 const Field = (props: {
   readonly label: string
   readonly value: string
@@ -120,6 +134,7 @@ const Field = (props: {
   readonly onChangeText: (value: string) => void
 }): ReactNode => {
   const tokens = useTokens()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
   return (
     <View style={styles.field}>
       <AppText variant="caption" tone="secondary">
@@ -134,13 +149,18 @@ const Field = (props: {
         secureTextEntry={props.secure === true}
         accessibilityLabel={props.label}
         onChangeText={props.onChangeText}
+        onBlur={() => {
+          const trimmed = props.value.trim()
+          if (trimmed !== props.value) {
+            props.onChangeText(trimmed)
+          }
+        }}
         style={[
           styles.input,
           {
             minHeight: tokens.control.inputMinHeight,
             borderRadius: metrics.radius.pill,
-            borderColor: 'transparent',
-            backgroundColor: tokens.color.inputFill,
+            ...fieldSurfaceOf(tokens, isLiquidGlass),
             color: tokens.color.text,
             fontSize: tokens.type.body.fontSize,
             lineHeight: tokens.type.body.lineHeight,
@@ -164,6 +184,7 @@ const ConnectivityTest = (props: {
   readonly onTest: () => void
 }): ReactNode => {
   const tokens = useTokens()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
   const connectivity = props.view.connectivity
   const disabled = connectivity.isTesting || !props.testWired
   return (
@@ -181,8 +202,7 @@ const ConnectivityTest = (props: {
           styles.wideAction,
           {
             borderRadius: metrics.radius.pill,
-            borderColor: 'transparent',
-            backgroundColor: tokens.color.inputFill,
+            ...fieldSurfaceOf(tokens, isLiquidGlass),
             opacity: disabled ? 0.55 : 1,
           },
         ]}
@@ -349,6 +369,14 @@ const ManagedKeyBlock = (props: {
    * 是两个独立状态机：`claim` 只管「点这一行时有没有在领 / 领失败没有」，对齐只管账号托管 Key
    * 的现状。此前这里只接了 `claim`，于是对齐失败后界面上**没有任何可点的重试入口**。
    */
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
+  const pillSurface = isLiquidGlass
+    ? {
+        borderWidth: StyleSheet.hairlineWidth,
+        borderColor: tokens.scheme === 'dark' ? 'rgba(216, 230, 255, 0.22)' : 'rgba(15, 23, 42, 0.13)',
+        backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.09)' : 'rgba(15, 23, 42, 0.055)',
+      }
+    : { borderColor: 'transparent', backgroundColor: tokens.color.inputFill }
   const panel = managedKeyPanelOf(props.view.alignment, props.alignWired)
   return (
     <View testID={MODELS_IDS.managedKeyBlock} style={styles.fields}>
@@ -371,7 +399,7 @@ const ManagedKeyBlock = (props: {
               testID={MODELS_IDS.builtinClaimRetry}
               accessibilityRole="button"
               onPress={props.onRetryClaim}
-              style={[styles.pill, { alignSelf: 'flex-start', borderRadius: metrics.radius.pill, borderColor: 'transparent', backgroundColor: tokens.color.inputFill }]}
+              style={[styles.pill, { alignSelf: 'flex-start', borderRadius: metrics.radius.pill, ...pillSurface }]}
             >
               <AppText variant="bodyStrong">{props.t('settingsSourceRetry')}</AppText>
             </Pressable>
@@ -401,7 +429,7 @@ const ManagedKeyBlock = (props: {
             testID={MODELS_IDS.managedKeyRetry}
             accessibilityRole="button"
             onPress={props.onRealign}
-            style={[styles.pill, { alignSelf: 'flex-start', borderRadius: metrics.radius.pill, borderColor: 'transparent', backgroundColor: tokens.color.inputFill }]}
+            style={[styles.pill, { alignSelf: 'flex-start', borderRadius: metrics.radius.pill, ...pillSurface }]}
           >
             <AppText variant="bodyStrong">{props.t('models.managedKeyRetryAction')}</AppText>
           </Pressable>
@@ -418,7 +446,7 @@ const ManagedKeyBlock = (props: {
             testID={MODELS_IDS.managedKeyRetry}
             accessibilityRole="button"
             onPress={props.onRetryAlign}
-            style={[styles.pill, { alignSelf: 'flex-start', borderRadius: metrics.radius.pill, borderColor: 'transparent', backgroundColor: tokens.color.inputFill }]}
+            style={[styles.pill, { alignSelf: 'flex-start', borderRadius: metrics.radius.pill, ...pillSurface }]}
           >
             <AppText variant="bodyStrong">{props.t('models.managedKeyRetryAction')}</AppText>
           </Pressable>
@@ -442,22 +470,47 @@ const ManagedKeyBlock = (props: {
   )
 }
 
+const ModelsSheetScrollView = (props: { readonly children: ReactNode }): ReactNode => {
+  const tokens = useTokens()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
+  const sheetScroll = useSettingsSheetScrollBinding()
+  const scrollBg = isLiquidGlass ? 'transparent' : tokens.color.sidebarFill
+  return (
+    <ScrollView
+      testID={MODELS_IDS.screen}
+      style={sheetScroll.fitContent ? { flexGrow: 0, flexShrink: 1, backgroundColor: scrollBg } : { flex: 1, backgroundColor: scrollBg }}
+      scrollEnabled={sheetScroll.scrollEnabled}
+      overScrollMode={sheetScroll.overScrollMode}
+      bounces={sheetScroll.bounces}
+      scrollEventThrottle={sheetScroll.scrollEventThrottle}
+      onLayout={sheetScroll.onLayout}
+      onContentSizeChange={sheetScroll.onContentSizeChange}
+      onScroll={sheetScroll.onScroll}
+      contentContainerStyle={[styles.container, contentColumnStyle]}
+      keyboardShouldPersistTaps="handled"
+    >
+      {props.children}
+    </ScrollView>
+  )
+}
+
 export const ModelsScreen = (props: ModelsScreenProps): ReactNode => {
   const { view, t } = props
   const tokens = useTokens()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
   const sub = view.subPage
   const hint = view.hint === null ? null : hintTextOf(view.hint, t, props.alignWired) || null
   /** #161 领取中整行禁用（基准 `sourceAccordionView.ts:214-215`：防重复领取） */
   const claiming = view.claim.phase === 'claiming'
+  const saveDisabled = props.confirming === true || !canConfirmSubPage(sub)
 
   return (
     <Fragment>
       {/* 本屏挂在 `(main)` 的透明蒙版栈里（`apps/mobile/app/(main)/_layout.tsx`），底色走
           `SettingsPageFrame` 的缺省归属 `transparent`：不铺不透明底，遮罩与背后的聊天页才露得出来（Issue #195）。 */}
       <SettingsPageFrame title={t('models.title')} onLocalBack={sub.visible ? props.onBack : undefined} backTestID={MODELS_IDS.back}>
-        <ScrollView testID={MODELS_IDS.screen} style={{ flex: 1 }}
-          contentContainerStyle={[styles.container, contentColumnStyle]} keyboardShouldPersistTaps="handled">
-          <View testID={MODELS_IDS.rowList} style={[styles.cards, { backgroundColor: tokens.color.bgElevated }]}>
+        <ModelsSheetScrollView>
+          <View testID={MODELS_IDS.rowList} style={[styles.cards, isLiquidGlass ? { backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.055)' : 'rgba(255, 255, 255, 0.74)', borderRadius: 20, borderWidth: StyleSheet.hairlineWidth, borderColor: tokens.scheme === 'dark' ? 'rgba(216, 230, 255, 0.14)' : 'rgba(15, 23, 42, 0.08)', overflow: 'hidden' } : { backgroundColor: tokens.color.bgElevated }]}>
             {view.rows.map((row, index) => (
               <Fragment key={row.id}>
                 {index === 0 ? null : <View style={[styles.divider, { backgroundColor: tokens.color.borderSoft }]} />}
@@ -484,7 +537,7 @@ export const ModelsScreen = (props: ModelsScreenProps): ReactNode => {
                   <View style={styles.rowStatus}>
                     {row.isActive ? <IconCheckOutline16 size={14} color={tokens.color.text} /> : null}
                     <Text style={[styles.statusText, { color: row.isActive ? tokens.color.text : tokens.color.textSecondary }]}>
-                      {t(row.id === 'builtin' && claiming ? 'settingsSourceStatusClaiming' : row.isActive ? 'models.rowCurrent' : row.hasDraft ? 'models.rowConfigured' : 'models.rowUnconfigured')}
+                      {t(row.id === 'builtin' && claiming ? 'settingsSourceStatusClaiming' : row.isActive ? 'models.rowCurrent' : row.isConfigured ? 'models.rowConfigured' : 'models.rowUnconfigured')}
                     </Text>
                   </View>
                   <View style={sub.visible && sub.row === row.id ? { transform: [{ rotate: '180deg' }] } : undefined}>
@@ -528,7 +581,7 @@ export const ModelsScreen = (props: ModelsScreenProps): ReactNode => {
             )}
 
             {props.confirmNote === undefined || props.confirmNote === null ? null : (
-              <AppText testID={testId('models', 'confirmNote')} variant="caption" tone="secondary" selectable>
+              <AppText testID={testId('models', 'confirmNote')} variant="caption" tone="danger" selectable>
                 {props.confirmNote}
               </AppText>
             )}
@@ -538,12 +591,20 @@ export const ModelsScreen = (props: ModelsScreenProps): ReactNode => {
             <Pressable
               testID={testId('models', 'save')}
               accessibilityRole="button"
-              accessibilityState={{ disabled: props.confirming === true }}
-              disabled={props.confirming === true}
+              accessibilityState={{ disabled: saveDisabled }}
+              disabled={saveDisabled}
               onPress={props.onConfirm ?? props.onBack}
               style={[
                 styles.saveButton,
-                { borderRadius: metrics.radius.pill, backgroundColor: tokens.color.accent, borderColor: tokens.color.accent },
+                isLiquidGlass
+                  ? {
+                      borderRadius: metrics.radius.pill,
+                      backgroundColor: tokens.scheme === 'dark' ? 'rgba(78, 124, 255, 0.90)' : 'rgba(57, 100, 254, 0.90)',
+                      borderWidth: StyleSheet.hairlineWidth,
+                      borderColor: tokens.scheme === 'dark' ? 'rgba(186, 214, 255, 0.48)' : 'rgba(162, 196, 255, 0.68)',
+                    }
+                  : { borderRadius: metrics.radius.pill, backgroundColor: tokens.color.accent, borderColor: tokens.color.accent },
+                saveDisabled ? { opacity: 0.45 } : null,
               ]}
             >
               <AppText variant="bodyStrong" tone="onAccent">
@@ -557,7 +618,7 @@ export const ModelsScreen = (props: ModelsScreenProps): ReactNode => {
             ))}
           </View>
           {hint === null || (!sub.visible && view.hint?.kind !== 'retry-needed') ? null : <AppText testID={MODELS_IDS.hint} variant="caption" tone="secondary" selectable>{hint}</AppText>}
-        </ScrollView>
+        </ModelsSheetScrollView>
       </SettingsPageFrame>
     </Fragment>
   )

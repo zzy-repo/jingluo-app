@@ -12,9 +12,11 @@
  */
 
 export type ThemePreference = 'system' | 'light' | 'dark'
+export type UiTheme = 'classic' | 'liquid-glass'
 
 export interface SettingsState {
   readonly theme: ThemePreference
+  readonly uiTheme: UiTheme
   readonly sections: readonly SettingsSectionId[]
   /** 数据保护入口的跳转意图（由 shell 消费；VM 不执行导航） */
   readonly navigationIntent: 'dataProtection' | null
@@ -24,12 +26,14 @@ export type SettingsSectionId = 'chat' | 'appearance' | 'dataProtection'
 
 export type SettingsEvent =
   | { readonly type: 'setTheme'; readonly theme: ThemePreference }
+  | { readonly type: 'setUiTheme'; readonly uiTheme: UiTheme }
   | { readonly type: 'openDataProtection' }
   | { readonly type: 'navigationHandled' }
   | { readonly type: 'reset' }
 
 export const createSettingsState = (overrides: Partial<SettingsState> = {}): SettingsState => ({
   theme: 'system',
+  uiTheme: 'classic',
   sections: ['chat', 'appearance', 'dataProtection'],
   navigationIntent: null,
   ...overrides,
@@ -39,6 +43,10 @@ export const reduceSettings = (state: SettingsState, event: SettingsEvent): Sett
   switch (event.type) {
     case 'setTheme': {
       return { ...state, theme: event.theme }
+    }
+
+    case 'setUiTheme': {
+      return { ...state, uiTheme: event.uiTheme }
     }
 
     case 'openDataProtection': {

@@ -4,6 +4,7 @@ import {
   canContinueReply,
   getReplyText,
   getVisibleMessages,
+  type MessageVersions,
   type Session,
   type SessionSummary,
 } from '../../../../../src/services/chat/index.js'
@@ -119,8 +120,73 @@ const usageViewOf = (usage: {
   }
 }
 
-export const toMessageItems = (session: ChatSession): readonly ChatMessageView[] =>
-  projectMessageItems(getVisibleMessages(session))
+type CachedVisibleProjection = {
+  readonly id: string
+  readonly rootMessageId: string | null | undefined
+  readonly messagesRef: ChatSession['messages']
+  readonly messagesLength: number
+  readonly visibleMessages: readonly ChatMessage[]
+  readonly visibleIds: ReadonlySet<string>
+  readonly assistantById: ReadonlyMap<string, Extract<ChatMessage, { role: 'assistant' }>>
+  messageItems?: readonly ChatMessageView[]
+}
+
+const visibleProjectionCache = new WeakMap<ChatSession, CachedVisibleProjection>()
+
+const getVisibleProjection = (session: ChatSession): CachedVisibleProjection => {
+  const hit = visibleProjectionCache.get(session)
+  if (
+    hit !== undefined &&
+    hit.id === session.id &&
+    hit.rootMessageId === session.rootMessageId &&
+    hit.messagesRef === session.messages &&
+    hit.messagesLength === session.messages.length
+  ) {
+    return hit
+  }
+  const visibleMessages = getVisibleMessages(session)
+  const visibleIds = new Set<string>()
+  const assistantById = new Map<string, Extract<ChatMessage, { role: 'assistant' }>>()
+  for (let i = 0; i < visibleMessages.length; i += 1) {
+    const msg = visibleMessages[i]!
+    visibleIds.add(msg.id)
+    if (msg.role === 'assistant') {
+      assistantById.set(msg.id, msg)
+    }
+  }
+  const created: CachedVisibleProjection = {
+    id: session.id,
+    rootMessageId: session.rootMessageId,
+    messagesRef: session.messages,
+    messagesLength: session.messages.length,
+    visibleMessages,
+    visibleIds,
+    assistantById,
+  }
+  visibleProjectionCache.set(session, created)
+  return created
+}
+
+export const visibleMessagesOf = (session: ChatSession): readonly ChatMessage[] =>
+  getVisibleProjection(session).visibleMessages
+
+export const hasVisibleMessageId = (session: ChatSession, messageId: string): boolean =>
+  getVisibleProjection(session).visibleIds.has(messageId)
+
+export const visibleAssistantMapOf = (
+  session: ChatSession | null,
+): ReadonlyMap<string, Extract<ChatMessage, { role: 'assistant' }>> =>
+  session === null ? EMPTY_ASSISTANT_MAP : getVisibleProjection(session).assistantById
+
+const EMPTY_ASSISTANT_MAP: ReadonlyMap<string, Extract<ChatMessage, { role: 'assistant' }>> = new Map()
+
+export const toMessageItems = (session: ChatSession): readonly ChatMessageView[] => {
+  const proj = getVisibleProjection(session)
+  if (proj.messageItems === undefined) {
+    proj.messageItems = projectMessageItems(proj.visibleMessages)
+  }
+  return proj.messageItems
+}
 
 export const projectMessageItems = (messages: readonly ChatSession['messages'][number][]): readonly ChatMessageView[] =>
   messages.map((message) => ({
@@ -143,13 +209,24 @@ export type BranchChip = {
   readonly siblingIds: readonly string[]
 }
 
-export const branchChipsOf = (session: ChatSession | null): readonly BranchChip[] => {
+export const branchChipsOf = (
+  session: ChatSession | null,
+  previousVersions: ReadonlyMap<string, MessageVersions> = new Map(),
+): readonly BranchChip[] =>
+  buildBranchChipsWithVersions(session, previousVersions).chips
+
+const buildBranchChipsWithVersions = (
+  session: ChatSession | null,
+  previousVersions: ReadonlyMap<string, MessageVersions>,
+): { readonly chips: readonly BranchChip[]; readonly versions: ReadonlyMap<string, MessageVersions> } => {
   if (session === null) {
-    return []
+    return { chips: [], versions: new Map() }
   }
-  const versions = buildMessageVersions(session, new Map())
+  const versions = buildMessageVersions(session, previousVersions)
+  const visible = getVisibleProjection(session).visibleMessages
   const chips: BranchChip[] = []
-  for (const message of getVisibleMessages(session)) {
+  for (let i = 0; i < visible.length; i += 1) {
+    const message = visible[i]!
     const version = versions.get(message.id)
     if (version === undefined || version.ids.length <= 1) {
       continue
@@ -161,7 +238,7 @@ export const branchChipsOf = (session: ChatSession | null): readonly BranchChip[
       siblingIds: version.ids,
     })
   }
-  return chips
+  return { chips, versions }
 }
 
 import type { ChatErrorExit } from './chatErrorText.js'
@@ -435,7 +512,7 @@ export const selectWorkbench = (
   state: WorkbenchState,
   assembly: AssemblyState,
   messages = selectMessageItems(state.chat),
-  sessionProjection = projectSession(state.session),
+  sessionProjection = projectSession(state.session).projection,
   hasPendingFiles = false
 ): WorkbenchView => {
   const composer = selectComposerView(state.chat, hasPendingFiles)
@@ -475,23 +552,33 @@ const continueTargetOf = (session: ChatSession | null): string | null => {
   if (session === null) {
     return null
   }
-  const last = getVisibleMessages(session).at(-1)
+  const last = getVisibleProjection(session).visibleMessages.at(-1)
   if (last === undefined || last.role !== 'assistant') {
     return null
   }
   return canContinueReply(last) ? last.id : null
 }
 
-const projectSession = (session: ChatSession | null) => ({
-  branches: branchChipsOf(session),
-  canContinueMessageId: continueTargetOf(session),
-})
+const projectSession = (
+  session: ChatSession | null,
+  previousVersions: ReadonlyMap<string, MessageVersions> = new Map(),
+) => {
+  const { chips, versions } = buildBranchChipsWithVersions(session, previousVersions)
+  return {
+    projection: {
+      branches: chips,
+      canContinueMessageId: continueTargetOf(session),
+    },
+    versions,
+  }
+}
 
 export const createWorkbenchSelector = (assembly: AssemblyState) => {
   let previousMessages: ChatState['messages'] | undefined
   let previousSession: ChatSession | null = null
+  let previousVersions: ReadonlyMap<string, MessageVersions> = new Map()
   let messages: WorkbenchView['messages'] = []
-  let sessionProjection = projectSession(null)
+  let sessionProjection = projectSession(null).projection
 
   return (state: WorkbenchState, hasPendingFiles = false): WorkbenchView => {
     if (state.chat.messages !== previousMessages) {
@@ -499,7 +586,12 @@ export const createWorkbenchSelector = (assembly: AssemblyState) => {
       previousMessages = state.chat.messages
     }
     if (state.session !== previousSession) {
-      sessionProjection = projectSession(state.session)
+      if (state.session?.id !== previousSession?.id) {
+        previousVersions = new Map()
+      }
+      const next = projectSession(state.session, previousVersions)
+      sessionProjection = next.projection
+      previousVersions = next.versions
       previousSession = state.session
     }
     return selectWorkbench(state, assembly, messages, sessionProjection, hasPendingFiles)

@@ -20,7 +20,7 @@ import {
   type SettingsDeps,
 } from '../../../../../src/features/settings/index.js'
 
-export type SessionBackgroundStyle = 'default' | 'mountain' | 'sunset' | 'forest' | 'custom'
+export type SessionBackgroundStyle = 'default' | 'mountain' | 'sunset' | 'forest' | 'aurora' | 'custom'
 
 export type SessionBackgroundValue = {
   readonly style: SessionBackgroundStyle
@@ -34,7 +34,7 @@ export const BACKGROUND_DEFAULT_OPACITY = 20
 export const BACKGROUND_DEFAULT_BLUR = 0
 const OPACITY_MAX = 100
 const BLUR_MAX = 20
-const STYLES: readonly SessionBackgroundStyle[] = ['default', 'mountain', 'sunset', 'forest', 'custom']
+const STYLES: readonly SessionBackgroundStyle[] = ['default', 'mountain', 'sunset', 'forest', 'aurora', 'custom']
 
 /** 键名前缀（测试与清理都按它认「这是不是背景键」） */
 export const SESSION_BACKGROUND_KEY_PREFIX = 'chat.sessionBackground.'
@@ -182,7 +182,7 @@ export type ResolvedChatBackdrop =
   | { readonly kind: 'custom'; readonly url: string; readonly opacity: number; readonly blur: number }
   | {
       readonly kind: 'preset'
-      readonly style: 'mountain' | 'sunset' | 'forest'
+      readonly style: 'mountain' | 'sunset' | 'forest' | 'aurora'
       readonly opacity: number
       readonly blur: number
     }

@@ -1,8 +1,9 @@
 /** 设置弹层容器（`/settings`）：单容器挂载 + `?page=` 内部切页。 */
-import { useFocusEffect, useLocalSearchParams, useNavigation, useRouter } from 'expo-router'
+import { useFocusEffect, useIsFocused, useLocalSearchParams, useNavigation, useRouter } from 'expo-router'
+import { View } from 'react-native'
 import type { ReactNode } from 'react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Toast } from '@jingluo/ui-native'
+import { Toast, useUiTheme } from '@jingluo/ui-native'
 import { SettingsDialogShell } from '@jingluo/ui-native/settings'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 
@@ -45,10 +46,11 @@ export const useSettingsRouteModel = (loadStorageFacts: boolean): SettingsScreen
   useSettingsPersistence(runtime.container)
 
   const ports = useMemo(() => extractSettingsPortsFromContainer(runtime.container), [runtime.container])
-  const requiredVersionCode = runtime.updateGate.requiredVersionCode
+  const forcedUpdate = runtime.updateGate.forced
+  const requiredVersionCode = forcedUpdate ? runtime.updateGate.requiredVersionCode : null
   const readOnlyFacts = useMemo(
-    () => (runtime.readOnly ? { readOnly: true, reason: 'forced-update' as const, requiredVersionCode } : noReadOnly()),
-    [runtime.readOnly, requiredVersionCode],
+    () => (forcedUpdate ? { readOnly: true, reason: 'forced-update' as const, requiredVersionCode } : noReadOnly()),
+    [forcedUpdate, requiredVersionCode],
   )
   const storageFacts = useSettingsStorageFacts(runtime.container, loadStorageFacts)
 
@@ -150,6 +152,8 @@ const renderPage = (current: SettingsPage, model: SettingsScreenProps): ReactNod
 
 export default function SettingsRoute(): ReactNode {
   const router = useRouter()
+  const isFocused = useIsFocused()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
   const navigation = useNavigation()
   const runRouteAction = useRouteAction()
   const backNavigation = useBackNavigationPort()
@@ -241,7 +245,9 @@ export default function SettingsRoute(): ReactNode {
 
   const title = page === 'home' ? model.t(model.view.titleKey) : model.t(SUBPAGE_TITLE_KEYS[page])
 
+  const hiddenUnderStackedModal = isLiquidGlass && !isFocused
   return (
+    <View style={{ flex: 1, opacity: hiddenUnderStackedModal ? 0 : 1 }} pointerEvents={hiddenUnderStackedModal ? 'none' : 'box-none'}>
     <SettingsNavProvider value={nav}>
       <SettingsDialogShell
         title={title}
@@ -283,5 +289,6 @@ export default function SettingsRoute(): ReactNode {
         />
       )}
     </SettingsNavProvider>
+    </View>
   )
 }

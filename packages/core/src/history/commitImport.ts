@@ -29,6 +29,7 @@ import type {
   ImportCommitPorts,
   ImportCommitResult,
   ImportPlan,
+  LazyArchiveOriginal,
   ProtectionPort,
 } from './types.js'
 
@@ -36,6 +37,7 @@ export type CommitInput = {
   plan: ImportPlan
   document: ArchiveDocument
   originals: ReadonlyMap<string, Uint8Array>
+  lazyOriginals?: ReadonlyMap<string, LazyArchiveOriginal>
 }
 
 /** 文档里全部附件（按 id 去重），附带它所属会话 id 便于诊断。 */
@@ -80,18 +82,28 @@ const writeAll = async (input: CommitInput, ports: ImportCommitPorts): Promise<I
     }
   }
 
-  // 写入前核对全部「要写的原件」：摘要不符即整体拒绝（此刻还没有任何写入）
+  // 写入前核对全部「要写的原件」：摘要不符即整体拒绝（此刻还没有任何写入；懒原件逐条校验后即刻释放缓冲）
   const pendingOriginals = new Map<string, Uint8Array>()
+  const pendingLazyOriginals = new Map<string, LazyArchiveOriginal>()
   for (const item of plan.attachments) {
     if (item.action !== 'write') {
+      continue
+    }
+    const attachment = attachments.get(item.id)
+    const expected = item.sha256 ?? attachment?.sha256 ?? null
+    const lazy = input.lazyOriginals?.get(item.id)
+    if (lazy !== undefined) {
+      const actual = lazy.sha256 !== undefined ? lazy.sha256 : await ports.hash(await lazy.readBytes())
+      if (expected !== null && actual !== expected) {
+        historyFail('historyOriginalHashMismatch', { attachmentId: item.id, expected, actual })
+      }
+      pendingLazyOriginals.set(item.id, lazy.sha256 === actual ? lazy : { ...lazy, sha256: actual })
       continue
     }
     const bytes = originals.get(item.id)
     if (bytes === undefined) {
       historyFail('historyImportPlanInvalid', { attachmentId: item.id, reason: 'missing-bytes' })
     }
-    const attachment = attachments.get(item.id)
-    const expected = item.sha256 ?? attachment?.sha256 ?? null
     const actual = await ports.hash(bytes)
     if (expected !== null && actual !== expected) {
       historyFail('historyOriginalHashMismatch', { attachmentId: item.id, expected, actual })
@@ -127,12 +139,22 @@ const writeAll = async (input: CommitInput, ports: ImportCommitPorts): Promise<I
       // 归档里没带原件的附件也要写元数据：否则界面无法显示「原件缺失」的可见降级
       await transaction.putAttachment(metaOf(attachment))
       if (action === 'write') {
-        const bytes = pendingOriginals.get(id)
-        if (bytes === undefined) {
-          historyFail('historyImportPlanInvalid', { attachmentId: id, reason: 'missing-bytes' })
+        const lazy = pendingLazyOriginals.get(id)
+        if (lazy !== undefined) {
+          if (transaction.putLazyOriginal !== undefined) {
+            await transaction.putLazyOriginal(id, lazy)
+          } else {
+            await transaction.putOriginal(id, await lazy.readBytes())
+          }
+          writtenAttachments.push(id)
+        } else {
+          const bytes = pendingOriginals.get(id)
+          if (bytes === undefined) {
+            historyFail('historyImportPlanInvalid', { attachmentId: id, reason: 'missing-bytes' })
+          }
+          await transaction.putOriginal(id, bytes)
+          writtenAttachments.push(id)
         }
-        await transaction.putOriginal(id, bytes)
-        writtenAttachments.push(id)
       }
     }
 

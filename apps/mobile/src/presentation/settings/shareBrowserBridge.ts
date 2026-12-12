@@ -1,6 +1,7 @@
 import { SHARE_API_PATH, shareIdOf, type ShareFetchResponse } from './shareLinkImport.js'
 
-export const SHARE_BROWSER_LIMIT = 2 * 1024 * 1024
+// 真实多轮长对话分享（约 5000+ 条消息）JSON 响应可达 10–20MiB；上限放宽至 32MiB 以兼容大分享并继续拦截失控载荷。
+export const SHARE_BROWSER_LIMIT = 32 * 1024 * 1024
 const BRIDGE_TEXT_LIMIT = SHARE_BROWSER_LIMIT * 2 + 1024
 export const SHARE_BROWSER_TIMEOUT = 30_000
 const origin = 'https://chat.deepseek.com'
@@ -23,6 +24,7 @@ export const isAllowedShareNavigation = (url: string, page: string): boolean => 
 }
 
 const CAPTURE_SYMBOL_KEY = '__jingluo_share_capture__'
+const CAPTURE_PENDING_SYMBOL_KEY = '__jingluo_share_capture_pending__'
 
 const matchesPageSource = (): string => `const matchesPage=()=>{
   const h=String(location.href||'');
@@ -35,7 +37,7 @@ const matchesPageSource = (): string => `const matchesPage=()=>{
 /**
  * 页面加载前注入脚本：旁路监听页面自身对官方分享接口的成功响应并缓存。
  * 只读克隆 `GET /api/v0/share/content?share_id=<id>` 的 `200 application/json` 有效载荷，
- * 不修改原请求与头部，便于用户确认时直接复用页面已拿到的对话 JSON（避免二次裸 fetch 撞 429）。
+ * 同时登记飞行中的克隆 Promise，确保大体积分享在页面壳就绪后立即点击确认也能直接等待并复用同一次请求。
  */
 export const shareCaptureScript = (page: string): string => {
   if (canonicalSharePage(page) !== page) throw new Error('invalid share page')
@@ -45,6 +47,7 @@ export const shareCaptureScript = (page: string): string => {
     ${matchesPageSource()}
     if (window.top!==window || !matchesPage() || typeof Symbol!=='function') return;
     const captureKey=Symbol.for(${JSON.stringify(CAPTURE_SYMBOL_KEY)});
+    const pendingKey=Symbol.for(${JSON.stringify(CAPTURE_PENDING_SYMBOL_KEY)});
     const installedKey=Symbol.for('__jingluo_share_capture_installed__');
     if (window[installedKey]===page) return;
     window[installedKey]=page;
@@ -54,11 +57,25 @@ export const shareCaptureScript = (page: string): string => {
         return u.origin===origin && u.pathname===apiPath && u.searchParams.get('share_id')===id;
       }catch{return false;}
     };
+    const utf8BytesWithin=(text, limit)=>{
+      let bytes=0;
+      for(let i=0;i<text.length;i+=1){
+        const c=text.charCodeAt(i);
+        if(c<0x80)bytes+=1;
+        else if(c<0x800)bytes+=2;
+        else if(c>=0xd800&&c<=0xdbff&&i+1<text.length){
+          const low=text.charCodeAt(i+1);
+          if(low>=0xdc00&&low<=0xdfff){bytes+=4;i+=1;}else{bytes+=3;}
+        }else{bytes+=3;}
+        if(bytes>limit)return false;
+      }
+      return true;
+    };
     const saveCandidate=(rawUrl, contentType, text)=>{
       try{
         if(!matchesPage() || !isTargetApi(rawUrl)) return;
         if(String(contentType||'').split(';')[0].trim().toLowerCase()!=='application/json') return;
-        if(typeof text!=='string' || text.length===0 || text.length>${SHARE_BROWSER_LIMIT}) return;
+        if(typeof text!=='string' || text.length===0 || text.length>${SHARE_BROWSER_LIMIT} || !utf8BytesWithin(text, ${SHARE_BROWSER_LIMIT})) return;
         const body=JSON.parse(text);
         if(!body || body.code!==0 || !body.data || body.data.biz_code!==0) return;
         const biz=body.data.biz_data;
@@ -73,16 +90,17 @@ export const shareCaptureScript = (page: string): string => {
         const method=String((init&&init.method)||(input&&typeof input==='object'&&input.method)||'GET').toUpperCase();
         const pending=origFetch.apply(this, arguments);
         if (method==='GET' && isTargetApi(rawUrl) && pending && typeof pending.then==='function') {
-          pending.then((res)=>{
+          const tracked=pending.then((res)=>{
             try{
               if(!res || res.status!==200) return;
               const finalUrl=res.url||rawUrl;
               const ct=res.headers&&typeof res.headers.get==='function'?res.headers.get('Content-Type'):'';
               if(typeof res.clone==='function'){
-                res.clone().text().then((txt)=>saveCandidate(finalUrl, ct, txt), ()=>{});
+                return res.clone().text().then((txt)=>{saveCandidate(finalUrl, ct, txt);}, ()=>{});
               }
             }catch{}
           }, ()=>{});
+          window[pendingKey]={page,id,promise:tracked};
         }
         return pending;
       };
@@ -99,6 +117,10 @@ export const shareCaptureScript = (page: string): string => {
         try{
           const info=meta?meta.get(this):null;
           if(info && info.method==='GET' && isTargetApi(info.url) && typeof this.addEventListener==='function'){
+            let resolvePending=()=>{};
+            const xhrPromise=new Promise((resolve)=>{resolvePending=resolve;});
+            window[pendingKey]={page,id,promise:xhrPromise};
+            this.addEventListener('loadend', ()=>resolvePending(), {once:true});
             this.addEventListener('load', ()=>{
               try{
                 if(this.status!==200 || (this.responseType!=='' && this.responseType!=='text')) return;
@@ -121,7 +143,12 @@ export const shareReadScript = (page: string, attempt: string): string => {
     ${matchesPageSource()}
     if (window.top!==window || !matchesPage()) return;
     const post=(status,text)=>{ if(matchesPage()) window.ReactNativeWebView.postMessage(JSON.stringify({page,attempt,status,text})); };
-    const captured=typeof Symbol==='function'?window[Symbol.for(${JSON.stringify(CAPTURE_SYMBOL_KEY)})]:null;
+    let captured=typeof Symbol==='function'?window[Symbol.for(${JSON.stringify(CAPTURE_SYMBOL_KEY)})]:null;
+    const pendingCapture=typeof Symbol==='function'?window[Symbol.for(${JSON.stringify(CAPTURE_PENDING_SYMBOL_KEY)})]:null;
+    if ((!captured || captured.page!==page || captured.id!==id) && pendingCapture && pendingCapture.page===page && pendingCapture.id===id && pendingCapture.promise && typeof pendingCapture.promise.then==='function') {
+      try { await pendingCapture.promise; } catch {}
+      captured=typeof Symbol==='function'?window[Symbol.for(${JSON.stringify(CAPTURE_SYMBOL_KEY)})]:null;
+    }
     if (captured && captured.page===page && captured.id===id && typeof captured.text==='string') {
       const packet=JSON.stringify({page,attempt,status:200,text:captured.text});
       if(packet.length>${BRIDGE_TEXT_LIMIT}){post(413,null);return;}
@@ -161,11 +188,25 @@ export const readShareBridge = (data: string, senderUrl: string, page: string, a
     if (status !== 200) return { status, body: null }
     const text = message.text
     if (typeof text !== 'string' || text.length > SHARE_BROWSER_LIMIT) return { status, body: null }
-    // Count UTF-8 bytes without allocating another buffer or relying on Hermes TextEncoder availability.
+    // 零对象分配统计 UTF-8 字节数，避免 500 万字符长会话用 `for..of` 触发百万级临时单字符分配。
     let bytes = 0
-    for (const char of text) {
-      const code = char.codePointAt(0) ?? 0
-      bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4
+    for (let i = 0; i < text.length; i += 1) {
+      const code = text.charCodeAt(i)
+      if (code < 0x80) {
+        bytes += 1
+      } else if (code < 0x800) {
+        bytes += 2
+      } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+        const low = text.charCodeAt(i + 1)
+        if (low >= 0xdc00 && low <= 0xdfff) {
+          bytes += 4
+          i += 1
+        } else {
+          bytes += 3
+        }
+      } else {
+        bytes += 3
+      }
       if (bytes > SHARE_BROWSER_LIMIT) return { status, body: null }
     }
     try { return { status, body: JSON.parse(text) as unknown } } catch { return { status, body: null } }

@@ -16,4 +16,8 @@ export type ChatRoundRegistry = {
   end(sessionId: string): void
   /** 中止进行中的一轮；没有在跑的一轮返回 false（不是错误，是「已经结束了」） */
   abort(sessionId: string, visiblePrefix?: string): boolean
+  /** 登记本轮在飞流式检查点即时刷盘器（切后台时主动冲刷尚未达阈值的内存增量）；返回注销函数 */
+  registerCheckpointFlusher?(sessionId: string, flush: () => Promise<void>): () => void
+  /** 冲刷指定会话（缺省全部在飞会话）的内存流式检查点并等待落盘完成 */
+  flushCheckpoints?(sessionId?: string): Promise<void>
 }

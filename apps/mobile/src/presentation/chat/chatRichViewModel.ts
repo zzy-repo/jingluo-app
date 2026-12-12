@@ -101,9 +101,46 @@ const normalizeLanguage = (language: string | null | undefined): string | null =
   return first === '' ? null : first
 }
 
+const CODE_BLOCK_VIEW_CACHE_LIMIT = 96
+const codeBlockViewCache = new Map<string, CodeBlockView>()
+let hotCodeViewHit: {
+  readonly source: string
+  readonly rawLang: string | null | undefined
+  readonly showLineNumbers: boolean
+  readonly wrap: boolean
+  readonly result: CodeBlockView
+} | null = null
+
 export const codeBlockView = (input: CodeBlockViewInput): CodeBlockView => {
   const toolbar = input.toolbar ?? DEFAULT_CODE_TOOLBAR_STATE
+  const canCache = input.visualLines === undefined
+  if (
+    canCache &&
+    hotCodeViewHit !== null &&
+    hotCodeViewHit.source === input.source &&
+    hotCodeViewHit.rawLang === input.language &&
+    hotCodeViewHit.showLineNumbers === toolbar.showLineNumbers &&
+    hotCodeViewHit.wrap === toolbar.wrap
+  ) {
+    return hotCodeViewHit.result
+  }
   const language = normalizeLanguage(input.language)
+  const cacheKey = canCache
+    ? `${language ?? ''}\0${toolbar.showLineNumbers ? 1 : 0}\0${toolbar.wrap ? 1 : 0}\0${input.source}`
+    : ''
+  if (canCache) {
+    const hit = codeBlockViewCache.get(cacheKey)
+    if (hit !== undefined) {
+      hotCodeViewHit = {
+        source: input.source,
+        rawLang: input.language,
+        showLineNumbers: toolbar.showLineNumbers,
+        wrap: toolbar.wrap,
+        result: hit,
+      }
+      return hit
+    }
+  }
   const { lines: sourceLines, lineCount } = computeCodeLines(input.source)
   const visuals = toolbar.wrap ? input.visualLines : undefined
 
@@ -117,7 +154,7 @@ export const codeBlockView = (input: CodeBlockViewInput): CodeBlockView => {
     lines = sourceLines.map((line) => ({ no: line.no, text: line.text }))
   }
 
-  return {
+  const result: CodeBlockView = Object.freeze({
     languageLabel: language === null ? zh('chat.code.toolbar.plainText') : language,
     language,
     toolbar,
@@ -127,7 +164,22 @@ export const codeBlockView = (input: CodeBlockViewInput): CodeBlockView => {
     copyText: input.source,
     downloadFileName: `${zh('chat.code.toolbar.downloadName')}${guessExtensionByLanguage(language)}`,
     gutterWidth: toolbar.showLineNumbers ? String(lineCount).length : 0,
+  })
+  if (canCache) {
+    codeBlockViewCache.set(cacheKey, result)
+    if (codeBlockViewCache.size > CODE_BLOCK_VIEW_CACHE_LIMIT) {
+      const oldest = codeBlockViewCache.keys().next().value
+      if (oldest !== undefined) codeBlockViewCache.delete(oldest)
+    }
+    hotCodeViewHit = {
+      source: input.source,
+      rawLang: input.language,
+      showLineNumbers: toolbar.showLineNumbers,
+      wrap: toolbar.wrap,
+      result,
+    }
   }
+  return result
 }
 
 export interface MathCopyTarget {
@@ -246,7 +298,13 @@ const rowCells = (row: unknown): readonly unknown[] => {
   return children.length > 0 ? children : asArray(record.cells)
 }
 
+const tableCopyPlanCache = new WeakMap<object, TableCopyPlan>()
+
 export const tableCopyPlan = (node: unknown): TableCopyPlan => {
+  if (typeof node === 'object' && node !== null) {
+    const cached = tableCopyPlanCache.get(node)
+    if (cached !== undefined) return cached
+  }
   const gfm = tableToGfm(node)
   const record = asRecord(node)
   const rows = record === null ? [] : tableRows(record).map(rowCells)
@@ -254,14 +312,18 @@ export const tableCopyPlan = (node: unknown): TableCopyPlan => {
   const preview = rows.map((cells) =>
     Array.from({ length: columns }, (_, index) => inlineTextOf(cells[index]))
   )
-  return {
+  const result: TableCopyPlan = Object.freeze({
     gfm,
     copyable: gfm !== '',
     preview,
     rows: rows.length,
     columns,
     emptyNotice: gfm === '' ? zh('chat.table.empty') : null,
+  })
+  if (typeof node === 'object' && node !== null) {
+    tableCopyPlanCache.set(node, result)
   }
+  return result
 }
 
 export type AttachmentPhase = 'parsing' | 'parsed' | 'partial' | 'failed'

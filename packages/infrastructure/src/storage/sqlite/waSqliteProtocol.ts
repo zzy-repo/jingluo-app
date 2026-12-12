@@ -11,12 +11,16 @@ export type WaSqliteVfsKind = 'opfs' | 'idb-batch-atomic'
 
 export type WaSqliteOpenStage = 'open' | 'pragma' | 'verify'
 
+export type WaSqliteOpenErrorCode = `sqlite-${WaSqliteOpenStage}-failed`
+
 export class WaSqliteOpenError extends Error {
+  readonly code: WaSqliteOpenErrorCode
   readonly stage: WaSqliteOpenStage
 
   constructor(stage: WaSqliteOpenStage, detail: string) {
     super(`wa-sqlite 打开失败（${stage}）：${detail}`)
     this.name = 'WaSqliteOpenError'
+    this.code = `sqlite-${stage}-failed`
     this.stage = stage
   }
 }

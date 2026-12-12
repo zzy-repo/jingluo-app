@@ -72,7 +72,7 @@ test('#193 Web 必须有镜像层（旧版 `.mirror` 的另一半），且原生
   const mirrorBlock = /\{isWeb \? \(\s*<Text([\s\S]*?)<\/Text>\s*\) : null\}/.exec(src)
   assert.ok(mirrorBlock !== null, '找不到 Web 镜像层的 JSX 块')
   const block = mirrorBlock[1]
-  assert.match(block, /\$\{props\.draft\}\\n/, '镜像层必须渲染 draft（末尾补换行，与旧版 `${text}\\n` 一致）')
+  assert.match(block, /\$\{(?:props\.draft|activeDraft)\}\\n/, '镜像层必须渲染 draft（末尾补换行，与旧版 `${text}\\n` 一致）')
   assert.match(block, /styles\.mirror/, '镜像层必须带 mirror 样式（隐藏但参与布局）')
   assert.match(block, /maxHeight: TEXTAREA_MAX_HEIGHT/, '镜像层必须用同一份 336 上限')
   assert.match(block, /minHeight: textareaMinHeight/, '镜像层必须有同一份最小高度（空态 42 的来源）')

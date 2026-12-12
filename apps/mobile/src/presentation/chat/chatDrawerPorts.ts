@@ -25,6 +25,7 @@ import {
   prefetchCachedSessions,
   setCachedSession,
   setCachedSummaries,
+  yieldToIdleSlice,
 } from './chatSessionCache.js'
 
 export type AnnouncementSnapshot = {
@@ -117,10 +118,19 @@ export const createChatDrawerPorts = (
       })
     },
     prefetchSessions: (ids: readonly string[]) => {
-      void prefetchCachedSessions(container, ids, async (targetId) => {
-        const opened = await container.features.sessions.open(targetId)
-        return opened.ok ? opened.value : null
-      })
+      void prefetchCachedSessions(
+        container,
+        ids,
+        async (targetId) => {
+          const opened = await container.features.sessions.open(targetId)
+          return opened.ok ? opened.value : null
+        },
+        undefined,
+        {
+          initialDelay: yieldToIdleSlice,
+          yieldBetween: yieldToIdleSlice,
+        },
+      )
     },
     saveSession: async (session: Session) => {
       await store.saveSession(session)

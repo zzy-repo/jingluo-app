@@ -18,7 +18,7 @@
 import type { ReactNode } from 'react'
 import { StyleSheet, Text as RNText, View } from 'react-native'
 
-import { Button, pickTokens, useTokens } from '@jingluo/ui-native'
+import { Button, pickTokens, useTokens, useUiTheme } from '@jingluo/ui-native'
 import { monoFontFamily } from '@jingluo/ui-native'
 
 const metrics = pickTokens('light')
@@ -147,6 +147,8 @@ const ErrorBlock = (props: { readonly error: InviteErrorView; readonly t: (key: 
 /** 两格统计：对应旧版 `panels.module.css:42-81` `.stats` / `.stat` / `.statLabel` / `.statValue` */
 const StatCells = (props: { readonly stats: readonly InviteStat[] }): ReactNode => {
   const tokens = useTokens()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
+  const isDark = tokens.scheme === 'dark'
   return (
     <View style={styles.stats}>
       {props.stats.map((stat, index) => (
@@ -155,7 +157,13 @@ const StatCells = (props: { readonly stats: readonly InviteStat[] }): ReactNode 
           style={[
             styles.stat,
             index === props.stats.length - 1 ? styles.statLast : null,
-            { backgroundColor: tokens.color.bgLayer3 },
+            isLiquidGlass
+              ? {
+                  backgroundColor: isDark ? 'rgba(255, 255, 255, 0.05)' : 'rgba(255, 255, 255, 0.62)',
+                  borderWidth: StyleSheet.hairlineWidth,
+                  borderColor: isDark ? 'rgba(216, 230, 255, 0.14)' : 'rgba(15, 23, 42, 0.07)',
+                }
+              : { backgroundColor: tokens.color.bgLayer3 },
           ]}
         >
           <RNText style={[metrics.type.caption, { color: tokens.color.textMuted }]}>{stat.label}</RNText>
@@ -168,15 +176,26 @@ const StatCells = (props: { readonly stats: readonly InviteStat[] }): ReactNode 
 
 export function InvitePanel(props: InvitePanelProps): ReactNode {
   const tokens = useTokens()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
+  const isDark = tokens.scheme === 'dark'
   const { t, state } = props
-  // 旧版 `invitePanelModel.ts:230-232`：还没拿到 `GET /user/aff` 的结论 → 一个节点都不渲染
   if (state.kind === 'hidden') {
     return null
   }
   return (
     <View
       testID={props.testID}
-      style={[styles.panel, { borderColor: tokens.color.border, backgroundColor: tokens.color.bg }]}
+      style={[
+        styles.panel,
+        isLiquidGlass
+          ? {
+              borderWidth: StyleSheet.hairlineWidth,
+              borderRadius: 20,
+              borderColor: isDark ? 'rgba(216, 230, 255, 0.14)' : 'rgba(15, 23, 42, 0.08)',
+              backgroundColor: isDark ? 'rgba(255, 255, 255, 0.055)' : 'rgba(255, 255, 255, 0.74)',
+            }
+          : { borderColor: tokens.color.border, backgroundColor: tokens.color.bg },
+      ]}
     >
       <RNText style={[styles.panelTitle, { color: tokens.color.text }]} accessibilityRole="header">
         {t('inviteTitle')}
@@ -184,7 +203,7 @@ export function InvitePanel(props: InvitePanelProps): ReactNode {
 
       {state.kind === 'guide' ? (
         <>
-          <View style={[styles.guide, { backgroundColor: tokens.color.bgLayer3 }]}>
+          <View style={[styles.guide, isLiquidGlass ? { backgroundColor: isDark ? 'rgba(255, 255, 255, 0.05)' : 'rgba(255, 255, 255, 0.62)', borderWidth: StyleSheet.hairlineWidth, borderColor: isDark ? 'rgba(216, 230, 255, 0.14)' : 'rgba(15, 23, 42, 0.07)' } : { backgroundColor: tokens.color.bgLayer3 }]}>
             <RNText style={[styles.guideTitle, { color: tokens.color.text }]}>{state.title}</RNText>
             <RNText style={[metrics.type.caption, styles.hint, { color: tokens.color.textMuted }]}>
               {state.body}
@@ -208,7 +227,7 @@ export function InvitePanel(props: InvitePanelProps): ReactNode {
               渲染逻辑见 `panels.ts:316 copyRow` */}
           <View style={styles.copyRow}>
             <RNText style={[styles.label, { color: tokens.color.textSecondary }]}>{t('inviteCode')}</RNText>
-            <RNText style={[styles.copyValue, { backgroundColor: tokens.color.bgLayer3, color: tokens.color.text }]}>
+            <RNText style={[styles.copyValue, isLiquidGlass ? { backgroundColor: tokens.glass.surface.recessedTrackBg, color: tokens.color.text } : { backgroundColor: tokens.color.bgLayer3, color: tokens.color.text }]}>
               {state.code}
             </RNText>
             <Button

@@ -60,7 +60,8 @@ export const forkSession = async (
   if (!opened.ok) {
     return opened
   }
-  const plan = planBranchSession(opened.value, input.atMessageId, ports.ids, ports.clock.now())
+  const now = ports.clock.now()
+  const plan = planBranchSession(opened.value, input.atMessageId, ports.ids, now)
   if (plan === null) {
     return sessionFail(
       'fork-point-not-found',

@@ -2,14 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import { SiteThumbnails } from '@jingluo/ui-native'
 
-import {
-  getVisibleMessages,
-  type Source,
-  type ThinkingDisplay,
+import type {
+  Source,
+  ThinkingDisplay,
 } from '../../../../../src/services/chat/index.js'
 
 import { buildReplyExtras, type ChatReplyExtras, type ChatReplyMessage, type ChatReplyNoticeHandlers } from './chatReplyExtras.js'
-import type { ChatSession, WorkbenchView } from './chatScreenModel.js'
+import { visibleAssistantMapOf, type ChatSession, type WorkbenchView } from './chatScreenModel.js'
 
 export interface UseChatReplyExtrasInput {
   readonly session: ChatSession | null
@@ -43,9 +42,12 @@ const useStreamingTick = (active: boolean): number => {
 export const useChatReplyExtras = (input: UseChatReplyExtrasInput): UseChatReplyExtrasResult => {
   const { session, streamingMessageId, liveReasoning, messages, noticeHandlers } = input
   const thinkingDisplay: ThinkingDisplay = input.thinkingDisplay ?? 'collapsed'
-  const tick = useStreamingTick(streamingMessageId !== null)
   const activeMessage = streamingMessageId === null ? undefined : messages.find((message) => message.id === streamingMessageId)
   const activeText = activeMessage?.text ?? ''
+  // 仅在首字等待期（activeText === ''）或思考流实时计时（liveReasoning !== undefined）才启动 1s 计时器；
+  // 普通正文输出阶段及非活跃列表不再每秒唤醒整棵组件树。
+  const needsStreamingTick = streamingMessageId !== null && (liveReasoning !== undefined || activeText === '')
+  const tick = useStreamingTick(needsStreamingTick)
   // The active row can exist before its persisted reply is available under the same ID.
   const optimisticReply = useMemo<ChatReplyMessage | undefined>(() => {
     if (activeMessage?.optimisticStartedAtMs === undefined || activeMessage.role !== 'assistant' ||
@@ -79,17 +81,7 @@ export const useChatReplyExtras = (input: UseChatReplyExtrasInput): UseChatReply
     []
   )
 
-  const byId = useMemo(() => {
-    const map = new Map<string, Extract<NonNullable<ChatSession>['messages'][number], { role: 'assistant' }>>()
-    if (session !== null) {
-      for (const message of getVisibleMessages(session)) {
-        if (message.role === 'assistant') {
-          map.set(message.id, message)
-        }
-      }
-    }
-    return map
-  }, [session])
+  const byId = useMemo(() => visibleAssistantMapOf(session), [session])
 
   const replyExtras = useCallback(
     (messageId: string): ChatReplyExtras | null => {

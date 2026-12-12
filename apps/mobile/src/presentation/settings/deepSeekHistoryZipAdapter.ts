@@ -11,6 +11,7 @@ import {
   sessionFilesDir,
   type ArchiveEntry,
   type ArchiveSession,
+  type LazyArchiveOriginal,
 } from '@jingluo/core/history'
 
 import { sha256Hex } from '@jingluo/infrastructure/crypto/sha256'
@@ -50,37 +51,41 @@ export const normalizeDeepSeekHistory = (entries: readonly ArchiveEntry[]): read
   if (entries.length > limits.maxEntries) {
     historyFail('archiveTooManyEntries')
   }
-  const byPath = new Map<string, Uint8Array>()
+  const entryByPath = new Map<string, ArchiveEntry>()
   let total = 0
-  for (const { path, bytes } of entries) {
+  for (const entry of entries) {
+    const { path, bytes, lazy } = entry
+    const entryByteLength = lazy?.byteLength ?? bytes.byteLength
     if (path.includes('\\')) {
       historyFail('archivePathUnsafe')
     }
     assertPathSafe(path, limits.maxPathBytes)
-    if (byPath.has(path)) {
+    if (entryByPath.has(path)) {
       historyFail('archiveEntryDuplicated')
     }
-    if (bytes.byteLength > limits.maxEntryBytes) {
+    if (entryByteLength > limits.maxEntryBytes) {
       historyFail('archiveEntryTooLarge')
     }
-    total += bytes.byteLength
+    total += entryByteLength
     if (total > limits.maxTotalBytes) {
       historyFail('archiveTooLarge')
     }
-    byPath.set(path, bytes)
+    entryByPath.set(path, entry)
   }
   checkManifest(manifest)
 
   const sessions: ArchiveSession[] = []
   const originals = new Map<string, Uint8Array>()
+  const lazyOriginals = new Map<string, LazyArchiveOriginal>()
+  const hashes = new Map<string, string>()
   const messageCounts = new Map<string, number>()
   const referencedPaths = new Map<string, string>()
   const attachmentMetadata = new Map<string, { file_size: number; is_image: boolean }>()
-  const indexBytes = byPath.get(INDEX_PATH)
-  if (indexBytes === undefined) {
+  const indexEntry = entryByPath.get(INDEX_PATH)
+  if (indexEntry === undefined) {
     return historyFail('archiveUnreadable', { reason: 'v3-index-mismatch' })
   }
-  const index = readSessionIndex(readJson({ path: INDEX_PATH, bytes: indexBytes }))
+  const index = readSessionIndex(readJson({ path: INDEX_PATH, bytes: indexEntry.bytes }))
   for (const entry of entries) {
     const id = parseSessionPath(entry.path)
     if (id !== null) {
@@ -123,16 +128,33 @@ export const normalizeDeepSeekHistory = (entries: readonly ArchiveEntry[]): read
               historyFail('archiveAttachmentReferenceInvalid')
             }
             referencedPaths.set(path, file.id)
-            const bytes = byPath.get(path)
-            if (bytes === undefined) continue // Legacy v3 permits a missing original; keep metadata.
-            if (bytes.byteLength !== file.file_size) {
+            const sourceEntry = entryByPath.get(path)
+            if (sourceEntry === undefined) continue // Legacy v3 permits a missing original; keep metadata.
+            const sourceSize = sourceEntry.lazy?.byteLength ?? sourceEntry.bytes.byteLength
+            if (sourceSize !== file.file_size) {
               historyFail('archiveAttachmentReferenceInvalid')
             }
-            const existing = originals.get(file.id)
-            if (existing !== undefined && (existing.length !== bytes.length || existing.some((byte, i) => byte !== bytes[i]))) {
-              historyFail('archiveAttachmentReferenceInvalid')
+            const sourceSha =
+              sourceEntry.lazy !== undefined && sourceEntry.lazy.sha256 !== undefined
+                ? sourceEntry.lazy.sha256
+                : sha256Hex(sourceEntry.bytes)
+            const existingSha = hashes.get(file.id)
+            if (existingSha !== undefined) {
+              const existingLen = lazyOriginals.get(file.id)?.byteLength ?? originals.get(file.id)?.byteLength ?? -1
+              if (existingLen !== sourceSize || existingSha !== sourceSha) {
+                historyFail('archiveAttachmentReferenceInvalid')
+              }
+            } else {
+              hashes.set(file.id, sourceSha)
+              if (sourceEntry.lazy !== undefined) {
+                lazyOriginals.set(
+                  file.id,
+                  sourceEntry.lazy.sha256 === sourceSha ? sourceEntry.lazy : { ...sourceEntry.lazy, sha256: sourceSha },
+                )
+              } else {
+                originals.set(file.id, sourceEntry.bytes)
+              }
             }
-            originals.set(file.id, bytes)
           }
         }
       }
@@ -140,7 +162,7 @@ export const normalizeDeepSeekHistory = (entries: readonly ArchiveEntry[]): read
   }
   // Match by name and reference rather than a particular writer's ZIP entry order.
   // Account metadata is the only intentionally excluded document; never parse or persist it.
-  for (const path of byPath.keys()) {
+  for (const path of entryByPath.keys()) {
     if (path !== MANIFEST_PATH && path !== INDEX_PATH && path !== USER_PATH &&
       parseSessionPath(path) === null && !referencedPaths.has(path)) {
       historyFail('archiveUnreadable', { reason: 'unexpected-v3-entry' })
@@ -151,9 +173,8 @@ export const normalizeDeepSeekHistory = (entries: readonly ArchiveEntry[]): read
     historyFail('archiveUnreadable', { reason: 'v3-index-mismatch' })
   }
 
-  // V3 has no embedded hashes. Fingerprint the ZIP-validated bytes for F09's
-  // collision check, protected staging, and attachment store; absent bytes stay unhashed.
-  const hashes = new Map([...originals].map(([id, bytes]) => [id, sha256Hex(bytes)]))
+  // V3 has no embedded hashes. Fingerprint the ZIP-validated bytes (or stream-computed lazy sha256)
+  // for F09's collision check, protected staging, and attachment store; absent bytes stay unhashed.
   const document = {
     formatVersion: ARCHIVE_FORMAT_VERSION,
     requiredFeatures: [],
@@ -168,5 +189,5 @@ export const normalizeDeepSeekHistory = (entries: readonly ArchiveEntry[]): read
       })),
     })),
   }
-  return encodeArchive(document, originals)
+  return encodeArchive(document, originals, lazyOriginals.size === 0 ? undefined : lazyOriginals)
 }

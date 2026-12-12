@@ -1,3 +1,5 @@
+import { useUiTheme } from '../theme/useTokens.js'
+import { ClassicModal } from './ModalClassic.js'
 /**
  * 通用弹层（确认 / 说明）。
  *
@@ -36,10 +38,10 @@ import { IconCloseOutline16 } from '../icons/index.js'
 import { TEST_IDS } from '../testIDs.js'
 import { useTokens } from '../theme/useTokens.js'
 import { Button, type ButtonSize } from './Button.js'
-import { IconButton } from './IconButton.js'
+import { GlassSurface, useGlassControlSheen, useGlassModalBackdropEffect } from './GlassSurface.js'
 
 import { pickTokens } from '../theme/tokens.js'
-import { shadowStyle } from '../theme/elevation.js'
+import { elevationStyle } from '../theme/elevation.js'
 /** 静态度量（间距 / 字号阶梯与配色无关，深浅两套同值）：模块级 StyleSheet 只能读静态值 */
 const metrics = pickTokens('light')
 
@@ -89,11 +91,15 @@ export interface ModalProps {
 const PANEL_WIDTH = 380
 /** 视口左右余量：`Modal.module.css:47` `max-width: calc(100vw - 32px)` */
 const PANEL_VIEWPORT_GUTTER = 32
-/** 关闭钮右移量：`Modal.module.css:116` `.close { margin-right: -10px }` */
-const CLOSE_MARGIN_RIGHT = -10
 
 export function Modal(props: ModalProps) {
+  const uiTheme = useUiTheme()
+  return uiTheme === 'liquid-glass' ? <LiquidGlassModal {...props} /> : <ClassicModal {...props} />
+}
+
+function LiquidGlassModal(props: ModalProps) {
   const tokens = useTokens()
+  const closeSheen = useGlassControlSheen(tokens.scheme === 'dark', 'clear')
   const { width: windowWidth } = useWindowDimensions()
   const dismissible = props.dismissible !== false
   // 旧版 header 的右侧恒有一个关闭钮（`Modal.module.css:100-107` `.header` = 标题 + 关闭钮两端对齐，
@@ -102,10 +108,12 @@ export function Modal(props: ModalProps) {
   // 调用方可用 `showCloseButton={false}` 关掉，不必改任何既有调用点。
   const showClose = props.showCloseButton ?? props.title.trim() !== ''
 
-  // 进场 / 退场进度：0 = 旧版 `data-motion-state="closed"`，1 = 打开态。
+  // 进场 / 退场进度：0 = closed，1 = open。
   const progress = useRef(new Animated.Value(0)).current
   const [mounted, setMounted] = useState(props.visible)
+  useGlassModalBackdropEffect(mounted)
   const drawerMs = tokens.motion.drawerMs
+  const dialogExitMs = tokens.motion.dialogExitMs
   const drawerEase = tokens.motion.easeDrawerBezier
   const [reducedMotion, setReducedMotion] = useState(false)
   useEffect(() => {
@@ -116,7 +124,9 @@ export function Modal(props: ModalProps) {
       setReducedMotion(enabled)
     })
     void AccessibilityInfo.isReduceMotionEnabled().then((enabled) => {
-      if (active && !receivedChange) setReducedMotion(enabled)
+      if (active && !receivedChange) {
+        setReducedMotion(enabled)
+      }
     }).catch(() => undefined)
     return () => {
       active = false
@@ -125,41 +135,39 @@ export function Modal(props: ModalProps) {
   }, [])
 
   useEffect(() => {
-    // 缓动：`--motion-ease-drawer`（`motion.css:26`）= tokens.motion.easeDrawerBezier 四点
     const easing = Easing.bezier(drawerEase[0], drawerEase[1], drawerEase[2], drawerEase[3])
     if (props.visible) {
       if (!mounted) {
         setMounted(true)
         return
       }
-      // 进场：`Modal.module.css:74-86` `.content[data-motion-state='open']` 的
-      // `animation: ds-modal-fade-in 240ms drawer backwards`（from opacity 0 → to 1），
-      // 叠加 `:60-63` 的 transform 过渡（closed 的 translateY(8px) scale(0.97) → 恒等）。
       const animation = Animated.timing(progress, {
         toValue: 1, duration: reducedMotion ? 0 : drawerMs, easing, useNativeDriver: true, isInteraction: false,
       })
       animation.start()
       return () => animation.stop()
     }
-    if (!mounted) return
-    // 退场：`Modal.module.css:94-98` `:where(.content)[data-motion-state='closed']`
-    // `opacity: 0; transform: translateY(8px) scale(0.97)`，同样 240ms / 同一条曲线；
-    // 播完再卸载（RN 没有 CSS transition，必须自己保留挂载）。
+    if (!mounted) {
+      return
+    }
     const animation = Animated.timing(progress, {
-      toValue: 0, duration: reducedMotion ? 0 : drawerMs, easing, useNativeDriver: true, isInteraction: false,
+      toValue: 0, duration: reducedMotion ? 0 : dialogExitMs, easing, useNativeDriver: true, isInteraction: false,
     })
     animation.start(({ finished }) => {
-      if (finished) setMounted(false)
+      if (finished) {
+        setMounted(false)
+      }
     })
     return () => animation.stop()
-  }, [props.visible, mounted, progress, drawerMs, drawerEase, reducedMotion])
+  }, [props.visible, mounted, progress, drawerMs, dialogExitMs, drawerEase, reducedMotion])
 
-  // 旧版关闭态的三个值（`Modal.module.css:96-97`）：opacity 0 / translateY(8px) / scale(0.97)
+  // 入场 0.92 → 1 / 退场 → 0.97（RNModal 处于独立系统窗口，Android 下走 Tier 1 高质感磨砂实底）
+  const enterScaleFrom = props.visible ? tokens.motion.dialogEnterScale : tokens.motion.dialogExitScale
   const panelMotion = {
     opacity: progress,
     transform: [
       { translateY: progress.interpolate({ inputRange: [0, 1], outputRange: [8, 0] }) },
-      { scale: progress.interpolate({ inputRange: [0, 1], outputRange: [0.97, 1] }) },
+      { scale: progress.interpolate({ inputRange: [0, 1], outputRange: [enterScaleFrom, 1] }) },
     ],
   }
 
@@ -191,7 +199,7 @@ export function Modal(props: ModalProps) {
           pointerEvents="none"
           style={[
             StyleSheet.absoluteFill,
-            { backgroundColor: tokens.color.overlay, opacity: progress },
+            { backgroundColor: tokens.scheme === 'dark' ? 'rgba(6, 10, 18, 0.42)' : 'rgba(15, 23, 42, 0.18)', opacity: progress },
           ]}
         />
         {/* 旧版是靠 `onMouseDown` 判 `event.target === event.currentTarget`（`Modal.tsx:121`）实现
@@ -204,11 +212,11 @@ export function Modal(props: ModalProps) {
             吃掉、`elementFromPoint` 却报正文元素）。现在把两侧层级显式写死：遮罩 0、面板 1
             （旧 Web 版同样靠 `.content { z-index: 1 }`，见 `Modal.module.css:42-43`）。 */}
         <Pressable
-          testID={TEST_IDS.common.modalCancel}
-          style={[StyleSheet.absoluteFill, { zIndex: BACKDROP_Z_INDEX }]}
+          testID={dismissible && props.showCancelButton !== false ? TEST_IDS.common.modalBackdrop : TEST_IDS.common.modalCancel}
+          style={[StyleSheet.absoluteFill, { zIndex: BACKDROP_Z_INDEX, outlineWidth: 0, outlineStyle: 'none' as 'solid' }]}
           disabled={!dismissible}
-          accessibilityRole="button"
-          accessibilityLabel={props.cancelLabel ?? 'cancel'}
+          focusable={false}
+          accessible={false}
           onPress={props.onRequestClose}
         />
         {/* 对应旧版 `Modal.module.css:40-63` `.content`：
@@ -219,34 +227,39 @@ export function Modal(props: ModalProps) {
             box-shadow(4 层) + transition(transform, opacity) 240ms drawer。 */}
         <Animated.View
           style={[
-            styles.panel,
             {
               width: PANEL_WIDTH,
-              // `max-width: calc(100vw - 32px)`：小屏下 380 定宽让位（Yoga 里 maxWidth 优先于 width）
               maxWidth: windowWidth - PANEL_VIEWPORT_GUTTER,
-              // 旧版 `.content` 的 `position: relative; z-index: 1`（`Modal.module.css:42-43`）：
-              // 面板必须在全屏遮罩点击区之上（Issue #116，理由见下方 BACKDROP_Z_INDEX 注释）
               zIndex: PANEL_Z_INDEX,
-              // `padding: 22px 24px`（`:48`）
-              paddingVertical: tokens.space.wide,
-              paddingHorizontal: tokens.space.xl,
-              // `border-radius: 24px`（`:49`）
-              borderRadius: tokens.radius.card,
-              // `color: var(--dsw-alias-label-primary)`（`:52`）：RN 的 View 不传 color，
-              // 面板内文字由各自的 Text 上色（标题 / 正文的 AppText 自带），见 gaps。
-              // `background-color: var(--dsw-alias-bg-layer-2)`（`:53`）
-              backgroundColor: tokens.color.bgElevated,
-              // `box-shadow` 第 1 层 `inset 0 0 0 1px var(--dsw-alias-border-inverted)`（`:55`）：
-              // RN 没有 inset 阴影，用 1px 边框等价表达（浅色 = 全透明、暗色 = rgba(255,255,255,.06)）。
-              borderWidth: 1,
-              borderColor: tokens.color.borderInverted,
-              // 第 2/3/4 层（`:56-58`）无法叠加，取最外层 `0 12px 32px rgba(0,0,0,.08)`
-              // = tokens.shadow.popover（theme.css:224-226 --dsw-shadow-lv3）—— 见 gaps。
-              ...shadowStyle(tokens.shadow.popover),
+              borderRadius: tokens.glass.radius.dialog,
+              overflow: 'hidden',
+              backgroundColor: 'transparent',
+              ...elevationStyle({
+                color: tokens.scheme === 'dark' ? '#000000' : '#0f172a',
+                offsetHeight: 14,
+                radius: 34,
+                opacity: tokens.scheme === 'dark' ? 0.44 : 0.14,
+                elevation: 0,
+              }),
             },
             panelMotion,
           ]}
         >
+          <GlassSurface
+            variant="dialog"
+            material="regular"
+            surfaceScope="modal-window"
+            radius={tokens.glass.radius.dialog}
+            fallbackBackgroundColor={tokens.scheme === 'dark' ? 'rgba(30, 30, 30, 0.92)' : 'rgba(248, 248, 248, 0.92)'}
+            borderColor={tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.10)' : 'rgba(255, 255, 255, 0.88)'}
+            style={[
+              styles.panel,
+              {
+                paddingVertical: tokens.space.wide,
+                paddingHorizontal: tokens.space.xl,
+              },
+            ]}
+          >
           {/* 对应旧版 `Modal.module.css:100-107` `.header`：
               flex-shrink 0 / display flex / align-items center / justify-content space-between /
               gap 8px / margin-bottom var(--modal-header-gap, 12px)。 */}
@@ -272,18 +285,31 @@ export function Modal(props: ModalProps) {
               // `svg { width: 14px; height: 14px }`；按钮本体是 IconButton `size="xs"`（28px 圆）、
               // `tone="primary"`（`IconButton.module.css:71-73` label-primary）。
               // 图标用 icons 集的 IconCloseOutline16（旧版 `icons.tsx:37`），size 压到 14。
-              <View style={{ marginRight: CLOSE_MARGIN_RIGHT }}>
-                <IconButton
-                  size="xs"
-                  tone="primary"
-                  disabled={!dismissible}
-                  accessibilityLabel="关闭"
-                  onPress={props.onRequestClose}
-                  {...(props.closeTestID === undefined ? {} : { testID: props.closeTestID })}
-                >
-                  <IconCloseOutline16 size={14} color={tokens.color.text} />
-                </IconButton>
-              </View>
+              <Pressable
+                disabled={!dismissible}
+                accessibilityRole="button"
+                accessibilityLabel="关闭"
+                hitSlop={8}
+                onPress={props.onRequestClose}
+                {...(props.closeTestID === undefined ? {} : { testID: props.closeTestID })}
+                style={({ pressed }) => ({
+                  width: 32,
+                  height: 32,
+                  borderRadius: 16,
+                  overflow: 'hidden',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  borderWidth: tokens.scheme === 'dark' ? 1 : StyleSheet.hairlineWidth,
+                  borderColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.14)' : 'rgba(0, 0, 0, 0.04)',
+                  backgroundColor: pressed
+                    ? (tokens.scheme === 'dark' ? 'rgba(54, 54, 56, 0.96)' : 'rgba(238, 238, 240, 0.96)')
+                    : (tokens.scheme === 'dark' ? 'rgba(38, 38, 38, 0.94)' : 'rgba(255, 255, 255, 0.96)'),
+                  transform: [{ scale: pressed ? 0.95 : 1 }],
+                })}
+              >
+                {closeSheen}
+                <IconCloseOutline16 size={14} color={tokens.color.text} />
+              </Pressable>
             ) : null}
           </View>
           {/* 对应旧版 `Modal.module.css:124-126` `.main { color: var(--dsw-alias-label-secondary) }`：
@@ -318,6 +344,7 @@ export function Modal(props: ModalProps) {
               ) : null}
             </View>
           ) : null}
+          </GlassSurface>
         </Animated.View>
       </View>
     </RNModal>

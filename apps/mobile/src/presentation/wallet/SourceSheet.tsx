@@ -13,10 +13,10 @@
  *   · `onConfigured` —— 选好并（需要的话）保存完成：由页面关掉 sheet 并跑一次连通性测试
  *   · `onNeedLogin`  —— 未登录点「内置服务」：先走登录（原型「未登录先弹登录框」行为）
  */
-import { useState } from 'react'
-import { Modal, Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Animated, Easing, Modal, PanResponder, Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
 
-import { Button, useTokens } from '@jingluo/ui-native'
+import { Button, useGlassModalBackdropEffect, useTokens, useUiTheme } from '@jingluo/ui-native'
 import {
   getBaseUrl,
   normalizeBaseUrl,
@@ -140,7 +140,62 @@ export const SourceSheet = ({ visible, onClose, onConfigured, onNeedLogin, t, au
     void form.submit()
   }
 
-  const styles = makeStyles(tokens)
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
+  useGlassModalBackdropEffect(visible)
+  const styles = makeStyles(tokens, isLiquidGlass)
+  const dragY = useRef(new Animated.Value(0)).current
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
+
+  useEffect(() => {
+    if (visible) {
+      dragY.setValue(0)
+    }
+  }, [dragY, visible])
+
+  const sheetPanResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => false,
+        onMoveShouldSetPanResponderCapture: (_evt, gs) => gs.dy > 8 && gs.dy > Math.abs(gs.dx) * 1.28,
+        onPanResponderGrant: () => {
+          dragY.stopAnimation()
+        },
+        onPanResponderMove: (_evt, gs) => {
+          dragY.setValue(gs.dy >= 0 ? gs.dy : -Math.min(12, Math.sqrt(-gs.dy) * 1.8))
+        },
+        onPanResponderRelease: (_evt, gs) => {
+          if (gs.dy > 76 || (gs.dy > 24 && gs.vy > 0.65)) {
+            Animated.timing(dragY, {
+              toValue: 520,
+              duration: 175,
+              easing: Easing.bezier(0.32, 0, 0.67, 0),
+              useNativeDriver: true,
+            }).start(({ finished }) => {
+              if (finished) onCloseRef.current()
+            })
+          } else {
+            Animated.spring(dragY, {
+              toValue: 0,
+              damping: 25,
+              stiffness: 290,
+              mass: 0.82,
+              useNativeDriver: true,
+            }).start()
+          }
+        },
+        onPanResponderTerminate: () => {
+          Animated.spring(dragY, {
+            toValue: 0,
+            damping: 25,
+            stiffness: 290,
+            mass: 0.82,
+            useNativeDriver: true,
+          }).start()
+        },
+      }),
+    [dragY],
+  )
 
   return (
     <Modal
@@ -154,6 +209,10 @@ export const SourceSheet = ({ visible, onClose, onConfigured, onNeedLogin, t, au
         testID={WALLET_IDS.sourceMask}
         onPress={onClose}
       >
+        <Animated.View
+          {...sheetPanResponder.panHandlers}
+          style={{ transform: [{ translateY: dragY }] }}
+        >
         <Pressable
           style={styles.sheet}
           testID={WALLET_IDS.sourceSheet}
@@ -203,7 +262,7 @@ export const SourceSheet = ({ visible, onClose, onConfigured, onNeedLogin, t, au
                   <Text style={[styles.fieldLabel, { color: tokens.color.textSecondary }]}>
                     {t('settingsBaseUrlLabel')}
                   </Text>
-                  <View style={[styles.fieldBox, { borderColor: tokens.color.border, backgroundColor: tokens.color.bgElevated }]}>
+                  <View style={[styles.fieldBox, isLiquidGlass ? { backgroundColor: tokens.scheme === 'dark' ? 'rgba(25, 28, 36, 0.88)' : 'rgba(248, 250, 255, 0.90)', borderWidth: StyleSheet.hairlineWidth, borderColor: tokens.scheme === 'dark' ? 'rgba(216, 230, 255, 0.18)' : 'rgba(15, 23, 42, 0.09)' } : { borderColor: tokens.color.border, backgroundColor: tokens.color.bgElevated }]}>
                     <TextInput
                       style={[styles.fieldInput, { color: tokens.color.text }]}
                       inputMode="url"
@@ -223,7 +282,7 @@ export const SourceSheet = ({ visible, onClose, onConfigured, onNeedLogin, t, au
                   <Text style={[styles.fieldLabel, { color: tokens.color.textSecondary }]}>
                     {t('settingsModelLabel')}
                   </Text>
-                  <View style={[styles.fieldBox, { borderColor: tokens.color.border, backgroundColor: tokens.color.bgElevated }]}>
+                  <View style={[styles.fieldBox, isLiquidGlass ? { backgroundColor: tokens.scheme === 'dark' ? 'rgba(25, 28, 36, 0.88)' : 'rgba(248, 250, 255, 0.90)', borderWidth: StyleSheet.hairlineWidth, borderColor: tokens.scheme === 'dark' ? 'rgba(216, 230, 255, 0.18)' : 'rgba(15, 23, 42, 0.09)' } : { borderColor: tokens.color.border, backgroundColor: tokens.color.bgElevated }]}>
                     <TextInput
                       style={[styles.fieldInput, { color: tokens.color.text }]}
                       autoComplete="off"
@@ -240,7 +299,7 @@ export const SourceSheet = ({ visible, onClose, onConfigured, onNeedLogin, t, au
               <Text style={[styles.fieldLabel, { color: tokens.color.textSecondary }]}>
                 {t('settingsApiKeyLabel')}
               </Text>
-              <View style={[styles.fieldBox, { borderColor: tokens.color.border, backgroundColor: tokens.color.bgElevated }]}>
+              <View style={[styles.fieldBox, isLiquidGlass ? { backgroundColor: tokens.scheme === 'dark' ? 'rgba(25, 28, 36, 0.88)' : 'rgba(248, 250, 255, 0.90)', borderWidth: StyleSheet.hairlineWidth, borderColor: tokens.scheme === 'dark' ? 'rgba(216, 230, 255, 0.18)' : 'rgba(15, 23, 42, 0.09)' } : { borderColor: tokens.color.border, backgroundColor: tokens.color.bgElevated }]}>
                 <TextInput
                   style={[styles.fieldInput, { color: tokens.color.text }]}
                   secureTextEntry
@@ -296,6 +355,7 @@ export const SourceSheet = ({ visible, onClose, onConfigured, onNeedLogin, t, au
             </Text>
           </Pressable>
         </Pressable>
+        </Animated.View>
       </Pressable>
     </Modal>
   )
@@ -303,26 +363,37 @@ export const SourceSheet = ({ visible, onClose, onConfigured, onNeedLogin, t, au
 
 type Tokens = ReturnType<typeof useTokens>
 
-const makeStyles = (tokens: Tokens) =>
+const makeStyles = (tokens: Tokens, isLiquidGlass: boolean) =>
   StyleSheet.create({
     mask: {
       flex: 1,
-      backgroundColor: 'rgba(0,0,0,0.45)',
+      backgroundColor: isLiquidGlass ? (tokens.scheme === 'dark' ? 'rgba(6, 9, 16, 0.48)' : 'rgba(15, 23, 42, 0.24)') : 'rgba(0,0,0,0.45)',
       justifyContent: 'flex-end',
     },
-    sheet: {
-      backgroundColor: tokens.color.bg,
-      borderTopLeftRadius: 16,
-      borderTopRightRadius: 16,
-      paddingHorizontal: 16,
-      paddingTop: 8,
-      paddingBottom: 32,
-    },
+    sheet: isLiquidGlass
+      ? {
+          backgroundColor: tokens.scheme === 'dark' ? 'rgba(20, 23, 30, 0.90)' : 'rgba(246, 249, 255, 0.92)',
+          borderTopLeftRadius: 26,
+          borderTopRightRadius: 26,
+          borderTopWidth: StyleSheet.hairlineWidth,
+          borderColor: tokens.scheme === 'dark' ? 'rgba(220, 234, 255, 0.22)' : 'rgba(255, 255, 255, 0.92)',
+          paddingHorizontal: 16,
+          paddingTop: 10,
+          paddingBottom: 32,
+        }
+      : {
+          backgroundColor: tokens.color.bg,
+          borderTopLeftRadius: 16,
+          borderTopRightRadius: 16,
+          paddingHorizontal: 16,
+          paddingTop: 8,
+          paddingBottom: 32,
+        },
     handle: {
-      width: 36,
+      width: 38,
       height: 4,
       borderRadius: 2,
-      backgroundColor: tokens.color.border,
+      backgroundColor: tokens.scheme === 'dark' ? 'rgba(226, 236, 255, 0.28)' : 'rgba(15, 23, 42, 0.16)',
       alignSelf: 'center',
       marginBottom: 16,
     },
@@ -331,11 +402,21 @@ const makeStyles = (tokens: Tokens) =>
       fontWeight: '600',
       marginBottom: 12,
     },
-    rows: {
-      borderRadius: 10,
-      overflow: 'hidden',
-      marginBottom: 16,
-    },
+    rows: isLiquidGlass
+      ? {
+          borderRadius: 16,
+          borderWidth: StyleSheet.hairlineWidth,
+          borderColor: tokens.scheme === 'dark' ? 'rgba(216, 230, 255, 0.14)' : 'rgba(15, 23, 42, 0.08)',
+          backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.055)' : 'rgba(255, 255, 255, 0.74)',
+          paddingHorizontal: 10,
+          overflow: 'hidden',
+          marginBottom: 16,
+        }
+      : {
+          borderRadius: 10,
+          overflow: 'hidden',
+          marginBottom: 16,
+        },
     row: {
       flexDirection: 'row',
       justifyContent: 'space-between',

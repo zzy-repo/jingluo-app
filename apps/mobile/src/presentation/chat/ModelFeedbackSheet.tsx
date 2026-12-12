@@ -11,6 +11,7 @@ import {
   TEST_IDS,
   pickTokens,
   useTokens,
+  useUiTheme,
 } from '@jingluo/ui-native'
 import { deliverDiagnosticTextFile } from './chatArchiveDeliveryAdapter.js'
 import { copyChatTextWithoutPort } from './chatClipboard.js'
@@ -71,6 +72,8 @@ type InlineFeedbackState =
  */
 export function ModelFeedbackSheet(props: ModelFeedbackSheetProps): ReactElement {
   const tokens = useTokens()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
+  const isDark = tokens.scheme === 'dark'
   const [exporting, setExporting] = useState(false)
   const [status, setStatus] = useState<InlineFeedbackState>(null)
 
@@ -225,8 +228,17 @@ export function ModelFeedbackSheet(props: ModelFeedbackSheetProps): ReactElement
       title={title}
       titleNode={(
         <View style={styles.titleRow}>
-          <View style={[styles.titleIconWrap, { backgroundColor: tokens.color.accentSoft }]}>
-            <IconFeedbackOutline16 size={16} color={tokens.color.brandText} />
+          <View
+            style={[
+              styles.titleIconWrap,
+              isLiquidGlass
+                ? {
+                    backgroundColor: isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(0, 0, 0, 0.05)',
+                  }
+                : { backgroundColor: tokens.color.accentSoft },
+            ]}
+          >
+            <IconFeedbackOutline16 size={16} color={isLiquidGlass ? tokens.color.text : tokens.color.brandText} />
           </View>
           <Text style={[styles.titleText, { color: tokens.color.text }]} accessibilityRole="header">
             {title}
@@ -243,11 +255,18 @@ export function ModelFeedbackSheet(props: ModelFeedbackSheetProps): ReactElement
       <View
         style={[
           styles.reassuranceCard,
-          {
-            backgroundColor: tokens.color.bgSunken,
-            borderColor: tokens.color.borderSoft,
-            borderRadius: tokens.radius.lg,
-          },
+          isLiquidGlass
+            ? {
+                backgroundColor: isDark ? 'rgba(255, 255, 255, 0.055)' : '#ffffff',
+                borderColor: 'transparent',
+                borderWidth: 0,
+                borderRadius: 22,
+              }
+            : {
+                backgroundColor: tokens.color.bgSunken,
+                borderColor: tokens.color.borderSoft,
+                borderRadius: tokens.radius.lg,
+              },
         ]}
       >
         <View style={styles.privacyHeader}>
@@ -265,11 +284,17 @@ export function ModelFeedbackSheet(props: ModelFeedbackSheetProps): ReactElement
               <View
                 style={[
                   styles.metaChip,
-                  {
-                    backgroundColor: tokens.color.bgElevated,
-                    borderColor: tokens.color.borderSoft,
-                    borderRadius: tokens.radius.sm,
-                  },
+                  isLiquidGlass
+                    ? {
+                        backgroundColor: isDark ? 'rgba(255, 255, 255, 0.07)' : 'rgba(0, 0, 0, 0.045)',
+                        borderColor: 'transparent',
+                        borderRadius: 10,
+                      }
+                    : {
+                        backgroundColor: tokens.color.bgElevated,
+                        borderColor: tokens.color.borderSoft,
+                        borderRadius: tokens.radius.sm,
+                      },
                 ]}
               >
                 <Text style={[styles.metaChipText, { color: tokens.color.textMuted }]} numberOfLines={1}>
@@ -281,11 +306,17 @@ export function ModelFeedbackSheet(props: ModelFeedbackSheetProps): ReactElement
               <View
                 style={[
                   styles.metaChip,
-                  {
-                    backgroundColor: tokens.color.bgElevated,
-                    borderColor: tokens.color.borderSoft,
-                    borderRadius: tokens.radius.sm,
-                  },
+                  isLiquidGlass
+                    ? {
+                        backgroundColor: isDark ? 'rgba(255, 255, 255, 0.07)' : 'rgba(0, 0, 0, 0.045)',
+                        borderColor: 'transparent',
+                        borderRadius: 10,
+                      }
+                    : {
+                        backgroundColor: tokens.color.bgElevated,
+                        borderColor: tokens.color.borderSoft,
+                        borderRadius: tokens.radius.sm,
+                      },
                 ]}
               >
                 <Text style={[styles.metaChipText, { color: tokens.color.textMuted }]} numberOfLines={1}>

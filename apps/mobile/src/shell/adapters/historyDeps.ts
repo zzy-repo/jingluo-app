@@ -59,6 +59,7 @@ import {
   type ExportPorts,
   type ImportCommitPorts,
   type ImportTransaction,
+  type LazyArchiveOriginal,
   type ProtectionPort,
   type ProtectionReceipt,
 } from '@jingluo/core/history'
@@ -629,6 +630,18 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
       }
       return loaded
     },
+    iterateSessions: async function* (sessionIds) {
+      const ids =
+        sessionIds !== undefined
+          ? [...sessionIds]
+          : (await input.sessionStore.loadSessionSummaries()).map((summary) => summary.id)
+      for (const id of ids) {
+        const session = await input.sessionStore.loadSession(id)
+        if (session !== undefined) {
+          yield sessionToArchiveSession(session)
+        }
+      }
+    },
     readOriginal: async (attachmentId) => {
       if (input.attachmentPorts === undefined) {
         return undefined
@@ -658,6 +671,7 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
     const stagedSessions = new Map<string, ArchiveSession>()
     const stagedAttachments = new Map<string, AttachmentMeta>()
     const stagedOriginals = new Map<string, Uint8Array>()
+    const stagedLazyOriginals = new Map<string, LazyArchiveOriginal>()
 
     let state: 'open' | 'committed' | 'rolled-back' = 'open'
     /** 事务本体（协议句柄）：只有 commit() 真正开始写主库时才建。 */
@@ -723,7 +737,7 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
       txn = created
 
       try {
-        // ① 暂存：全部对象写进暂存区（主库未动）
+        // ① 暂存：全部对象写进暂存区（主库未动；懒原件逐条读取并写入暂存文件，不在 JS 堆同时驻留多份原件）
         const staged = await created.stageObjects([
           ...[...stagedSessions.entries()].map(([id, session]) => ({
             id: `session:${id}`,
@@ -734,7 +748,23 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
             bytes: encode(JSON.stringify(meta)),
           })),
           ...[...stagedOriginals.entries()].map(([id, bytes]) => ({ id: `attachment-original:${id}`, bytes })),
+          ...[...stagedLazyOriginals.entries()].map(([id, lazy]) => ({
+            id: `attachment-original:${id}`,
+            byteLength: lazy.byteLength,
+            ...(lazy.sha256 === undefined ? {} : { sha256: lazy.sha256 }),
+            readBytes: lazy.readBytes,
+          })),
         ])
+        const stagedOriginalInfo = new Map<string, { readonly path: string; readonly sha256: string; readonly byteLength: number }>()
+        for (const item of staged) {
+          if (item.id.startsWith('attachment-original:')) {
+            stagedOriginalInfo.set(item.id.slice('attachment-original:'.length), {
+              path: item.path,
+              sha256: item.sha256,
+              byteLength: item.byteLength ?? item.bytes.byteLength,
+            })
+          }
+        }
 
         // ② journal `staged`
         const planDigest = (
@@ -745,11 +775,12 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
         // ③ 校验：逐对象回读、比 sha256 与字节数（不通过就不激活）
         await created.verifyStaged(staged)
 
+        const allOriginalIds = [...new Set([...stagedOriginals.keys(), ...stagedLazyOriginals.keys()])]
         if (atomicImport === undefined) {
           const queries: BeforeImageQuery[] = [
             ...[...stagedAttachments.keys()].map((id): BeforeImageQuery => ({ kind: 'attachment-meta', id })),
             ...[...stagedSessions.keys()].map((id): BeforeImageQuery => ({ kind: 'session', id })),
-            ...[...stagedOriginals.keys()].map((id): BeforeImageQuery => ({ kind: 'attachment-original', id })),
+            ...allOriginalIds.map((id): BeforeImageQuery => ({ kind: 'attachment-original', id })),
           ]
           const entries = await collectBeforeImages({
             queries,
@@ -796,15 +827,32 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
           }
           await created.point('apply-structured')
 
-          const verifyOriginal = async (id: string, bytes: Uint8Array) => {
+          const verifyOriginalDigest = async (id: string, expectedShaLower: string, expectedLength: number) => {
             const back = await attachmentPorts?.readOriginal(id)
             if (!(back instanceof Uint8Array)) throw new Error(`原件 ${id} 写完读不回来`)
-            if ((await input.hash(back)).toLowerCase() !== (await input.hash(bytes)).toLowerCase()) {
+            if (back.byteLength !== expectedLength) {
+              throw new Error(`原件 ${id} 回读长度 ${back.byteLength} ≠ ${expectedLength}`)
+            }
+            if ((await input.hash(back)).toLowerCase() !== expectedShaLower) {
               throw new Error(`原件 ${id} 回读 sha256 不符`)
             }
           }
-          for (const [id, bytes] of stagedOriginals) {
+          for (const id of allOriginalIds) {
             if (attachmentPorts === undefined) throw new Error(`附件原件 ${id} 无法写入：attachmentPorts 未接线`)
+            const info = stagedOriginalInfo.get(id)
+            const inMem = stagedOriginals.get(id)
+            const lazy = stagedLazyOriginals.get(id)
+            const bytes =
+              inMem ??
+              (info !== undefined
+                ? await input.files.readBytes(info.path)
+                : lazy !== undefined
+                  ? await lazy.readBytes()
+                  : undefined)
+            if (bytes === undefined) {
+              throw new Error(`附件原件 ${id} 暂存字节缺失`)
+            }
+            const expectedSha = info !== undefined ? info.sha256 : (await input.hash(bytes)).toLowerCase()
             try {
               await attachmentPorts.writeOriginal(id, bytes)
             } catch (error) {
@@ -813,7 +861,7 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
               }
               throw error
             }
-            await verifyOriginal(id, bytes)
+            await verifyOriginalDigest(id, expectedSha, bytes.byteLength)
           }
           await created.point('publish-originals')
 
@@ -830,9 +878,16 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
               verifyProblems.push(`session:${id}: 回读失败（${describe(error)}）`)
             }
           }
-          for (const [id, bytes] of stagedOriginals) {
+          for (const id of allOriginalIds) {
             try {
-              await verifyOriginal(id, bytes)
+              const info = stagedOriginalInfo.get(id)
+              if (info !== undefined) {
+                await verifyOriginalDigest(id, info.sha256, info.byteLength)
+              } else {
+                const bytes = stagedOriginals.get(id)
+                if (bytes === undefined) throw new Error(`原件 ${id} 暂存缺失`)
+                await verifyOriginalDigest(id, (await input.hash(bytes)).toLowerCase(), bytes.byteLength)
+              }
             } catch (error) {
               verifyProblems.push(`attachment:${id}: 回读失败（${describe(error)}）`)
             }
@@ -845,7 +900,7 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
           await apply(input)
         } else {
           await atomicImport.activate({ txId, scopeId, planDigest, sessionCount: stagedSessions.size,
-            fileCount: stagedOriginals.size, updatedAt: now(), appendOnly }, async (writer, driver) => {
+            fileCount: allOriginalIds.length, updatedAt: now(), appendOnly }, async (writer, driver) => {
             await beforeApply?.(writer, driver)
             if (appendOnly) {
               for (const id of stagedSessions.keys()) {
@@ -931,7 +986,15 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
         if (state !== 'open') {
           throw new Error(`导入事务状态是 ${state}，不能再 putOriginal`)
         }
+        stagedLazyOriginals.delete(attachmentId)
         stagedOriginals.set(attachmentId, bytes)
+      },
+      putLazyOriginal: async (attachmentId, lazy) => {
+        if (state !== 'open') {
+          throw new Error(`导入事务状态是 ${state}，不能再 putLazyOriginal`)
+        }
+        stagedOriginals.delete(attachmentId)
+        stagedLazyOriginals.set(attachmentId, lazy)
       },
       commit: () => {
         const pending = commitQueue.then(() => input.coordinateImport?.(commit) ?? commit())
@@ -1062,7 +1125,7 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
 
   const transactAppend = input.transactAppend
   const append: FeaturePorts['history']['append'] = transactAppend === undefined ? undefined :
-    ({ document, originals, onSessionProcessed }) => transactAppend(async (store) => {
+    ({ document, originals, lazyOriginals, onSessionProcessed }) => transactAppend(async (store) => {
       const reserved = new Set(document.sessions.flatMap((session) =>
         session.messages.flatMap((message) => message.attachments.map(({ id }) => id))))
       const existingSessions = await store.existingSessions?.([...new Set(document.sessions.map(({ id }) => id))])
@@ -1095,7 +1158,8 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
               } while (reserved.has(id) || await store.hasAttachment(id))
             }
             reserved.add(id)
-            const bytes = originals.get(attachment.id)
+            const lazy = lazyOriginals?.get(attachment.id)
+            const bytes = lazy !== undefined ? await lazy.readBytes() : originals.get(attachment.id)
             const sha256 = bytes === undefined ? '' : await input.hash(bytes)
             if (bytes !== undefined && (bytes.byteLength !== attachment.size || sha256 !== attachment.sha256)) {
               historyFail('historyOriginalHashMismatch', { attachmentId: attachment.id })

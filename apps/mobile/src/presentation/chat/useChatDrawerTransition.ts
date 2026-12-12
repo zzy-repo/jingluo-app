@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Gesture } from 'react-native-gesture-handler'
 import { cancelAnimation, Easing, runOnJS, runOnUI, useAnimatedStyle, useReducedMotion, useSharedValue, withTiming } from 'react-native-reanimated'
-import { useTokens } from '@jingluo/ui-native'
+import { useTokens, useUiTheme } from '@jingluo/ui-native'
 import { drawerDragProgress, drawerReleaseTarget, drawerTouchAllowed } from './chatDrawerSwipe.js'
 import { dismissKeyboard, subscribeToDrawerHardwareBack, supportsNativeDrawerSwipe } from './chatPlatformAdapter.js'
+
+export const DRAWER_CHAT_CARD_RADIUS = 36
+export const DRAWER_CHAT_CARD_SCALE_DELTA = 0.046
 
 export const useChatDrawerTransition = (
   drawerWidth: number,
@@ -11,6 +14,11 @@ export const useChatDrawerTransition = (
   screenFocused: boolean,
   handleHardwareBack = true,
 ) => {
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
+  const liquidMode = useSharedValue(isLiquidGlass ? 1 : 0)
+  useLayoutEffect(() => {
+    liquidMode.value = isLiquidGlass ? 1 : 0
+  }, [isLiquidGlass, liquidMode])
   const [open, setOpen] = useState(false)
   const [mounted, setMounted] = useState(false)
   const progress = useSharedValue(0)
@@ -141,7 +149,41 @@ export const useChatDrawerTransition = (
     setOpen(false)
     setMounted(false)
   }, [origin, progress, revision, target])
-  const chatStyle = useAnimatedStyle(() => ({ transform: [{ translateX: drawerWidth * progress.value }] }))
-  const maskStyle = useAnimatedStyle(() => ({ opacity: progress.value }))
-  return { open, mounted, openDrawer, closeDrawer, dismissNow, chatStyle, maskStyle, makePan }
+  const chatStyle = useAnimatedStyle(
+    () =>
+      liquidMode.value > 0.5
+        ? {
+            transform: [
+              { translateX: drawerWidth * progress.value },
+              { scale: 1 - DRAWER_CHAT_CARD_SCALE_DELTA * progress.value },
+            ],
+            borderRadius: DRAWER_CHAT_CARD_RADIUS * progress.value,
+          }
+        : {
+            transform: [{ translateX: drawerWidth * progress.value }],
+            borderRadius: 0,
+          },
+    [drawerWidth, isLiquidGlass, liquidMode, progress],
+  )
+  const chatClipStyle = useAnimatedStyle(
+    () => ({
+      borderRadius: liquidMode.value > 0.5 ? DRAWER_CHAT_CARD_RADIUS * progress.value : 0,
+    }),
+    [isLiquidGlass, liquidMode, progress],
+  )
+  const drawerPanelStyle = useAnimatedStyle(
+    () =>
+      liquidMode.value > 0.5
+        ? {
+            opacity: 0.56 + 0.44 * progress.value,
+            transform: [{ translateX: -drawerWidth * 0.22 * (1 - progress.value) }],
+          }
+        : {
+            opacity: 1,
+            transform: [{ translateX: 0 }],
+          },
+    [drawerWidth, isLiquidGlass, liquidMode, progress],
+  )
+  const maskStyle = useAnimatedStyle(() => ({ opacity: progress.value }), [progress])
+  return { open, mounted, openDrawer, closeDrawer, dismissNow, chatStyle, chatClipStyle, drawerPanelStyle, maskStyle, makePan }
 }

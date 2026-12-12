@@ -315,6 +315,7 @@ export type LegacyLocationReport = {
   readonly locationId: string
   readonly status: LegacyLocationStatus
   readonly detail?: string
+  readonly totalBytes?: number
 }
 
 /** 每个 id 的聚合结果：`checked-found` 优先，其次未解决，最后才是 `checked-absent`。 */
@@ -706,6 +707,13 @@ const parseBlobEntries = (
         `附件 ${store}.${field}@${key} 有 ${bytes} 字节，超过单附件上限 ${limits.maxSingleAttachmentBytes}：不截断、不猜`,
       )
     }
+    const rawCorrupt = entry['corrupt']
+    if (rawCorrupt !== undefined && rawCorrupt !== true) {
+      throw new LegacyReadOnlyParseError('payload-shape', `${where} ${store}.${field}@${key} 的 corrupt 标记非法`)
+    }
+    if (rawCorrupt === true && (store !== 'files' || field !== 'blob' || bytes !== 0 || base64 !== '')) {
+      throw new LegacyReadOnlyParseError('payload-shape', `${where} ${store}.${field}@${key} 仅允许损坏 files.blob 携带空隔离占位`)
+    }
     const mimeType = entry['mimeType']
     if (mimeType !== undefined && typeof mimeType !== 'string') {
       throw new LegacyReadOnlyParseError('payload-shape', `${where} 的附件 MIME 类型不是字符串`)
@@ -719,13 +727,23 @@ const collectAttachments = (limits: LegacyIdbReadOnlyLimits) => {
   const attachments: LegacyReadOnlyAttachment[] = []
   const seen = new Set<string>()
   let accumulated = 0
-  let active: { id: string; total: number; count: number; mimeType?: string; parts: string[]; received: number } | undefined
+  let quarantined = 0
+  let active: {
+    id: string
+    total: number
+    count: number
+    mimeType?: string
+    parts: string[]
+    received: number
+    corrupt: boolean
+  } | undefined
   const incomplete = (detail: string): never => {
     throw new LegacyReadOnlyParseError('attachment-batch-incomplete', detail)
   }
   const accept = (entry: LegacyReadOnlyAttachment, wire: Record<string, unknown>) => {
     const id = JSON.stringify([entry.store, entry.field, entry.key])
     const index = wire['partIndex'], count = wire['partCount'], total = wire['totalBytes']
+    const isCorrupt = wire['corrupt'] === true
     accumulated += entry.bytes
     if (accumulated > limits.maxAccumulatedBytes) {
       throw new LegacyReadOnlyParseError('attachment-memory-cap', '附件累计字节超过内存上限')
@@ -733,22 +751,42 @@ const collectAttachments = (limits: LegacyIdbReadOnlyLimits) => {
     if (index === undefined && count === undefined && total === undefined) {
       if (active || seen.has(id)) incomplete('附件重复或跨批附件中断')
       seen.add(id)
-      attachments.push(entry)
+      if (isCorrupt) quarantined += 1
+      else attachments.push(entry)
       return
     }
     if (!isFiniteInteger(index) || !isFiniteInteger(count) || !isFiniteInteger(total) ||
-        count < 2 || count >= limits.maxBatchCount || index < 0 || index >= count || entry.bytes <= 0 ||
-        total < count || (index < count - 1 && entry.bytes % 3 !== 0) || entry.base64.length % 4 !== 0) {
+        count < 2 || count >= limits.maxBatchCount || index < 0 || index >= count ||
+        total < count || entry.base64.length % 4 !== 0 ||
+        (!isCorrupt && (entry.bytes <= 0 || (index < count - 1 && entry.bytes % 3 !== 0)))) {
       throw new LegacyReadOnlyParseError('attachment-batch-incomplete', '附件分片序号、总数、字节或编码边界无效')
     }
     if (total > limits.maxSingleAttachmentBytes) throw new LegacyReadOnlyParseError('attachment-too-large', '分片总长超过单附件上限')
     if (index === 0) {
       if (active || seen.has(id)) incomplete('首片重复或上一附件缺片')
       seen.add(id)
-      active = { id, total, count, ...(entry.mimeType === undefined ? {} : { mimeType: entry.mimeType }), parts: [], received: 0 }
+      active = {
+        id,
+        total,
+        count,
+        ...(entry.mimeType === undefined ? {} : { mimeType: entry.mimeType }),
+        parts: [],
+        received: 0,
+        corrupt: isCorrupt,
+      }
     }
     if (!active || active.id !== id || active.parts.length !== index || active.total !== total ||
-        active.count !== count || active.mimeType !== entry.mimeType) return incomplete('附件缺片、重复、乱序或元数据不一致')
+        active.count !== count || active.mimeType !== entry.mimeType || active.corrupt !== isCorrupt) {
+      return incomplete('附件缺片、重复、乱序或元数据不一致')
+    }
+    if (isCorrupt) {
+      active.parts.push('')
+      if (index === count - 1) {
+        quarantined += 1
+        active = undefined
+      }
+      return
+    }
     active.received += entry.bytes
     if (active.received > total || (index === count - 1) !== (active.received === total)) incomplete('附件实际字节与分片总长不符')
     active.parts.push(entry.base64)
@@ -760,7 +798,7 @@ const collectAttachments = (limits: LegacyIdbReadOnlyLimits) => {
   return {
     accept,
     finish(expectedCount: number) {
-      if (active || attachments.length !== expectedCount) incomplete('附件缺片或数量与头消息不符')
+      if (active || attachments.length + quarantined !== expectedCount) incomplete('附件缺片或数量与头消息不符')
       return attachments
     },
   }
@@ -890,6 +928,7 @@ export const buildLegacyReadOnlyHtml = (options: {
   readonly maxSingleAttachmentBytes?: number
   readonly maxAccumulatedBytes?: number
   readonly maxBatchCount?: number
+  readonly diskEvidenceConfirmed?: boolean
 }): string => {
   const dbName = JSON.stringify(options.dbName)
   const limits = { ...LEGACY_IDB_DEFAULT_LIMITS, ...options }
@@ -897,6 +936,7 @@ export const buildLegacyReadOnlyHtml = (options: {
     if (!Number.isSafeInteger(n) || n <= 0) throw new Error('LegacyIdbReadOnly: 附件限额必须是正整数')
   }
   const kind = JSON.stringify(LEGACY_IDB_MESSAGE_KIND)
+  const diskConfirmed = options.diskEvidenceConfirmed === true ? 'true' : 'false'
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -910,13 +950,17 @@ export const buildLegacyReadOnlyHtml = (options: {
 (function () {
   var KIND = ${kind};
   var DB_NAME = ${dbName};
+  var DISK_CONFIRMED = ${diskConfirmed};
   var MAX_BATCH_BYTES = ${limits.maxBatchBytes};
   var MAX_PART_BYTES = 3 * Math.floor(MAX_BATCH_BYTES / 4);
   var MAX_SINGLE = ${limits.maxSingleAttachmentBytes};
   var MAX_ACCUMULATED = ${limits.maxAccumulatedBytes};
   var MAX_MESSAGES = ${limits.maxBatchCount};
   var MAX_WIRE = MAX_BATCH_BYTES + ${BATCH_MESSAGE_OVERHEAD_BYTES};
-  var status = document.getElementById('status');
+  var status = typeof document !== 'undefined' && document && typeof document.getElementById === 'function'
+    ? document.getElementById('status')
+    : null;
+  var settled = false;
 
   function note(text) {
     if (status) { status.textContent = String(text); }
@@ -926,14 +970,27 @@ export const buildLegacyReadOnlyHtml = (options: {
     var bridge = window.ReactNativeWebView;
     if (!bridge || typeof bridge.postMessage !== 'function') {
       note('no-react-native-webview-bridge');
-      return;
+      return false;
     }
     bridge.postMessage(JSON.stringify(message));
+    return true;
   }
 
   function fail(code, detail) {
+    if (settled) { return; }
+    settled = true;
     note(code + ': ' + String(detail));
     post({ kind: KIND, ok: false, code: code, detail: String(detail === undefined || detail === null ? '' : detail) });
+  }
+
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('error', function (event) {
+      fail('read-failed', 'uncaught:' + (event && event.message ? event.message : 'unknown'));
+    });
+    window.addEventListener('unhandledrejection', function (event) {
+      var reason = event && event.reason;
+      fail('read-failed', 'unhandled:' + (reason && reason.message ? reason.message : String(reason || 'unknown')));
+    });
   }
 
   function isBlob(value) {
@@ -949,28 +1006,88 @@ export const buildLegacyReadOnlyHtml = (options: {
     return typeof Date !== 'undefined' && value instanceof Date;
   }
 
+  function toTopLevelBlob(value) {
+    if (isBlob(value)) { return value; }
+    if (typeof ArrayBuffer !== 'undefined' && typeof Blob !== 'undefined') {
+      if (value instanceof ArrayBuffer) { return new Blob([new Uint8Array(value)]); }
+      if (typeof ArrayBuffer.isView === 'function' && ArrayBuffer.isView(value)) {
+        return new Blob([new Uint8Array(value.buffer, value.byteOffset, value.byteLength)]);
+      }
+    }
+    return null;
+  }
+
+  function assertTransmittableTree(storeName, field, value) {
+    if (value === null || typeof value !== 'object') {
+      if (typeof value === 'number' && !Number.isFinite(value)) {
+        throw new Error('untransmittable-value:' + storeName + '.' + field);
+      }
+      return;
+    }
+    if (isBlob(value) || isBinaryLike(value) || isDateLike(value)) {
+      throw new Error('untransmittable-value:' + storeName + '.' + field);
+    }
+    if (Array.isArray(value)) {
+      for (var i = 0; i < value.length; i += 1) {
+        assertTransmittableTree(storeName, field, value[i]);
+      }
+      return;
+    }
+    var proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      throw new Error('untransmittable-value:' + storeName + '.' + field);
+    }
+    var keys = Object.keys(value);
+    for (var k = 0; k < keys.length; k += 1) {
+      assertTransmittableTree(storeName, field, value[keys[k]]);
+    }
+  }
+
   function blobToBase64(blob) {
-    return new Promise(function (resolve, reject) {
-      var reader = new FileReader();
-      reader.onerror = function () { reject(new Error('blob-read-failed')); };
-      reader.onload = function () {
-        var url = String(reader.result);
-        var comma = url.indexOf(',');
-        if (comma < 0) { reject(new Error('blob-read-shape')); return; }
-        resolve({ base64: url.slice(comma + 1), bytes: blob.size });
-      };
-      reader.readAsDataURL(blob);
-    });
+    if (typeof FileReader !== 'undefined') {
+      return new Promise(function (resolve, reject) {
+        var reader = new FileReader();
+        reader.onerror = function () {
+          var err = new Error('blob-read-failed');
+          err.domName = reader.error && reader.error.name ? String(reader.error.name) : '';
+          reject(err);
+        };
+        reader.onload = function () {
+          var url = String(reader.result);
+          var comma = url.indexOf(',');
+          if (comma < 0) { reject(new Error('blob-read-shape')); return; }
+          resolve({ base64: url.slice(comma + 1), bytes: blob.size });
+        };
+        reader.readAsDataURL(blob);
+      });
+    }
+    if (blob && typeof blob.arrayBuffer === 'function' && typeof btoa === 'function') {
+      return blob.arrayBuffer().then(function (buf) {
+        var bytes = new Uint8Array(buf);
+        var bin = '';
+        for (var i = 0; i < bytes.length; i += 8192) {
+          bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+        }
+        return { base64: btoa(bin), bytes: bytes.byteLength };
+      }, function (cause) {
+        var err = new Error('blob-read-failed');
+        err.domName = cause && cause.name ? String(cause.name) : '';
+        throw err;
+      });
+    }
+    return Promise.reject(new Error('blob-reader-unavailable'));
   }
 
   function collectField(storeName, key, field, value, out, jobs) {
-    if (isBlob(value)) {
-      jobs.push({ store: storeName, field: field, key: String(key), blob: value });
+    var binary = toTopLevelBlob(value);
+    if (binary !== null) {
+      jobs.push({ store: storeName, field: field, key: String(key), blob: binary });
       return;
     }
     if (isBinaryLike(value) || isDateLike(value)) {
       throw new Error('untransmittable-value:' + storeName + '.' + field);
     }
+    assertTransmittableTree(storeName, field, value);
     out[field] = value;
   }
 
@@ -1059,14 +1176,37 @@ export const buildLegacyReadOnlyHtml = (options: {
   }
 
   async function sendBatches(batches) {
-    for (var b = 0; b < batches.length; b++) {
+    var corruptFileKeys = Object.create(null);
+    for (var b = 0; b < batches.length; b += 1) {
       var entries = [];
-      for (var part of batches[b]) {
+      var group = batches[b];
+      for (var idx = 0; idx < group.length; idx += 1) {
+        var part = group[idx];
         var entry = part.entry;
+        var isFilesBlob = entry.store === 'files' && entry.field === 'blob';
+        if (isFilesBlob && corruptFileKeys[entry.key] === true) {
+          entries.push(Object.assign({}, entry, { bytes: 0, base64: '', corrupt: true }));
+          continue;
+        }
         var piece = part.blob.slice(part.offset, part.offset + entry.bytes);
-        var encoded = await blobToBase64(piece);
+        var encoded;
+        try {
+          encoded = await blobToBase64(piece);
+        } catch (readErr) {
+          var domName = readErr && typeof readErr.domName === 'string' ? readErr.domName : '';
+          if (isFilesBlob && part.offset === 0 && (domName === 'NotFoundError' || domName === 'NotReadableError')) {
+            corruptFileKeys[entry.key] = true;
+            entries.push(Object.assign({}, entry, { bytes: 0, base64: '', corrupt: true }));
+            continue;
+          }
+          throw readErr;
+        }
         if (encoded.bytes !== entry.bytes || encoded.base64.length !== 4 * Math.ceil(entry.bytes / 3)) throw new Error('blob-read-failed');
         entries.push(Object.assign({}, entry, { base64: encoded.base64 }));
+      }
+      if (b + 1 === batches.length) {
+        settled = true;
+        note('done');
       }
       post(frame(b + 1, batches.length + 1, entries));
     }
@@ -1075,7 +1215,7 @@ export const buildLegacyReadOnlyHtml = (options: {
   function readAllStores(db) {
     var names = [];
     for (var i = 0; i < db.objectStoreNames.length; i += 1) {
-      names.push(db.objectStoreNames.item(i));
+      names.push(db.objectStoreNames.item ? db.objectStoreNames.item(i) : db.objectStoreNames[i]);
     }
     if (names.length === 0) { fail('db-not-found', 'no-object-store'); try { db.close(); } catch (e) {} return; }
     var settings;
@@ -1108,6 +1248,7 @@ export const buildLegacyReadOnlyHtml = (options: {
       try { db.close(); } catch (ignored) { /* 已经关了 */ }
       var batches = planBatches(blobs);
       var total = batches.length + 1;
+      if (batches.length === 0) { settled = true; note('done'); }
       post({
         kind: KIND, ok: true, seq: 0, total: total,
         dbName: DB_NAME, version: db.version, storeNames: names,
@@ -1119,6 +1260,10 @@ export const buildLegacyReadOnlyHtml = (options: {
     }).catch(function (error) {
       try { db.close(); } catch (ignored) {}
       var reason = error && error.message;
+      if (typeof reason === 'string' && reason.indexOf('untransmittable-value:') === 0) {
+        fail('untransmittable-value', reason);
+        return;
+      }
       fail(reason === 'attachment-too-large' || reason === 'attachment-memory-cap' ? reason : 'read-failed', reason || 'read failed');
     });
   }
@@ -1128,10 +1273,30 @@ export const buildLegacyReadOnlyHtml = (options: {
       fail('idb-unavailable', 'indexeddb-unavailable');
       return;
     }
-    if (typeof window.indexedDB.databases !== 'function') {
-      // 没有 databases() 就无法「先确认存在再打开」：open() 一个不存在的库会新建空库，
-      // 所以这里失败关闭，而不是赌一把。
+    var hasDatabases = typeof window.indexedDB.databases === 'function';
+    if (!hasDatabases && !DISK_CONFIRMED) {
       fail('idb-databases-unavailable', 'idb-databases-unavailable');
+      return;
+    }
+    function openConfirmedDb() {
+      var abortedUpgrade = false;
+      var request = window.indexedDB.open(DB_NAME);
+      request.onupgradeneeded = function () {
+        abortedUpgrade = true;
+        if (request.transaction) {
+          try { request.transaction.abort(); } catch (ignored) {}
+        }
+        fail('db-would-be-created', 'legacy-db-would-be-created:' + DB_NAME);
+      };
+      request.onerror = function () {
+        if (abortedUpgrade) { return; }
+        fail('read-failed', 'open-failed:' + (request.error && request.error.name ? request.error.name : 'unknown'));
+      };
+      request.onblocked = function () { fail('read-failed', 'open-blocked'); };
+      request.onsuccess = function () { readAllStores(request.result); };
+    }
+    if (!hasDatabases) {
+      openConfirmedDb();
       return;
     }
     window.indexedDB.databases().then(function (list) {
@@ -1141,19 +1306,12 @@ export const buildLegacyReadOnlyHtml = (options: {
         if (all[i] && all[i].name === DB_NAME) { found = true; }
       }
       if (!found) { fail('db-not-found', 'legacy-db-not-found:' + DB_NAME); return; }
-      var request = window.indexedDB.open(DB_NAME);
-      request.onupgradeneeded = function () {
-        if (request.transaction) {
-          try { request.transaction.abort(); } catch (ignored) {}
-        }
-        fail('db-would-be-created', 'legacy-db-would-be-created:' + DB_NAME);
-      };
-      request.onerror = function () {
-        fail('read-failed', 'open-failed:' + (request.error && request.error.name ? request.error.name : 'unknown'));
-      };
-      request.onblocked = function () { fail('read-failed', 'open-blocked'); };
-      request.onsuccess = function () { readAllStores(request.result); };
+      openConfirmedDb();
     }, function (error) {
+      if (DISK_CONFIRMED) {
+        openConfirmedDb();
+        return;
+      }
       fail('read-failed', 'databases-rejected:' + (error && error.message ? error.message : 'unknown'));
     });
   }
@@ -1357,7 +1515,7 @@ export const createLegacyIdbReadOnlyAccess = (options: LegacyIdbReadOnlyOptions)
       }
 
       const locationId = foundLocations[0].locationId
-      const html = buildLegacyReadOnlyHtml({ dbName, ...limits })
+      const html = buildLegacyReadOnlyHtml({ dbName, ...limits, diskEvidenceConfirmed: true })
       let messages: readonly string[]
       try {
         messages = await withTimeout(

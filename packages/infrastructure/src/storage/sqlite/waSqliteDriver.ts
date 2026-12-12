@@ -389,6 +389,27 @@ export const createWaSqliteDriver = async (
     }
   }
 
+  const retryBusy = async <T>(op: () => Promise<T>): Promise<T> => {
+    const delays = [12, 30, 70, 150]
+    for (let attempt = 0; ; attempt += 1) {
+      assertOpen()
+      try {
+        return await op()
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error)
+        const code = (error as { code?: unknown } | null)?.code
+        const transientBusy =
+          code === 'busy' ||
+          code === 'locked' ||
+          /database (?:table )?is locked|SQLITE_BUSY|SQLITE_LOCKED/i.test(msg)
+        if (!transientBusy || closed || attempt >= delays.length) {
+          throw error
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, delays[attempt]))
+      }
+    }
+  }
+
   const buildStatement = (
     sql: string,
     getTxToken: (() => string) | null,
@@ -402,12 +423,11 @@ export const createWaSqliteDriver = async (
       const validParams = validateSqlParams(params)
       const token = resolveToken()
       if (token !== undefined) {
-        return backend.run(sql, validParams, token)
+        return retryBusy(() => backend.run(sql, validParams, token))
       }
       const release = await writeQueue.acquire('urgent')
       try {
-        assertOpen()
-        return await backend.run(sql, validParams)
+        return await retryBusy(() => backend.run(sql, validParams))
       } finally {
         release()
       }
@@ -417,12 +437,11 @@ export const createWaSqliteDriver = async (
       const validParams = validateSqlParams(params)
       const token = resolveToken()
       if (token !== undefined) {
-        return backend.all(sql, validParams, token)
+        return retryBusy(() => backend.all(sql, validParams, token))
       }
       const release = await writeQueue.acquire('urgent')
       try {
-        assertOpen()
-        return await backend.all(sql, validParams)
+        return await retryBusy(() => backend.all(sql, validParams))
       } finally {
         release()
       }
@@ -443,8 +462,7 @@ export const createWaSqliteDriver = async (
     assertOpen()
     const release = await writeQueue.acquire('urgent')
     try {
-      assertOpen()
-      await backend.exec(sql)
+      await retryBusy(() => backend.exec(sql))
     } finally {
       release()
     }

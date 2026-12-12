@@ -323,15 +323,33 @@ export const planSessionMerge = async (input: SessionMergeInput): Promise<Sessio
   const tombstonedSet = new Set(input.tombstoned ?? [])
   const attachmentIdMap = input.attachmentIdMap ?? new Map<string, string>()
 
-  const rows: { readonly id: string; readonly row: LegacyRow; readonly digest: string }[] = []
+  const rawRows: { readonly id: string; readonly row: LegacyRow }[] = []
   for (const [index, session] of input.sessions.entries()) {
+    if (!isRecord(session)) {
+      throw new MergeShapeError('会话不是对象：无法比较内容')
+    }
     const id = textIdOf(session, `sessions#${index}`)
-    rows.push({ id, row: session, digest: await contentDigestOf(input.checksum, sessionContentOf(session)) })
+    if (session.messages !== undefined && !Array.isArray(session.messages)) {
+      throw new MergeShapeError('会话的 messages 不是数组：无法比较内容')
+    }
+    if (Array.isArray(session.messages)) {
+      for (const [at, message] of session.messages.entries()) {
+        if (!isRecord(message)) {
+          throw new MergeShapeError(`sessions.messages#${at} 不是对象：无法判定内容是否一致`)
+        }
+      }
+    }
+    rawRows.push({ id, row: session })
   }
 
-  // 目标库那边返回的是**内容**，摘要在这里算：两侧同一口径（`sessionContentOf`），
-  // 否则「读回来的是主库规范化形状、要比的是旧库形状」必然不相等，冲突判定会永远走「复制」。
-  const existing = await digestsOfContent(input.checksum, input.existingSessions, rows.map((entry) => entry.id))
+  // 先按主键批量探测目标库：首启升级时目标库为空（existing 为空映射），无需对上千条会话预先跑整份 JSON 规范化与 SHA-256。
+  const existing = await digestsOfContent(input.checksum, input.existingSessions, rawRows.map((entry) => entry.id))
+  const rows: { readonly id: string; readonly row: LegacyRow; readonly digest: string }[] = []
+  for (const entry of rawRows) {
+    const needsDigest = existing[entry.id] !== undefined && !tombstonedSet.has(entry.id)
+    const digest = needsDigest ? await contentDigestOf(input.checksum, sessionContentOf(entry.row)) : ''
+    rows.push({ id: entry.id, row: entry.row, digest })
+  }
   const copyCandidates = rows
     .filter((entry) => !tombstonedSet.has(entry.id))
     .filter((entry) => {

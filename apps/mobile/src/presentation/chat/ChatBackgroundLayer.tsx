@@ -3,20 +3,21 @@ import { useState, type ReactNode } from 'react'
 import { Image, StyleSheet, View, type LayoutChangeEvent } from 'react-native'
 import Svg, { Defs, LinearGradient, Rect, Stop } from 'react-native-svg'
 
-import { isDomHost } from '@jingluo/ui-native'
+import { isDomHost, useGlassAmbientBackdrop } from '@jingluo/ui-native'
 
 import type { ResolvedChatBackdrop } from '../../shell/adapters/sessionBackground.js'
 
-export type PresetBackgroundStyle = 'mountain' | 'sunset' | 'forest'
+export type PresetBackgroundStyle = 'mountain' | 'sunset' | 'forest' | 'aurora'
 export type BackgroundStyleKey = 'default' | PresetBackgroundStyle | 'custom'
 
 export const isPresetBackgroundStyle = (style: string): style is PresetBackgroundStyle =>
-  style === 'mountain' || style === 'sunset' || style === 'forest'
+  style === 'mountain' || style === 'sunset' || style === 'forest' || style === 'aurora'
 
-const PRESET_GRADIENT_STOPS: Readonly<Record<'mountain' | 'sunset' | 'forest', { readonly angle: number; readonly stops: ReadonlyArray<readonly [number, string]> }>> = {
+const PRESET_GRADIENT_STOPS: Readonly<Record<PresetBackgroundStyle, { readonly angle: number; readonly stops: ReadonlyArray<readonly [number, string]> }>> = {
   mountain: { angle: 180, stops: [[0, '#dce8f4'], [0.34, '#eef4fa'], [0.55, '#cddcea'], [0.78, '#a8bed2'], [1, '#8ba5bd']] },
   sunset: { angle: 160, stops: [[0, '#fdf1e7'], [0.28, '#fadfd0'], [0.52, '#f5c4ab'], [0.76, '#eda9a4'], [1, '#d98fa0']] },
   forest: { angle: 180, stops: [[0, '#eef4e9'], [0.3, '#dbe8d3'], [0.58, '#bcd3b1'], [0.8, '#9cbb90'], [1, '#7f9f73']] },
+  aurora: { angle: 138, stops: [[0, '#cfe3ff'], [0.28, '#dcd9ff'], [0.54, '#e9d8fd'], [0.8, '#bfd7ff'], [1, '#8db9ff']] },
 }
 
 const cssGradientLine = (angleDeg: number, w: number, h: number): { x1: number; y1: number; x2: number; y2: number } => {
@@ -38,7 +39,7 @@ export function GradientArt(props: {
   readonly radius: number
 }): ReactNode {
   const { style, width, height } = props
-  const spec = style === 'default' || style === 'custom' ? null : PRESET_GRADIENT_STOPS[style as 'mountain' | 'sunset' | 'forest']
+  const spec = style === 'default' || style === 'custom' ? null : PRESET_GRADIENT_STOPS[style]
   const angle = spec === null ? 135 : spec.angle
   const stops: ReadonlyArray<readonly [number, string]> =
     spec === null ? [[0, props.defaultFrom], [1, props.defaultTo]] : spec.stops
@@ -107,12 +108,13 @@ const GLOBAL_MASK_ALPHA = { light: 0.75, dark: 0.6 } as const
 
 export function ChatBackdrop(props: { readonly resolved: ResolvedChatBackdrop; readonly dark: boolean }): ReactNode {
   const { resolved, dark } = props
+  const ambientBackdrop = useGlassAmbientBackdrop(dark)
   const maskColor = dark ? '#000000' : '#ffffff'
   if (resolved.kind === 'none') {
+    void ambientBackdrop
     return null
   }
   if (resolved.kind === 'custom') {
-    // 会话自定义图：图层（可模糊）+ 白/黑遮罩 alpha = 1 - opacity/100（与预设同口径）
     return (
       <View testID={BACKDROP_IDS.id1} pointerEvents="none" style={[StyleSheet.absoluteFill, { overflow: 'hidden' }]}>
         <Image
