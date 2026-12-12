@@ -923,7 +923,7 @@ export function AssistantNotice(props: AssistantNoticeProps): ReactElement {
             {expanded ? (
               /* `.noticeUpstreamText`（`:210-223`）：`margin: 0 0 4px`、`padding: 6px 8px`、
                  `max-height: 180px`、底 `--dsw-alias-bg-skeleton`、12/18、`font-family: inherit`（不是等宽！） */
-              <Text style={[styles.noticeUpstreamText, isLiquidGlass ? { backgroundColor: isDark ? 'rgba(255, 255, 255, 0.06)' : 'rgba(255, 255, 255, 0.72)', borderWidth: StyleSheet.hairlineWidth, borderColor: isDark ? 'rgba(216, 230, 255, 0.14)' : 'rgba(15, 23, 42, 0.08)', borderRadius: 10, color: tokens.color.textSecondary } : { backgroundColor: tokens.color.inputFill, color: tokens.color.textSecondary }]} selectable>
+              <Text style={[styles.noticeUpstreamText, isLiquidGlass ? { backgroundColor: isDark ? 'rgba(255, 255, 255, 0.065)' : 'rgba(245, 245, 248, 0.76)', borderWidth: StyleSheet.hairlineWidth, borderColor: isDark ? 'rgba(255, 255, 255, 0.13)' : 'rgba(0, 0, 0, 0.07)', borderRadius: 10, color: tokens.color.textSecondary } : { backgroundColor: tokens.color.inputFill, color: tokens.color.textSecondary }]} selectable>
                 {props.upstream}
               </Text>
             ) : null}

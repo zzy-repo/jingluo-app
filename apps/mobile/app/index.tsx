@@ -214,19 +214,23 @@ export default function ChatWorkbenchRoute(): ReactNode {
   useEffect(() => {
     if (drawer.mounted) return
     const target = switchControllerRef.current.takeReady()
-    if (target === null || target === routeSessionToken) return
+    if (target === null) return
+    if (target === routeSessionToken) {
+      if (target === 'new') {
+        if (view.streaming) actions.stop()
+        ports?.resetSession?.()
+        setNewChatNonce((n) => n + 1)
+      }
+      return
+    }
     departingRouteRef.current = { source: routeSessionToken }
     try {
-      if (target === knownSessionId && routedSessionId === null) {
-        router.setParams({ sessionId: target })
-      } else {
-        router.setParams({ sessionId: target })
-      }
+      router.setParams({ sessionId: target })
     } catch (error) {
       departingRouteRef.current = null
       throw error
     }
-  }, [switchTick, drawer.mounted, knownSessionId, routedSessionId, routeSessionToken, router])
+  }, [switchTick, drawer.mounted, knownSessionId, routedSessionId, routeSessionToken, router, view.streaming, actions, ports])
   useEffect(() => {
     if (departingRouteRef.current?.source !== routeSessionToken) departingRouteRef.current = null
   }, [routeSessionToken])

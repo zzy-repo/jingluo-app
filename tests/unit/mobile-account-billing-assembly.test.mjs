@@ -454,6 +454,72 @@ describe('apps/mobile account & billing production assembly', () => {
     assert.equal(root.features.wallet.service.getSnapshot().balance.amountUsd, 99.5)
   })
 
+  it('3b. directCheckoutUrl routes startCheckout directly to the configured shop URL with 0 /pay-link requests', async () => {
+    const driver = createMemorySqliteDriver()
+    await applySqliteSchema(driver)
+    const secureStore = createMemorySecureStore()
+    const checkout = createRealCheckoutPort()
+
+    const network = createScriptedNetwork(async (req) => {
+      const url = new URL(req.url)
+      if (url.origin === CONSUME_BASE && url.pathname === '/api/v1/auth/login') {
+        return {
+          status: 200,
+          body: {
+            code: 0,
+            message: 'ok',
+            data: {
+              access_token: 'jwt-direct',
+              refresh_token: 'rt-direct',
+              expires_in: 3600,
+              user: { id: 'acct-direct', email: 'direct@example.com', username: 'Direct' },
+            },
+          },
+        }
+      }
+      if (url.origin === CONSUME_BASE && url.pathname === '/api/v1/keys') {
+        return { status: 200, body: { code: 0, message: 'ok', data: { key: 'sk-direct-1' } } }
+      }
+      if (url.origin === PAY_BASE && url.pathname === '/api/v1/pay-link') {
+        throw new Error('directCheckoutUrl must skip /api/v1/pay-link')
+      }
+      if (url.origin === PAY_BASE && url.pathname === '/api/v1/payment/orders/my') {
+        return { status: 200, body: { orders: [], total: 0 } }
+      }
+      if (url.origin === CONSUME_BASE && url.pathname === '/api/v1/user/profile') {
+        return {
+          status: 200,
+          body: { code: 0, message: 'ok', data: { id: 'acct-direct', email: 'direct@example.com', balance: 42 } },
+        }
+      }
+      throw new Error(`Unexpected request: ${req.method} ${req.url}`)
+    })
+
+    const env = await assembleFullMobileEnvironment({
+      platform: 'android',
+      driver,
+      network,
+      secureStore,
+      files: createStubFilesPort(),
+      adapters: createStubPlatformAdapters(),
+      baseUrl: CONSUME_BASE,
+      payBaseUrl: PAY_BASE,
+      directCheckoutUrl: 'https://wzyp.cn/shop/DIWOOHLR',
+      billingCheckout: checkout,
+      clock: { now: () => 1_700_000_000_000 },
+    })
+    const root = composeRoot(env)
+
+    await root.features.accounts.service.login({ email: 'direct@example.com', password: 'pw' })
+    const startRes = await root.features.purchases.service.startCheckout()
+    assert.equal(startRes.ok, true)
+    assert.deepEqual(checkout.openedUrls, ['https://wzyp.cn/shop/DIWOOHLR'])
+    assert.equal(network.calls.some((c) => c.url.includes('pay-link')), false)
+
+    await root.features.purchases.service.handleCheckoutReturn()
+    assert.equal(root.features.wallet.service.getSnapshot().balance.amountUsd, 42)
+  })
+
   it('4. S5 crash/restart SQLite hydration restores orders and deduplicates callbacks', async () => {
     const driver = createMemorySqliteDriver()
     await applySqliteSchema(driver)

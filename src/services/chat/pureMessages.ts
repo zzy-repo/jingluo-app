@@ -181,8 +181,13 @@ export const getVisibleMessages = (session: Session): Message[] => {
     return session.messages
   }
   const byId = new Map(session.messages.map((message) => [message.id, message]))
+  const allIds = new Set(byId.keys())
   const path: Message[] = []
   let id = visibleRoot(session, byId)
+  if (id === null && session.messages.length > 0) {
+    id = session.messages.find((message) => (message.parentId ?? null) === null)?.id ?? null
+  }
+  let childrenByParent: Map<string, string[]> | null = null
   while (id) {
     const message = byId.get(id)
     if (!message) {
@@ -190,7 +195,25 @@ export const getVisibleMessages = (session: Session): Message[] => {
     }
     path.push(message)
     byId.delete(id)
-    id = message.selectedChildId ?? null
+    let nextId = message.selectedChildId ?? null
+    if (nextId !== null && !allIds.has(nextId)) {
+      if (childrenByParent === null) {
+        childrenByParent = new Map()
+        for (const item of session.messages) {
+          if (typeof item.parentId === 'string' && item.parentId.length > 0) {
+            const list = childrenByParent.get(item.parentId)
+            if (list !== undefined) {
+              list.push(item.id)
+            } else {
+              childrenByParent.set(item.parentId, [item.id])
+            }
+          }
+        }
+      }
+      const candidates = childrenByParent.get(id)?.filter((childId) => byId.has(childId))
+      nextId = candidates !== undefined && candidates.length > 0 ? (candidates[candidates.length - 1] ?? null) : null
+    }
+    id = nextId
   }
   return path
 }

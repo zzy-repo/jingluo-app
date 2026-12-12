@@ -36,9 +36,9 @@ export function AttachmentChip(props: AttachmentChipProps): ReactNode {
         styles.chip,
         isLiquidGlass
           ? {
-              borderColor: isDark ? 'rgba(216, 230, 255, 0.18)' : 'rgba(15, 23, 42, 0.10)',
+              borderColor: isDark ? 'rgba(255, 255, 255, 0.13)' : 'rgba(0, 0, 0, 0.07)',
               borderRadius: 12,
-              backgroundColor: isDark ? 'rgba(255, 255, 255, 0.068)' : 'rgba(255, 255, 255, 0.76)',
+              backgroundColor: isDark ? 'rgba(255, 255, 255, 0.07)' : 'rgba(245, 245, 248, 0.80)',
               paddingHorizontal: tokens.space.sm,
               paddingVertical: tokens.space.xs,
               gap: tokens.space.xs,

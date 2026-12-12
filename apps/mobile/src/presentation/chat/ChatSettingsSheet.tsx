@@ -252,6 +252,7 @@ function SettingsSlider(props: {
   readonly value: number
   readonly disabled: boolean
   readonly onChange: (value: number) => void
+  readonly onTouchActiveChange?: (active: boolean) => void
 }) {
   const tokens = useTokens()
   const [trackWidth, setTrackWidth] = useState(0)
@@ -283,10 +284,15 @@ function SettingsSlider(props: {
           else if (event.nativeEvent.actionName === 'decrement') step(-1)
         }}
         onLayout={onLayout}
+        onTouchStart={() => { if (!props.disabled) props.onTouchActiveChange?.(true) }}
+        onTouchEnd={() => props.onTouchActiveChange?.(false)}
+        onTouchCancel={() => props.onTouchActiveChange?.(false)}
         onStartShouldSetResponder={() => !props.disabled}
         onMoveShouldSetResponder={() => !props.disabled}
-        onResponderGrant={onResponder}
+        onResponderGrant={(event) => { props.onTouchActiveChange?.(true); onResponder(event) }}
         onResponderMove={onResponder}
+        onResponderRelease={() => props.onTouchActiveChange?.(false)}
+        onResponderTerminate={() => props.onTouchActiveChange?.(false)}
         style={[styles.sliderTouch, props.disabled ? styles.disabled : null]}
       >
         <View style={[styles.sliderTrack, { backgroundColor: tokens.glass.surface.recessedTrackBg }]}>
@@ -333,7 +339,7 @@ export function ChatSettingsSheet(props: ChatSettingsSheetProps): ReactNode {
   const tokens = useTokens()
   const isLiquidGlass = useUiTheme() === 'liquid-glass'
   const sheetAmbient = useGlassAmbientBackdrop(tokens.scheme === 'dark')
-  const { width: windowWidth } = useWindowDimensions()
+  const { width: windowWidth, height: windowHeight } = useWindowDimensions()
   const narrow = windowWidth <= 360
   const panelWidth = Math.min(windowWidth, PANEL_MAX_WIDTH)
   const bodyPadding = narrow ? tokens.space.md : tokens.space.lg
@@ -369,10 +375,15 @@ export function ChatSettingsSheet(props: ChatSettingsSheetProps): ReactNode {
   const dragY = useRef(new Animated.Value(0)).current
   const scrollOffsetYRef = useRef(0)
   const startedInHeaderRef = useRef(false)
+  const startedInInteractiveControlRef = useRef(false)
+  const [promptInputTouching, setPromptInputTouching] = useState(false)
   useEffect(() => {
     if (props.visible) {
       dragY.setValue(0)
       scrollOffsetYRef.current = 0
+      startedInHeaderRef.current = false
+      startedInInteractiveControlRef.current = false
+      setPromptInputTouching(false)
     }
   }, [dragY, props.visible])
 
@@ -385,9 +396,14 @@ export function ChatSettingsSheet(props: ChatSettingsSheetProps): ReactNode {
   }
 
   const [page, setPage] = useState<SheetPage>(SHEET_PAGE.list)
+  const pageRef = useRef<SheetPage>(page)
+  pageRef.current = page
   useEffect(() => {
+    startedInInteractiveControlRef.current = false
+    setPromptInputTouching(false)
+    scrollOffsetYRef.current = 0
     if (!props.visible) setPage(SHEET_PAGE.list)
-  }, [props.visible])
+  }, [page, props.visible])
 
   const promptText = props.prompt.draft.trim()
   const promptCount = [...promptText].length
@@ -424,7 +440,8 @@ export function ChatSettingsSheet(props: ChatSettingsSheetProps): ReactNode {
       PanResponder.create({
         onStartShouldSetPanResponder: () => false,
         onMoveShouldSetPanResponderCapture: (_evt, gs) => {
-          if (busyRef.current) return false
+          if (busyRef.current || startedInInteractiveControlRef.current) return false
+          if (pageRef.current === SHEET_PAGE.prompt && !startedInHeaderRef.current) return false
           if (gs.dy <= 8 || gs.dy <= Math.abs(gs.dx) * 1.32) return false
           return startedInHeaderRef.current || scrollOffsetYRef.current <= 2
         },
@@ -543,7 +560,14 @@ export function ChatSettingsSheet(props: ChatSettingsSheetProps): ReactNode {
             {sheetAmbient}
             <View style={styles.panelContent}>
               {page === SHEET_PAGE.background ? null : (
-                <View style={[styles.grabber, { backgroundColor: tokens.color.textMuted }]} />
+                <View
+                  onTouchStart={() => { startedInHeaderRef.current = true }}
+                  onTouchEnd={() => { startedInHeaderRef.current = false }}
+                  onTouchCancel={() => { startedInHeaderRef.current = false }}
+                  style={styles.grabberHitArea}
+                >
+                  <View style={[styles.grabber, { backgroundColor: tokens.color.textMuted }]} />
+                </View>
               )}
               <View
                 onTouchStart={() => { startedInHeaderRef.current = true }}
@@ -587,6 +611,8 @@ export function ChatSettingsSheet(props: ChatSettingsSheetProps): ReactNode {
                 style={styles.scroll}
                 overScrollMode="never"
                 bounces={false}
+                nestedScrollEnabled
+                scrollEnabled={!promptInputTouching}
                 scrollEventThrottle={16}
                 onScroll={(e) => { scrollOffsetYRef.current = Math.max(0, e.nativeEvent.contentOffset.y) }}
                 onTouchStart={() => { startedInHeaderRef.current = false }}
@@ -642,7 +668,38 @@ export function ChatSettingsSheet(props: ChatSettingsSheetProps): ReactNode {
                       {I18N.promptDescription}
                     </Text>
                     <View style={[styles.personaBody, { paddingHorizontal: bodyPadding }]}>
-                      <View style={[styles.card, isLiquidGlass ? { borderRadius: 20, borderWidth: StyleSheet.hairlineWidth, borderColor: cardFocused ? tokens.color.accent : (isDark ? 'rgba(216, 230, 255, 0.16)' : 'rgba(15, 23, 42, 0.09)'), backgroundColor: isDark ? 'rgba(255, 255, 255, 0.055)' : 'rgba(255, 255, 255, 0.76)' } : { borderColor: cardFocused ? tokens.color.borderStrong : tokens.color.border, backgroundColor: tokens.color.inputBg }]}>
+                      <View
+                        onTouchStart={() => {
+                          startedInHeaderRef.current = false
+                          startedInInteractiveControlRef.current = true
+                          setPromptInputTouching(true)
+                        }}
+                        onTouchEnd={() => {
+                          startedInInteractiveControlRef.current = false
+                          setPromptInputTouching(false)
+                        }}
+                        onTouchCancel={() => {
+                          startedInInteractiveControlRef.current = false
+                          setPromptInputTouching(false)
+                        }}
+                        style={[
+                          styles.card,
+                          keyboardOpen && windowHeight > 0
+                            ? { height: Math.max(168, Math.min(252, Math.round(windowHeight * 0.27))) }
+                            : null,
+                          isLiquidGlass
+                            ? {
+                                borderRadius: 20,
+                                borderWidth: StyleSheet.hairlineWidth,
+                                borderColor: cardFocused ? tokens.color.accent : (isDark ? 'rgba(216, 230, 255, 0.16)' : 'rgba(15, 23, 42, 0.09)'),
+                                backgroundColor: isDark ? 'rgba(255, 255, 255, 0.055)' : 'rgba(255, 255, 255, 0.76)',
+                              }
+                            : {
+                                borderColor: cardFocused ? tokens.color.borderStrong : tokens.color.border,
+                                backgroundColor: tokens.color.inputBg,
+                              },
+                        ]}
+                      >
                         <TextInput
                           testID={CHAT_SETTINGS_IDS.promptInput}
                           value={props.prompt.draft}
@@ -650,10 +707,15 @@ export function ChatSettingsSheet(props: ChatSettingsSheetProps): ReactNode {
                           placeholder={I18N.promptPlaceholder}
                           placeholderTextColor={tokens.color.textMuted}
                           multiline
+                          scrollEnabled
                           maxLength={PROMPT_MAX_UTF16_UNITS}
                           editable={!promptBusy}
                           onFocus={() => setCardFocused(true)}
-                          onBlur={() => setCardFocused(false)}
+                          onBlur={() => {
+                            setCardFocused(false)
+                            startedInInteractiveControlRef.current = false
+                            setPromptInputTouching(false)
+                          }}
                           accessibilityLabel={I18N.promptTitle}
                           style={[styles.input, { color: tokens.color.text }]}
                           textAlignVertical="top"
@@ -802,6 +864,7 @@ export function ChatSettingsSheet(props: ChatSettingsSheetProps): ReactNode {
                         value={background.opacity}
                         disabled={!backgroundEnabled}
                         onChange={background.onOpacityChange}
+                        onTouchActiveChange={(active) => { startedInInteractiveControlRef.current = active }}
                       />
                       <SettingsSlider
                         testID={CHAT_SETTINGS_IDS.blur}
@@ -814,6 +877,7 @@ export function ChatSettingsSheet(props: ChatSettingsSheetProps): ReactNode {
                         value={background.blur}
                         disabled={!backgroundEnabled}
                         onChange={background.onBlurChange}
+                        onTouchActiveChange={(active) => { startedInInteractiveControlRef.current = active }}
                       />
 
                       {background.failed === true || (background.status !== null && background.status !== undefined) ? (
@@ -875,7 +939,8 @@ const styles = StyleSheet.create({
   keyboardArea: { width: '100%', flex: 1, justifyContent: 'flex-end', paddingTop: PANEL_TOP_GUTTER },
   panel: { flexDirection: 'column', overflow: 'hidden', borderTopLeftRadius: 28, borderTopRightRadius: 28 },
   panelContent: { flexDirection: 'column', flexShrink: 1, minHeight: 0 },
-  grabber: { width: 40, height: 4, marginTop: metrics.space.sm, borderRadius: 2, opacity: 0.5, alignSelf: 'center' },
+  grabberHitArea: { paddingTop: metrics.space.sm, paddingBottom: 2, alignItems: 'center' },
+  grabber: { width: 40, height: 4, borderRadius: 2, opacity: 0.5, alignSelf: 'center' },
   head: { flexDirection: 'row', alignItems: 'center', marginTop: metrics.space.gap, marginBottom: metrics.space.tight, marginLeft: metrics.space.roomy, marginRight: 52 },
   headWithBack: { marginLeft: metrics.space.half, marginRight: 52 },
   headPage: { marginTop: 0, marginBottom: 0, marginLeft: 0, marginRight: 0, paddingVertical: 10, paddingLeft: 12, paddingRight: 52, borderBottomWidth: 1 },

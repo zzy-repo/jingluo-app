@@ -390,22 +390,22 @@ export function FileCard(props: FileCardProps): ReactElement {
           styles.card,
           {
             backgroundColor:
-              isLiquidGlass && variant !== 'message'
+              isLiquidGlass
                 ? status === 'failed'
                   ? (isDark ? 'rgba(239, 68, 68, 0.16)' : 'rgba(239, 68, 68, 0.09)')
                   : status === 'pending' || status === 'cancelled'
                     ? tokens.glass.surface.recessedTrackBg
                     : props.expanded === true
                       ? (isDark ? 'rgba(255, 255, 255, 0.12)' : 'rgba(255, 255, 255, 0.88)')
-                      : (isDark ? 'rgba(255, 255, 255, 0.07)' : 'rgba(255, 255, 255, 0.74)')
+                      : (isDark ? 'rgba(255, 255, 255, 0.075)' : 'rgba(244, 244, 247, 0.78)')
                 : background,
-            ...(isLiquidGlass && variant !== 'message'
+            ...(isLiquidGlass
               ? {
                   borderWidth: StyleSheet.hairlineWidth,
                   borderColor:
                     status === 'failed'
                       ? (isDark ? 'rgba(255, 122, 122, 0.34)' : 'rgba(239, 68, 68, 0.24)')
-                      : (isDark ? 'rgba(216, 230, 255, 0.18)' : 'rgba(15, 23, 42, 0.09)'),
+                      : (isDark ? 'rgba(255, 255, 255, 0.13)' : 'rgba(0, 0, 0, 0.07)'),
                 }
               : {}),
             borderRadius: tokens.radius.lg,

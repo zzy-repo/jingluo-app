@@ -53,6 +53,8 @@ export interface EndpointsFile {
     baseUrl: string
     /** Exact HTTPS checkout destination hosts; distinct from the billing API host. */
     checkoutAllowedHosts: string[]
+    /** 固定卡密购买页直跳 URL（`/api/v1/pay-link` 未联通时使用，必须位于 `checkoutAllowedHosts` 内） */
+    cardShopUrl: string
     /**
      * 「与 consume 共用同一上游」的显式声明（§6.3 第 3 条）。
      *

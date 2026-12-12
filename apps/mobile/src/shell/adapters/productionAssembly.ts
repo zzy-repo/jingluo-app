@@ -1361,6 +1361,8 @@ export type FullMobileHostInput = {
   readonly payBaseUrl?: string
   /** 支付侧收银台端口（缺省由 `adapters.checkout` 桥接；生产严禁传入 `isFake: true` 替身） */
   readonly billingCheckout?: BillingCheckoutPort
+  /** 固定卡密购买页直跳 URL（缺省或为空时走 `GET /api/v1/pay-link`） */
+  readonly directCheckoutUrl?: string
   readonly bindCheckoutOrderLookup?: (lookup: (orderId: string) => Promise<unknown>) => void
   readonly announcementBaseUrls?: readonly string[]
   readonly legacySource?: LegacyIdbSlotPorts
@@ -1885,6 +1887,7 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
     clock: { nowMs },
     timeouts: payTimeouts,
     onBillingAnomaly,
+    ...(input.directCheckoutUrl === undefined ? {} : { directCheckoutUrl: input.directCheckoutUrl }),
     // 付款回跳 / 对账后只触发服务端余额刷新，不本地加账、不自动兑换
     onBalanceRefreshRequested: async () => {
       await wallet.service.refreshBalance()

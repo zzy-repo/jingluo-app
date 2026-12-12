@@ -2,9 +2,9 @@ import { useUiTheme } from '../theme/useTokens.js'
 import { ClassicSettingsDialogShell } from './SettingsDialogShellClassic.js'
 /** Adaptive Liquid Glass 3.0 sheet aligned 1-to-1 with iOS 26 reference aesthetics & motion:
  *  - Continuous single-piece translucent frosted glass sheet from top 32dp rounded lip to bottom (zero mid-sheet dividing seams!)
- *  - Symmetrical single-row header: circular Liquid Glass `<` Back Orb (left) + centered title + circular `×` Close Orb (right), both with 1.18x gel press halo bloom
- *  - Silky 1:1 pull-down / swipe-down gesture to dismiss from the top grabber/header OR anywhere in the sheet body when scrolled to top (`scrollY <= 2`), including Android `ReactScrollView` early pull-lock so native scroll never steals downward dismissal
- *  - Full-feel directional subpage push/pop glide (cubic bezier 0.22,1,0.36,1)
+ *  - Adaptive 3-slot flex header row: circular Liquid Glass `<` Back Orb (left) + flex centered title + circular `×` Close Orb (right), zero hardcoded absolute coordinates
+ *  - Smart keyboard-aware layout across both `fitContent` and full-height sheets (`uncompensatedKeyboardInset` prevents double-subtraction when `adjustResize` shrinks `windowHeight` while guaranteeing full scroll clearance on Android edge-to-edge)
+ *  - Silky 1:1 pull-down / swipe-down gesture to dismiss from the top grabber/header OR anywhere in the sheet body when scrolled to top (`scrollY <= 2`)
  */
 import {
   createContext,
@@ -72,6 +72,7 @@ export type SettingsBackVariant = 'link' | 'pill'
 
 export interface SettingsSheetScrollBinding {
   readonly fitContent: boolean
+  readonly keyboardInset: number
   readonly scrollEnabled: boolean
   readonly overScrollMode: 'never'
   readonly bounces: false
@@ -84,6 +85,7 @@ export interface SettingsSheetScrollBinding {
 
 const DEFAULT_SCROLL_BINDING: SettingsSheetScrollBinding = {
   fitContent: false,
+  keyboardInset: 0,
   scrollEnabled: true,
   overScrollMode: 'never',
   bounces: false,
@@ -98,8 +100,9 @@ const SettingsSheetScrollContext = createContext<SettingsSheetScrollBinding>(DEF
 
 /**
  * 供 `scrollContent={false}` 的自定义内部 `ScrollView`（如认证页、模型页、钱包页）绑定滚动属性与偏移：
- * 1. 内容未超出面板高度时自动置 `scrollEnabled={false}`，防止 Android 原生 `ReactScrollView` 抢夺垂直触控；
- * 2. 列表在顶部（`offsetY <= 2`）且手指向下拉动时提前锁定原生滚动，使整张液态玻璃弹层任意位置均可丝滑跟手下拉关闭。
+ * 1. 内容未超出面板高度且软键盘未弹出时自动置 `scrollEnabled={false}`，防止 Android 原生 `ReactScrollView` 抢夺垂直触控；
+ * 2. 软键盘弹出时通过 `keyboardInset` 自适应扩充底部滚动空间并立即放开滚动；
+ * 3. 列表在顶部（`offsetY <= 2`）且手指向下拉动时提前锁定原生滚动，使整张液态玻璃弹层任意位置均可丝滑跟手下拉关闭。
  */
 export function useSettingsSheetScrollBinding(): SettingsSheetScrollBinding {
   return useContext(SettingsSheetScrollContext)
@@ -144,6 +147,13 @@ function LiquidGlassSettingsDialogShell(props: SettingsDialogShellProps) {
   const { width: windowWidth, height: windowHeight } = useWindowDimensions()
   const fitContent = props.fitContent === true
   const keyboardInset = useKeyboardInset()
+
+  const restingWindowHeightRef = useRef(windowHeight)
+  if (keyboardInset <= 0 || windowHeight > restingWindowHeightRef.current) {
+    restingWindowHeightRef.current = windowHeight
+  }
+  const windowShrink = keyboardInset > 0 ? Math.max(0, restingWindowHeightRef.current - windowHeight) : 0
+  const uncompensatedKeyboardInset = Math.max(0, keyboardInset - windowShrink)
 
   const progress = useRef(new Animated.Value(1)).current
   const previousContentKey = useRef(props.contentKey)
@@ -206,7 +216,8 @@ function LiquidGlassSettingsDialogShell(props: SettingsDialogShellProps) {
   const scrollBinding: SettingsSheetScrollBinding = useMemo(
     () => ({
       fitContent,
-      scrollEnabled: contentOverflows && !pullScrollLocked,
+      keyboardInset: uncompensatedKeyboardInset,
+      scrollEnabled: (contentOverflows || uncompensatedKeyboardInset > 0) && !pullScrollLocked,
       overScrollMode: 'never',
       bounces: false,
       scrollEventThrottle: 16,
@@ -223,10 +234,9 @@ function LiquidGlassSettingsDialogShell(props: SettingsDialogShellProps) {
       },
       reportScrollOffset,
     }),
-    [contentOverflows, fitContent, pullScrollLocked, reportScrollOffset, syncOverflowFlag],
+    [contentOverflows, fitContent, pullScrollLocked, reportScrollOffset, syncOverflowFlag, uncompensatedKeyboardInset],
   )
 
-  // 右上角 `×` 与左上角 `<` 对称 34×34 水晶圆钮（无双层外溢光环，切页自动复位缩放防卡死放大）
   const closeScale = useSharedValue(1)
   const closeAnimatedStyle = useAnimatedStyle(() => {
     'worklet'
@@ -302,7 +312,6 @@ function LiquidGlassSettingsDialogShell(props: SettingsDialogShellProps) {
     Math.max(props.topInset ?? 0, sheetTopGap(windowHeight, bottomInset)),
   )
 
-  // ── 1:1 跟手下滑关闭手势（支持顶栏/抓手区任意位置下拉，以及列表处于顶部时全屏任意位置下拉） ──
   const dragY = useRef(new Animated.Value(0)).current
   const isDismissingRef = useRef(false)
   const startedInHeaderRef = useRef(false)
@@ -354,7 +363,6 @@ function LiquidGlassSettingsDialogShell(props: SettingsDialogShellProps) {
       if (finished) {
         onCloseRef.current()
       }
-      // 保持 dragY 停在底部直至路由卸载，杜绝异步 dismiss 过渡帧闪回顶部
       setTimeout(() => {
         if (mountedRef.current) {
           isDismissingRef.current = false
@@ -374,10 +382,10 @@ function LiquidGlassSettingsDialogShell(props: SettingsDialogShellProps) {
       touchProbeRef.current = {
         x: pageX,
         y: pageY,
-        canPull: inHeader || scrollOffsetYRef.current <= 2 || !contentOverflows,
+        canPull: inHeader || scrollOffsetYRef.current <= 2 || (!contentOverflows && uncompensatedKeyboardInset <= 0),
       }
     },
-    [contentOverflows],
+    [contentOverflows, uncompensatedKeyboardInset],
   )
 
   const handleTouchMoveCapture = useCallback(
@@ -391,7 +399,6 @@ function LiquidGlassSettingsDialogShell(props: SettingsDialogShellProps) {
       }
       const dx = evt.nativeEvent.pageX - probe.x
       const dy = evt.nativeEvent.pageY - probe.y
-      // 在 Android 原生 ScrollView 达到 8dp mTouchSlop 拦截前提前锁定滚动，确保下拉手势由弹层接管
       if (dy > 3 && dy > Math.abs(dx) * 1.25) {
         setPullLocked(true)
       }
@@ -420,14 +427,13 @@ function LiquidGlassSettingsDialogShell(props: SettingsDialogShellProps) {
             return false
           }
           const { dx, dy } = gestureState
-          // 仅拦截明确向下的拖拽手势，绝不干扰点击、输入框聚焦、分段器左右滑动或向上滚屏
           if (dy <= 8 || dy <= Math.abs(dx) * 1.28) {
             return false
           }
           return startedInHeaderRef.current || scrollOffsetYRef.current <= 2 || pullScrollLockedRef.current
         },
         onPanResponderGrant: () => {
-                setPullLocked(true)
+          setPullLocked(true)
           dragY.stopAnimation()
         },
         onPanResponderMove: (_evt, gestureState) => {
@@ -438,7 +444,6 @@ function LiquidGlassSettingsDialogShell(props: SettingsDialogShellProps) {
           if (dy >= 0) {
             dragY.setValue(dy)
           } else {
-            // 向上轻拉时提供柔和 iOS 橡皮筋阻尼
             const dampedUp = -Math.min(16, Math.sqrt(-dy) * 2.1)
             dragY.setValue(dampedUp)
           }
@@ -479,8 +484,9 @@ function LiquidGlassSettingsDialogShell(props: SettingsDialogShellProps) {
   const orbFill = isDark ? 'rgba(38, 38, 38, 0.94)' : 'rgba(255, 255, 255, 0.96)'
   const orbBorder = isDark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(0, 0, 0, 0.04)'
 
-  const effectiveKeyboardInset = fitContent ? keyboardInset : 0
-  const maxFitSheetHeight = Math.max(240, windowHeight - topGap - effectiveKeyboardInset)
+  const effectiveKeyboardInset = fitContent ? uncompensatedKeyboardInset : 0
+  const maxFitSheetHeight = Math.max(220, windowHeight - topGap - effectiveKeyboardInset)
+  const nonFitKeyboardBottomPad = fitContent ? 0 : uncompensatedKeyboardInset
 
   return (
     <SettingsSheetScrollContext.Provider value={scrollBinding}>
@@ -520,7 +526,7 @@ function LiquidGlassSettingsDialogShell(props: SettingsDialogShellProps) {
                     paddingBottom: effectiveKeyboardInset > 0 ? 10 : Math.max(16, bottomInset + 10),
                   }
                 : {
-                    paddingBottom: Math.max(0, bottomInset),
+                    paddingBottom: uncompensatedKeyboardInset > 0 ? 0 : Math.max(0, bottomInset),
                   }),
               backgroundColor: isDark ? 'rgba(30, 30, 30, 0.92)' : 'rgba(248, 248, 248, 0.92)',
               borderTopWidth: StyleSheet.hairlineWidth,
@@ -541,12 +547,10 @@ function LiquidGlassSettingsDialogShell(props: SettingsDialogShellProps) {
             }),
           ]}
         >
-          {/* 贯通整张液态玻璃面板（含顶栏与主体）的一体式冰晶光泽层，彻底消除顶栏下方的水平分界线 */}
           <View pointerEvents="none" style={StyleSheet.absoluteFill}>
             {sheetAmbient}
           </View>
 
-          {/* 顶部下拉关闭指示胶囊条（Liquid Glass Grabber Pill） */}
           <View pointerEvents="none" style={styles.grabberRow}>
             <View
               style={[
@@ -558,84 +562,90 @@ function LiquidGlassSettingsDialogShell(props: SettingsDialogShellProps) {
             />
           </View>
 
-          {/* 单行对称顶栏：左 `<` 水晶返回球 + 居中标题 + 右 `×` 水晶关闭球 */}
-          <View style={styles.header}>
-            <Text accessibilityRole="header" numberOfLines={1} style={[tokens.type.title, styles.title, { color: tokens.color.text }]}>
-              {props.title}
-            </Text>
-          </View>
+          {/* 自适应三栏对称 Flex 顶栏：左 `<` 水晶返回槽 + 弹性居中标题 + 右 `×` 水晶关闭槽 */}
+          <View style={styles.headerRow}>
+            <View style={styles.headerSideSlot}>
+              {onBack === null ? null : (
+                <Pressable
+                  testID={props.backTestID ?? testId('settings', 'dialogBack')}
+                  accessibilityRole="button"
+                  accessibilityLabel={props.backLabel ?? '返回'}
+                  onPress={() => {
+                    backScale.value = 1
+                    onBack()
+                  }}
+                  onPressIn={() => {
+                    backScale.value = reducedMotion ? 0.95 : withSpring(0.95, tokens.motion.springPress)
+                  }}
+                  onPressOut={() => {
+                    backScale.value = reducedMotion ? 1 : withSpring(1, tokens.motion.springPress)
+                  }}
+                  hitSlop={8}
+                  style={styles.orbTouch}
+                >
+                  <Reanimated.View
+                    style={[
+                      styles.orbCircle,
+                      {
+                        backgroundColor: orbFill,
+                        borderWidth: 1,
+                        borderColor: orbBorder,
+                        overflow: 'hidden',
+                      },
+                      isDark ? null : styles.lightOrbShadow,
+                      backAnimatedStyle,
+                    ]}
+                  >
+                    {orbSheen}
+                    <IconChevronLeftOutline14 size={16} color={tokens.color.text} />
+                  </Reanimated.View>
+                </Pressable>
+              )}
+            </View>
 
-          {onBack === null ? null : (
-            <Pressable
-              testID={props.backTestID ?? testId('settings', 'dialogBack')}
-              accessibilityRole="button"
-              accessibilityLabel={props.backLabel ?? '返回'}
-              onPress={() => {
-                backScale.value = 1
-                onBack()
-              }}
-              onPressIn={() => {
-                backScale.value = reducedMotion ? 0.95 : withSpring(0.95, tokens.motion.springPress)
-              }}
-              onPressOut={() => {
-                backScale.value = reducedMotion ? 1 : withSpring(1, tokens.motion.springPress)
-              }}
-              hitSlop={8}
-              style={styles.backOrb}
-            >
-              <Reanimated.View
-                style={[
-                  styles.orbCircle,
-                  {
-                    backgroundColor: orbFill,
-                    borderWidth: 1,
-                    borderColor: orbBorder,
-                    overflow: 'hidden',
-                  },
-                  isDark ? null : styles.lightOrbShadow,
-                  backAnimatedStyle,
-                ]}
+            <View style={styles.headerTitleSlot}>
+              <Text accessibilityRole="header" numberOfLines={1} style={[tokens.type.title, styles.title, { color: tokens.color.text }]}>
+                {props.title}
+              </Text>
+            </View>
+
+            <View style={styles.headerSideSlot}>
+              <Pressable
+                testID={testId('settings', 'dialogClose')}
+                accessibilityRole="button"
+                accessibilityLabel={props.closeLabel ?? '关闭'}
+                onPress={() => {
+                  closeScale.value = 1
+                  props.onClose()
+                }}
+                onPressIn={() => {
+                  closeScale.value = reducedMotion ? 0.95 : withSpring(0.95, tokens.motion.springPress)
+                }}
+                onPressOut={() => {
+                  closeScale.value = reducedMotion ? 1 : withSpring(1, tokens.motion.springPress)
+                }}
+                hitSlop={8}
+                style={styles.orbTouch}
               >
-                {orbSheen}
-                <IconChevronLeftOutline14 size={16} color={tokens.color.text} />
-              </Reanimated.View>
-            </Pressable>
-          )}
-
-          <Pressable
-            testID={testId('settings', 'dialogClose')}
-            accessibilityRole="button"
-            accessibilityLabel={props.closeLabel ?? '关闭'}
-            onPress={() => {
-              closeScale.value = 1
-              props.onClose()
-            }}
-            onPressIn={() => {
-              closeScale.value = reducedMotion ? 0.95 : withSpring(0.95, tokens.motion.springPress)
-            }}
-            onPressOut={() => {
-              closeScale.value = reducedMotion ? 1 : withSpring(1, tokens.motion.springPress)
-            }}
-            hitSlop={8}
-            style={styles.closeOrb}
-          >
-            <Reanimated.View
-              style={[
-                styles.orbCircle,
-                {
-                  backgroundColor: orbFill,
-                  borderWidth: 1,
-                  borderColor: orbBorder,
-                  overflow: 'hidden',
-                },
-                isDark ? null : styles.lightOrbShadow,
-                closeAnimatedStyle,
-              ]}
-            >
-              {orbSheen}
-              <IconCloseOutline16 size={16} color={tokens.color.text} />
-            </Reanimated.View>
-          </Pressable>
+                <Reanimated.View
+                  style={[
+                    styles.orbCircle,
+                    {
+                      backgroundColor: orbFill,
+                      borderWidth: 1,
+                      borderColor: orbBorder,
+                      overflow: 'hidden',
+                    },
+                    isDark ? null : styles.lightOrbShadow,
+                    closeAnimatedStyle,
+                  ]}
+                >
+                  {orbSheen}
+                  <IconCloseOutline16 size={16} color={tokens.color.text} />
+                </Reanimated.View>
+              </Pressable>
+            </View>
+          </View>
 
           <Animated.View style={[fitContent ? styles.scrollFitContent : styles.scroll, motionStyle]}>
             {props.scrollContent === false ? (
@@ -648,6 +658,7 @@ function LiquidGlassSettingsDialogShell(props: SettingsDialogShellProps) {
                 bounces={scrollBinding.bounces}
                 onLayout={scrollBinding.onLayout}
                 onContentSizeChange={scrollBinding.onContentSizeChange}
+                automaticallyAdjustKeyboardInsets
                 {...(scrollKey === undefined
                   ? {
                       scrollEventThrottle: 16,
@@ -669,7 +680,7 @@ function LiquidGlassSettingsDialogShell(props: SettingsDialogShellProps) {
                   styles.content,
                   {
                     paddingTop: onBack === null ? SETTINGS_CONTENT_TOP_NO_BACK : SETTINGS_CONTENT_TOP_WITH_BACK,
-                    ...(fitContent ? { paddingBottom: 6 } : {}),
+                    paddingBottom: (fitContent ? 6 : metrics.space.xxl) + nonFitKeyboardBottomPad,
                   },
                 ]}
               >
@@ -703,7 +714,6 @@ const styles = StyleSheet.create({
     width: '100%',
     overflow: 'hidden',
   },
-
   grabberRow: {
     paddingTop: 8,
     paddingBottom: 2,
@@ -715,10 +725,24 @@ const styles = StyleSheet.create({
     height: 4.5,
     borderRadius: 999,
   },
-  header: {
+  headerRow: {
     flexShrink: 0,
+    flexDirection: 'row',
+    alignItems: 'center',
     minHeight: 46,
-    paddingHorizontal: 58,
+    paddingHorizontal: 10,
+    gap: 8,
+  },
+  headerSideSlot: {
+    width: 44,
+    minHeight: 44,
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  headerTitleSlot: {
+    flex: 1,
+    minWidth: 0,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -728,25 +752,11 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     textAlign: 'center',
   },
-  backOrb: {
-    position: 'absolute',
-    top: 13,
-    left: 10,
+  orbTouch: {
     width: 44,
     height: 44,
     alignItems: 'center',
     justifyContent: 'center',
-    zIndex: 2,
-  },
-  closeOrb: {
-    position: 'absolute',
-    top: 13,
-    right: 10,
-    width: 44,
-    height: 44,
-    alignItems: 'center',
-    justifyContent: 'center',
-    zIndex: 2,
   },
   lightOrbShadow: {
     shadowColor: '#000000',

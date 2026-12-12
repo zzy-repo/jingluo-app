@@ -1,11 +1,12 @@
-/** 认证页与账号卡片共用基础零件与登录/注册共享表单主体。 */
-import type { ComponentRef, ReactNode, RefObject } from 'react'
-import { forwardRef, useEffect, useRef, useState } from 'react'
+/** 认证页与账号卡片共用基础零件与登录/注册共享表单主体（经典主题自适应 Flex 布局版）。 */
+import type { ComponentRef, ReactElement, ReactNode, RefObject } from 'react'
+import { Children, cloneElement, forwardRef, isValidElement, useEffect, useRef, useState } from 'react'
 import { presentation } from '@jingluo/design-tokens/presentation'
 import type { StyleProp, TextInputProps, ViewStyle } from 'react-native'
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
 
 import { IconEyeOffOutline16, IconEyeOutline16, IconToastError16, TEST_IDS, pickTokens, useTokens } from '@jingluo/ui-native'
+import { useSettingsSheetScrollBinding } from '@jingluo/ui-native/settings'
 
 import { SettingsPageFrame } from '../settings/SettingsPageFrame.js'
 import { AuthSegment } from './AuthSegment.js'
@@ -23,12 +24,8 @@ const GATE = {
   inputHeight: 46,
   inputRadius: 10,
   inputPaddingH: 14,
-  eyeSize: 38,
-  eyeInset: 4,
-  passwordPaddingRight: 46,
-  codeButtonWidth: 96,
-  codeButtonHeight: 34,
-  codeButtonInset: 6,
+  eyeTouchMin: 36,
+  codeButtonMinHeight: 34,
   submitHeight: 48,
   submitRadius: 10,
 } as const
@@ -61,7 +58,7 @@ export interface AuthPageProps {
   readonly cardVariant?: 'gate' | 'legacy'
 }
 
-/** 认证滚动容器：灰底 + 键盘点击不失焦，给 SettingsPageFrame 内层使用。 */
+/** 认证滚动容器：灰底 + 键盘点击不失焦 + 自适应键盘底部留白。 */
 export function ClassicAuthScrollContainer(props: {
   readonly testID: string
   readonly insets: { readonly top: number; readonly bottom: number }
@@ -69,15 +66,18 @@ export function ClassicAuthScrollContainer(props: {
   readonly children: ReactNode
 }): ReactNode {
   const tokens = useTokens()
+  const sheetScroll = useSettingsSheetScrollBinding()
+  const baseBottomPad = props.legacy ? tokens.space.xxl : Math.max(props.insets.bottom, tokens.space.xxl)
   return (
     <ScrollView
       testID={props.testID}
       style={{ flex: 1, backgroundColor: tokens.color.sidebarFill }}
+      automaticallyAdjustKeyboardInsets
       contentContainerStyle={{
         flexGrow: 1,
         paddingHorizontal: presentation.pageGutter,
         paddingTop: props.legacy ? 0 : tokens.space.xs,
-        paddingBottom: props.legacy ? tokens.space.xxl : Math.max(props.insets.bottom, tokens.space.xxl),
+        paddingBottom: baseBottomPad + sheetScroll.keyboardInset,
       }}
       keyboardShouldPersistTaps="handled"
     >
@@ -155,15 +155,19 @@ export interface AuthGateInputProps {
   readonly invalid?: boolean
   readonly variant?: 'gate' | 'field'
   readonly containerStyle?: StyleProp<ViewStyle>
+  readonly trailing?: ReactNode
 }
 
 export type AuthInputRef = ComponentRef<typeof TextInput>
 
-/** 通用认证输入框（支持 forwardRef、焦点链 `blurOnSubmit`、gate/field 两种底框形态）。 */
+/** 通用认证输入框（自适应 Flex 容器 + 内向描边聚焦态，避免 Android 左内边距丢失与外投影被裁切）。 */
 export const ClassicAuthGateInput = forwardRef<AuthInputRef, AuthGateInputProps>(function ClassicAuthGateInput(props, ref) {
   const tokens = useTokens()
   const [focused, setFocused] = useState(false)
   const blurOnSubmit = props.blurOnSubmit ?? (props.returnKeyType === 'next' ? false : undefined)
+  const isField = props.variant === 'field'
+  const hasTrailing = props.trailing !== undefined && props.trailing !== null
+
   const commonProps: TextInputProps = {
     testID: props.testID,
     value: props.value,
@@ -193,47 +197,39 @@ export const ClassicAuthGateInput = forwardRef<AuthInputRef, AuthGateInputProps>
     accessibilityState: { disabled: props.editable === false },
   }
 
-  if (props.variant === 'field') {
-    const borderColor = props.invalid === true ? tokens.color.danger : focused ? tokens.color.accent : 'transparent'
-    return (
-      <View
-        style={[
-          styles.fieldInputBox,
-          {
-            minHeight: presentation.fieldHeight,
-            borderRadius: presentation.fieldRadius,
-            borderColor,
-            backgroundColor: tokens.color.loginInput,
-          },
-          props.containerStyle,
-        ]}
-      >
-        <TextInput
-          ref={ref}
-          {...commonProps}
-          placeholderTextColor={tokens.color.textMuted}
-          style={[styles.fieldInputText, { color: tokens.color.text }]}
-        />
-      </View>
-    )
-  }
+  const borderColor = props.invalid === true ? tokens.color.danger : focused ? tokens.color.accent : 'transparent'
+  const borderWidth = props.invalid === true || focused ? 1.5 : 1
+  const padLeft = isField ? 12 : GATE.inputPaddingH
+  const padRight = hasTrailing ? 6 : (isField ? 12 : (props.paddingRight ?? GATE.inputPaddingH))
 
   return (
-    <TextInput
-      ref={ref}
-      {...commonProps}
-      placeholderTextColor={tokens.color.labelCaption}
+    <View
       style={[
-        styles.input,
+        styles.inputBox,
         {
-          backgroundColor: tokens.color.interactiveHover,
-          color: tokens.color.text,
-          paddingRight: props.paddingRight ?? GATE.inputPaddingH,
+          minHeight: isField ? presentation.fieldHeight : GATE.inputHeight,
+          borderRadius: isField ? presentation.fieldRadius : GATE.inputRadius,
+          paddingLeft: padLeft,
+          paddingRight: padRight,
+          borderWidth,
+          borderColor,
+          backgroundColor: isField ? tokens.color.loginInput : tokens.color.interactiveHover,
         },
         props.fillWidth === true ? styles.inputFill : null,
-        focused ? { outlineWidth: 0, boxShadow: `0 0 0 2px ${tokens.color.accent}` } : styles.inputBlurred,
+        props.containerStyle,
       ]}
-    />
+    >
+      <TextInput
+        ref={ref}
+        {...commonProps}
+        placeholderTextColor={isField ? tokens.color.textMuted : tokens.color.labelCaption}
+        style={[
+          isField ? styles.fieldInputText : styles.gateInputText,
+          { color: tokens.color.text },
+        ]}
+      />
+      {hasTrailing ? <View style={styles.inputTrailingSlot}>{props.trailing}</View> : null}
+    </View>
   )
 })
 
@@ -298,8 +294,24 @@ export const ClassicAuthGatePasswordField = forwardRef<AuthInputRef, AuthGatePas
   const tokens = useTokens()
   const isLinkToggle = props.toggleVariant === 'link'
   const invalid = props.errorText !== undefined && props.errorText !== ''
-  const fieldBody = (
-    <View style={isLinkToggle ? styles.legacyPasswordRow : styles.passwordRow}>
+  const iconToggle = isLinkToggle ? null : (
+    <Pressable
+      testID={props.toggleTestID}
+      accessibilityRole="button"
+      accessibilityLabel={props.visible ? props.hideLabel : props.showLabel}
+      accessibilityState={{ disabled: props.editable === false }}
+      aria-pressed={props.visible}
+      disabled={props.editable === false}
+      onPress={props.onToggleVisible}
+      hitSlop={4}
+      style={styles.passwordToggle}
+    >
+      {props.visible ? <IconEyeOutline16 color={tokens.color.textSecondary} /> : <IconEyeOffOutline16 color={tokens.color.textSecondary} />}
+    </Pressable>
+  )
+
+  const fieldBody = isLinkToggle ? (
+    <View style={styles.legacyPasswordRow}>
       <ClassicAuthGateInput
         ref={ref}
         testID={props.testID}
@@ -316,35 +328,38 @@ export const ClassicAuthGatePasswordField = forwardRef<AuthInputRef, AuthGatePas
         returnKeyType={props.returnKeyType}
         blurOnSubmit={props.blurOnSubmit}
         autoFocus={props.autoFocus}
-        variant={isLinkToggle ? 'field' : 'gate'}
-        invalid={isLinkToggle ? invalid : undefined}
-        paddingRight={isLinkToggle ? undefined : GATE.passwordPaddingRight}
-        fillWidth={!isLinkToggle}
-        containerStyle={isLinkToggle ? styles.inputFill : undefined}
+        variant="field"
+        invalid={invalid}
+        containerStyle={styles.inputFill}
       />
-      {isLinkToggle ? (
-        <ClassicAuthGateLink
-          testID={props.toggleTestID}
-          label={props.visible ? props.hideLabel : props.showLabel}
-          onPress={props.onToggleVisible}
-          disabled={props.editable === false}
-          tone="brand"
-        />
-      ) : (
-        <Pressable
-          testID={props.toggleTestID}
-          accessibilityRole="button"
-          accessibilityLabel={props.visible ? props.hideLabel : props.showLabel}
-          accessibilityState={{ disabled: props.editable === false }}
-          aria-pressed={props.visible}
-          disabled={props.editable === false}
-          onPress={props.onToggleVisible}
-          style={styles.passwordToggle}
-        >
-          {props.visible ? <IconEyeOutline16 color={tokens.color.textSecondary} /> : <IconEyeOffOutline16 color={tokens.color.textSecondary} />}
-        </Pressable>
-      )}
+      <ClassicAuthGateLink
+        testID={props.toggleTestID}
+        label={props.visible ? props.hideLabel : props.showLabel}
+        onPress={props.onToggleVisible}
+        disabled={props.editable === false}
+        tone="brand"
+      />
     </View>
+  ) : (
+    <ClassicAuthGateInput
+      ref={ref}
+      testID={props.testID}
+      label={props.label}
+      placeholder={props.placeholder}
+      value={props.value}
+      onChangeText={props.onChangeText}
+      onBlur={props.onBlur}
+      onSubmitEditing={props.onSubmitEditing}
+      editable={props.editable}
+      secureTextEntry={!props.visible}
+      autoComplete={props.autoComplete}
+      textContentType={props.autoComplete === 'new-password' ? 'newPassword' : 'password'}
+      returnKeyType={props.returnKeyType}
+      blurOnSubmit={props.blurOnSubmit}
+      autoFocus={props.autoFocus}
+      variant="gate"
+      trailing={iconToggle}
+    />
   )
 
   if (props.externalLabel) {
@@ -381,6 +396,20 @@ export function ClassicAuthGateSendCodeButton(props: {
 }
 
 export function ClassicAuthGateCodeRow(props: { readonly children: ReactNode }): ReactNode {
+  const items = Children.toArray(props.children)
+  if (items.length >= 2 && isValidElement<AuthGateInputProps>(items[0])) {
+    const first = items[0] as ReactElement<AuthGateInputProps>
+    const trailingNodes = items.slice(1)
+    return (
+      <View style={styles.codeRow}>
+        {cloneElement(first, {
+          fillWidth: true,
+          paddingRight: undefined,
+          trailing: trailingNodes.length === 1 ? trailingNodes[0] : <>{trailingNodes}</>,
+        })}
+      </View>
+    )
+  }
   return <View style={styles.codeRow}>{props.children}</View>
 }
 
@@ -723,7 +752,6 @@ export function ClassicSharedAuthCard(props: SharedAuthCardProps): ReactNode {
               keyboardType="number-pad"
               autoComplete="one-time-code"
               maxLength={verifyCode.maxLength}
-              paddingRight={108}
               returnKeyType="next"
               fillWidth
             />
@@ -856,43 +884,64 @@ export function ClassicSharedAuthCard(props: SharedAuthCardProps): ReactNode {
 }
 
 const styles = StyleSheet.create({
-  card: { flexDirection: 'column', width: '100%', borderRadius: GATE.cardRadius, gap: GATE.cardGap, overflow: 'hidden' },
+  card: { flexDirection: 'column', width: '100%', borderRadius: GATE.cardRadius, gap: GATE.cardGap },
   field: { flexDirection: 'column', gap: 6, minWidth: 0 },
-  input: {
-    height: GATE.inputHeight,
-    borderRadius: GATE.inputRadius,
-    paddingHorizontal: GATE.inputPaddingH,
-    paddingVertical: 0,
+  inputBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    width: '100%',
+    minWidth: 0,
+    gap: 8,
+  },
+  gateInputText: {
+    flex: 1,
+    minWidth: 0,
+    paddingVertical: 11,
+    paddingHorizontal: 0,
     fontSize: 15,
     lineHeight: 22,
+    outlineWidth: 0,
+    outlineStyle: 'none' as 'solid',
   },
-  fieldInputBox: { borderWidth: 1, flexDirection: 'row', alignItems: 'center', paddingVertical: 11, paddingHorizontal: 12 },
-  fieldInputText: { flex: 1, padding: 0, fontSize: metrics.type.ui.fontSize, lineHeight: 20 },
+  fieldInputText: {
+    flex: 1,
+    minWidth: 0,
+    paddingVertical: 11,
+    paddingHorizontal: 0,
+    fontSize: metrics.type.ui.fontSize,
+    lineHeight: 20,
+    outlineWidth: 0,
+    outlineStyle: 'none' as 'solid',
+  },
+  inputTrailingSlot: {
+    flexShrink: 0,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   inputFill: { flex: 1, minWidth: 0 },
-  inputBlurred: { outlineWidth: 0 },
-  passwordRow: { flexDirection: 'row', alignItems: 'center' },
   legacyPasswordRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   passwordToggle: {
-    position: 'absolute',
-    right: GATE.eyeInset,
-    width: GATE.eyeSize,
-    height: GATE.eyeSize,
+    minWidth: GATE.eyeTouchMin,
+    minHeight: GATE.eyeTouchMin,
+    paddingHorizontal: 8,
     borderRadius: 8,
     alignItems: 'center',
     justifyContent: 'center',
+    flexShrink: 0,
   },
-  codeRow: { flexDirection: 'row', alignItems: 'center' },
+  codeRow: { flexDirection: 'row', alignItems: 'center', width: '100%', minWidth: 0 },
   codeButton: {
-    position: 'absolute',
-    right: GATE.codeButtonInset,
-    width: GATE.codeButtonWidth,
-    height: GATE.codeButtonHeight,
+    minHeight: GATE.codeButtonMinHeight,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
     borderRadius: 8,
     alignItems: 'center',
     justifyContent: 'center',
+    flexShrink: 0,
   },
-  codeButtonText: { fontSize: 13, lineHeight: 34 },
-  submit: { height: GATE.submitHeight, borderRadius: GATE.submitRadius, alignItems: 'center', justifyContent: 'center' },
+  codeButtonText: { fontSize: 13, lineHeight: 18 },
+  submit: { minHeight: GATE.submitHeight, paddingHorizontal: 16, paddingVertical: 11, borderRadius: GATE.submitRadius, alignItems: 'center', justifyContent: 'center' },
   submitText: { fontSize: 14, lineHeight: 22, fontWeight: '500' },
   link: { alignSelf: 'center', paddingVertical: 4, paddingHorizontal: 8 },
   linkText: { fontSize: 14, lineHeight: 20 },

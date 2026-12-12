@@ -29,6 +29,7 @@ import { createNativeSecureStore } from '../src/infrastructure/platform/native/s
 import { registerNativeCryptoHost } from '../src/infrastructure/platform/native/nativeCryptoHostRegistry.js'
 import { registerNativeAttachmentHost, setAttachmentSdkEnabled } from '../src/shell/adapters/attachmentSdkToggle.js'
 import { createExpoSqliteDriver, getExpoSqliteDefaultDirectory } from '@jingluo/infrastructure/storage/sqlite/expoSqliteDriver'
+import { sha256Hex } from '@jingluo/infrastructure/crypto/sha256'
 import { applySqliteSchema } from '@jingluo/infrastructure/storage/sqlite/dbSchema'
 import { createIdbByteStore } from '@jingluo/infrastructure/filesystem/idb'
 import { installWebPayReturnObserver, rememberPendingWebPayOrder } from '../src/infrastructure/platform/webPayReturnPort.js'
@@ -80,7 +81,8 @@ import { AppAlertHost, showAlert } from '../src/shell/appAlert.js'
 import { recentBugDiagnostics } from '../src/shell/recentBugDiagnostics.js'
 import { startupFeedbackDiagnostics } from '../src/shell/startupFeedbackDiagnostics.js'
 import {
-  canUseRecoveryWorkspaceFor, openSelectedWorkspace, prepareRecoveryWorkspaceSchema,
+  canUseRecoveryWorkspaceFor, hasRecoveryWorkspace, mergeIsolatedWorkspaceIntoPrimary,
+  openSelectedWorkspace, prepareRecoveryWorkspaceSchema,
   RECOVERY_WORKSPACE_CONTROL_PREFIX, RECOVERY_WORKSPACE_CREDENTIAL_PREFIX,
   RECOVERY_WORKSPACE_DB, RECOVERY_WORKSPACE_DIRECTORY,
 } from '../src/shell/adapters/recoveryWorkspace.js'
@@ -184,7 +186,17 @@ const assembleWebEnvironment = async (
         const oid = parsed.searchParams.get('orderId') ?? parsed.searchParams.get('order_id') ?? ''
         if (oid) rememberPendingWebPayOrder(oid)
       } catch { /* ignore malformed query */ }
-      window.location.assign(url)
+      let openedNewTab = false
+      if (typeof window.open === 'function') {
+        try {
+          openedNewTab = window.open(url, '_blank', 'noopener,noreferrer') !== null
+        } catch {
+          openedNewTab = false
+        }
+      }
+      if (!openedNewTab) {
+        window.location.assign(url)
+      }
       return true
     },
     lookupOrder: async (orderId) => { if (lookupOrder === undefined) throw new Error('checkout-order-lookup-unbound'); return lookupOrder(orderId) },
@@ -215,6 +227,7 @@ const assembleWebEnvironment = async (
       process.env.EXPO_PUBLIC_BUILTIN_RESPONSES_PROXY_ORIGIN === resolveConsumeBaseUrl()
       ? { builtinResponsesProxy: { origin: resolveConsumeBaseUrl(), upstream: endpointsConfig.consume.baseUrl } } : {}),
     payBaseUrl: lab?.origin ?? resolveConsumeBaseUrl(),
+    ...(lab === undefined ? { directCheckoutUrl: endpointsConfig.pay.cardShopUrl } : {}),
     bindCheckoutOrderLookup: (lookup) => { lookupOrder = lookup },
     announcementBaseUrls: [endpointsConfig.download.primaryBase, endpointsConfig.download.fallbackBase],
     translate: (key) => translateUntrusted(key), onSessionLost, onDegraded,
@@ -254,6 +267,7 @@ const assembleNativeRecoveryWorkspace = async (
       secureStore: createNativeSecureStore({ prefix: RECOVERY_WORKSPACE_CREDENTIAL_PREFIX }), network: createAppNetworkPort(lab),
       ...createNativeWorkspaceCheckout({ currentState: () => AppState.currentState, addListener: (e: 'change', l: (s: unknown) => void) => AppState.addEventListener(e, l) }),
       backupCryptoHost: nativeCryptoHost, baseUrl: lab?.origin ?? resolveConsumeBaseUrl(), announcementBaseUrls: ANNOUNCEMENT_BASE_URLS,
+      ...(lab === undefined ? { directCheckoutUrl: endpointsConfig.pay.cardShopUrl } : {}),
       translate: (key) => translateUntrusted(key), onSessionLost, onDegraded,
       legacySource: createAbsentLegacyIdbSlotPorts(LEGACY_ABSENT_SOURCE_VERSION),
     })
@@ -263,6 +277,7 @@ const assembleNativeRecoveryWorkspace = async (
 const assembleNativeEnvironment = async (
   onSessionLost: () => void, onDegraded: (key: string) => void,
   reportProgress: StartupProgressReporter, expectSessions: (ids: readonly string[]) => void,
+  isolatedControl?: ReturnType<typeof recoveryWorkspaceControl>,
 ): Promise<Awaited<ReturnType<typeof assembleFullMobileEnvironment>>> => {
   const lab = readDualSdkLab()
   const network = createAppNetworkPort(lab)
@@ -281,6 +296,13 @@ const assembleNativeEnvironment = async (
   activateNativeCryptoSha256(nativeCryptoHost)
 
   const nativeHandles = loadJingluoNativeHandles()
+  const databaseName = 'jingluo-main.db'
+  const directory = getExpoSqliteDefaultDirectory()
+  const backupRestore = createNativeLegacyBackupRestore({ directory, databaseName, native: nativeHandles, scopeId: SHELL_DEVICE_SCOPE_ID })
+  const legacyBackupPort = nativeHandles.legacyBackup === undefined
+    ? createUnavailableLegacyBackupPort('原生侧没有备份读取方法（legacyFilesDir / legacyBackupList / legacyBackupRead / legacyBackupSha256），本次无法确认手机里有没有旧版自动备份')
+    : createLegacyBackupBootPort(nativeHandles.legacyBackup, backupRestore)
+
   const publishStaged = Platform.OS === 'android' && process.env.EXPO_PUBLIC_LEGACY_STAGED_STARTUP_PUBLISH !== '0'
   const staged = Platform.OS === 'android' && (publishStaged || process.env.EXPO_PUBLIC_LEGACY_STAGED_STARTUP_AUDIT === '1')
     ? nativeHandles.legacyIdb?.staged : undefined
@@ -290,18 +312,20 @@ const assembleNativeEnvironment = async (
     native: nativeHandles.legacyIdb ?? null,
     expected: { packageName: readApplicationId(), signingCertSha256: readSigningCertSha256(), origins: [LEGACY_IDB_WEBVIEW_ORIGIN] },
     exchange: null, webViewOrigin: LEGACY_IDB_WEBVIEW_ORIGIN,
+    priorInstallEstablished: async () => {
+      const [pin, targetState] = await Promise.all([
+        freshInstallMarker.read().catch(() => ({ status: 'read-failed' as const, detail: '' })),
+        backupRestore.target.inspect().catch(() => ({ status: 'unknown' as const, sessionCount: null, detail: '' })),
+      ])
+      if (pin.status === 'confirmed' && pin.marker?.initializationPending !== true) return true
+      if (pin.status === 'legacy-unverified') return true
+      return targetState.status === 'has-sessions' || targetState.status === 'empty'
+    },
     ...(publishStaged ? { onIdentityEvidence: (identity, locations) => console.warn('[boot] staged legacy identity', { ...identity, locationStates: locations.map((l) => l.status) }) } : {}),
     ...(staged ? { onOversize: (source: Parameters<typeof auditOversizeLegacyStartup>[1]) => { oversizedSource = source } } : {}),
     ...(publishStaged && staged ? { preferStagedAboveBytes: LEGACY_IDB_PREFER_STAGED_BYTES } : {}),
     timeout: { after: (ms, onTimeout) => { const h = setTimeout(onTimeout, ms); return { cancel: () => clearTimeout(h) } } },
   }))
-
-  const databaseName = 'jingluo-main.db'
-  const directory = getExpoSqliteDefaultDirectory()
-  const backupRestore = createNativeLegacyBackupRestore({ directory, databaseName, native: nativeHandles, scopeId: SHELL_DEVICE_SCOPE_ID })
-  const legacyBackupPort = nativeHandles.legacyBackup === undefined
-    ? createUnavailableLegacyBackupPort('原生侧没有备份读取方法（legacyFilesDir / legacyBackupList / legacyBackupRead / legacyBackupSha256），本次无法确认手机里有没有旧版自动备份')
-    : createLegacyBackupBootPort(nativeHandles.legacyBackup, backupRestore)
 
   const legacyReadProbe = publishStaged && staged ? withSealedOversizeProbe(legacyByteProbe, async () => {
     if (!oversizedSource) return undefined
@@ -319,14 +343,36 @@ const assembleNativeEnvironment = async (
 
   const bootPorts = createBootPorts({ files, legacyProbe: legacyReadProbe, legacyMigrationMarker, readTombstones: () => readLegacyTombstonesForHost(() => readPersistedTombstones()) })
   for (const line of describeBootPortDecisions(bootPorts.decisions)) console.warn(`[boot] 端口 ${line}`)
-  const gate = await runFirstRunGatedBoot({
+  const gateIo = {
+    open: (options?: { readonly expectInitialized: boolean }) =>
+      createExpoSqliteDriver({ databaseName, ...(directory === undefined ? {} : { directory }), ...options }),
+    initSchema: async (driver: Awaited<ReturnType<typeof createExpoSqliteDriver>>) => {
+      await applySqliteSchema(driver, { now: () => Date.now() })
+    },
+  }
+  let gate = await runFirstRunGatedBoot({
     target: backupRestore.target, probe: legacyReadProbe, marker: legacyMigrationMarker,
     freshInstall: freshInstallMarker, backup: legacyBackupPort, now: () => Date.now(),
     io: {
       open: (options) => createExpoSqliteDriver({ databaseName, ...(directory === undefined ? {} : { directory }), ...options }),
-      initSchema: async (driver) => { await applySqliteSchema(driver, { now: () => Date.now() }) },
+      initSchema: gateIo.initSchema,
     },
   })
+  if (gate.kind === 'refused' && Platform.OS === 'android' && gate.offersBackupRestore && gate.restoreBackup !== undefined) {
+    reportProgress({ phase: 'migrating' })
+    const restored = await gate.restoreBackup()
+    if (restored.kind === 'restored') {
+      console.warn('[boot] 实时旧库读取受阻，已自动从本机旧版自动备份恢复主库', {
+        capturedAt: restored.capturedAt,
+        sessionCount: restored.sessionCount,
+      })
+      gate = await runFirstRunGatedBoot({
+        target: backupRestore.target, probe: legacyReadProbe, marker: legacyMigrationMarker,
+        freshInstall: freshInstallMarker, backup: legacyBackupPort, now: () => Date.now(),
+        io: gateIo,
+      })
+    }
+  }
   const legacyOutcome = legacyReadProbe.outcome()
   console.warn('[boot] legacy migration gate', {
     decision: gate.kind === 'refused' ? gate.code : gate.path, outcome: legacyOutcome?.state ?? 'not-probed',
@@ -403,16 +449,59 @@ const assembleNativeEnvironment = async (
       registerNativeAttachmentHost(createSpecializedAttachmentHost(module) ?? null)
     } else { registerNativeAttachmentHost(null) }
     setAttachmentSdkEnabled(lab?.attachment ?? true)
-    return await assembleFullMobileEnvironment({
+    const environment = await assembleFullMobileEnvironment({
       platform: resolveMobilePlatform(), appState: AppState, registry: productionPortRegistry,
       ...(gate.path === 'fresh-install-record' ? { legacySource: createAbsentLegacyIdbSlotPorts(LEGACY_ABSENT_SOURCE_VERSION) } : {}),
       ...(nativeBridge === undefined ? {} : { nativeBridge }),
       driver, network, secureStore, files, exportCache: createNativeExportCacheIo(), ...checkoutWiring,
       backupCryptoHost: nativeCryptoHost, baseUrl: lab?.origin ?? resolveConsumeBaseUrl(),
+      ...(lab === undefined ? { directCheckoutUrl: endpointsConfig.pay.cardShopUrl } : {}),
       announcementBaseUrls: [endpointsConfig.download.primaryBase, endpointsConfig.download.fallbackBase],
       translate: (key) => translateUntrusted(key), onSessionLost, onDegraded,
       compactionEndpoints: endpointsConfig.contextCompaction, ...bootPorts.hostInputs,
     })
+
+    const mergeIsolatedIfPresent = async (control: ReturnType<typeof recoveryWorkspaceControl>): Promise<void> => {
+      if (!(await hasRecoveryWorkspace(control))) return
+      const isolatedDriver = await createExpoSqliteDriver({ databaseName: RECOVERY_WORKSPACE_DB })
+      try {
+        const isolatedFiles = createNativeFilePort({ workspaceDirectory: RECOVERY_WORKSPACE_DIRECTORY })
+        const isolatedCredentials = createNativeSecureStore({ prefix: RECOVERY_WORKSPACE_CREDENTIAL_PREFIX })
+        const hashBytes = async (bytes: Uint8Array): Promise<string> => sha256Hex(bytes)
+        const primaryObjects = createMobileObjectBinding(
+          { durableFiles: files },
+          { hash: hashBytes, now: Date.now, readScopeId: () => SHELL_DEVICE_SCOPE_ID },
+        )
+        const isolatedObjects = createMobileObjectBinding(
+          { durableFiles: isolatedFiles },
+          { hash: hashBytes, now: Date.now, readScopeId: () => SHELL_DEVICE_SCOPE_ID },
+        )
+        const mergeReport = await mergeIsolatedWorkspaceIntoPrimary({
+          primaryDriver: driver,
+          isolatedDriver,
+          ...(primaryObjects === undefined ? {} : { primaryObjects }),
+          ...(isolatedObjects === undefined ? {} : { isolatedObjects }),
+          primaryCredentials: secureStore,
+          isolatedCredentials,
+          hasher: hashBytes,
+          now: Date.now,
+        })
+        if (
+          mergeReport.mergedSessions > 0 ||
+          mergeReport.forkedConflictingSessions > 0 ||
+          mergeReport.mergedCredentialKeys > 0
+        ) {
+          console.warn('[boot] 已将临时隔离工作区中的新记录无损合并回主库', mergeReport)
+        }
+      } finally {
+        await isolatedDriver.close().catch(() => undefined)
+      }
+    }
+
+    if (isolatedControl !== undefined) {
+      await mergeIsolatedIfPresent(isolatedControl)
+    }
+    return environment
   } catch (error) {
     await driver.close().catch(() => undefined)
     throw error
@@ -425,20 +514,30 @@ const createProductionHostLoader = (
 ): ShellEnvironmentLoader => async () => {
   const host = resolveHostKind()
   let isolated = false
+  const control = recoveryWorkspaceControl()
+  const recordPrimaryFailure = (error: unknown): boolean => {
+    if (!(error instanceof BootDatabaseRefusedError) || !canUseRecoveryWorkspaceFor(error.code)) return false
+    void startupFeedbackDiagnostics.record({
+      outcome: 'blocked', stage: 'assemble', failureCode: error.code, legacyProbe: error.rescueEvidence, retry: false,
+      buildVersion: Constants.nativeAppVersion, buildNumber: Constants.nativeBuildVersion,
+    })
+    return true
+  }
+  const openPrimaryAndReconcile = () =>
+    runWithTransientSqliteRetry(() =>
+      assembleNativeEnvironment(onSessionLost, onDegraded, reportProgress, expectSessions, control),
+    )
   const environment = host === 'web'
     ? await runWithTransientSqliteRetry(() => assembleWebEnvironment(onSessionLost, onDegraded))
     : Platform.OS === 'android'
       ? await openSelectedWorkspace({
-          control: recoveryWorkspaceControl(),
-          primary: () => runWithTransientSqliteRetry(() => assembleNativeEnvironment(onSessionLost, onDegraded, reportProgress, expectSessions)),
+          control,
+          primary: openPrimaryAndReconcile,
           isolated: () => assembleNativeRecoveryWorkspace(onSessionLost, onDegraded),
-          onPrimaryFailure: (error) => {
-            if (!(error instanceof BootDatabaseRefusedError) || !canUseRecoveryWorkspaceFor(error.code)) return false
-            void startupFeedbackDiagnostics.record({
-              outcome: 'blocked', stage: 'assemble', failureCode: error.code, legacyProbe: error.rescueEvidence, retry: false,
-              buildVersion: Constants.nativeAppVersion, buildNumber: Constants.nativeBuildVersion,
-            })
-            return true
+          onPrimaryFailure: recordPrimaryFailure,
+          reprobePrimary: {
+            attempt: openPrimaryAndReconcile,
+            onFailure: recordPrimaryFailure,
           },
         }).then((result) => { isolated = result.isolated; return result.value })
       : await assembleNativeEnvironment(onSessionLost, onDegraded, reportProgress, expectSessions)

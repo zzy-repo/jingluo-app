@@ -60,12 +60,19 @@ const extractRecentBugCode = (recentBugText: string | null): string | null => {
   try {
     const parsed = JSON.parse(recentBugText) as {
       readonly events?: readonly { readonly code?: unknown }[]
-      readonly startup?: readonly { readonly failureCode?: unknown }[]
+      readonly startup?: readonly { readonly failureCode?: unknown; readonly isolated?: unknown }[]
     }
     const lastEvent = parsed.events?.at(-1)?.code
     if (typeof lastEvent === 'string' && lastEvent !== '') return lastEvent
-    const lastStartup = parsed.startup?.at(-1)?.failureCode
-    if (typeof lastStartup === 'string' && lastStartup !== '') return lastStartup
+    if (Array.isArray(parsed.startup)) {
+      for (let index = parsed.startup.length - 1; index >= 0; index -= 1) {
+        const code = parsed.startup[index]?.failureCode
+        if (typeof code === 'string' && code !== '') return code
+      }
+      if (parsed.startup.at(-1)?.isolated === true) {
+        return 'isolated-recovery-workspace'
+      }
+    }
   } catch {
     return null
   }

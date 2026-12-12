@@ -25,6 +25,7 @@ import { consumePendingWebPayOrder, rememberPendingWebPayOrder } from '../../app
 import { shouldPreventWebPageTouchMove } from '../../apps/mobile/src/infrastructure/platform/webViewportPort.ts'
 import { isTransientSqliteAssembleError } from '../../apps/mobile/src/bootstrap/transientAssembleRetry.ts'
 import { deliverArchiveZipStream } from '../../apps/mobile/src/presentation/chat/chatArchiveDeliveryAdapter.ts'
+import { getVisibleMessages } from '../../src/services/chat/pureMessages.ts'
 
 const createMockOpfsStorage = ({ quota = 500 * 1024 * 1024, usage = 10 * 1024 * 1024, supportMove = true } = {}) => {
   const makeFile = (name) => {
@@ -608,4 +609,23 @@ test('上游 PR #350-#358 对齐：WaSqliteOpenError 归因码、SQLITE_BUSY 瞬
     URL.createObjectURL = prevCreateObjUrl
     URL.revokeObjectURL = prevRevokeObjUrl
   }
+})
+
+test('上游 PR #361 对齐：rootMessageId 缺失与悬空 selectedChildId 消息树断链自愈在 Web 会话投影中生效', () => {
+  const healed = getVisibleMessages({
+    id: 's-healed-web',
+    title: '历史断链会话自愈',
+    rootMessageId: null,
+    messages: [
+      { id: 'm1', role: 'user', content: '第一问', parentId: null, selectedChildId: 'dangling-missing-id', timestamp: 1 },
+      { id: 'm2', role: 'assistant', content: '第一答（自愈重连）', parentId: 'm1', selectedChildId: 'm3', timestamp: 2 },
+      { id: 'm3', role: 'user', content: '第二问', parentId: 'm2', selectedChildId: null, timestamp: 3 },
+    ],
+    createdAt: 1,
+    updatedAt: 3,
+  })
+  assert.deepEqual(
+    healed.map((m) => m.id),
+    ['m1', 'm2', 'm3'],
+  )
 })

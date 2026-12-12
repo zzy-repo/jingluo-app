@@ -15,9 +15,9 @@ import {
   ClassicAuthGateFieldError,
   ClassicSharedAuthCard,
 } from './AuthGatePartsClassic.js'
-/** 认证页与账号卡片共用基础零件与登录/注册共享平滑过渡表单主体。 */
-import type { ComponentRef, ReactNode, RefObject } from 'react'
-import { forwardRef, useCallback, useEffect, useRef, useState } from 'react'
+/** 认证页与账号卡片共用基础零件与登录/注册共享平滑过渡表单主体（自适应 Flex 布局 + 键盘避让 + 中性液态玻璃）。 */
+import type { ComponentRef, ReactElement, ReactNode, RefObject } from 'react'
+import { Children, cloneElement, forwardRef, isValidElement, useCallback, useEffect, useRef, useState } from 'react'
 import { presentation } from '@jingluo/design-tokens/presentation'
 import type { LayoutChangeEvent, StyleProp, TextInputProps, ViewStyle } from 'react-native'
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
@@ -56,12 +56,8 @@ const GATE = {
   inputHeight: 48,
   inputRadius: 16,
   inputPaddingH: 15,
-  eyeSize: 38,
-  eyeInset: 5,
-  passwordPaddingRight: 46,
-  codeButtonWidth: 96,
-  codeButtonHeight: 34,
-  codeButtonInset: 7,
+  eyeTouchMin: 36,
+  codeButtonMinHeight: 34,
   submitHeight: 48,
   submitRadius: 999,
 } as const
@@ -71,6 +67,8 @@ const FORM_MORPH_SPRING = {
   stiffness: 255,
   mass: 0.82,
 } as const
+
+const FORM_MORPH_SETTLE_MS = 280
 
 function LiquidGlassAuthGateCard(props: { readonly children: ReactNode; readonly testID?: string }): ReactNode {
   const tokens = useTokens()
@@ -111,7 +109,7 @@ export interface AuthPageProps {
   readonly cardVariant?: 'gate' | 'legacy'
 }
 
-/** 认证滚动容器：移除旧版在顶栏下方另起一截的环境渐变（消除水平切线），并将滚动偏移同步给 SettingsDialogShell 以支持任意位置下拉关闭。 */
+/** 认证滚动容器：结合弹层实时未补偿键盘高度自适应扩充底部可滚区间，确保软键盘弹出时任意输入框与提交按钮均可滚动至可视区。 */
 function LiquidGlassAuthScrollContainer(props: {
   readonly testID: string
   readonly insets: { readonly top: number; readonly bottom: number }
@@ -121,6 +119,13 @@ function LiquidGlassAuthScrollContainer(props: {
   const tokens = useTokens()
   const sheetScroll = useSettingsSheetScrollBinding()
   const hug = sheetScroll.fitContent
+  const extraKeyboardPad = hug ? 0 : sheetScroll.keyboardInset
+  const baseBottomPad = hug
+    ? 8
+    : props.legacy
+      ? tokens.space.xxl
+      : Math.max(props.insets.bottom, tokens.space.xxl)
+
   return (
     <ScrollView
       testID={props.testID}
@@ -132,11 +137,12 @@ function LiquidGlassAuthScrollContainer(props: {
       onLayout={sheetScroll.onLayout}
       onContentSizeChange={sheetScroll.onContentSizeChange}
       onScroll={sheetScroll.onScroll}
+      automaticallyAdjustKeyboardInsets
       contentContainerStyle={{
         ...(hug ? {} : { flexGrow: 1 }),
         paddingHorizontal: presentation.pageGutter,
         paddingTop: props.legacy ? 4 : 6,
-        paddingBottom: hug ? 8 : (props.legacy ? tokens.space.xxl : Math.max(props.insets.bottom, tokens.space.xxl)),
+        paddingBottom: baseBottomPad + extraKeyboardPad,
       }}
       keyboardShouldPersistTaps="handled"
     >
@@ -145,7 +151,7 @@ function LiquidGlassAuthScrollContainer(props: {
   )
 }
 
-/** 认证整屏壳：共享 SettingsPageFrame 一体式半透明液态玻璃面板，不再铺设死黑/死灰不透明底墙。 */
+/** 认证整屏壳：共享 SettingsPageFrame 一体式半透明液态玻璃面板。 */
 function LiquidGlassAuthPage(props: AuthPageProps): ReactNode {
   const tokens = useTokens()
   const isDark = tokens.scheme === 'dark'
@@ -163,7 +169,6 @@ function LiquidGlassAuthPage(props: AuthPageProps): ReactNode {
               backgroundColor: isDark ? 'rgba(255, 255, 255, 0.055)' : '#ffffff',
               borderWidth: 0,
               borderRadius: 26,
-              overflow: 'hidden',
               paddingHorizontal: presentation.cardPadding,
               paddingTop: metrics.space.half,
               paddingBottom: metrics.space.roomy,
@@ -217,16 +222,24 @@ export interface AuthGateInputProps {
   readonly invalid?: boolean
   readonly variant?: 'gate' | 'field'
   readonly containerStyle?: StyleProp<ViewStyle>
+  readonly trailing?: ReactNode
 }
 
 export type AuthInputRef = ComponentRef<typeof TextInput>
 
-/** 通用认证输入框（支持 forwardRef、焦点链 `blurOnSubmit`、gate/field 两种柔和冰霜胶囊底框形态）。 */
+/**
+ * 通用自适应 Flex 认证输入框：
+ *   - 边框与水平内边距统一由外层 Flex 容器持有（内向 borderWidth 而非溢出盒外的 boxShadow），彻底杜绝父容器裁剪顶部聚焦框与 Android ReactEditText 聚焦时重置 paddingLeft=0；
+ *   - 尾部操作控件（密码显隐眼标、获取验证码胶囊）通过 Flex `trailing` 槽位同行自适应排布，零绝对定位硬编码坐标、零字号缩放遮挡。
+ */
 const LiquidGlassAuthGateInput = forwardRef<AuthInputRef, AuthGateInputProps>(function LiquidGlassAuthGateInput(props, ref) {
   const tokens = useTokens()
   const isDark = tokens.scheme === 'dark'
   const [focused, setFocused] = useState(false)
   const blurOnSubmit = props.blurOnSubmit ?? (props.returnKeyType === 'next' ? false : undefined)
+  const isField = props.variant === 'field'
+  const hasTrailing = props.trailing !== undefined && props.trailing !== null
+
   const commonProps: TextInputProps = {
     testID: props.testID,
     value: props.value,
@@ -256,58 +269,45 @@ const LiquidGlassAuthGateInput = forwardRef<AuthInputRef, AuthGateInputProps>(fu
     accessibilityState: { disabled: props.editable === false },
   }
 
-  const idleFill = isDark ? 'rgba(255, 255, 255, 0.068)' : 'rgba(15, 23, 42, 0.042)'
-  const focusedFill = isDark ? 'rgba(86, 134, 254, 0.13)' : 'rgba(255, 255, 255, 0.92)'
-  const idleBorder = isDark ? 'rgba(220, 236, 255, 0.11)' : 'rgba(15, 23, 42, 0.065)'
-
-  if (props.variant === 'field') {
-    const borderColor =
-      props.invalid === true ? tokens.color.danger : focused ? tokens.color.accent : idleBorder
-    return (
-      <View
-        style={[
-          styles.fieldInputBox,
-          {
-            minHeight: presentation.fieldHeight,
-            borderRadius: GATE.inputRadius,
-            borderColor,
-            backgroundColor: focused ? focusedFill : idleFill,
-          },
-          props.containerStyle,
-        ]}
-      >
-        <TextInput
-          ref={ref}
-          {...commonProps}
-          placeholderTextColor={tokens.color.textMuted}
-          style={[styles.fieldInputText, { color: tokens.color.text }]}
-        />
-      </View>
-    )
-  }
+  const idleFill = isDark ? 'rgba(255, 255, 255, 0.065)' : 'rgba(0, 0, 0, 0.042)'
+  const focusedFill = isDark ? 'rgba(255, 255, 255, 0.095)' : '#ffffff'
+  const idleBorder = isDark ? 'rgba(255, 255, 255, 0.10)' : 'rgba(0, 0, 0, 0.055)'
+  const borderColor =
+    props.invalid === true ? tokens.color.danger : focused ? tokens.color.accent : idleBorder
+  const borderWidth = props.invalid === true || focused ? 1.5 : 1
+  const padLeft = isField ? 14 : GATE.inputPaddingH
+  const padRight = hasTrailing ? 6 : (isField ? 14 : (props.paddingRight ?? GATE.inputPaddingH))
 
   return (
-    <TextInput
-      ref={ref}
-      {...commonProps}
-      placeholderTextColor={tokens.color.labelCaption}
+    <View
       style={[
-        styles.input,
+        styles.inputBox,
         {
+          minHeight: isField ? presentation.fieldHeight : GATE.inputHeight,
+          borderRadius: GATE.inputRadius,
+          paddingLeft: padLeft,
+          paddingRight: padRight,
+          borderWidth,
+          borderColor,
           backgroundColor: focused ? focusedFill : idleFill,
-          borderWidth: StyleSheet.hairlineWidth,
-          borderColor: focused ? tokens.color.accent : idleBorder,
-          color: tokens.color.text,
-          paddingRight: props.paddingRight ?? GATE.inputPaddingH,
         },
         props.fillWidth === true ? styles.inputFill : null,
-        focused ? { outlineWidth: 0, boxShadow: `0 0 0 2px ${tokens.color.accent}` } : styles.inputBlurred,
+        props.containerStyle,
       ]}
-    />
+    >
+      <TextInput
+        ref={ref}
+        {...commonProps}
+        placeholderTextColor={isField ? tokens.color.textMuted : tokens.color.labelCaption}
+        style={[
+          isField ? styles.fieldInputText : styles.gateInputText,
+          { color: tokens.color.text },
+        ]}
+      />
+      {hasTrailing ? <View style={styles.inputTrailingSlot}>{props.trailing}</View> : null}
+    </View>
   )
 })
-
-
 
 export interface AuthFieldFrameProps {
   readonly label: string
@@ -368,8 +368,24 @@ const LiquidGlassAuthGatePasswordField = forwardRef<AuthInputRef, AuthGatePasswo
   const tokens = useTokens()
   const isLinkToggle = props.toggleVariant === 'link'
   const invalid = props.errorText !== undefined && props.errorText !== ''
-  const fieldBody = (
-    <View style={isLinkToggle ? styles.legacyPasswordRow : styles.passwordRow}>
+  const iconToggle = isLinkToggle ? null : (
+    <Pressable
+      testID={props.toggleTestID}
+      accessibilityRole="button"
+      accessibilityLabel={props.visible ? props.hideLabel : props.showLabel}
+      accessibilityState={{ disabled: props.editable === false }}
+      aria-pressed={props.visible}
+      disabled={props.editable === false}
+      onPress={props.onToggleVisible}
+      hitSlop={4}
+      style={styles.passwordToggle}
+    >
+      {props.visible ? <IconEyeOutline16 color={tokens.color.textSecondary} /> : <IconEyeOffOutline16 color={tokens.color.textSecondary} />}
+    </Pressable>
+  )
+
+  const fieldBody = isLinkToggle ? (
+    <View style={styles.legacyPasswordRow}>
       <AuthGateInput
         ref={ref}
         testID={props.testID}
@@ -386,35 +402,38 @@ const LiquidGlassAuthGatePasswordField = forwardRef<AuthInputRef, AuthGatePasswo
         returnKeyType={props.returnKeyType}
         blurOnSubmit={props.blurOnSubmit}
         autoFocus={props.autoFocus}
-        variant={isLinkToggle ? 'field' : 'gate'}
-        invalid={isLinkToggle ? invalid : undefined}
-        paddingRight={isLinkToggle ? undefined : GATE.passwordPaddingRight}
-        fillWidth={!isLinkToggle}
-        containerStyle={isLinkToggle ? styles.inputFill : undefined}
+        variant="field"
+        invalid={invalid}
+        containerStyle={styles.inputFill}
       />
-      {isLinkToggle ? (
-        <AuthGateLink
-          testID={props.toggleTestID}
-          label={props.visible ? props.hideLabel : props.showLabel}
-          onPress={props.onToggleVisible}
-          disabled={props.editable === false}
-          tone="brand"
-        />
-      ) : (
-        <Pressable
-          testID={props.toggleTestID}
-          accessibilityRole="button"
-          accessibilityLabel={props.visible ? props.hideLabel : props.showLabel}
-          accessibilityState={{ disabled: props.editable === false }}
-          aria-pressed={props.visible}
-          disabled={props.editable === false}
-          onPress={props.onToggleVisible}
-          style={styles.passwordToggle}
-        >
-          {props.visible ? <IconEyeOutline16 color={tokens.color.textSecondary} /> : <IconEyeOffOutline16 color={tokens.color.textSecondary} />}
-        </Pressable>
-      )}
+      <AuthGateLink
+        testID={props.toggleTestID}
+        label={props.visible ? props.hideLabel : props.showLabel}
+        onPress={props.onToggleVisible}
+        disabled={props.editable === false}
+        tone="brand"
+      />
     </View>
+  ) : (
+    <AuthGateInput
+      ref={ref}
+      testID={props.testID}
+      label={props.label}
+      placeholder={props.placeholder}
+      value={props.value}
+      onChangeText={props.onChangeText}
+      onBlur={props.onBlur}
+      onSubmitEditing={props.onSubmitEditing}
+      editable={props.editable}
+      secureTextEntry={!props.visible}
+      autoComplete={props.autoComplete}
+      textContentType={props.autoComplete === 'new-password' ? 'newPassword' : 'password'}
+      returnKeyType={props.returnKeyType}
+      blurOnSubmit={props.blurOnSubmit}
+      autoFocus={props.autoFocus}
+      variant="gate"
+      trailing={iconToggle}
+    />
   )
 
   if (props.externalLabel) {
@@ -434,6 +453,7 @@ function LiquidGlassAuthGateSendCodeButton(props: {
   readonly onPress: () => void
 }): ReactNode {
   const tokens = useTokens()
+  const isDark = tokens.scheme === 'dark'
   return (
     <Pressable
       testID={props.testID}
@@ -441,16 +461,48 @@ function LiquidGlassAuthGateSendCodeButton(props: {
       accessibilityState={{ disabled: props.disabled }}
       disabled={props.disabled}
       onPress={props.onPress}
-      style={[styles.codeButton, { backgroundColor: tokens.color.interactiveHover }]}
+      style={({ pressed }) => [
+        styles.codeButton,
+        {
+          backgroundColor: isDark ? 'rgba(255, 255, 255, 0.085)' : 'rgba(255, 255, 255, 0.92)',
+          borderWidth: StyleSheet.hairlineWidth,
+          borderColor: isDark ? 'rgba(255, 255, 255, 0.12)' : 'rgba(0, 0, 0, 0.06)',
+          opacity: pressed && !props.disabled ? 0.82 : 1,
+        },
+      ]}
     >
-      <Text numberOfLines={1} style={[styles.codeButtonText, { color: props.disabled ? tokens.color.labelCaption : tokens.color.accent }]}>
+      <Text
+        numberOfLines={1}
+        style={[
+          styles.codeButtonText,
+          { color: props.disabled ? tokens.color.labelCaption : tokens.color.accent },
+        ]}
+      >
         {props.label}
       </Text>
     </Pressable>
   )
 }
 
+/**
+ * 验证码自适应同行容器：自动将尾部按钮（如 `AuthGateSendCodeButton`）注入首个输入框的 `trailing` Flex 槽位，
+ * 彻底淘汰固定 `width: 96` / `paddingRight: 108` 的绝对定位覆盖写法，兼容中英文倒计时与大字号缩放。
+ */
 function LiquidGlassAuthGateCodeRow(props: { readonly children: ReactNode }): ReactNode {
+  const items = Children.toArray(props.children)
+  if (items.length >= 2 && isValidElement<AuthGateInputProps>(items[0])) {
+    const first = items[0] as ReactElement<AuthGateInputProps>
+    const trailingNodes = items.slice(1)
+    return (
+      <View style={styles.codeRow}>
+        {cloneElement(first, {
+          fillWidth: true,
+          paddingRight: undefined,
+          trailing: trailingNodes.length === 1 ? trailingNodes[0] : <>{trailingNodes}</>,
+        })}
+      </View>
+    )
+  }
   return <View style={styles.codeRow}>{props.children}</View>
 }
 
@@ -472,21 +524,14 @@ function LiquidGlassAuthGateSubmit(props: {
       style={({ pressed }) => [
         styles.submit,
         {
-          backgroundColor: isDark ? 'rgba(78, 124, 255, 0.90)' : 'rgba(57, 100, 254, 0.90)',
+          backgroundColor: isDark ? 'rgba(86, 134, 254, 0.92)' : 'rgba(57, 100, 254, 0.92)',
           borderWidth: StyleSheet.hairlineWidth,
-          borderColor: isDark ? 'rgba(186, 214, 255, 0.48)' : 'rgba(162, 196, 255, 0.68)',
+          borderColor: isDark ? 'rgba(255, 255, 255, 0.16)' : 'rgba(255, 255, 255, 0.24)',
           opacity: props.disabled ? 0.46 : pressed ? 0.92 : 1,
           transform: [{ scale: pressed && !props.disabled ? 0.985 : 1 }],
         },
       ]}
     >
-      <View
-        pointerEvents="none"
-        style={[
-          styles.submitTopSheen,
-          { backgroundColor: isDark ? 'rgba(255, 255, 255, 0.16)' : 'rgba(255, 255, 255, 0.24)' },
-        ]}
-      />
       <Text numberOfLines={1} style={[styles.submitText, { color: tokens.color.onAccent }]}>
         {props.label}
       </Text>
@@ -752,9 +797,9 @@ export interface SharedAuthCardProps {
 }
 
 /**
- * 登录与注册共用表单主体：
- * 顶部 `AuthSegment` 原地驻留驱动冰晶水滴滑块飞跃；下方表单区通过 Reanimated 弹簧高度插值与方向性微滑入过渡，
- * 彻底消除「登录 ↔ 注册」切换时的页面卸载跳闪、按钮叠影与高度突跳。
+ * 登录与注册共用自适应表单主体：
+ * 仅在「登录 ↔ 注册」切换的短暂弹簧过渡期平滑插值高度，静止态完全释放为自适应自然高度与无裁剪边界，
+ * 彻底防止动态校验提示、字号缩放或聚焦描边被固定像素高度裁切遮盖。
  */
 function LiquidGlassSharedAuthCard(props: SharedAuthCardProps): ReactNode {
   const reducedMotion = useReducedMotion() === true
@@ -764,7 +809,8 @@ function LiquidGlassSharedAuthCard(props: SharedAuthCardProps): ReactNode {
   const confirmRef = useRef<AuthInputRef>(null)
   const invitationRef = useRef<AuthInputRef>(null)
 
-  const [heightMeasured, setHeightMeasured] = useState(false)
+  const [isMorphing, setIsMorphing] = useState(false)
+  const measuredHeightRef = useRef(0)
   const stageHeight = useSharedValue(0)
   const stageSlideX = useSharedValue(0)
   const stageOpacity = useSharedValue(1)
@@ -777,15 +823,24 @@ function LiquidGlassSharedAuthCard(props: SharedAuthCardProps): ReactNode {
     const dir = props.mode === 'register' ? 1 : -1
     prevModeRef.current = props.mode
     if (reducedMotion) {
+      setIsMorphing(false)
       stageSlideX.value = 0
       stageOpacity.value = 1
       return
     }
-    stageSlideX.value = dir * 22
-    stageOpacity.value = 0.42
+    if (measuredHeightRef.current > 0) {
+      stageHeight.value = measuredHeightRef.current
+      setIsMorphing(true)
+    }
+    stageSlideX.value = dir * 18
+    stageOpacity.value = 0.52
     stageSlideX.value = withSpring(0, FORM_MORPH_SPRING)
     stageOpacity.value = withTiming(1, { duration: 190 })
-  }, [props.mode, reducedMotion, stageOpacity, stageSlideX])
+    const timer = setTimeout(() => {
+      setIsMorphing(false)
+    }, FORM_MORPH_SETTLE_MS)
+    return () => clearTimeout(timer)
+  }, [props.mode, reducedMotion, stageHeight, stageOpacity, stageSlideX])
 
   const handleStageLayout = useCallback(
     (event: LayoutChangeEvent) => {
@@ -793,32 +848,34 @@ function LiquidGlassSharedAuthCard(props: SharedAuthCardProps): ReactNode {
       if (nextH <= 0) {
         return
       }
-      if (!heightMeasured || reducedMotion) {
+      measuredHeightRef.current = nextH
+      if (!isMorphing || reducedMotion) {
         stageHeight.value = nextH
-        if (!heightMeasured) {
-          setHeightMeasured(true)
-        }
         return
       }
       stageHeight.value = withSpring(nextH, FORM_MORPH_SPRING)
     },
-    [heightMeasured, reducedMotion, stageHeight],
+    [isMorphing, reducedMotion, stageHeight],
   )
 
-  const stageClipStyle = useAnimatedStyle(
-    () =>
-      !heightMeasured || reducedMotion || stageHeight.value <= 0
-        ? {}
-        : {
-            height: stageHeight.value,
-          },
-    [heightMeasured, reducedMotion, stageHeight],
-  )
+  const stageClipStyle = useAnimatedStyle(() => {
+    'worklet'
+    if (!isMorphing || reducedMotion || stageHeight.value <= 0) {
+      return {}
+    }
+    return {
+      height: stageHeight.value,
+      overflow: 'hidden' as const,
+    }
+  }, [isMorphing, reducedMotion, stageHeight])
 
-  const stageMotionStyle = useAnimatedStyle(() => ({
-    opacity: stageOpacity.value,
-    transform: [{ translateX: stageSlideX.value }],
-  }))
+  const stageMotionStyle = useAnimatedStyle(() => {
+    'worklet'
+    return {
+      opacity: stageOpacity.value,
+      transform: [{ translateX: stageSlideX.value }],
+    }
+  }, [stageOpacity, stageSlideX])
 
   const { email, verifyCode, password, confirmPassword, invitationCode, submit, notice, error, skip, forgot, toLoginLink } = props
 
@@ -875,7 +932,6 @@ function LiquidGlassSharedAuthCard(props: SharedAuthCardProps): ReactNode {
                   keyboardType="number-pad"
                   autoComplete="one-time-code"
                   maxLength={verifyCode.maxLength}
-                  paddingRight={108}
                   returnKeyType="next"
                   fillWidth
                 />
@@ -1003,7 +1059,7 @@ function LiquidGlassSharedAuthCard(props: SharedAuthCardProps): ReactNode {
             <View
               style={[
                 styles.secondaryActionDot,
-                { backgroundColor: tokens.scheme === 'dark' ? 'rgba(220, 234, 255, 0.24)' : 'rgba(15, 23, 42, 0.18)' },
+                { backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.22)' : 'rgba(0, 0, 0, 0.18)' },
               ]}
             />
             <AuthGateLink testID={forgot.testID} label={forgot.label} onPress={forgot.onPress} disabled={props.busy} />
@@ -1018,62 +1074,77 @@ function LiquidGlassSharedAuthCard(props: SharedAuthCardProps): ReactNode {
 }
 
 const styles = StyleSheet.create({
-  card: { flexDirection: 'column', width: '100%', borderRadius: GATE.cardRadius, gap: 14, overflow: 'hidden' },
-  formStageClip: { marginHorizontal: -2, paddingHorizontal: 2, overflow: 'hidden' },
+  card: { flexDirection: 'column', width: '100%', borderRadius: GATE.cardRadius, gap: 14 },
+  formStageClip: { width: '100%' },
   formStageInner: { flexDirection: 'column', width: '100%', flexShrink: 0, gap: GATE.cardGap },
   field: { flexDirection: 'column', gap: 6, minWidth: 0 },
-  input: {
-    height: GATE.inputHeight,
-    borderRadius: GATE.inputRadius,
-    paddingHorizontal: GATE.inputPaddingH,
-    paddingVertical: 0,
+  inputBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    width: '100%',
+    minWidth: 0,
+    gap: 8,
+  },
+  gateInputText: {
+    flex: 1,
+    minWidth: 0,
+    paddingVertical: 11,
+    paddingHorizontal: 0,
     fontSize: 15,
     lineHeight: 22,
+    outlineWidth: 0,
+    outlineStyle: 'none' as 'solid',
   },
-  fieldInputBox: { borderWidth: 1, flexDirection: 'row', alignItems: 'center', paddingVertical: 11, paddingHorizontal: 14 },
-  fieldInputText: { flex: 1, padding: 0, fontSize: metrics.type.ui.fontSize, lineHeight: 20 },
+  fieldInputText: {
+    flex: 1,
+    minWidth: 0,
+    paddingVertical: 11,
+    paddingHorizontal: 0,
+    fontSize: metrics.type.ui.fontSize,
+    lineHeight: 20,
+    outlineWidth: 0,
+    outlineStyle: 'none' as 'solid',
+  },
+  inputTrailingSlot: {
+    flexShrink: 0,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   inputFill: { flex: 1, minWidth: 0 },
-  inputBlurred: { outlineWidth: 0 },
-  passwordRow: { flexDirection: 'row', alignItems: 'center' },
   legacyPasswordRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   passwordToggle: {
-    position: 'absolute',
-    right: GATE.eyeInset,
-    width: GATE.eyeSize,
-    height: GATE.eyeSize,
+    minWidth: GATE.eyeTouchMin,
+    minHeight: GATE.eyeTouchMin,
+    paddingHorizontal: 8,
     borderRadius: 10,
     alignItems: 'center',
     justifyContent: 'center',
+    flexShrink: 0,
   },
-  codeRow: { flexDirection: 'row', alignItems: 'center' },
+  codeRow: { flexDirection: 'row', alignItems: 'center', width: '100%', minWidth: 0 },
   codeButton: {
-    position: 'absolute',
-    right: GATE.codeButtonInset,
-    width: GATE.codeButtonWidth,
-    height: GATE.codeButtonHeight,
-    borderRadius: 10,
+    minHeight: GATE.codeButtonMinHeight,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 11,
     alignItems: 'center',
     justifyContent: 'center',
+    flexShrink: 0,
   },
-  codeButtonText: { fontSize: 13, lineHeight: 34 },
+  codeButtonText: { fontSize: 13, lineHeight: 18, fontWeight: '500' },
   submit: {
-    position: 'relative',
-    overflow: 'hidden',
-    height: GATE.submitHeight,
+    minHeight: GATE.submitHeight,
+    paddingHorizontal: 16,
+    paddingVertical: 11,
     borderRadius: GATE.submitRadius,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  submitTopSheen: {
-    position: 'absolute',
-    top: 0,
-    left: 16,
-    right: 16,
-    height: 1,
-  },
   submitText: { fontSize: 15, lineHeight: 22, fontWeight: '600' },
   secondaryActionsRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 10,

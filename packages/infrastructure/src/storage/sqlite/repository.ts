@@ -680,9 +680,19 @@ export const createSqliteSessionRepository = <
       assertSupportedSchemaVersion('sessions', asInteger(row.schema_version, 'sessions.schema_version'))
       const envelope = parseJsonObject(asText(row.payload, 'sessions.payload'), `会话 ${sessionId}`)
       if (typeof envelope.title !== 'string') return undefined
-      const tip = envelope[historyTipField]
+      const rawTip = envelope[historyTipField]
       // Legacy #281 share imports without a verified root->tip chain still require domain root recovery.
-      if (sessionId.startsWith('deepseek-share-') && typeof tip !== 'string' && tip !== null) return undefined
+      if (sessionId.startsWith('deepseek-share-') && typeof rawTip !== 'string' && rawTip !== null) return undefined
+      let tip: unknown = rawTip
+      if (typeof tip === 'string') {
+        const tipRow = await get(scope, 'SELECT selected_child_id FROM messages WHERE message_key = ?', [messageKeyOf(sessionId, tip)])
+        if (tipRow === undefined || (typeof tipRow.selected_child_id === 'string' && tipRow.selected_child_id.length > 0)) {
+          tip = undefined
+        }
+      } else if (tip === null) {
+        const anyMessage = await get(scope, 'SELECT id FROM messages WHERE session_id = ? LIMIT 1', [sessionId])
+        if (anyMessage !== undefined) tip = undefined
+      }
       if (typeof tip === 'string' || tip === null) {
         let key = tip === null ? null : messageKeyOf(sessionId, tip)
         let child: unknown = null
@@ -743,21 +753,56 @@ export const createSqliteSessionRepository = <
         const messages = await hydrateMessageRows(scope, sessionId, rows.reverse())
         return { sessionId, title: envelope.title, messages, beforeMessageId: boundary }
       }
-      // Older stores have no trusted tip. Preserve their existing tree projection until the next structural save.
-      const metadata = await all(scope, 'SELECT id, message_key, selected_child_id FROM messages WHERE session_id = ? ORDER BY ordinal ASC', [sessionId])
+      // Older stores or truncated tips fall back to full tree projection, healing missing selected_child_id links along the active path.
+      const metadata = await all(scope, 'SELECT id, message_key, parent_key, selected_child_id FROM messages WHERE session_id = ? ORDER BY ordinal ASC', [sessionId])
       const byId = new Map(metadata.map((message) => [asText(message.id, 'messages.id'), message]))
       if (byId.size !== metadata.length) return undefined
+      const allIds = new Set(byId.keys())
+      let childrenByParentKey: Map<string, SqlRow[]> | null = null
+      const resolveFallbackChildId = (parentMessageKey: string): string | null => {
+        if (childrenByParentKey === null) {
+          childrenByParentKey = new Map()
+          for (const item of metadata) {
+            if (typeof item.parent_key === 'string' && item.parent_key.length > 0) {
+              const list = childrenByParentKey.get(item.parent_key)
+              if (list !== undefined) list.push(item)
+              else childrenByParentKey.set(item.parent_key, [item])
+            }
+          }
+        }
+        const candidates = childrenByParentKey.get(parentMessageKey)?.filter((item) => byId.has(asText(item.id, 'messages.id')))
+        return candidates !== undefined && candidates.length > 0
+          ? asText(candidates[candidates.length - 1]?.id, 'messages.id')
+          : null
+      }
+      const healedSelections = new Map<string, string>()
       const path: SqlRow[] = []
       if (envelope.rootMessageId === undefined) {
         for (const message of metadata) path.push(message)
-      } else if (typeof envelope.rootMessageId === 'string') {
-        let id: SqlValue | undefined = envelope.rootMessageId
+      } else if (
+        typeof envelope.rootMessageId === 'string' ||
+        (envelope.rootMessageId === null && metadata.length > 0 && !sessionId.startsWith('deepseek-share-'))
+      ) {
+        let id: SqlValue | undefined =
+          typeof envelope.rootMessageId === 'string'
+            ? envelope.rootMessageId
+            : (metadata.find((item) => item.parent_key === null)?.id ?? metadata[0]?.id)
         while (typeof id === 'string' && id.length > 0) {
           const message = byId.get(id)
           if (message === undefined) return undefined
           byId.delete(id)
           path.push(message)
-          id = message.selected_child_id
+          let nextId = message.selected_child_id
+          if (typeof nextId === 'string' && nextId.length > 0 && !allIds.has(nextId)) {
+            const healed = resolveFallbackChildId(asText(message.message_key, 'messages.message_key'))
+            if (healed !== null) {
+              healedSelections.set(id, healed)
+              nextId = healed
+            } else {
+              nextId = null
+            }
+          }
+          id = nextId
         }
       } else if (envelope.rootMessageId !== null || metadata.length > 0) {
         return undefined
@@ -773,6 +818,12 @@ export const createSqliteSessionRepository = <
       const messages = await hydrateMessageRows(scope, sessionId, orderedRows.filter((message) => message !== undefined))
       if (messages.some((message, index) => message.id !== page[index]?.id ||
         (message.selectedChildId ?? null) !== (page[index]?.selected_child_id ?? null))) return undefined
+      for (const message of messages) {
+        const healed = typeof message.id === 'string' ? healedSelections.get(message.id) : undefined
+        if (healed !== undefined) {
+          message.selectedChildId = healed
+        }
+      }
       return { sessionId, title: envelope.title, messages, beforeMessageId: start > 0 ? asText(page[0]?.id, 'messages.id') : null }
     })
   }

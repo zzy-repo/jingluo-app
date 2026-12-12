@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 
 const INITIAL_REVEAL_FALLBACK_MS = 64
 export const BOTTOM_REVEAL_FADE_MS = 90
+const PRE_MEASURE_LONG_HISTORY_COUNT = 16
+const BOTTOM_ANCHOR_HYSTERESIS_PX = 8
 
 /**
  * Computes a stable FlashList key across active chat turns while forcing a fresh
@@ -38,6 +40,144 @@ export const useSessionListResetKey = (
   }
   stateRef.current.hadMessages = messageCount > 0
   return stateRef.current.key
+}
+
+/**
+ * Guards FlashList v2 `maintainVisibleContentPosition.startRenderingFromBottom` so it ONLY activates
+ * when the list's items + top inset genuinely exceed the ScrollView window height (`adjustmentMargin === 0`).
+ *
+ * Why: In `@shopify/flash-list@2.3.3`, `startRenderingFromBottom: true` injects
+ * `marginTop = Math.max(0, windowHeight - childContainerHeight - firstItemOffset)` onto `ViewHolderCollection`
+ * without subtracting `contentContainerStyle.paddingBottom`. On short/new conversations (1–4 turns),
+ * that phantom `marginTop` pushes message #1 to the bottom of the screen, buries the assistant reply under
+ * the floating composer, falsely triggers `showJumpToBottom`, and locks scrolling when `pinned` toggles.
+ */
+export const shouldEnableBottomRenderAnchor = (input: {
+  readonly visibleMessageCount: number
+  readonly measuredContentHeight: number | null
+  readonly viewportHeight: number
+  readonly bottomPadding: number
+  readonly currentlyAnchored: boolean
+}): boolean => {
+  const { visibleMessageCount, measuredContentHeight, viewportHeight, bottomPadding, currentlyAnchored } = input
+  if (visibleMessageCount <= 2) {
+    return false
+  }
+  if (measuredContentHeight === null || viewportHeight <= 0) {
+    return visibleMessageCount >= PRE_MEASURE_LONG_HISTORY_COUNT
+  }
+  const itemsPlusTopHeight = measuredContentHeight - Math.max(0, bottomPadding)
+  const threshold = currentlyAnchored
+    ? viewportHeight - BOTTOM_ANCHOR_HYSTERESIS_PX
+    : viewportHeight + BOTTOM_ANCHOR_HYSTERESIS_PX
+  return itemsPlusTopHeight >= threshold
+}
+
+export const useBottomAnchorEligibility = (
+  listKey: string,
+  visibleMessageCount: number,
+  fallbackViewportHeight: number,
+  bottomPadding: number,
+): {
+  readonly canAnchorFromBottom: boolean
+  readonly reportListMetrics: (metrics: { readonly contentHeight?: number; readonly viewportHeight?: number }) => void
+} => {
+  const [anchorState, setAnchorState] = useState<{
+    readonly listKey: string
+    readonly enabled: boolean
+  }>(() => ({
+    listKey,
+    enabled: visibleMessageCount >= PRE_MEASURE_LONG_HISTORY_COUNT,
+  }))
+
+  const metricsRef = useRef<{
+    listKey: string
+    contentHeight: number | null
+    viewportHeight: number
+    bottomPadding: number
+    visibleMessageCount: number
+    enabled: boolean
+  }>({
+    listKey,
+    contentHeight: null,
+    viewportHeight: fallbackViewportHeight,
+    bottomPadding,
+    visibleMessageCount,
+    enabled: anchorState.enabled,
+  })
+
+  if (metricsRef.current.listKey !== listKey) {
+    const initialEnabled = visibleMessageCount >= PRE_MEASURE_LONG_HISTORY_COUNT
+    metricsRef.current = {
+      listKey,
+      contentHeight: null,
+      viewportHeight: fallbackViewportHeight,
+      bottomPadding,
+      visibleMessageCount,
+      enabled: initialEnabled,
+    }
+  } else {
+    metricsRef.current.bottomPadding = bottomPadding
+    metricsRef.current.visibleMessageCount = visibleMessageCount
+    if (metricsRef.current.viewportHeight <= 0 && fallbackViewportHeight > 0) {
+      metricsRef.current.viewportHeight = fallbackViewportHeight
+    }
+    if (visibleMessageCount <= 2 && metricsRef.current.enabled) {
+      metricsRef.current.enabled = false
+    }
+  }
+
+  const effectiveEnabled =
+    anchorState.listKey === listKey
+      ? visibleMessageCount <= 2
+        ? false
+        : anchorState.enabled
+      : visibleMessageCount >= PRE_MEASURE_LONG_HISTORY_COUNT
+
+  useEffect(() => {
+    if (anchorState.listKey !== listKey) {
+      setAnchorState({
+        listKey,
+        enabled: visibleMessageCount >= PRE_MEASURE_LONG_HISTORY_COUNT,
+      })
+    } else if (visibleMessageCount <= 2 && anchorState.enabled) {
+      setAnchorState({ listKey, enabled: false })
+    }
+  }, [anchorState.enabled, anchorState.listKey, listKey, visibleMessageCount])
+
+  const reportListMetrics = useCallback(
+    (incoming: { readonly contentHeight?: number; readonly viewportHeight?: number }) => {
+      const state = metricsRef.current
+      if (typeof incoming.viewportHeight === 'number' && incoming.viewportHeight > 0) {
+        state.viewportHeight = incoming.viewportHeight
+      }
+      if (typeof incoming.contentHeight === 'number' && incoming.contentHeight >= 0) {
+        if (!state.enabled || incoming.contentHeight - Math.max(0, state.bottomPadding) >= state.viewportHeight) {
+          state.contentHeight = incoming.contentHeight
+        }
+      }
+      const next = shouldEnableBottomRenderAnchor({
+        visibleMessageCount: state.visibleMessageCount,
+        measuredContentHeight: state.contentHeight,
+        viewportHeight: state.viewportHeight,
+        bottomPadding: state.bottomPadding,
+        currentlyAnchored: state.enabled,
+      })
+      if (next !== state.enabled) {
+        state.enabled = next
+        const currentKey = state.listKey
+        setAnchorState((prev) =>
+          prev.listKey === currentKey && prev.enabled === next ? prev : { listKey: currentKey, enabled: next },
+        )
+      }
+    },
+    [],
+  )
+
+  return {
+    canAnchorFromBottom: effectiveEnabled,
+    reportListMetrics,
+  }
 }
 
 /**

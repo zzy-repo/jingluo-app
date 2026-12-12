@@ -83,5 +83,13 @@ test('#307 Android opens an allowlisted HTTPS destination without claiming payme
   const verified = await port.verifyPayment({ orderId: 'server-paid' })
   assert.equal(verified.status, 'paid')
   assert.match(layout, /checkoutAllowedHosts: endpointsConfig\.pay\.checkoutAllowedHosts/)
+  assert.match(layout, /directCheckoutUrl: endpointsConfig\.pay\.cardShopUrl/)
   assert.match(read('apps/mobile/src/shell/adapters/productionAssembly.ts'), /result\.data\.orders\.find\(\(order\) => order\.orderId === orderId\)/)
+
+  assert.equal(endpoints.pay.cardShopUrl, 'https://wzyp.cn/shop/DIWOOHLR')
+  const shopParsed = new URL(endpoints.pay.cardShopUrl)
+  assert.equal(shopParsed.protocol, 'https:')
+  assert.ok(endpoints.pay.checkoutAllowedHosts.includes(shopParsed.host))
+  assert.deepEqual(await port.openPayPage({ orderId: 'pay-link', url: endpoints.pay.cardShopUrl }), { opened: true })
+  assert.equal(openedUrls.at(-1), endpoints.pay.cardShopUrl)
 })

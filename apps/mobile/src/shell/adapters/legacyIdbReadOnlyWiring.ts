@@ -252,6 +252,13 @@ export type LegacyIdbReadOnlyWiringOptions = {
   readonly onOversize?: NonNullable<Parameters<typeof createLegacyIdbWebViewExchange>[0]['onOversize']>
   /** 当目标位置 LevelDB 字节数超过该阈值且配置了 onOversize 时，直接触发流式降级而不先开 getAll() WebView。 */
   readonly preferStagedAboveBytes?: number
+  /**
+   * 本机是否已建立过 2.0 安装（已有历史全新安装收据或已核验存在 `jingluo-main.db`）。
+   * 仅在全部已知 WebView 布局均完整扫描且确认无任何旧壳残留（`legacyResidue === 'absent'`）时，
+   * 允许覆盖升级（`lastUpdateTimeMs > firstInstallTimeMs`）或后建空 `app_webview` 目录确认目录身份，
+   * 绝不影响 `checked-found`（如华为 `app_hws_webview` 补查）或任何 `unreadable`/`not-inspected` 的失败关闭。
+   */
+  readonly priorInstallEstablished?: () => Promise<boolean> | boolean
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -398,6 +405,7 @@ export const readLegacyNativeEvidence = async (
   native: LegacyIdbEvidenceSource | null,
   expected: LegacyIdbReadOnlyWiringOptions['expected'],
   nativeReadOrigin?: string,
+  options?: { readonly priorInstallEstablished?: boolean },
 ): Promise<LegacyNativeEvidenceRead> => {
   if (native === null) {
     return {
@@ -485,12 +493,25 @@ export const readLegacyNativeEvidence = async (
     legacyResidue === 'absent' && rawLocations.every(entry => isRecord(entry) && entry['exists'] === false) &&
     LEGACY_IDB_KNOWN_LOCATION_IDS.every(id => locations.some(report => report.locationId === id)) &&
     locations.every(report => LEGACY_IDB_KNOWN_LOCATION_IDS.includes(report.locationId))
+  // 已落有 2.0 安装收据或已核验存在 `jingluo-main.db` 的老用户覆盖升级到新版时：
+  // 只要全部已知 WebView 布局（含华为 `app_hws_webview`）均已完整扫描且确认 `checked-absent`，
+  // 不因覆盖升级推进了 `lastUpdateTimeMs` 或系统后建了空 `app_webview` 目录而误判 `identity-uncertain`。
+  const establishedWithoutLegacyResidue =
+    options?.priorInstallEstablished === true &&
+    raw['reportsScanLimits'] === true &&
+    firstInstallTimeMs !== undefined &&
+    (lastUpdateTimeMs === undefined || lastUpdateTimeMs >= firstInstallTimeMs) &&
+    (raw['appWebviewExists'] === false || raw['appWebviewExists'] === true) &&
+    legacyResidue === 'absent' &&
+    LEGACY_IDB_KNOWN_LOCATION_IDS.every(id => locations.some(report => report.locationId === id)) &&
+    locations.every(report => LEGACY_IDB_KNOWN_LOCATION_IDS.includes(report.locationId) && report.status === 'checked-absent')
 
   const identity: LegacyDataDirIdentityEvidence = {
     packageNameMatchesLegacy: packageName !== '' && packageName === expected.packageName,
     signingCertMatchesLegacy: /^[0-9a-f]{64}$/.test(certSha256) && certSha256 === expectedCert,
     // 消费方以这一位判断「能否确认目录身份」；全新安装例外只在全部布局确实不存在时成立。
-    dataDirInheritedFromEarlierInstall: predatesInstall || canVerifyExistingDb || pristineInstall,
+    dataDirInheritedFromEarlierInstall:
+      predatesInstall || canVerifyExistingDb || pristineInstall || establishedWithoutLegacyResidue,
     legacyResidue,
   }
 
@@ -570,8 +591,20 @@ export const createLegacyIdbReadOnlyAccessFromNative = (
 
   const evidence = async (): Promise<LegacyNativeEvidenceRead> => {
     if (cached === null) {
-      cached = await readLegacyNativeEvidence(options.native, options.expected,
-        options.exchange === null && typeof nativeRead === 'function' ? webViewOrigin : undefined)
+      let established = false
+      if (options.priorInstallEstablished !== undefined) {
+        try {
+          established = (await options.priorInstallEstablished()) === true
+        } catch {
+          established = false
+        }
+      }
+      cached = await readLegacyNativeEvidence(
+        options.native,
+        options.expected,
+        options.exchange === null && typeof nativeRead === 'function' ? webViewOrigin : undefined,
+        established ? { priorInstallEstablished: true } : undefined,
+      )
     }
     return cached
   }

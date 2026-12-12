@@ -126,7 +126,6 @@ export function UnifiedAuthScreen(props: UnifiedAuthScreenProps): ReactNode {
                         keyboardType="number-pad"
                         autoComplete="one-time-code"
                         maxLength={8}
-                        paddingRight={108}
                         returnKeyType="next"
                         fillWidth
                       />

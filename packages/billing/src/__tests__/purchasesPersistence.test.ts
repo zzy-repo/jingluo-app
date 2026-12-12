@@ -387,6 +387,81 @@ test('S7: startCheckout hits GET /api/pay-link with 0 auto-retries on error, ope
   service.dispose()
 })
 
+test('directCheckoutUrl opens validated HTTPS URL directly with 0 HTTP /pay-link requests and preserves return refresh', async () => {
+  const session = createFakeSession('acc-direct', 'sk-model-direct')
+  const storage = createPersistentMemoryStorage()
+  const requests: HttpRequest[] = []
+
+  const http: HttpClientPort = {
+    requestJson: async (req): Promise<HttpOutcome> => {
+      requests.push(req)
+      if (req.url.endsWith('/api/v1/payment/orders/my')) {
+        return {
+          kind: 'response',
+          response: { status: 200, headers: {}, body: { orders: [], total: 0 } },
+        }
+      }
+      return { kind: 'network' }
+    },
+  }
+
+  const payGateway = createPayGateway({
+    http,
+    session: session.provider,
+    baseUrl: 'https://apia.ecsafe.cn',
+    timeouts: { read: 10_000, write: 20_000 },
+  })
+
+  const openedUrls: string[] = []
+  let savedOnReturn: (() => void) | null = null
+  const checkout: CheckoutPort = {
+    openCheckout: async (url, onReturn) => {
+      openedUrls.push(url)
+      savedOnReturn = onReturn
+      return { opened: true }
+    },
+  }
+
+  let balanceRefreshes = 0
+  const service = createPurchasesService({
+    payGateway,
+    session: session.provider,
+    storage,
+    checkout,
+    clock: { nowMs: () => 5_000 },
+    directCheckoutUrl: 'https://shop.ecsafe.cn/shop/DEMO',
+    onBalanceRefreshRequested: async () => {
+      balanceRefreshes += 1
+    },
+  })
+
+  const okRes = await service.startCheckout()
+  assert.equal(okRes.ok, true)
+  assert.deepEqual(okRes.data, { opened: true, url: 'https://shop.ecsafe.cn/shop/DEMO' })
+  assert.deepEqual(openedUrls, ['https://shop.ecsafe.cn/shop/DEMO'])
+  assert.equal(requests.filter((r) => r.url.includes('pay-link')).length, 0)
+  assert.ok(savedOnReturn !== null)
+
+  await service.handleCheckoutReturn()
+  assert.equal(balanceRefreshes, 1)
+  assert.equal(requests.filter((r) => r.url.endsWith('/api/v1/payment/orders/my')).length, 1)
+  service.dispose()
+
+  const invalidService = createPurchasesService({
+    payGateway,
+    session: session.provider,
+    storage,
+    checkout,
+    clock: { nowMs: () => 5_000 },
+    directCheckoutUrl: 'http://shop.ecsafe.cn/insecure',
+    onBalanceRefreshRequested: async () => undefined,
+  })
+  const invalidRes = await invalidService.startCheckout()
+  assert.deepEqual(invalidRes, { ok: true, data: { opened: false, reason: 'invalidUrl' } })
+  assert.equal(openedUrls.length, 1)
+  invalidService.dispose()
+})
+
 test('Review Focus #3 & #5: account switch mid-flight discards stale orders, and null model key returns no_model_key with 0 HTTP calls', async () => {
   const session = createFakeSession('acc-A', null)
   const storage = createPersistentMemoryStorage()

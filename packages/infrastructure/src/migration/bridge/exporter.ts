@@ -416,8 +416,9 @@ const healHistoricalSessionRow = (
   }
 
   const effectiveParent = new Map<string, string | null>()
-  const parentOverrides = new Map<string, null>()
-  for (const msg of messageRows) {
+  const parentOverrides = new Map<string, string | null>()
+  for (let index = 0; index < messageRows.length; index += 1) {
+    const msg = messageRows[index]!
     const mid = msg.id as string
     const rawParent = msg.parentId
     if (rawParent === undefined || rawParent === null) {
@@ -425,12 +426,18 @@ const healHistoricalSessionRow = (
       continue
     }
     if (typeof rawParent !== 'string' || rawParent.length === 0 || !byId.has(rawParent) || rawParent === mid) {
-      effectiveParent.set(mid, null)
-      parentOverrides.set(mid, null)
+      const prevId = index > 0 ? (messageRows[index - 1]?.id as string | undefined) : undefined
+      const canAttachToPrev = typeof prevId === 'string' && prevId.length > 0 && prevId !== mid
+      const fallbackParent = canAttachToPrev ? prevId : null
+      effectiveParent.set(mid, fallbackParent)
+      parentOverrides.set(mid, fallbackParent)
       anomalies.push({
         kind: 'dangling-parent',
         id: `${sessionId}#${mid}`,
-        detail: `消息 ${mid} 的 parentId=${String(rawParent)} 悬空或自指，已提升为根节点保留正文`,
+        detail:
+          fallbackParent === null
+            ? `消息 ${mid} 的 parentId=${String(rawParent)} 悬空或自指，已提升为根节点保留正文`
+            : `消息 ${mid} 的 parentId=${String(rawParent)} 悬空或自指，已重挂至前驱消息 ${fallbackParent} 保留对话连续性`,
       })
       continue
     }
@@ -477,6 +484,18 @@ const healHistoricalSessionRow = (
     const mid = msg.id as string
     const rawSelected = msg.selectedChildId
     if (rawSelected === undefined || rawSelected === null) {
+      const actualChildren = childrenByParent.get(mid)
+      if (actualChildren !== undefined && actualChildren.length > 0) {
+        const fallbackChild = actualChildren[actualChildren.length - 1] ?? null
+        if (fallbackChild !== null) {
+          childOverrides.set(mid, fallbackChild)
+          anomalies.push({
+            kind: 'dangling-selected-child',
+            id: `${sessionId}#${mid}`,
+            detail: `消息 ${mid} 的 selectedChildId 缺失但存在子节点，已自愈为 ${fallbackChild}`,
+          })
+        }
+      }
       continue
     }
     if (
@@ -527,6 +546,17 @@ const healHistoricalSessionRow = (
         kind: 'dangling-root',
         id: sessionId,
         detail: `会话 ${sessionId} 的 rootMessageId=${String(rawRoot)} 指向不存在的消息，已自愈为 ${String(repairedRoot)}`,
+      })
+    }
+  } else if (rawRoot === null && messageRows.length > 0) {
+    const firstRoot = messageRows.find((msg) => (effectiveParent.get(msg.id as string) ?? null) === null)
+    const repairedRoot = typeof firstRoot?.id === 'string' ? firstRoot.id : null
+    if (repairedRoot !== null) {
+      patched = { ...patched, rootMessageId: repairedRoot }
+      anomalies.push({
+        kind: 'dangling-root',
+        id: sessionId,
+        detail: `会话 ${sessionId} 的 rootMessageId 为 null 但包含 ${messageRows.length} 条消息，已自愈为 ${repairedRoot}`,
       })
     }
   }

@@ -328,3 +328,89 @@ test('单轮廓液态玻璃零错位门禁：严禁半高内嵌圆角蒙版、�
   )
   assert.match(tokenUsageSource, /isLiquidGlass\s*\?\s*\{\s*backgroundColor:\s*'transparent',\s*borderWidth:\s*0,/, '本轮消耗额度外层容器在液态玻璃下必须设 borderWidth: 0 由 GlassSurface 唯一承担圆角描边')
 })
+
+test('登录/认证与弹层顶栏自适应 Flex 布局 + 软键盘未补偿偏移避让：彻底根除固定坐标遮盖与聚焦框裁剪', async () => {
+  const [authParts, authClassic, unifiedAuth, registerScreen, dialogShell, dialogClassic] = await Promise.all([
+    readFile(path.join(ROOT, 'apps/mobile/src/presentation/accounts/AuthGateParts.tsx'), 'utf8'),
+    readFile(path.join(ROOT, 'apps/mobile/src/presentation/accounts/AuthGatePartsClassic.tsx'), 'utf8'),
+    readFile(path.join(ROOT, 'apps/mobile/src/presentation/accounts/UnifiedAuthScreen.tsx'), 'utf8'),
+    readFile(path.join(ROOT, 'apps/mobile/src/presentation/accounts/RegisterScreen.tsx'), 'utf8'),
+    readFile(path.join(ROOT, 'packages/ui-native/src/settings/SettingsDialogShell.tsx'), 'utf8'),
+    readFile(path.join(ROOT, 'packages/ui-native/src/settings/SettingsDialogShellClassic.tsx'), 'utf8'),
+  ])
+
+  for (const [label, content] of [
+    ['AuthGateParts.tsx', authParts],
+    ['AuthGatePartsClassic.tsx', authClassic],
+  ]) {
+    assert.doesNotMatch(content, /position:\s*'absolute'/, `${label} 不得使用绝对定位硬编码密码眼标或获取验证码坐标`)
+    assert.doesNotMatch(content, /boxShadow:/, `${label} 输入框不得使用盒外 boxShadow 聚焦环以免被父容器顶边裁切`)
+    assert.match(content, /inputTrailingSlot/, `${label} 尾部控件必须通过 Flex trailing 槽位同行自适应排布`)
+  }
+
+  assert.doesNotMatch(unifiedAuth, /paddingRight=\{108\}/, 'UnifiedAuthScreen 验证码框不得硬编码 paddingRight={108}')
+  assert.doesNotMatch(registerScreen, /paddingRight=\{108\}/, 'RegisterScreen 验证码框不得硬编码 paddingRight={108}')
+  assert.match(authParts, /!isMorphing \|\| reducedMotion \|\| stageHeight\.value <= 0/, 'SharedAuthCard 静止态必须释放固定像素高度与 overflow 裁剪')
+  assert.doesNotMatch(dialogShell, /backOrb:\s*\{[\s\S]*?position:\s*'absolute'/, 'SettingsDialogShell 顶栏返回球必须走三栏 Flex 自适应布局')
+  assert.doesNotMatch(dialogShell, /closeOrb:\s*\{[\s\S]*?position:\s*'absolute'/, 'SettingsDialogShell 顶栏关闭球必须走三栏 Flex 自适应布局')
+  assert.match(dialogShell, /uncompensatedKeyboardInset/, 'SettingsDialogShell 必须计算未补偿软键盘高度以避免双扣并保障全高面板滚动避让')
+  assert.match(dialogClassic, /uncompensatedKeyboardInset/, 'SettingsDialogShellClassic 必须同步保障软键盘底部滚动留白')
+})
+
+test('新会话/短对话防空白推顶与防滚动卡死 + 消息气泡液态玻璃材质门禁', async () => {
+  const { shouldEnableBottomRenderAnchor } = await loadTsModule(
+    'apps/mobile/src/presentation/chat/useInitialBottomReady.ts',
+  )
+
+  // 1. 新建 1 轮短会话（"你好" -> "你好呀"，总高 500dp < 视口 852dp）：严禁开启 startRenderingFromBottom 产生 516dp 顶部假空白
+  assert.equal(
+    shouldEnableBottomRenderAnchor({
+      visibleMessageCount: 2,
+      measuredContentHeight: 500,
+      viewportHeight: 852,
+      bottomPadding: 164,
+      currentlyAnchored: false,
+    }),
+    false,
+  )
+
+  // 2. 4 条短消息未撑满视口（items + top = 760 - 164 = 596dp < 852dp）：严禁开启 startRenderingFromBottom
+  assert.equal(
+    shouldEnableBottomRenderAnchor({
+      visibleMessageCount: 4,
+      measuredContentHeight: 760,
+      viewportHeight: 852,
+      bottomPadding: 164,
+      currentlyAnchored: false,
+    }),
+    false,
+  )
+
+  // 3. 多轮长会话真正超出视口（items + top = 1420 - 164 = 1256dp >= 852 + 8）：安全开启贴底锚定且 FlashList adjustmentMargin 恒为 0
+  assert.equal(
+    shouldEnableBottomRenderAnchor({
+      visibleMessageCount: 10,
+      measuredContentHeight: 1420,
+      viewportHeight: 852,
+      bottomPadding: 164,
+      currentlyAnchored: false,
+    }),
+    true,
+  )
+
+  const [workbench, workbenchClassic, chatBubble, messageBubble, adapterSrc] = await Promise.all([
+    readFile(path.join(ROOT, 'apps/mobile/src/presentation/chat/ChatWorkbench.tsx'), 'utf8'),
+    readFile(path.join(ROOT, 'apps/mobile/src/presentation/chat/ChatWorkbenchClassic.tsx'), 'utf8'),
+    readFile(path.join(ROOT, 'packages/ui-native/src/components/ChatBubble.tsx'), 'utf8'),
+    readFile(path.join(ROOT, 'packages/ui-native/src/chat/MessageBubble.tsx'), 'utf8'),
+    readFile(path.join(ROOT, 'apps/mobile/src/shell/adapters/glassSurfaceAdapter.tsx'), 'utf8'),
+  ])
+
+  assert.match(workbench, /if \(pinned && canAnchorFromBottom\) return \{ startRenderingFromBottom: true \}/)
+  assert.match(workbenchClassic, /if \(pinned && canAnchorFromBottom\) return \{ startRenderingFromBottom: true \}/)
+  assert.doesNotMatch(workbench, /\[pinned,\s*messageCount,\s*props\.historySessionId/, '被动滚过贴底阈值不得触发同步 scrollToBottomImmediate 抢夺手势')
+
+  assert.match(chatBubble, /<GlassSurface[\s\S]*?variant="capsule"[\s\S]*?material="clear"/, '液态玻璃主题下用户消息气泡必须挂载 GlassSurface 实时折射/冰霜胶囊')
+  assert.match(messageBubble, /<GlassSurface[\s\S]*?variant="capsule"[\s\S]*?material="clear"/, '独立 MessageBubble 在液态玻璃主题下必须同步支持 GlassSurface')
+  assert.match(adapterSrc, /targetId:\s*scopeMode === 'inside-list' \? 'chat-backdrop' : 'chat-primary'[\s\S]*?allowDomBackdrop:\s*true/, 'ChatGlassViewport 必须对列表内消息气泡同时开启原生 chat-backdrop 与 DOM 冰霜模糊')
+})

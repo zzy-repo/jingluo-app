@@ -57,6 +57,8 @@ export interface PurchasesServiceDeps {
   }) => void
   readonly onBillingAnomaly?: OnBillingAnomaly
   readonly allowFakeCheckoutForTests?: boolean
+  /** 固定卡密购买页直跳 URL（未传或为空时走 `payGateway.fetchPayLink()`） */
+  readonly directCheckoutUrl?: string
 }
 
 export type StartCheckoutData =
@@ -283,17 +285,25 @@ export const createPurchasesService = (deps: PurchasesServiceDeps): PurchasesSer
       const gen = generation
       inFlightCheckout = true
       try {
-        const linkRes = await deps.payGateway.fetchPayLink()
-        if (gen !== generation) {
-          return { ok: false, error: cancelledError }
-        }
-        if (!linkRes.ok) {
-          return linkRes
+        let targetUrl: string
+        const directUrl =
+          typeof deps.directCheckoutUrl === 'string' ? deps.directCheckoutUrl.trim() : ''
+        if (directUrl.length > 0) {
+          targetUrl = directUrl
+        } else {
+          const linkRes = await deps.payGateway.fetchPayLink()
+          if (gen !== generation) {
+            return { ok: false, error: cancelledError }
+          }
+          if (!linkRes.ok) {
+            return linkRes
+          }
+          targetUrl = linkRes.data.url
         }
 
         let validatedUrl: string
         try {
-          validatedUrl = requireHttpsPayUrl(linkRes.data.url)
+          validatedUrl = requireHttpsPayUrl(targetUrl)
         } catch (error) {
           if (error instanceof InvalidPayUrlError) {
             return { ok: true, data: { opened: false, reason: 'invalidUrl' } }

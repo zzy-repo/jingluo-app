@@ -23,7 +23,8 @@ import { memo, type ReactElement } from 'react'
 import { StyleSheet, View } from 'react-native'
 
 import { itemTestId, TEST_IDS } from '../testIDs.js'
-import { useTokens } from '../theme/useTokens.js'
+import { useTokens, useUiTheme } from '../theme/useTokens.js'
+import { GlassSurface } from '../components/GlassSurface.js'
 import { AppText, type TextTone } from '../components/Text.js'
 import { StreamCursor } from './StreamCursor.js'
 
@@ -76,11 +77,37 @@ const StreamTail = memo(function StreamTail(props: { readonly chunk: string; rea
 
 function MessageBubbleImpl(props: MessageBubbleProps) {
   const tokens = useTokens()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
+  const isDark = tokens.scheme === 'dark'
   const mine = props.role === 'user'
   const showCursor = props.status === 'streaming' || props.status === 'pending'
-  const tone: TextTone = mine ? 'onAccent' : 'primary'
+  const tone: TextTone = mine && !isLiquidGlass ? 'onAccent' : 'primary'
   const body = props.renderText !== undefined ? props.renderText(props.text) : null
   const tail = props.streamTail !== undefined && props.streamTail !== '' ? props.streamTail : undefined
+  const inner = (
+    <>
+      {body ?? (
+        <AppText variant="body" tone={tone} selectable>
+          <CommittedText text={props.text} tone={tone} />
+          {tail !== undefined ? <StreamTail chunk={tail} tone={tone} /> : null}
+        </AppText>
+      )}
+      {showCursor ? (
+        <View style={styles.cursorRow}>
+          <StreamCursor accessibilityLabel={props.streamingLabel} />
+        </View>
+      ) : null}
+      {props.statusLabel != null && props.status !== 'done' ? (
+        <AppText
+          variant="caption"
+          tone={props.status === 'error' ? 'danger' : mine && !isLiquidGlass ? 'onAccent' : 'muted'}
+          testID={TEST_IDS.chat.messageStatus}
+        >
+          {props.statusLabel}
+        </AppText>
+      ) : null}
+    </>
+  )
   return (
     <View
       testID={itemTestId('chat', 'bubble', props.id)}
@@ -90,40 +117,49 @@ function MessageBubbleImpl(props: MessageBubbleProps) {
         { paddingHorizontal: tokens.space.lg, paddingVertical: tokens.space.xs },
       ]}
     >
-      <View
-        style={[
-          styles.bubble,
-          {
-            backgroundColor: mine ? tokens.color.accent : tokens.color.bgElevated,
-            borderColor: tokens.color.border,
-            borderRadius: tokens.radius.lg,
-            paddingHorizontal: tokens.space.md,
-            paddingVertical: tokens.space.sm,
-            gap: tokens.space.xxs,
-          },
-        ]}
-      >
-        {body ?? (
-          <AppText variant="body" tone={tone} selectable>
-            <CommittedText text={props.text} tone={tone} />
-            {tail !== undefined ? <StreamTail chunk={tail} tone={tone} /> : null}
-          </AppText>
-        )}
-        {showCursor ? (
-          <View style={styles.cursorRow}>
-            <StreamCursor accessibilityLabel={props.streamingLabel} />
-          </View>
-        ) : null}
-        {props.statusLabel != null && props.status !== 'done' ? (
-          <AppText
-            variant="caption"
-            tone={props.status === 'error' ? 'danger' : mine ? 'onAccent' : 'muted'}
-            testID={TEST_IDS.chat.messageStatus}
-          >
-            {props.statusLabel}
-          </AppText>
-        ) : null}
-      </View>
+      {isLiquidGlass ? (
+        <GlassSurface
+          variant="capsule"
+          material="clear"
+          radius={tokens.radius.bubble}
+          tintColor={
+            mine
+              ? (isDark ? 'rgba(44, 44, 48, 0.66)' : 'rgba(241, 242, 246, 0.66)')
+              : (isDark ? 'rgba(34, 34, 38, 0.62)' : 'rgba(255, 255, 255, 0.72)')
+          }
+          fallbackBackgroundColor={
+            mine
+              ? (isDark ? 'rgba(42, 42, 46, 0.80)' : 'rgba(243, 244, 247, 0.84)')
+              : (isDark ? 'rgba(32, 32, 36, 0.76)' : 'rgba(250, 250, 252, 0.86)')
+          }
+          borderColor={isDark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(0, 0, 0, 0.075)'}
+          style={[
+            styles.liquidBubble,
+            {
+              paddingHorizontal: tokens.space.md,
+              paddingVertical: tokens.space.sm,
+            },
+          ]}
+        >
+          <View style={{ zIndex: 1, gap: tokens.space.xxs }}>{inner}</View>
+        </GlassSurface>
+      ) : (
+        <View
+          style={[
+            styles.bubble,
+            {
+              backgroundColor: mine ? tokens.color.accent : tokens.color.bgElevated,
+              borderColor: tokens.color.border,
+              borderRadius: tokens.radius.lg,
+              paddingHorizontal: tokens.space.md,
+              paddingVertical: tokens.space.sm,
+              gap: tokens.space.xxs,
+            },
+          ]}
+        >
+          {inner}
+        </View>
+      )}
     </View>
   )
 }
@@ -148,6 +184,9 @@ const styles = StyleSheet.create({
     /** 单条消息最宽 86%：留出对侧空白，长中文段落才有"我/对方"的视觉区分 */
     maxWidth: '86%',
     borderWidth: 1,
+  },
+  liquidBubble: {
+    maxWidth: '86%',
   },
   cursorRow: {
     flexDirection: 'row',

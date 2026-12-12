@@ -51,6 +51,7 @@
   },
   "pay": {
     "checkoutAllowedHosts": ["wzyp.cn"],
+    "cardShopUrl": "https://wzyp.cn/shop/DIWOOHLR",
     "baseUrl": "https://test.nekoai.com.cn:18442",
     "sharedUpstream": true,
     "timeoutMs": {

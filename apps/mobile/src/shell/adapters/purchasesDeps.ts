@@ -43,6 +43,7 @@ export interface MobilePurchasesBundleInput {
   readonly payLinkMethod?: 'GET' | 'POST'
   readonly allowFakeCheckoutForTests?: boolean
   readonly onBillingAnomaly?: OnBillingAnomaly
+  readonly directCheckoutUrl?: string
 }
 
 /**
@@ -117,6 +118,7 @@ const buildPurchasesCore = (
       ? {}
       : { allowFakeCheckoutForTests: input.allowFakeCheckoutForTests }),
     ...(input.onBillingAnomaly === undefined ? {} : { onBillingAnomaly: input.onBillingAnomaly }),
+    ...(input.directCheckoutUrl === undefined ? {} : { directCheckoutUrl: input.directCheckoutUrl }),
   })
   return { service, payGateway, clock }
 }

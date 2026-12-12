@@ -31,6 +31,9 @@ object LegacyIdbEvidence {
             return mapOf("available" to false, "reason" to "data-dir-unavailable")
         }
         if (!dataDir.isDirectory) return mapOf("available" to false, "reason" to "data-dir-unavailable")
+        val canonicalDataPrefix = try { dataDir.canonicalPath + File.separator } catch (_: Exception) {
+            return mapOf("available" to false, "reason" to "data-dir-unavailable")
+        }
         val packageName = app.packageName
 
         var anyPrimaryExists = false
@@ -38,13 +41,7 @@ object LegacyIdbEvidence {
         var earliestPrimaryMtime = 0L
         for (rootName in PRIMARY_WEBVIEW_ROOTS) {
             val rootDir = File(dataDir, rootName)
-            val rootIsDir: Boolean? = try {
-                if (OsConstants.S_ISDIR(Os.lstat(rootDir.path).st_mode)) true else null
-            } catch (error: ErrnoException) {
-                if (error.errno == OsConstants.ENOENT) false else null
-            } catch (_: SecurityException) {
-                null
-            }
+            val rootIsDir: Boolean? = inspectDirectoryWithinSandbox(rootDir, canonicalDataPrefix)
             when (rootIsDir) {
                 true -> {
                     anyPrimaryExists = true
@@ -66,8 +63,8 @@ object LegacyIdbEvidence {
 
         val locations = mutableListOf<Map<String, Any?>>()
         for (rootName in PRIMARY_WEBVIEW_ROOTS) {
-            locations += locationOf(LOCATION_APP_WEBVIEW_DEFAULT, File(dataDir, "$rootName/Default/IndexedDB"), dataDir)
-            locations += locationOf(LOCATION_APP_WEBVIEW_ROOT, File(dataDir, "$rootName/IndexedDB"), dataDir)
+            locations += locationOf(LOCATION_APP_WEBVIEW_DEFAULT, File(dataDir, "$rootName/Default/IndexedDB"), canonicalDataPrefix)
+            locations += locationOf(LOCATION_APP_WEBVIEW_ROOT, File(dataDir, "$rootName/IndexedDB"), canonicalDataPrefix)
         }
 
         var siblingCount = 0
@@ -82,8 +79,8 @@ object LegacyIdbEvidence {
                     break
                 }
                 siblingCount += 1
-                locations += locationOf(LOCATION_APP_WEBVIEW_PROCESS_SUFFIXED, File(sibling, "Default/IndexedDB"), dataDir)
-                locations += locationOf(LOCATION_APP_WEBVIEW_PROCESS_SUFFIXED, File(sibling, "IndexedDB"), dataDir)
+                locations += locationOf(LOCATION_APP_WEBVIEW_PROCESS_SUFFIXED, File(sibling, "Default/IndexedDB"), canonicalDataPrefix)
+                locations += locationOf(LOCATION_APP_WEBVIEW_PROCESS_SUFFIXED, File(sibling, "IndexedDB"), canonicalDataPrefix)
             }
             if (siblingCount == 0) locations += unreadableLayout(LOCATION_APP_WEBVIEW_PROCESS_SUFFIXED, "no-such-layout")
         }
@@ -101,6 +98,36 @@ object LegacyIdbEvidence {
         )
     }
 
+    private fun isInsideCanonicalDataDir(target: File, canonicalDataPrefix: String): Boolean = try {
+        target.canonicalPath.startsWith(canonicalDataPrefix)
+    } catch (_: Exception) {
+        false
+    }
+
+    /**
+     * Allow HarmonyOS NEXT / container intra-sandbox directory symlinks whose canonical target stays
+     * strictly inside `dataDir`, while rejecting external symlinks as uncertain (`null`).
+     */
+    private fun inspectDirectoryWithinSandbox(target: File, canonicalDataPrefix: String): Boolean? = try {
+        val lstat = Os.lstat(target.path)
+        when {
+            OsConstants.S_ISDIR(lstat.st_mode) -> if (isInsideCanonicalDataDir(target, canonicalDataPrefix)) true else null
+            OsConstants.S_ISLNK(lstat.st_mode) -> {
+                if (!isInsideCanonicalDataDir(target, canonicalDataPrefix)) {
+                    null
+                } else {
+                    val resolved = Os.stat(target.path)
+                    if (OsConstants.S_ISDIR(resolved.st_mode)) true else null
+                }
+            }
+            else -> null
+        }
+    } catch (error: ErrnoException) {
+        if (error.errno == OsConstants.ENOENT) false else null
+    } catch (_: SecurityException) {
+        null
+    }
+
     private fun isSecondaryWebViewDir(name: String): Boolean {
         if (name in PRIMARY_WEBVIEW_ROOTS) return false
         val lower = name.lowercase(Locale.US)
@@ -110,20 +137,27 @@ object LegacyIdbEvidence {
             lower in EXTRA_CUSTOM_WEBVIEW_DIRS
     }
 
-    private fun locationOf(locationId: String, dir: File, dataDir: File): Map<String, Any?> {
-        val inside = try {
-            dir.canonicalFile == File(dataDir.canonicalFile, dir.relativeTo(dataDir).path) &&
-                dir.canonicalPath.startsWith(dataDir.canonicalPath + File.separator)
-        } catch (_: Exception) {
-            false
-        }
-        val stat = try {
+    private fun locationOf(locationId: String, dir: File, canonicalDataPrefix: String): Map<String, Any?> {
+        val inside = isInsideCanonicalDataDir(dir, canonicalDataPrefix)
+        val rawStat = try {
             Os.lstat(dir.path)
         } catch (error: ErrnoException) {
             if (error.errno != OsConstants.ENOENT) return uninspected(locationId, "stat-failed")
             null
         } catch (_: SecurityException) {
             return uninspected(locationId, "stat-denied")
+        }
+        val stat = if (rawStat != null && OsConstants.S_ISLNK(rawStat.st_mode) && inside) {
+            try {
+                Os.stat(dir.path)
+            } catch (error: ErrnoException) {
+                if (error.errno != OsConstants.ENOENT) return uninspected(locationId, "stat-failed")
+                null
+            } catch (_: SecurityException) {
+                return uninspected(locationId, "stat-denied")
+            }
+        } else {
+            rawStat
         }
         val exists = stat != null
         val isDirectory = stat != null && OsConstants.S_ISDIR(stat.st_mode)
@@ -138,7 +172,7 @@ object LegacyIdbEvidence {
         val entries = ArrayList<Map<String, Any?>>(children.size)
         for (child in children) {
             val files = try {
-                if (child.canonicalFile != File(dir.canonicalFile, child.name)) return unreadableAt(locationId, dir, inside)
+                if (!isInsideCanonicalDataDir(child, canonicalDataPrefix)) return unreadableAt(locationId, dir, inside)
                 child.listFiles()
             } catch (_: Exception) {
                 null
@@ -147,10 +181,15 @@ object LegacyIdbEvidence {
             var totalBytes = 0L
             for (file in files) {
                 val fileStat = try { Os.lstat(file.path) } catch (_: Exception) { return unreadableAt(locationId, dir, inside) }
-                if (OsConstants.S_ISLNK(fileStat.st_mode)) return unreadableAt(locationId, dir, inside)
-                if (OsConstants.S_ISREG(fileStat.st_mode)) {
+                val effectiveStat = if (OsConstants.S_ISLNK(fileStat.st_mode)) {
+                    if (!isInsideCanonicalDataDir(file, canonicalDataPrefix)) return unreadableAt(locationId, dir, inside)
+                    try { Os.stat(file.path) } catch (_: Exception) { return unreadableAt(locationId, dir, inside) }
+                } else {
+                    fileStat
+                }
+                if (OsConstants.S_ISREG(effectiveStat.st_mode)) {
                     leveldbFiles += 1
-                    totalBytes += fileStat.st_size
+                    totalBytes += effectiveStat.st_size
                 }
             }
             entries.add(mapOf("name" to child.name, "leveldbFiles" to leveldbFiles, "totalBytes" to totalBytes))

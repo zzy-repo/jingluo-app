@@ -210,6 +210,23 @@ export const validateConsumeAndPay = (raw) => {
 
   if (hasPay) {
     validateTimeoutGroup('pay', raw.pay.timeoutMs, ['read', 'write'], problems)
+    if (raw.pay.cardShopUrl !== undefined) {
+      if (!isNonEmptyString(raw.pay.cardShopUrl)) {
+        problems.push(`pay.cardShopUrl 必须是非空 HTTPS URL：${JSON.stringify(raw.pay.cardShopUrl)}`)
+      } else {
+        const shopUrl = parseUrl(raw.pay.cardShopUrl.trim())
+        if (!shopUrl || shopUrl.protocol !== 'https:' || shopUrl.username || shopUrl.password) {
+          problems.push(`pay.cardShopUrl 必须是合法 HTTPS URL 且不得带凭据：${raw.pay.cardShopUrl}`)
+        } else if (
+          isHostList(raw.pay.checkoutAllowedHosts) &&
+          !raw.pay.checkoutAllowedHosts.map((h) => h.trim()).includes(shopUrl.host)
+        ) {
+          problems.push(
+            `pay.cardShopUrl 的主机 ${shopUrl.host} 不在 pay.checkoutAllowedHosts [${raw.pay.checkoutAllowedHosts.join(', ')}] 白名单内`,
+          )
+        }
+      }
+    }
   }
 
   return problems

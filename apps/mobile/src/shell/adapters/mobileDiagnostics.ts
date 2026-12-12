@@ -104,6 +104,9 @@ const statusOf = (error: unknown): number | undefined => {
   return typeof status === 'number' && Number.isFinite(status) ? status : undefined
 }
 
+const isConditionalCacheHit = (method: string, status: number | undefined): boolean =>
+  status === 304 && (method === 'GET' || method === 'HEAD')
+
 /**
  * 包一层 `NetworkPort`，把每次调用记成 `net_request` →（`net_response` | `net_error`）。
  * 行为零改动：返回值 / 抛出的错误原样透传；记日志本身绝不抛（缓冲写入失败不能连累业务请求）。
@@ -123,7 +126,7 @@ export const withNetworkLog = (network: NetworkPort, buffer: MobileLogBuffer, no
     statusFrom: (value: T) => number,
   ): Promise<T> => {
     const { host, path } = describeUrl(request.url)
-    const method = request.method ?? 'GET'
+    const method = (request.method ?? 'GET').toUpperCase()
     const startedAt = now()
     safeRecord({ kind: 'net_request', msg: `${method} ${path}`, meta: { method, 'url.host': host, 'url.path': path, stage: kind } })
     try {
@@ -138,6 +141,15 @@ export const withNetworkLog = (network: NetworkPort, buffer: MobileLogBuffer, no
       return value
     } catch (error) {
       const status = statusOf(error)
+      if (isConditionalCacheHit(method, status)) {
+        safeRecord({
+          kind: 'net_response',
+          level: 'info',
+          msg: `${method} ${path} → 304`,
+          meta: { method, 'url.host': host, 'url.path': path, 'http.status': 304, durationMs: now() - startedAt },
+        })
+        throw error
+      }
       safeRecord({
         kind: 'net_error',
         level: 'error',

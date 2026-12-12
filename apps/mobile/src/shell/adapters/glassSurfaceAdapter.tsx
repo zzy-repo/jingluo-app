@@ -229,10 +229,25 @@ const renderDomBackdropGlass = (params: GlassBackdropRenderParams): ReactNode =>
     backdropFilter: `blur(${blurPx}px) saturate(135%)`,
     WebkitBackdropFilter: `blur(${blurPx}px) saturate(135%)`,
   } as unknown as ViewStyle
+  const showCapsuleCrystalSheen = params.variant === 'capsule' && params.material === 'clear'
 
   return (
     <View pointerEvents="none" style={[StyleSheet.absoluteFill, { zIndex: 0, borderRadius: params.radius, overflow: 'hidden' }, webBackdropStyle]}>
       <View pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: params.tintColor }]} />
+      {showCapsuleCrystalSheen ? (
+        <LinearGradient
+          pointerEvents="none"
+          colors={
+            params.dark
+              ? ['rgba(255, 255, 255, 0.08)', 'rgba(255, 255, 255, 0.015)', 'rgba(0, 0, 0, 0.06)']
+              : ['rgba(255, 255, 255, 0.55)', 'rgba(255, 255, 255, 0.12)', 'rgba(0, 0, 0, 0.02)']
+          }
+          locations={[0, 0.45, 1]}
+          start={{ x: 0.12, y: 0 }}
+          end={{ x: 0.88, y: 1 }}
+          style={StyleSheet.absoluteFill}
+        />
+      ) : null}
       {params.borderColor !== 'transparent' ? (
         <View
           pointerEvents="none"
@@ -706,7 +721,7 @@ export function ChatGlassViewport(props: ChatGlassViewportProps): ReactNode {
         params,
         targetId: scopeMode === 'inside-list' ? 'chat-backdrop' : 'chat-primary',
         enabled: true,
-        allowDomBackdrop: scopeMode === 'overlay',
+        allowDomBackdrop: true,
         nativeSuite,
         targetMounted,
         blurTargetRef,

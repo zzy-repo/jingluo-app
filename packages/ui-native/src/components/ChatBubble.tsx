@@ -51,6 +51,7 @@ import {
 } from 'react-native'
 
 import { Button } from './Button.js'
+import { GlassSurface } from './GlassSurface.js'
 import { ImagePreview as ImagePreviewOverlay } from './ImagePreview.js'
 import { IconCloseOutline16, IconDocumentOutline16, IconPhotoErrorFill20 } from '../icons/index.js'
 import { StreamCursor } from '../chat/StreamCursor.js'
@@ -405,8 +406,18 @@ const StreamTail = memo(function StreamTail(props: {
  * 才能做到同样的事 —— 那是状态，本组件对**域状态**保持受控（draft 只由调用方给），所以只给
  * `min/maxHeight` 边界；组件内唯一的本地状态是 #202 加的聚焦布尔（纯视觉，见下）。
  */
+const LIGHT_GLASS_BUBBLE_SHADOW: ViewStyle = {
+  shadowColor: '#000000',
+  shadowOffset: { width: 0, height: 3 },
+  shadowOpacity: 0.055,
+  shadowRadius: 10,
+  elevation: 0,
+}
+
 export function ChatBubbleEditor(props: ChatBubbleEditing): ReactElement {
   const tokens = useTokens()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
+  const isDark = tokens.scheme === 'dark'
   /**
    * #202：聚焦态用**本地**布尔表达，不进 ViewModel —— 它是纯视觉态，与 draft / 分支等域状态无关。
    * 为什么要这个布尔：旧版靠 CSS `:focus-within` 出焦点环，RN（含 Web）没有伪类可挂。
@@ -432,19 +443,8 @@ export function ChatBubbleEditor(props: ChatBubbleEditing): ReactElement {
   const canSend = props.disabled !== true && text.trim() !== ''
   // 字号 / 行高 / 字重：旧版 `.textarea` 与 `.bubble` 用同一组 `--ds-reading-*`（`:103-105`）
   const body = tokens.type.bubble
-  return (
-    <View
-      onLayout={props.onEditorSizeChange}
-      style={[
-        styles.editor,
-        {
-          backgroundColor: tokens.color.inputFill,
-          // 未聚焦不画任何环（#202：原先是无条件 2px 灰环，Web 上还叠一层浏览器黑框）；
-          // 聚焦给 1px 品牌色环，见 `EDITOR_FOCUS_RING_WIDTH` 的说明。
-          boxShadow: focused ? `0 0 0 ${EDITOR_FOCUS_RING_WIDTH}px ${tokens.color.accent}` : undefined,
-        },
-      ]}
-    >
+  const editorInner = (
+    <>
       <TextInput
         style={[
           styles.textarea,
@@ -496,6 +496,46 @@ export function ChatBubbleEditor(props: ChatBubbleEditing): ReactElement {
           onPress={() => props.onSubmit(text)}
         />
       </View>
+    </>
+  )
+  if (isLiquidGlass) {
+    return (
+      <View onLayout={props.onEditorSizeChange} style={[styles.editorWrap, isDark ? null : LIGHT_GLASS_BUBBLE_SHADOW]}>
+        <GlassSurface
+          variant="capsule"
+          material="regular"
+          radius={EDITOR_RADIUS}
+          tintColor={isDark ? 'rgba(42, 42, 46, 0.76)' : 'rgba(246, 246, 249, 0.76)'}
+          fallbackBackgroundColor={isDark ? 'rgba(40, 40, 44, 0.86)' : 'rgba(248, 248, 250, 0.88)'}
+          borderColor={
+            focused
+              ? tokens.color.accent
+              : isDark
+                ? 'rgba(255, 255, 255, 0.14)'
+                : 'rgba(0, 0, 0, 0.075)'
+          }
+          style={[
+            styles.editor,
+            focused ? { borderWidth: 1.5, borderColor: tokens.color.accent } : null,
+          ]}
+        >
+          <View style={styles.liquidBubbleContent}>{editorInner}</View>
+        </GlassSurface>
+      </View>
+    )
+  }
+  return (
+    <View
+      onLayout={props.onEditorSizeChange}
+      style={[
+        styles.editor,
+        {
+          backgroundColor: tokens.color.inputFill,
+          boxShadow: focused ? `0 0 0 ${EDITOR_FOCUS_RING_WIDTH}px ${tokens.color.accent}` : undefined,
+        },
+      ]}
+    >
+      {editorInner}
     </View>
   )
 }
@@ -676,6 +716,8 @@ function MessageImageThumb(props: {
  */
 function MessageDocCard(props: { readonly file: ChatBubbleFile }): ReactElement {
   const tokens = useTokens()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
+  const isDark = tokens.scheme === 'dark'
   const failed = props.file.state === 'failed'
   const pending = props.file.state === 'pending'
   const detail = failed
@@ -686,15 +728,8 @@ function MessageDocCard(props: { readonly file: ChatBubbleFile }): ReactElement 
       ]
         .filter((part) => part !== '')
         .join(' ')
-  return (
-    <View
-      testID={itemTestId('chat', 'file', props.file.id)}
-      accessibilityLabel={props.file.name}
-      style={[
-        styles.fileCard,
-        { backgroundColor: pending ? tokens.color.inputFill : tokens.color.bg },
-      ]}
-    >
+  const docInner = (
+    <>
       <View style={styles.fileCardIcon}>
         <IconDocumentOutline16 color={tokens.color.textMuted} />
       </View>
@@ -714,6 +749,42 @@ function MessageDocCard(props: { readonly file: ChatBubbleFile }): ReactElement 
           </Text>
         )}
       </View>
+    </>
+  )
+  if (isLiquidGlass) {
+    return (
+      <View accessibilityLabel={props.file.name} style={isDark ? null : LIGHT_GLASS_BUBBLE_SHADOW}>
+        <GlassSurface
+          testID={itemTestId('chat', 'file', props.file.id)}
+          variant="capsule"
+          material="clear"
+          radius={FILE_CARD_RADIUS}
+          tintColor={isDark ? 'rgba(44, 44, 48, 0.66)' : 'rgba(243, 244, 247, 0.68)'}
+          fallbackBackgroundColor={isDark ? 'rgba(42, 42, 46, 0.78)' : 'rgba(245, 245, 248, 0.82)'}
+          borderColor={
+            failed
+              ? tokens.color.danger
+              : isDark
+                ? 'rgba(255, 255, 255, 0.14)'
+                : 'rgba(0, 0, 0, 0.075)'
+          }
+          style={styles.fileCard}
+        >
+          <View style={styles.fileCardLiquidRow}>{docInner}</View>
+        </GlassSurface>
+      </View>
+    )
+  }
+  return (
+    <View
+      testID={itemTestId('chat', 'file', props.file.id)}
+      accessibilityLabel={props.file.name}
+      style={[
+        styles.fileCard,
+        { backgroundColor: pending ? tokens.color.inputFill : tokens.color.bg },
+      ]}
+    >
+      {docInner}
     </View>
   )
 }
@@ -850,20 +921,48 @@ function ChatBubbleImpl(props: ChatBubbleProps) {
   const surface: ViewStyle = mine
     ? {
         maxWidth: mineMaxWidth,
-        ...(isLiquidGlass
-          ? {
-              backgroundColor: isDark ? 'rgba(255, 255, 255, 0.085)' : 'rgba(244, 244, 245, 0.92)',
-              borderWidth: StyleSheet.hairlineWidth,
-              borderColor: isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(0, 0, 0, 0.04)',
-            }
-          : {
-              backgroundColor: tokens.color.bubbleMine,
-            }),
+        backgroundColor: tokens.color.bubbleMine,
         borderRadius: tokens.radius.bubble,
         paddingVertical: BUBBLE_PADDING_VERTICAL,
         paddingHorizontal: BUBBLE_PADDING_HORIZONTAL,
       }
     : { paddingBottom: ASSISTANT_BODY_PADDING_BOTTOM }
+  const bubbleInnerNodes = (
+    <>
+      {waiting ? (
+        <View style={[styles.cursorRow, { height: body.lineHeight }]}>
+          <StreamCursor accessibilityLabel={props.streamingLabel} />
+        </View>
+      ) : content ?? (mine ? (
+        <Text selectable style={[styles.textMine, { fontSize: body.fontSize, lineHeight: body.lineHeight, color: textColor }]}>
+          {props.text}
+        </Text>
+      ) : (
+        <Text selectable style={{ fontSize: body.fontSize, lineHeight: body.lineHeight, color: textColor }}>
+          <CommittedBody
+            text={props.text}
+            fontSize={body.fontSize}
+            lineHeight={body.lineHeight}
+            color={textColor}
+          />
+          {tail === undefined ? null : (
+            <StreamTail chunk={tail} fontSize={body.fontSize} lineHeight={body.lineHeight} color={textColor} />
+          )}
+        </Text>
+      ))}
+      {props.statusLabel != null && props.status !== 'done' ? (
+        <Text
+          testID={TEST_IDS.chat.messageStatus}
+          style={[
+            tokens.type.caption,
+            { color: props.status === 'error' ? tokens.color.danger : tokens.color.textMuted },
+          ]}
+        >
+          {props.statusLabel}
+        </Text>
+      ) : null}
+    </>
+  )
   return (
     <View
       testID={itemTestId('chat', 'bubble', props.id)}
@@ -897,40 +996,36 @@ function ChatBubbleImpl(props: ChatBubbleProps) {
         />
       ) : null}
       {props.editing === undefined ? (
-        <View style={[mine ? null : styles.textTheirs, surface, { gap: tokens.space.xxs }]}>
-          {waiting ? (
-            <View style={[styles.cursorRow, { height: body.lineHeight }]}>
-              <StreamCursor accessibilityLabel={props.streamingLabel} />
-            </View>
-          ) : content ?? (mine ? (
-            <Text selectable style={[styles.textMine, { fontSize: body.fontSize, lineHeight: body.lineHeight, color: textColor }]}>
-              {props.text}
-            </Text>
-          ) : (
-            <Text selectable style={{ fontSize: body.fontSize, lineHeight: body.lineHeight, color: textColor }}>
-              <CommittedBody
-                text={props.text}
-                fontSize={body.fontSize}
-                lineHeight={body.lineHeight}
-                color={textColor}
-              />
-              {tail === undefined ? null : (
-                <StreamTail chunk={tail} fontSize={body.fontSize} lineHeight={body.lineHeight} color={textColor} />
-              )}
-            </Text>
-          ))}
-          {props.statusLabel != null && props.status !== 'done' ? (
-            <Text
-              testID={TEST_IDS.chat.messageStatus}
-              style={[
-                tokens.type.caption,
-                { color: props.status === 'error' ? tokens.color.danger : tokens.color.textMuted },
-              ]}
+        mine && isLiquidGlass ? (
+          <View
+            style={[
+              styles.liquidBubbleShadowWrap,
+              { maxWidth: mineMaxWidth, borderRadius: tokens.radius.bubble },
+              isDark ? null : LIGHT_GLASS_BUBBLE_SHADOW,
+            ]}
+          >
+            <GlassSurface
+              variant="capsule"
+              material="clear"
+              radius={tokens.radius.bubble}
+              tintColor={isDark ? 'rgba(44, 44, 48, 0.66)' : 'rgba(241, 242, 246, 0.66)'}
+              fallbackBackgroundColor={isDark ? 'rgba(42, 42, 46, 0.80)' : 'rgba(243, 244, 247, 0.84)'}
+              borderColor={isDark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(0, 0, 0, 0.075)'}
+              style={{
+                paddingVertical: BUBBLE_PADDING_VERTICAL,
+                paddingHorizontal: BUBBLE_PADDING_HORIZONTAL,
+              }}
             >
-              {props.statusLabel}
-            </Text>
-          ) : null}
-        </View>
+              <View style={[styles.liquidBubbleContent, { gap: tokens.space.xxs }]}>
+                {bubbleInnerNodes}
+              </View>
+            </GlassSurface>
+          </View>
+        ) : (
+          <View style={[mine ? null : styles.textTheirs, surface, { gap: tokens.space.xxs }]}>
+            {bubbleInnerNodes}
+          </View>
+        )
       ) : (
         // 旧版是三元互斥（`UserMessage.tsx:216` `editing ? <editor> : <>bubble + bottom</>`）
         <ChatBubbleEditor {...props.editing} />
@@ -1114,6 +1209,23 @@ const styles = StyleSheet.create({
    * `width: 100%` / `box-sizing: border-box` / `border-radius: 22px` / `overflow: hidden`
    * （底色与 `box-shadow` 由 token 在渲染时给）。
    */
+  liquidBubbleShadowWrap: {
+    flexShrink: 1,
+  },
+  liquidBubbleContent: {
+    zIndex: 1,
+  },
+  fileCardLiquidRow: {
+    zIndex: 1,
+    flex: 1,
+    minWidth: 0,
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  editorWrap: {
+    width: '100%',
+    borderRadius: EDITOR_RADIUS,
+  },
   editor: {
     width: '100%',
     borderRadius: EDITOR_RADIUS,

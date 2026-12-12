@@ -49,9 +49,12 @@ pnpm run preview:web
 - **Docker + Caddy 自动 HTTPS 部署**：修改 `deploy/web/Caddyfile` 中的域名后，在 `deploy/web/` 目录运行 `docker compose up -d --build`。
 - **Nginx 部署**：将 `dist-web/` 部署到站点目录，参考 `deploy/web/nginx.conf` 配置 `/api/v1/`、`/v1/`（保持 `proxy_buffering off;`）与 `/compact-api/` 同源转发。
 
-## 最新上游同步（PR #350–#358 已集成）
+## 最新上游同步（PR #350–#361 已集成）
 
 - **Liquid Glass 3.0 / Classic 双主题实时切换**：完整同步双主题 UI 架构，Web 端通过原生 CSS `backdrop-filter` / `-webkit-backdrop-filter` 与渐隐边缘遮罩（`mask-image`）呈现液态玻璃折射质感，同时零原生 Android 视图依赖。
 - **官方与第三方全协议流式网关**：同步 DeepSeek 官方渠道（`/anthropic/v1/messages` 流式 SSE）、第三方 OpenAI（`/v1/responses` 首包前无损自动回退 `/v1/chat/completions` 并持久化端点偏好）及第三方 Anthropic（`/v1/messages` 流式与 Web CORS 头自适应重试）多协议支持。
 - **流式切后台即时刷盘与超大会话提速**：Web 装配接入 `AppState` 可见性桥接，手机锁屏或切换标签页时立即触发 `flushCheckpoints()` 刷入 `wa-sqlite`；同步 9,500+ 消息超大会话投影缓存与分块结构共享优化。
 - **OPFS 磁盘流式归档防 OOM 与瞬态锁自愈**：`deliverArchiveZipStream` 在 Web 端优先直写 OPFS `.export-tmp/` 生成磁盘映射 `File` 再触发下载或系统分享（JS 堆内存 O(1)）；`WaSqliteDriver` 对齐 `SQLITE_BUSY` 指数退避重试与启动暂态锁自动恢复。
+- **卡密商城新标签页直跳与回跳查单协同（PR #359）**：同步 `config/endpoints.json` 的 `pay.cardShopUrl`（`wzyp.cn` 店铺直跳），Web 端优先通过 `window.open(..., '_blank', 'noopener,noreferrer')` 打开收银台并在切回标签页时自动触发查单核验。
+- **自适应登录/弹层布局、短会话防滚动卡死与消息气泡液态玻璃化（PR #360）**：同步登录与设置弹层在窄屏/桌面视口下的自适应布局、短会话列表滚动解锁及消息气泡 Liquid Glass 光学材质。
+- **历史消息树断链自愈与多行提示词滑动修复（PR #361）**：同步旧库导出器、SQLite 会话仓储与消息树投影的断链自愈（自动修复缺失 `selectedChildId`、悬空 `parentId`、`null` 根节点与过期 `__activeHistoryTipV1`），保障 Web 升级与三件套导入会话 100% 恢复完整对话链；同时修复聊天设置弹层多行自定义提示词手势冲突与 HTTP `304` 协商缓存诊断识别。

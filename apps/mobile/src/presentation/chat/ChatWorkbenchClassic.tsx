@@ -70,7 +70,7 @@ import { computeEditingEnsureVisibleOffset } from './editingViewportAnchor.js'
 import { createKeyboardViewportFollow } from './keyboardViewportFollow.js'
 import type { useChatDrawerTransition } from './useChatDrawerTransition.js'
 import { useAvailableChatHeight, useChatHistoryWindow } from './useChatHistoryWindow.js'
-import { BOTTOM_REVEAL_FADE_MS, useInitialBottomReady, useSessionListResetKey } from './useInitialBottomReady.js'
+import { BOTTOM_REVEAL_FADE_MS, useBottomAnchorEligibility, useInitialBottomReady, useSessionListResetKey } from './useInitialBottomReady.js'
 import { useChatReplyExtras, type UseChatReplyExtrasInput } from './useChatReplyExtras.js'
 import type { CompactionBarPorts } from './useCompactionBar.js'
 import { V1_UI_COPY } from './v1UiCopy.js'
@@ -663,6 +663,12 @@ export function ClassicChatWorkbench(props: ChatWorkbenchProps): ReactNode {
   }, [editing, reducedMotion])
   const fallbackChatHeight = Math.max(300, windowHeight - (props.insets?.top ?? 0) - (props.insets?.bottom ?? 0) - 120)
   const { availableChatHeight, onRegionHeightChange } = useAvailableChatHeight(fallbackChatHeight)
+  const { canAnchorFromBottom, reportListMetrics } = useBottomAnchorEligibility(
+    listKey,
+    visibleMessages.length,
+    availableChatHeight,
+    view.empty ? 0 : tokens.space.xl,
+  )
   const regionHeightRef = useRef(0)
   const ensureEditingFrameRef = useRef<number | null>(null)
   const lastComposerHeightRef = useRef<number>(0)
@@ -716,6 +722,7 @@ export function ClassicChatWorkbench(props: ChatWorkbenchProps): ReactNode {
     if (editing && props.keyboardVisible === true) scheduleEnsureEditingVisible()
   }, [editing, props.keyboardVisible, scheduleEnsureEditingVisible])
   const handleDragRegionHeightChange = (height: number) => {
+    reportListMetrics({ viewportHeight: height })
     regionHeightRef.current = height
     onRegionHeightChange(height)
     if (editingRef.current) {
@@ -726,6 +733,7 @@ export function ClassicChatWorkbench(props: ChatWorkbenchProps): ReactNode {
     keyboardFollow.layout(height)
   }
   const handleListContentSizeChange = (_width: number, height: number): void => {
+    reportListMetrics({ contentHeight: height })
     if (editingRef.current) {
       notifyBottomSettled()
       scheduleEnsureEditingVisible()
@@ -804,10 +812,10 @@ export function ClassicChatWorkbench(props: ChatWorkbenchProps): ReactNode {
   const structuredError = view.streaming ? null : (props.structuredError ?? null)
 
   useLayoutEffect(() => {
-    if (!editingRef.current && pinned && !draggingRef.current && !momentumRef.current && visibleMessages.length > 0) {
+    if (!editingRef.current && pinnedRef.current && !draggingRef.current && !momentumRef.current && visibleMessages.length > 0) {
       scrollToBottomImmediate()
     }
-  }, [pinned, messageCount, props.historySessionId, visibleMessages.length, scrollToBottomImmediate])
+  }, [messageCount, props.historySessionId, visibleMessages.length, scrollToBottomImmediate])
 
   const handledScrollToFirst = useRef(0)
   const scrollingToFirstRef = useRef(false)
@@ -1031,9 +1039,9 @@ export function ClassicChatWorkbench(props: ChatWorkbenchProps): ReactNode {
   ])
   const anchorOptions = useMemo(() => {
     if (revealingAll) return { disabled: true }
-    if (pinned) return { startRenderingFromBottom: true }
+    if (pinned && canAnchorFromBottom) return { startRenderingFromBottom: true }
     return undefined
-  }, [pinned, revealingAll])
+  }, [canAnchorFromBottom, pinned, revealingAll])
 
   const renderItem = (info: ListRenderItemInfo<MessageItemView>): ReactElement => {
     const item = info.item
@@ -1371,7 +1379,7 @@ export function ClassicChatWorkbench(props: ChatWorkbenchProps): ReactNode {
           testID={TEST_IDS.chat.messageList}
           data={visibleMessages}
           getItemType={(item: MessageItemView) => item.role}
-          initialScrollIndex={pinned && visibleMessages.length > 0 ? visibleMessages.length - 1 : undefined}
+          initialScrollIndex={pinned && canAnchorFromBottom && visibleMessages.length > 0 ? visibleMessages.length - 1 : undefined}
           onLoad={() => {
             if (!editingRef.current && pinnedRef.current && !draggingRef.current && !momentumRef.current && !scrollingToFirstRef.current) {
               scrollToBottomImmediate()

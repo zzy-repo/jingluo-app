@@ -227,3 +227,25 @@ test('validateEndpoints 会自动调用并合并 validateConsumeAndPay 的错误
   const problems = validateEndpoints(broken)
   assert.ok(problems.some((p) => p.includes('consume.baseUrl')))
 })
+
+test('pay.cardShopUrl 校验仅放行 checkoutAllowedHosts 内的合法 HTTPS URL', () => {
+  const validWithShop = makeValidConfig({
+    pay: {
+      checkoutAllowedHosts: ['wzyp.cn'],
+      cardShopUrl: 'https://wzyp.cn/shop/DIWOOHLR',
+    },
+  })
+  assert.deepEqual(validateConsumeAndPay(validWithShop), [])
+
+  for (const badShop of ['', 'http://wzyp.cn/shop/DIWOOHLR', 'https://other.example/shop', 'https://user@wzyp.cn/shop']) {
+    const problems = validateConsumeAndPay(
+      makeValidConfig({
+        pay: {
+          checkoutAllowedHosts: ['wzyp.cn'],
+          cardShopUrl: badShop,
+        },
+      }),
+    )
+    assert.ok(problems.some((p) => p.includes('pay.cardShopUrl')), `cardShopUrl=${badShop} should fail`)
+  }
+})
