@@ -20,8 +20,10 @@ object LegacyIdbEvidence {
     private const val MAX_ENTRIES_PER_LOCATION = 32
     private const val MAX_SIBLING_DIRS = 8
 
-    // Default-process WebView roots across standard Android / GMS and Huawei System WebView (HarmonyOS / EMUI).
+    // Default-process WebView roots across standard Android / GMS, Huawei System WebView, and Honor MagicOS WebView.
     private val PRIMARY_WEBVIEW_ROOTS = listOf("app_webview", "app_hws_webview")
+    private val HONOR_PRIMARY_WEBVIEW_ROOTS = listOf("app_hihonor_webview", "app_honor_webview")
+    internal val ALL_PRIMARY_WEBVIEW_ROOTS = PRIMARY_WEBVIEW_ROOTS + HONOR_PRIMARY_WEBVIEW_ROOTS
     private val EXTRA_CUSTOM_WEBVIEW_DIRS = setOf("app_xwalkcore", "app_tbs", "app_ucmsdk")
 
     fun collect(context: Context?): Map<String, Any?> {
@@ -39,7 +41,7 @@ object LegacyIdbEvidence {
         var anyPrimaryExists = false
         var anyPrimaryUncertain = false
         var earliestPrimaryMtime = 0L
-        for (rootName in PRIMARY_WEBVIEW_ROOTS) {
+        for (rootName in ALL_PRIMARY_WEBVIEW_ROOTS) {
             val rootDir = File(dataDir, rootName)
             val rootIsDir: Boolean? = inspectDirectoryWithinSandbox(rootDir, canonicalDataPrefix)
             when (rootIsDir) {
@@ -62,7 +64,7 @@ object LegacyIdbEvidence {
         val webviewLastModifiedMs = if (webviewExists == true) earliestPrimaryMtime else 0L
 
         val locations = mutableListOf<Map<String, Any?>>()
-        for (rootName in PRIMARY_WEBVIEW_ROOTS) {
+        for (rootName in ALL_PRIMARY_WEBVIEW_ROOTS) {
             locations += locationOf(LOCATION_APP_WEBVIEW_DEFAULT, File(dataDir, "$rootName/Default/IndexedDB"), canonicalDataPrefix)
             locations += locationOf(LOCATION_APP_WEBVIEW_ROOT, File(dataDir, "$rootName/IndexedDB"), canonicalDataPrefix)
         }
@@ -129,10 +131,12 @@ object LegacyIdbEvidence {
     }
 
     private fun isSecondaryWebViewDir(name: String): Boolean {
-        if (name in PRIMARY_WEBVIEW_ROOTS) return false
+        if (name in ALL_PRIMARY_WEBVIEW_ROOTS) return false
         val lower = name.lowercase(Locale.US)
         return lower.startsWith("app_webview_") ||
             lower.startsWith("app_hws_webview_") ||
+            lower.startsWith("app_hihonor_webview_") ||
+            lower.startsWith("app_honor_webview_") ||
             (lower.startsWith("app_") && lower.contains("webview")) ||
             lower in EXTRA_CUSTOM_WEBVIEW_DIRS
     }

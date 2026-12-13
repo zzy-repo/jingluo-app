@@ -32,6 +32,7 @@ export type LegacyBackupNativeMethods = {
   filesDir(): Promise<string>
   list(filesDir: string): Promise<readonly unknown[] | null | undefined>
   read(filesDir: string, name: string): Promise<Uint8Array | ArrayBuffer | null | undefined>
+  readChunk?(filesDir: string, name: string, offset: number, length: number): Promise<Uint8Array | ArrayBuffer | null | undefined>
   sha256(filesDir: string, name: string): Promise<string | null | undefined>
 }
 
@@ -92,6 +93,7 @@ export const createLegacyBackupBootPort = (
           filesDir,
           list: methods.list,
           read: methods.read,
+          ...(typeof methods.readChunk === 'function' ? { readChunk: methods.readChunk } : {}),
           sha256: methods.sha256,
         })
       })()

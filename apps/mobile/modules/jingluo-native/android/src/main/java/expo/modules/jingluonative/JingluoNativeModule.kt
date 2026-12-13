@@ -279,6 +279,12 @@ class JingluoNativeModule : Module() {
         }
         AsyncFunction("legacyBackupList") { filesDir: String -> LegacyBackupArchiveReader.list(filesDir) }
         AsyncFunction("legacyBackupRead") { filesDir: String, name: String -> LegacyBackupArchiveReader.read(filesDir, name) }
+        AsyncFunction("legacyBackupReadChunk") { filesDir: String, name: String, offset: Double, length: Int ->
+            LegacyBackupArchiveReader.readChunk(filesDir, name, nonNegativeLong(offset, "offset"), length)
+        }
+        AsyncFunction("legacyBackupExportToCache") { filesDir: String, name: String ->
+            exportLegacyBackupToCache(filesDir, name)
+        }
         AsyncFunction("legacyBackupSha256") { filesDir: String, name: String -> LegacyBackupArchiveReader.sha256(filesDir, name) }
     }
 
@@ -843,6 +849,52 @@ class JingluoNativeModule : Module() {
             }
             return mapOf("uri" to Uri.fromFile(outputFile).toString(), "name" to name, "mimeType" to resolvedMime, "size" to copied.toDouble())
         } catch (error: Exception) { cached.delete(); throw error }
+    }
+
+    private fun exportLegacyBackupToCache(filesDirPath: String, name: String): Map<String, Any>? {
+        val source = LegacyBackupArchiveReader.resolveArchiveFile(filesDirPath, name) ?: return null
+        val length = source.length()
+        if (length <= 0L) return null
+        val exportDir = File(requireContext().cacheDir, "legacy-backup-exports")
+        if (!exportDir.isDirectory && !exportDir.mkdirs()) throw IOException("LEGACY_BACKUP_EXPORT_CACHE_DIR")
+        runCatching {
+            exportDir.listFiles()?.forEach { existing ->
+                if (existing.isFile) runCatching { existing.delete() }
+            }
+        }
+        val dest = File(exportDir, source.name)
+        try {
+            FileInputStream(source).use { input ->
+                FileOutputStream(dest).use { output ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val count = input.read(buffer)
+                        if (count <= 0) break
+                        output.write(buffer, 0, count)
+                    }
+                    runCatching { output.flush(); output.fd.sync() }
+                }
+            }
+            if (dest.length() != length) {
+                dest.delete()
+                return null
+            }
+            return mapOf(
+                "uri" to Uri.fromFile(dest).toString(),
+                "name" to dest.name,
+                "sizeBytes" to dest.length().toDouble()
+            )
+        } catch (error: Exception) {
+            runCatching { dest.delete() }
+            throw error
+        }
+    }
+
+    private fun nonNegativeLong(value: Double, field: String): Long {
+        if (!value.isFinite() || value < 0 || value > 9007199254740991.0 || value != Math.floor(value)) {
+            throw IllegalStateException("INVALID_" + field.uppercase(Locale.US))
+        }
+        return value.toLong()
     }
 
     private fun requiredLong(value: Double, field: String): Long {

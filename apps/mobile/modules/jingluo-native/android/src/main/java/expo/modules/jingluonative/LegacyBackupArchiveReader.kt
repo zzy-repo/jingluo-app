@@ -68,6 +68,11 @@ object LegacyBackupArchiveReader {
         }.getOrNull()
     }
 
+    internal fun resolveArchiveFile(filesDirPath: String, name: String): File? {
+        if (!name.startsWith(BACKUP_ID_PREFIX) || !name.endsWith(".zip") || name.endsWith(PART_SUFFIX)) return null
+        return fileOf(filesDirPath, name)?.takeIf { it.isFile }
+    }
+
     private fun fileOf(filesDirPath: String, name: String): File? {
         if (!SAFE_NAME.matches(name)) return null
         val dir = File(filesDirPath, DIR_NAME).takeIf { it.isDirectory } ?: return null

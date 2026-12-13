@@ -55,7 +55,7 @@ for (const [filter, asset, kind] of [['image/*', image, 'image'], ['*/*', image,
     sdk.reset({ canceled: false, assets: [asset] })
     const tray = await mountTray(t)
     await tray.pick(filter)
-    assert.deepEqual(sdk.calls, [{ type: filter ?? '*/*', copyToCacheDirectory: true, multiple: filter === 'image/*', base64: false }])
+    assert.deepEqual(sdk.calls, [{ type: filter ?? '*/*', copyToCacheDirectory: true, multiple: true, base64: false }])
     assert.equal(tray.changes.length, 1)
     assert.equal(tray.changes[0].length, 2)
     const [old, added] = tray.changes[0]
@@ -81,7 +81,7 @@ test('album uses injected photo metadata, but the file entry still calls Expo', 
 
   await tray.pick()
   assert.equal(photoCalls, 1)
-  assert.deepEqual(sdk.calls, [{ type: '*/*', copyToCacheDirectory: true, multiple: false, base64: false }])
+  assert.deepEqual(sdk.calls, [{ type: '*/*', copyToCacheDirectory: true, multiple: true, base64: false }])
   assert.equal(tray.changes[1][1].kind, 'document')
   assert.deepEqual(tray.errors, [])
 })
@@ -154,7 +154,7 @@ test('Android file choice opens the system picker immediately', async (t) => {
   })
   await tray.pick()
   assert.equal(libraryCalls, 0)
-  assert.deepEqual(sdk.calls, [{ type: '*/*', copyToCacheDirectory: true, multiple: false, base64: false }])
+  assert.deepEqual(sdk.calls, [{ type: '*/*', copyToCacheDirectory: true, multiple: true, base64: false }])
   assert.equal(tray.changes.length, 1)
   assert.deepEqual(tray.parsed, [{ file: doc, id: tray.changes[0][1].attachmentId }])
 })
@@ -213,4 +213,28 @@ test('multi-select system DocumentPicker(image/*) filters non-image intruders an
   assert.equal(tray.changes[0].length, 3)
   assert.deepEqual(tray.changes[0].slice(1).map((d) => d.name), ['a.jpg', 'b.png'])
   assert.equal(tray.parsed.length, 2)
+})
+
+test('multi-select system DocumentPicker(*/*) appends multiple documents and mixed images in one atomic batch and parses all sequentially', async (t) => {
+  const docA = { uri: 'file:///cache/a.md', name: 'a.md', mimeType: 'text/markdown', size: 120 }
+  const docB = { uri: 'file:///cache/b.txt', name: 'b.txt', mimeType: 'text/plain', size: 240 }
+  const imgC = { uri: 'file:///cache/c.png', name: 'c.png', mimeType: 'image/png', size: 512 }
+  sdk.reset({ canceled: false, assets: [docA, docB, imgC] })
+  const tray = await mountTray(t)
+  await tray.pick()
+  assert.deepEqual(sdk.calls, [{ type: '*/*', copyToCacheDirectory: true, multiple: true, base64: false }])
+  assert.equal(tray.changes.length, 1, '多文件选择应一次性原子追加到草稿列表，避免闭包互相覆盖只剩最后一个文件')
+  assert.equal(tray.changes[0].length, 4)
+  assert.equal(tray.changes[0][0], tray.existing)
+  assert.deepEqual(
+    tray.changes[0].slice(1).map((d) => ({ name: d.name, kind: d.kind })),
+    [
+      { name: 'a.md', kind: 'document' },
+      { name: 'b.txt', kind: 'document' },
+      { name: 'c.png', kind: 'image' },
+    ],
+  )
+  assert.equal(tray.parsed.length, 3)
+  assert.deepEqual(tray.parsed.map((p) => p.file.name), ['a.md', 'b.txt', 'c.png'])
+  assert.deepEqual(tray.errors, [])
 })

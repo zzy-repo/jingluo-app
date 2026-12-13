@@ -210,3 +210,77 @@ test('移动端 shell/logging 离线环形缓冲落盘与切后台批量脱敏�
   shellLogging.bindTelemetryPersistence(null)
   shellLogging.bindTelemetryBatchReporter(null)
 })
+
+test('移动端帮助与反馈 createMobileFeedbackContainerPorts 直连 POST /api/v1/feedback：双契约字段齐备、<180KiB 裁剪、嵌套回执兼容与零泄漏', async () => {
+  const requests = []
+  let nextResponseData = { code: 0, data: { id: 'fb-repo-8801' } }
+
+  const containerPorts = feedbackDeps.createMobileFeedbackContainerPorts({
+    network: {
+      fetchJson: async (req) => {
+        requests.push(req)
+        return { status: 200, headers: {}, data: nextResponseData }
+      },
+      openSse: () => {
+        throw new Error('unused')
+      },
+    },
+    baseUrl: 'https://test.nekoai.com.cn:18442/api/v1/feedback',
+    readAccessToken: () => 'jwt-access-token-123',
+    generateClientRequestId: () => 'req-fb-fixed-01',
+    capabilities: { chat: 'available' },
+    versionCode: 55,
+    collectBaseSnapshot: () => ({
+      app: { version: '2.0.3', platform: 'android' },
+      logs: Array.from({ length: 120 }, (_, idx) => ({
+        t: 1000 + idx,
+        level: idx === 119 ? 'error' : 'info',
+        msg: `entry-${idx} ${'诊断日志内容'.repeat(240)}`,
+      })),
+    }),
+    now: () => 1_765_500_000_000,
+  })
+
+  // 1) 用户未填文字直接一键提交问题反馈：URL 不重复拼路径、content 自动给合法非空标题、log 与总包 < 180 KiB、解析 data.id 回执
+  const draftEmpty = {
+    description: '',
+    category: 'bug',
+    contact: '',
+    allowUserContent: false,
+    updatedAt: 1_765_500_000_000,
+  }
+  const preview1 = await containerPorts.feedbackReport.preview(draftEmpty)
+  const submit1 = await containerPorts.feedbackReport.submit(draftEmpty, preview1)
+  assert.deepEqual(submit1, { ok: true, id: 'fb-repo-8801' })
+  assert.equal(requests.length, 1)
+  assert.equal(requests[0].url, 'https://test.nekoai.com.cn:18442/api/v1/feedback')
+  assert.equal(requests[0].method, 'POST')
+  assert.equal(requests[0].headers['X-Client-Request-Id'], 'req-fb-fixed-01')
+  assert.equal(requests[0].headers.Authorization, 'Bearer jwt-access-token-123')
+  assert.ok(Buffer.byteLength(requests[0].body, 'utf8') <= 180 * 1024, 'POST 请求体必须控制在 180 KiB 以内')
+
+  const body1 = JSON.parse(requests[0].body)
+  assert.equal(body1.type, 'bug')
+  assert.equal(body1.category, 'bug')
+  assert.equal(body1.version, '2.0.3')
+  assert.equal(body1.content, '[diagnostics:bug] v2.0.3')
+  assert.equal(typeof body1.log, 'string')
+  assert.ok(body1.log.includes('entry-119'), '裁剪超长日志时必须保留最新的尾部错误记录')
+
+  // 2) 用户切换「功能建议」并填写说明：自动脱敏说明中的密钥并原样送达 content 与 userContent
+  nextResponseData = { id: 'fb-repo-8802' }
+  const draftFeature = {
+    description: '希望能支持分组折叠，测试 token sk-live-secret999888777666555',
+    category: 'feature',
+    contact: '',
+    allowUserContent: true,
+    updatedAt: 1_765_500_000_100,
+  }
+  const preview2 = await containerPorts.feedbackReport.preview(draftFeature)
+  const submit2 = await containerPorts.feedbackReport.submit(draftFeature, preview2)
+  assert.deepEqual(submit2, { ok: true, id: 'fb-repo-8802' })
+  const body2 = JSON.parse(requests[1].body)
+  assert.equal(body2.type, 'feature')
+  assert.equal(body2.content.includes('sk-live-secret999888777666555'), false, '提交正文不得泄漏原始 sk- 密钥')
+  assert.ok(body2.content.includes('希望能支持分组折叠'))
+})

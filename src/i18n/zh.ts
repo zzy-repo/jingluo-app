@@ -308,6 +308,19 @@ export const zh = {
   historyExportDescription:
     '包含所有历史对话及本地图片原件；其他附件仅保留文件信息，不包含访问凭证。',
   exportAllDownload: '下载',
+  isolatedRecoveryTitle: '当前处于临时恢复工作区',
+  isolatedRecoveryDescription:
+    '上次启动时旧版聊天记录未能一次性完成读取，原聊天记录仍保留在本机且未被删除。点击下方按钮可立即重试自动迁移（当前临时工作区中的新记录会自动合并）；若下方检测到旧版自动备份，也可先导出 ZIP 再通过「选择 ZIP 文件」导入恢复。',
+  isolatedRecoveryRetryAction: '立即重试恢复原记录',
+  legacyAutoBackupExportLabel: '导出旧版本机自动备份',
+  legacyAutoBackupExportDescription:
+    '检测到本机存有旧版自动备份包（最新一份 {size}）。可直接导出为标准 ZIP 文件保存，或通过上方「选择 ZIP 文件」导入恢复对话。',
+  legacyAutoBackupExportAction: '导出旧版备份 ZIP',
+  legacyAutoBackupExportBusy: '正在导出旧版自动备份…',
+  legacyAutoBackupExportDoneShared:
+    '已导出旧版自动备份：{fileName}。保存后可通过上方「选择 ZIP 文件」导入恢复。',
+  legacyAutoBackupExportDoneCached:
+    '旧版自动备份已导出到应用缓存：{fileName}（本机没有可用的分享面板）。',
   /**
    * 「历史消费」空态（#144 验收第 1 条）。
    *

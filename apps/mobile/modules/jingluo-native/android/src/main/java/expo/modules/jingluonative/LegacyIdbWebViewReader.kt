@@ -203,7 +203,7 @@ object LegacyIdbWebViewReader {
                         if (finished.get()) return@evaluateJavascript
                         val status = decodeJsString(value)
                         if (synchronized(lock) { receivedCount } == 0 && isPageFailureStatus(status)) {
-                            if (status.startsWith("db-not-found:") && canAttemptCrossEngineMirror()) {
+                            if ((status.startsWith("db-not-found:") || status.startsWith("db-would-be-created:")) && canAttemptCrossEngineMirror()) {
                                 attemptCrossEngineMirrorOr {
                                     finish(failure(CODE_PAGE_ERROR, "页面报告失败但消息没有送达：$status"))
                                 }
@@ -271,6 +271,7 @@ object LegacyIdbWebViewReader {
                     return@post
                 }
                 view = nextView
+                runCatching { nextView.dispatchWindowVisibilityChanged(View.VISIBLE) }
                 runCatching { nextView.onResume() }
                 runCatching { nextView.resumeTimers() }
                 try { nextView.loadDataWithBaseURL(origin, html, "text/html", "UTF-8", null) }

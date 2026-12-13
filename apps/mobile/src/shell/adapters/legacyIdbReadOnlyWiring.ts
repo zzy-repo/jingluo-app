@@ -187,7 +187,7 @@ export const createLegacyIdbWebViewExchange = (options: {
       const code = allowLegacyNativeBridgeCode(response.code)
       if (code === 'header-too-large' || code === 'batch-too-large' || code === 'accumulated-cap' || code === 'batch-count-cap') {
         try { options.onOversize?.({ dbName, origin, locationId: request.locationId }) } catch { /* observational */ }
-      } else if (code === 'timeout' || code === 'render-process-gone' || code === 'load-failed') {
+      } else if (code === 'timeout' || code === 'render-process-gone' || code === 'load-failed' || code === 'page-error') {
         try { options.onStagedFallbackCandidate?.({ dbName, origin, locationId: request.locationId }) } catch { /* observational */ }
       }
       throw new LegacyNativeBridgeFailure(

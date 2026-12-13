@@ -185,7 +185,7 @@ export const pickDocumentsWithSystemPicker: NonNullable<DocumentPickPort['pickMu
   const result = await DocumentPicker.getDocumentAsync({
     type: filter,
     copyToCacheDirectory: true,
-    multiple: filter === 'image/*',
+    multiple: true,
     base64: false,
   })
   if (result.canceled || !Array.isArray(result.assets) || result.assets.length === 0) return null

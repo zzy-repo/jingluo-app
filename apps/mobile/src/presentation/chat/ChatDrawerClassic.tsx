@@ -3,7 +3,6 @@ import type { ComponentRef, ReactNode } from 'react'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Animated, Easing, Pressable, SectionList, StyleSheet, Text, TextInput, View, useWindowDimensions } from 'react-native'
 import { GestureDetector } from 'react-native-gesture-handler'
-import Reanimated from 'react-native-reanimated'
 import {
   AnnouncementBadge,
   Button,
@@ -34,11 +33,14 @@ import type { useChatDrawerTransition } from './useChatDrawerTransition.js'
 import {
   PinnedAwareCellRenderer,
   PinnedDraggingScope,
+  PinnedSessionRowShell,
   usePinnedDrawerDragController,
-  usePinnedRowDragBindings,
   type PinnedDrawerDragController,
 } from './usePinnedSessionDrag.js'
 
+const SELECTION_ENTER_ID = testId('chat', 'siderSelectionEnter')
+const SELECTION_ALL_ID = testId('chat', 'siderSelectionAll')
+const SELECTION_CANCEL_ID = testId('chat', 'siderSelectionCancel')
 const SELECTION_DELETE_ID = testId('chat', 'siderSelectionDelete')
 const SELECTION_EXPORT_ID = testId('chat', 'siderSelectionExport')
 const DRAWER_ID = testId('chat', 'siderDrawer')
@@ -60,8 +62,7 @@ const DrawerSessionRow = memo(function DrawerSessionRow(props: {
   readonly title: string
   readonly originalTitle: string
   readonly pinned: boolean
-  readonly pinnedIndex: number
-  readonly pinnedDrag: PinnedDrawerDragController
+  readonly pinnedDrag: PinnedDrawerDragController | undefined
   readonly active: boolean
   readonly selecting: boolean
   readonly selected: boolean
@@ -89,12 +90,6 @@ const DrawerSessionRow = memo(function DrawerSessionRow(props: {
   const latestDraftRef = useRef(props.renameDraft)
   latestDraftRef.current = props.renameDraft
   const { fadeMs, themeFadeFromOpacity, easeIosBezier } = tokens.motion
-
-  const drag = usePinnedRowDragBindings({
-    sessionId: props.sessionId,
-    pinnedIndex: props.pinnedIndex,
-    controller: props.pinnedDrag,
-  })
 
   useEffect(() => {
     if (!props.renaming) {
@@ -259,71 +254,71 @@ const DrawerSessionRow = memo(function DrawerSessionRow(props: {
     )
   }
 
-  const mainButton = (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={props.pinned ? `${props.title}（${pinnedLabel}）` : props.title}
-      accessibilityState={{ selected: props.active }}
-      onPress={() => {
-        if (drag.consumeSuppressedPress()) return
-        props.onPress()
-      }}
-      style={({ pressed }) => [styles.sessionRowMain, { opacity: pressed && !drag.isDragging ? 0.7 : 1 }]}
-    >
-      <Text style={[styles.sessionTitle, { color: props.active ? activeTextColor : tokens.color.text }]} numberOfLines={1}>{props.title}</Text>
-    </Pressable>
+  const titleNode = (
+    <Text style={[styles.sessionTitle, { color: props.active ? activeTextColor : tokens.color.text }]} numberOfLines={1}>
+      {props.title}
+    </Text>
   )
 
-  const pinBadge = props.pinned ? (
-    <View
-      {...drag.webPinHandleProps}
-      collapsable={false}
-      style={styles.sessionPin}
-    >
-      <IconPinOutline16 size={16} color={drag.isDragging ? tokens.color.accent : tokens.color.textSecondary} />
+  const actionSlot = (
+    <View style={styles.sessionAction}>
+      <Menu options={menuOptions}>
+        {({ toggle }) => (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={translateUntrusted('more')}
+            onPress={toggle}
+            hitSlop={8}
+            style={({ pressed }) => [styles.sessionActionButton, { backgroundColor: pressed ? tokens.color.interactiveHover : 'transparent' }]}
+          >
+            <IconEllipsisOutline16 size={16} color={tokens.color.textSecondary} />
+          </Pressable>
+        )}
+      </Menu>
     </View>
-  ) : null
+  )
+
+  const rowContainerStyle = [
+    styles.sessionRowSplit,
+    { backgroundColor: props.active ? tokens.color.sidebarNavActiveAccent : 'transparent' },
+  ]
+
+  if (props.pinned && props.pinnedDrag !== undefined) {
+    return (
+      <PinnedSessionRowShell
+        sessionId={props.sessionId}
+        controller={props.pinnedDrag}
+        fade={fade}
+        active={props.active}
+        mainAccessibilityLabel={`${props.title}（${pinnedLabel}）`}
+        pressedMainOpacity={0.7}
+        onPressMain={props.onPress}
+        rowContainerStyle={rowContainerStyle}
+        draggingBackdropStyle={isDark ? styles.sessionRowDraggingDark : styles.sessionRowDraggingLight}
+        mainStyle={styles.sessionRowMain}
+        mainContent={titleNode}
+        pinWrapStyle={styles.sessionPin}
+        pinIcon={<IconPinOutline16 size={16} color={tokens.color.textSecondary} />}
+        actionSlot={actionSlot}
+      />
+    )
+  }
 
   return (
-    <Reanimated.View style={drag.rowAnimatedStyle}>
-      <Animated.View style={{ opacity: fade }}>
-        <View
-          style={[
-            styles.sessionRowSplit,
-            { backgroundColor: props.active ? tokens.color.sidebarNavActiveAccent : 'transparent' },
-            drag.isDragging
-              ? (isDark ? styles.sessionRowDraggingDark : styles.sessionRowDraggingLight)
-              : null,
-          ]}
+    <Animated.View style={{ opacity: fade }}>
+      <View style={rowContainerStyle}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={props.title}
+          accessibilityState={{ selected: props.active }}
+          onPress={props.onPress}
+          style={({ pressed }) => [styles.sessionRowMain, { opacity: pressed ? 0.7 : 1 }]}
         >
-          {drag.canDrag && drag.nativeSwipeSupported ? (
-            <GestureDetector gesture={drag.rowLongPressPan}>{mainButton}</GestureDetector>
-          ) : (
-            mainButton
-          )}
-          {pinBadge !== null && drag.canDrag && drag.nativeSwipeSupported ? (
-            <GestureDetector gesture={drag.pinHandlePan}>{pinBadge}</GestureDetector>
-          ) : (
-            pinBadge
-          )}
-          <View style={styles.sessionAction}>
-            <Menu options={menuOptions}>
-              {({ toggle }) => (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={translateUntrusted('more')}
-                  onPress={toggle}
-                  hitSlop={8}
-                  style={({ pressed }) => [styles.sessionActionButton, { backgroundColor: pressed ? tokens.color.interactiveHover : 'transparent' }]}
-                >
-                  <IconEllipsisOutline16 size={16} color={tokens.color.textSecondary} />
-                </Pressable>
-              )}
-            </Menu>
-          </View>
-        </View>
-      </Animated.View>
-    </Reanimated.View>
+          {titleNode}
+        </Pressable>
+        {actionSlot}
+      </View>
+    </Animated.View>
   )
 })
 
@@ -448,10 +443,12 @@ export function ClassicChatDrawer(props: ChatDrawerProps): ReactNode {
     !props.persistent &&
     props.open &&
     props.renamingSessionId === null &&
-    !props.sessionBusy &&
-    !pinnedDrag.isDragging
+    !props.sessionBusy
   const { makeClosePan } = props
-  const closePan = useMemo(() => makeClosePan?.(-1, dragEnabled), [makeClosePan, dragEnabled])
+  const closePan = useMemo(
+    () => makeClosePan?.(-1, dragEnabled, pinnedDrag.isDraggingShared),
+    [makeClosePan, dragEnabled, pinnedDrag.isDraggingShared],
+  )
   const listExtraData = useMemo(
     () => ({
       activeSessionId: props.activeSessionId,
@@ -459,9 +456,9 @@ export function ClassicChatDrawer(props: ChatDrawerProps): ReactNode {
       selectedSet: props.selectedSet,
       renamingSessionId: props.renamingSessionId,
       renameDraft: props.renameDraft,
-      pinnedDrag,
+      pinnedCanDrag: pinnedDrag.canDrag,
     }),
-    [pinnedDrag, props.activeSessionId, props.renameDraft, props.renamingSessionId, props.selectedSet, props.selecting],
+    [pinnedDrag.canDrag, props.activeSessionId, props.renameDraft, props.renamingSessionId, props.selectedSet, props.selecting],
   )
   if (!props.mounted) return null
 
@@ -547,10 +544,10 @@ export function ClassicChatDrawer(props: ChatDrawerProps): ReactNode {
           <View style={styles.listHeader}>
             {props.selecting ? (
               <View style={styles.listHeaderActions}>
-                <Pressable accessibilityRole="button" hitSlop={tokens.control.hitSlop} onPress={props.onSelectAll} style={({ pressed }) => [styles.listHeaderAction, pressed && { opacity: 0.6 }]}>
+                <Pressable testID={SELECTION_ALL_ID} accessibilityRole="button" hitSlop={tokens.control.hitSlop} onPress={props.onSelectAll} style={({ pressed }) => [styles.listHeaderAction, pressed && { opacity: 0.6 }]}>
                   <Text style={[styles.listHeaderActionText, { color: tokens.color.brandText }]}>{translateUntrusted('historySelectAll')}</Text>
                 </Pressable>
-                <Pressable accessibilityRole="button" hitSlop={tokens.control.hitSlop} onPress={props.onExitSelection} style={({ pressed }) => [styles.listHeaderAction, pressed && { opacity: 0.6 }]}>
+                <Pressable testID={SELECTION_CANCEL_ID} accessibilityRole="button" hitSlop={tokens.control.hitSlop} onPress={props.onExitSelection} style={({ pressed }) => [styles.listHeaderAction, pressed && { opacity: 0.6 }]}>
                   <Text style={[styles.listHeaderActionText, { color: tokens.color.brandText }]}>{translateUntrusted('cancel')}</Text>
                 </Pressable>
               </View>
@@ -558,12 +555,13 @@ export function ClassicChatDrawer(props: ChatDrawerProps): ReactNode {
               <>
                 <Text style={[styles.listHeaderTitle, { color: tokens.color.textMuted }]} numberOfLines={1}>{translateUntrusted('historySiderTitle')}</Text>
                 <Pressable
+                  testID={SELECTION_ENTER_ID}
                   accessibilityRole="button"
                   accessibilityState={{ disabled: props.allSessionIds.length === 0 }}
                   accessibilityHint={props.allSessionIds.length === 0 ? i18n.drawer.selectUnavailable : undefined}
                   hitSlop={tokens.control.hitSlop}
                   disabled={props.allSessionIds.length === 0}
-                  onPress={props.onEnterSelection}
+                  onPress={() => { flushActiveRename(); props.onEnterSelection() }}
                   style={({ pressed }) => [styles.listHeaderAction, pressed && { opacity: 0.6 }]}
                 >
                   <Text style={[styles.listHeaderActionText, { color: tokens.color.brandText }]}>{translateUntrusted('historySelectModeEnter')}</Text>
@@ -573,7 +571,7 @@ export function ClassicChatDrawer(props: ChatDrawerProps): ReactNode {
           </View>
         )}
 
-        <PinnedDraggingScope value={pinnedDrag.draggingSessionId}>
+        <PinnedDraggingScope value={pinnedDrag.activeCellId}>
           <DrawerHistoryDragRegion pan={closePan}>
             <SectionList
               ref={list}
@@ -582,7 +580,6 @@ export function ClassicChatDrawer(props: ChatDrawerProps): ReactNode {
               contentContainerStyle={styles.sessionListContent}
               sections={sections}
               extraData={listExtraData}
-              scrollEnabled={!pinnedDrag.isDragging}
               CellRendererComponent={PinnedAwareCellRenderer}
               getItemLayout={(_, index) => cellLayouts[index]!}
               initialNumToRender={12}
@@ -646,14 +643,15 @@ export function ClassicChatDrawer(props: ChatDrawerProps): ReactNode {
                   />
                 ) : undefined
               }
-              renderItem={({ item: session }) => (
+              renderItem={({ item: session }) => {
+                const isPinned = typeof session.pinnedAt === 'number'
+                return (
                 <DrawerSessionRow
                   sessionId={session.id}
                   title={sessionRowTitle(session.title, translateUntrusted('untitledChat'))}
                   originalTitle={session.title}
-                  pinned={typeof session.pinnedAt === 'number'}
-                  pinnedIndex={pinnedDrag.pinnedIndexById.get(session.id) ?? -1}
-                  pinnedDrag={pinnedDrag}
+                  pinned={isPinned}
+                  pinnedDrag={isPinned ? pinnedDrag : undefined}
                   active={session.id === props.activeSessionId}
                   selecting={props.selecting}
                   selected={props.selectedSet.has(session.id)}
@@ -668,7 +666,8 @@ export function ClassicChatDrawer(props: ChatDrawerProps): ReactNode {
                   onRename={() => props.onRename(session)}
                   onDelete={() => props.onDelete([session.id])}
                 />
-              )}
+                )
+              }}
             />
           </DrawerHistoryDragRegion>
         </PinnedDraggingScope>

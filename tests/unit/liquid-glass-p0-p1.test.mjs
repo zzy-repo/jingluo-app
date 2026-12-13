@@ -702,3 +702,44 @@ test('P0 回归 6：聊天背景选择页全屏宽自适应弹性 Bento 网格�
   assert.doesNotMatch(chatSettingsSrc, /defaultTo=\{tokens\.color\.interactiveHover\}/, 'SVG 线性渐变不得传入 rgba() interactiveHover 导致浅色模式下默认背景块发黑')
   assert.match(bgLayerSrc, /width=\{props\.fillContainer === true \? '100%' : safeW\}/, 'GradientArt 必须支持 fillContainer 100% 弹性铺满容器')
 })
+
+test('P0 回归 7：Android 原生透镜/目标层实现 ReactPointerEventsView 且外包 pointerEvents="none" 宿主，根除侧边栏渐进模糊层吞掉「选择」按钮点击', async () => {
+  const [lensKt, targetKt, adapterSrc, drawerSrc, drawerClassicSrc] = await Promise.all([
+    readFile(
+      path.join(ROOT, 'apps/mobile/modules/jingluo-native/android/src/main/java/expo/modules/jingluonative/LiquidGlassLensView.kt'),
+      'utf8',
+    ),
+    readFile(
+      path.join(ROOT, 'apps/mobile/modules/jingluo-native/android/src/main/java/expo/modules/jingluonative/LiquidGlassTargetView.kt'),
+      'utf8',
+    ),
+    readFile(path.join(ROOT, 'apps/mobile/src/shell/adapters/glassSurfaceAdapter.tsx'), 'utf8'),
+    readFile(path.join(ROOT, 'apps/mobile/src/presentation/chat/ChatDrawer.tsx'), 'utf8'),
+    readFile(path.join(ROOT, 'apps/mobile/src/presentation/chat/ChatDrawerClassic.tsx'), 'utf8'),
+  ])
+
+  // 1. Android TouchTargetHelper 对未实现 ReactPointerEventsView 的 ExpoView 一律回退为 PointerEvents.AUTO
+  assert.match(lensKt, /ReactPointerEventsView/, 'LiquidGlassLensView 必须实现 ReactPointerEventsView')
+  assert.match(lensKt, /private var reactPointerEvents:\s*PointerEvents\s*=\s*PointerEvents\.NONE/, 'LiquidGlassLensView 默认必须为 PointerEvents.NONE 严禁拦截下方按钮点击')
+  assert.match(lensKt, /Prop\("pointerEvents"\)/, 'LiquidGlassLensModule 必须注册 pointerEvents 属性')
+  assert.match(targetKt, /ReactPointerEventsView/, 'LiquidGlassTargetView 必须实现 ReactPointerEventsView')
+  assert.match(targetKt, /Prop\("pointerEvents"\)/, 'LiquidGlassTargetModule 必须注册 pointerEvents 属性')
+
+  // 2. JS 适配层同时使用 React <View pointerEvents="none"> 包裹 NativeLensView，在父节点 O(1) 短路命中测试
+  assert.match(
+    adapterSrc,
+    /<View pointerEvents="none" style=\{edgeStyle\}>\s*<NativeLensView/,
+    'ProgressiveViewportEdgeBlur 必须用 React View pointerEvents="none" 包裹 NativeLensView，杜绝侧边栏顶部渐进模糊带遮挡下方「选择」按钮',
+  )
+  assert.match(
+    adapterSrc,
+    /<View pointerEvents="none" style=\{StyleSheet\.absoluteFill\}>\s*<NativeLensView/,
+    'renderTieredViewportBackdropLayer 必须用 React View pointerEvents="none" 包裹 NativeLensView',
+  )
+
+  // 3. 双主题侧边栏「选择 / 全选 / 取消」均具备稳定 testID 并在进入多选前冲刷在途重命名
+  for (const [name, src] of [['ChatDrawer.tsx', drawerSrc], ['ChatDrawerClassic.tsx', drawerClassicSrc]]) {
+    assert.match(src, /const SELECTION_ENTER_ID = testId\('chat', 'siderSelectionEnter'\)/, `${name} 必须暴露 siderSelectionEnter testID`)
+    assert.match(src, /onPress=\{\(\) => \{ flushActiveRename\(\); props\.onEnterSelection\(\) \}\}/, `${name} 点击「选择」时必须先冲刷在途改名再进入多选模式`)
+  }
+})

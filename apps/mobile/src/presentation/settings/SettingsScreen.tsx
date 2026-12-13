@@ -2553,6 +2553,19 @@ function ArchiveImportModeDialog({ chinese, title, onSelect }: {
   )
 }
 
+const formatLegacyBackupSize = (bytes: number): string => {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return '0 B'
+  }
+  if (bytes < 1024) {
+    return `${Math.floor(bytes)} B`
+  }
+  if (bytes < 1024 * 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
 export function SettingsDataPage(props: SettingsScreenProps): ReactNode {
   const tokens = useTokens()
   const isLiquidGlass = useUiTheme() === 'liquid-glass'
@@ -2588,13 +2601,107 @@ export function SettingsDataPage(props: SettingsScreenProps): ReactNode {
   shareClearRef.current = share.clearStatus
   shareBusyRef.current = share.busy
   sharePageRef.current = sharePage
-  const anyImportBusy = data.busy || share.busy || sharePage !== null
   const runtime = useShellRuntime()
+  const legacyRecovery = runtime.legacyRecovery ?? null
+  const [legacyBackups, setLegacyBackups] = useState<
+    readonly { readonly name: string; readonly sizeBytes: number; readonly mtimeMs: number }[]
+  >([])
+  const [legacyActionBusy, setLegacyActionBusy] = useState(false)
+  const [legacyActionBanner, setLegacyActionBanner] = useState<{
+    readonly tone: 'ok' | 'error' | 'busy'
+    readonly text: string
+  } | null>(null)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+  useEffect(() => {
+    if (legacyRecovery === null) {
+      setLegacyBackups([])
+      return
+    }
+    let cancelled = false
+    void legacyRecovery
+      .listLegacyAutoBackups()
+      .then((items) => {
+        if (!cancelled) {
+          setLegacyBackups(items)
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setLegacyBackups([])
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [legacyRecovery])
+  const anyImportBusy = data.busy || share.busy || sharePage !== null || legacyActionBusy
+  const latestLegacyBackup = legacyBackups[0]
+  const handleRetryPrimaryRecovery = useCallback(() => {
+    if (legacyRecovery === null || anyImportBusy) {
+      return
+    }
+    setLegacyActionBusy(true)
+    setLegacyActionBanner(null)
+    void legacyRecovery
+      .retryPrimaryRecovery()
+      .catch((error: unknown) => {
+        if (mountedRef.current) {
+          const message = error instanceof Error ? error.message : String(error)
+          setLegacyActionBanner({ tone: 'error', text: message })
+        }
+      })
+      .finally(() => {
+        if (mountedRef.current) {
+          setLegacyActionBusy(false)
+        }
+      })
+  }, [anyImportBusy, legacyRecovery])
+  const handleExportLegacyBackup = useCallback(() => {
+    if (legacyRecovery === null || latestLegacyBackup === undefined || anyImportBusy) {
+      return
+    }
+    setLegacyActionBusy(true)
+    setLegacyActionBanner({ tone: 'busy', text: t('legacyAutoBackupExportBusy') })
+    void legacyRecovery
+      .exportLegacyAutoBackup(latestLegacyBackup.name)
+      .then((exported) => {
+        if (!mountedRef.current) {
+          return
+        }
+        setLegacyActionBanner({
+          tone: 'ok',
+          text: exported.shared
+            ? t('legacyAutoBackupExportDoneShared', { fileName: exported.fileName })
+            : t('legacyAutoBackupExportDoneCached', { fileName: exported.fileName }),
+        })
+      })
+      .catch((error: unknown) => {
+        if (mountedRef.current) {
+          const message = error instanceof Error ? error.message : String(error)
+          setLegacyActionBanner({
+            tone: 'error',
+            text: t('historyExportFailed', { message }),
+          })
+        }
+      })
+      .finally(() => {
+        if (mountedRef.current) {
+          setLegacyActionBusy(false)
+        }
+      })
+  }, [anyImportBusy, latestLegacyBackup, legacyRecovery, t])
   /** 「数据备份与恢复」六项的端口（F15）；容器没装好就是 null，那六行如实画「读不到」 */
   const dataBackupSurface = useMemo(() => readDataBackupSurface(runtime.container), [runtime.container])
   const chinese = useSettings((state) => state.locale === 'zh-CN')
   useGlassModalBackdropEffect(isLiquidGlass && data.importStage !== null)
   const banner =
+    legacyActionBanner ??
     data.status ??
     (share.status === null
       ? null
@@ -2725,6 +2832,31 @@ export function SettingsDataPage(props: SettingsScreenProps): ReactNode {
           </View>
         </SettingsGroup>
       )}
+
+      {legacyRecovery?.isolatedWorkspace === true ? (
+        <SettingsGroup>
+          <View testID={testId('settings', 'isolatedRecoveryNotice')} style={styles.block}>
+            <RNText style={[styles.blockTitle, { color: tokens.color.text }]}>
+              {t('isolatedRecoveryTitle')}
+            </RNText>
+            <RNText style={[styles.note, { color: tokens.color.groupTitle }]}>
+              {t('isolatedRecoveryDescription')}
+            </RNText>
+            <View style={styles.actionsRow}>
+              <Button
+                testID={testId('settings', 'retryPrimaryRecoveryButton')}
+                label={t('isolatedRecoveryRetryAction')}
+                busy={legacyActionBusy}
+                busyLabel={t('settingsDataBusy')}
+                variant="primary"
+                size="l"
+                disabled={anyImportBusy}
+                onPress={handleRetryPrimaryRecovery}
+              />
+            </View>
+          </View>
+        </SettingsGroup>
+      ) : null}
 
       {/*
        * 「额度与卡密」整组已删除（#144 验收第 2 条）。
@@ -2890,6 +3022,36 @@ export function SettingsDataPage(props: SettingsScreenProps): ReactNode {
             />
           </View>
         </View>
+
+        {isNativeRuntime() && latestLegacyBackup !== undefined ? (
+          <>
+            <CardDivider inset={0} />
+            <View style={styles.block}>
+              <RNText style={[styles.blockTitle, { color: tokens.color.text }]}>
+                {t('legacyAutoBackupExportLabel')}
+              </RNText>
+              <RNText style={[styles.note, { color: tokens.color.groupTitle }]}>
+                {t('legacyAutoBackupExportDescription', {
+                  size: formatLegacyBackupSize(latestLegacyBackup.sizeBytes),
+                })}
+              </RNText>
+              <View style={styles.actionsRow}>
+                <Button
+                  testID={testId('settings', 'exportLegacyBackupButton')}
+                  label={
+                    legacyActionBusy
+                      ? t('legacyAutoBackupExportBusy')
+                      : t('legacyAutoBackupExportAction')
+                  }
+                  variant="secondary"
+                  size="l"
+                  disabled={anyImportBusy}
+                  onPress={handleExportLegacyBackup}
+                />
+              </View>
+            </View>
+          </>
+        ) : null}
 
         {/* 「反馈与日志」整块按用户要求删除：数据管理页不再出现反馈 / 日志入口。
             弹层组件与「关于 → 帮助与反馈」入口保留，不受这里影响。 */}

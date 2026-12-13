@@ -38,13 +38,18 @@ import type { LegacyBackupDirPort, LegacyBackupFileEntry } from './legacyBackupA
  *
  * 参数顺序与 Kotlin 一致：`filesDir` 在前。返回值允许 `undefined` / `null`（原生读不到时）。
  */
+export const LEGACY_BACKUP_READ_CHUNK_BYTES = 4 * 1024 * 1024
+export const LEGACY_BACKUP_MAX_CHUNKED_READ_BYTES = 512 * 1024 * 1024
+
 export type LegacyBackupNativeBridge = {
   /** App 的 `filesDir` 绝对路径（旧壳 `context.filesDir`）。**不是** `backups` 目录本身。 */
   readonly filesDir: string
   /** 对应 `LegacyBackupArchiveReader.list`：`[{name, sizeBytes, mtimeMs}]`，已排除 `.part`。 */
   list(filesDir: string): Promise<readonly unknown[] | null | undefined>
-  /** 对应 `LegacyBackupArchiveReader.read`：整份字节；不存在 / 太大时为 null。 */
+  /** 对应 `LegacyBackupArchiveReader.read`：整份字节；不存在 / 太大（>64 MiB）时为 null。 */
   read(filesDir: string, name: string): Promise<Uint8Array | ArrayBuffer | null | undefined>
+  /** 对应 `LegacyBackupArchiveReader.readChunk`：按偏移分块读取超大无压缩 STORE 备份包（>64 MiB）。 */
+  readChunk?(filesDir: string, name: string, offset: number, length: number): Promise<Uint8Array | ArrayBuffer | null | undefined>
   /** 对应 `LegacyBackupArchiveReader.sha256`：小写 hex；读不出来为 null。 */
   sha256(filesDir: string, name: string): Promise<string | null | undefined>
 }
@@ -98,24 +103,59 @@ export const createNativeLegacyBackupDirPort = (
   if (bridge.filesDir.trim().length === 0) {
     throw new Error('legacy backup dir port: filesDir 为空（必须先由原生侧给出 filesDir 绝对路径）')
   }
+  let cachedEntries: readonly LegacyBackupFileEntry[] | null = null
+
+  const readEntries = async (): Promise<readonly LegacyBackupFileEntry[]> => {
+    const raw = await bridge.list(bridge.filesDir)
+    if (raw === null || raw === undefined) {
+      cachedEntries = []
+      return []
+    }
+    const entries: LegacyBackupFileEntry[] = []
+    for (const item of raw) {
+      const entry = toEntry(item)
+      // 原生给不出合法三元组的条目直接丢：宁可少一条候选，也不许拿半个条目去判 valid。
+      if (entry !== null) {
+        entries.push(entry)
+      }
+    }
+    cachedEntries = entries
+    return entries
+  }
+
   return {
-    async list() {
-      const raw = await bridge.list(bridge.filesDir)
-      if (raw === null || raw === undefined) {
-        return []
-      }
-      const entries: LegacyBackupFileEntry[] = []
-      for (const item of raw) {
-        const entry = toEntry(item)
-        // 原生给不出合法三元组的条目直接丢：宁可少一条候选，也不许拿半个条目去判 valid。
-        if (entry !== null) {
-          entries.push(entry)
-        }
-      }
-      return entries
-    },
+    list: readEntries,
     async read(name) {
-      return toBytes(await bridge.read(bridge.filesDir, name))
+      const direct = toBytes(await bridge.read(bridge.filesDir, name))
+      if (direct !== undefined) {
+        return direct
+      }
+      if (typeof bridge.readChunk !== 'function') {
+        return undefined
+      }
+      const entries = cachedEntries ?? (await readEntries())
+      const entry = entries.find((candidate) => candidate.name === name)
+      if (entry === undefined) {
+        return undefined
+      }
+      if (entry.sizeBytes === 0) {
+        return new Uint8Array(0)
+      }
+      if (entry.sizeBytes < 0 || entry.sizeBytes > LEGACY_BACKUP_MAX_CHUNKED_READ_BYTES) {
+        return undefined
+      }
+      const merged = new Uint8Array(entry.sizeBytes)
+      let offset = 0
+      while (offset < entry.sizeBytes) {
+        const want = Math.min(LEGACY_BACKUP_READ_CHUNK_BYTES, entry.sizeBytes - offset)
+        const slice = toBytes(await bridge.readChunk(bridge.filesDir, name, offset, want))
+        if (slice === undefined || slice.byteLength <= 0 || offset + slice.byteLength > entry.sizeBytes) {
+          return undefined
+        }
+        merged.set(slice, offset)
+        offset += slice.byteLength
+      }
+      return merged
     },
   }
 }

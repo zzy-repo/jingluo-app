@@ -20,8 +20,8 @@
    - 在 iOS Safari、Android Chrome 及微信/抖音内置浏览器中优先支持 Web Share API Level 2（`navigator.share({ files })`）调起系统原生保存/分享面板，桌面端回退标准 `<a download>`。
 
 4. **全业务功能对齐与多手机屏幕适配**
-   - **PDF 与 Office 文档附件解析**：`webPdfAttachmentHost.ts` 动态按需加载 `pdfjs-dist` 并按基线几何聚类还原中文/英文阅读行序，配合纯 TS `docx`/`doc`/`txt` 解析器覆盖主流文档，原地编辑历史消息同样支持多图与文档附件上传。
-   - **上下文压缩、图片理解、语音输入与支付回跳对账**：同源反代全覆盖 `/api/v1/`、`/v1/`（无缓冲 SSE 流式）与 `/compact-api/`；内置 `webVoiceRecorderPort.ts` 实时频谱录音与 `webPayReturnPort.ts` 支付返回自动查单。
+   - **多文件混合选择、PDF 与 Office 文档附件解析**：聊天与原地编辑消息附件选择器全面开启多选（`multiple: true`），支持一次选取多份 PDF、Word（`docx`/`doc`）、纯文本（`txt`/`md`）与多张图片原子批量入列并顺序解析；`webPdfAttachmentHost.ts` 动态按需加载 `pdfjs-dist` 并按基线几何聚类还原阅读行序。
+   - **上下文压缩、图片理解、语音输入、支付回跳与帮助反馈直连**：同源反代全覆盖 `/api/v1/`（含 `POST /api/v1/feedback` 脱敏诊断一键直传）、`/v1/`（无缓冲 SSE 流式）与 `/compact-api/`；内置 `webVoiceRecorderPort.ts` 实时频谱录音与 `webPayReturnPort.ts` 支付返回自动查单。
    - **多机型视口与安全区（`+html.tsx` + `webViewportPort.ts` + `screenInsets.ts`）**：支持 `100dvh` + `window.visualViewport` 软键盘高度实时跟随、Fail-Open 防整页橡皮筋滚动锁死、iOS 输入框 `16px` 防自动缩放、全面屏/灵动岛 `env(safe-area-inset-*)` 像素安全区，以及窄屏（小于 `960px`）左边缘右滑打开会话抽屉与桌面端（大于等于 `960px`）常驻双栏切换。
 
 ## 二、 本地开发与静态构建
@@ -49,10 +49,10 @@ pnpm run preview:web
 - **Docker + Caddy 自动 HTTPS 部署**：修改 `deploy/web/Caddyfile` 中的域名后，在 `deploy/web/` 目录运行 `docker compose up -d --build`。
 - **Nginx 部署**：将 `dist-web/` 部署到站点目录，参考 `deploy/web/nginx.conf` 配置 `/api/v1/`、`/v1/`（保持 `proxy_buffering off;`）与 `/compact-api/` 同源转发。
 
-## 最新上游同步（PR #350–#379 已集成）
+## 最新上游同步（PR #350–#386 已集成）
 
-- **Liquid Glass v2 统一边缘折射与响应式 Bento 背景面板（PR #350–#360、#374–#377）**：完整同步 Liquid Glass v2 扁平边缘折射控件与中性单色调色板、全机型宽度自适应 Bento 聊天背景选择网格、120fps 设置页滚动与滑块交互，Web 端通过原生 CSS `backdrop-filter` 与渐隐边缘遮罩呈现液态玻璃光学质感。
-- **原地消息编辑多图/文件上传与 SQLite 会话自定义背景（PR #374）**：支持在原地编辑历史消息时直接追加多张图片与文档附件；Web 端会话自定义背景图统一归口 `WaSqliteDriver` 的 `app_assets` 表持久化（与旧版 `chat-demo` 桥接迁入的 `appAssets` 无缝接轨，并自动纳入全量备份保护点）。
-- **侧边栏置顶会话拖拽重排与重命名交互硬化（PR #368、#373、#379）**：支持侧边栏置顶会话上下拖拽重排（Web 端兼容桌面鼠标与手机触屏 `touch-action: none` 防滚动中断），修复会话重命名 Hooks 与中文 IME 提交边界，支持收起抽屉/切换会话/点击内联勾选自动提交重命名及 O(1) `loadSessionMeta` 校验。
-- **阅读字号 SQLite 持久化与切后台全链路即时刷盘（PR #363、#370）**：阅读字号与偏好设置同步持久化至 SQLite；Web 端在 `visibilitychange(hidden)` 与 `pagehide` 时串联刷写流式回复增量、偏好设置队列及 `wa-sqlite` `PRAGMA wal_checkpoint(PASSIVE)`。
-- **8.2x 旧版桥接迁移加速、保护点容错与启动就绪校验（PR #361–#367、#371、#378）**：同步 8.2x 旧库桥接迁移加速、历史消息树断链自愈、`file-objects-migration` 启动保护点对历史缺损附件的容错解锁、历史导入全阶段细粒度进度以及主库启动会话可读性预检。
+- **聊天与原地编辑多文件批量选择（PR #374、#385）**：文件附件入口与相册入口统一支持多选（`<input type="file" multiple>` / `pickMultiple`），多份文档与图片一次性原子追加至草稿栏、顺序解析并联合计算上下文预算，中途移除单个草稿自动取消后续解析写回。
+- **帮助与反馈一键同源直连提交（PR #386）**：移除所有手动复制按钮，统一通过同源反代 `POST /api/v1/feedback` 直传 `<= 180 KiB` 全量脱敏诊断载荷（含 Web 冷启动救援态 `location.origin` 同源自动对齐），提交后在双主题 `Modal` 内展示回执编号与「发送成功」确认视图。
+- **侧边栏置顶会话零掉帧零闪烁拖拽与重命名硬化（PR #368、#373、#379、#381–#383）**：拖拽生命周期零 React `useState` 重渲染、松手落位无跳变闪烁，Web 端同时支持整行长按拖拽与图钉即按即拖（`touch-action: none` 防手机浏览器滚动打断）；收起侧栏/切换会话自动提交重命名并采用 O(1) `loadSessionMeta` 校验。
+- **Liquid Glass v2 边缘折射、触控透传与 SQLite 会话背景（PR #350–#360、#374–#377、#380）**：完整同步 Liquid Glass v2 扁平边缘折射控件、抽屉边缘模糊层触控透传、响应式 Bento 聊天背景网格，以及双引擎兼容的 Web SQLite `app_assets` 会话自定义背景持久化。
+- **阅读字号持久化、8.2x 旧库迁移加速与超大备份流式分块（PR #361–#367、#370、#371、#378、#384）**：阅读字号同步落库并在 `visibilitychange`/`pagehide` 时串联刷盘；同步 8.2x 旧版桥接迁移加速、历史消息树断链自愈、`file-objects-migration` 启动保护点容错及 `>64 MiB` 备份 `4 MiB` 流式分块读取。

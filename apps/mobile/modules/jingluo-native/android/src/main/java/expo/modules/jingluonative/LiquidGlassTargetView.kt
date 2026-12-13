@@ -15,6 +15,8 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import androidx.core.view.ScrollingView
+import com.facebook.react.uimanager.PointerEvents
+import com.facebook.react.uimanager.ReactPointerEventsView
 import expo.modules.kotlin.AppContext
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
@@ -40,7 +42,21 @@ import kotlin.math.roundToInt
 class LiquidGlassTargetView(
     context: Context,
     appContext: AppContext,
-) : ExpoView(context, appContext) {
+) : ExpoView(context, appContext), ReactPointerEventsView {
+
+    private var reactPointerEvents: PointerEvents = PointerEvents.AUTO
+
+    override val pointerEvents: PointerEvents
+        get() = reactPointerEvents
+
+    fun setReactPointerEvents(value: String?) {
+        reactPointerEvents =
+            if (value == null) {
+                PointerEvents.AUTO
+            } else {
+                runCatching { PointerEvents.parsePointerEvents(value) }.getOrDefault(PointerEvents.AUTO)
+            }
+    }
 
     private var targetId: String = "chat-primary"
     @Volatile internal var activeCaptureDepth: Int = 0
@@ -431,6 +447,9 @@ class LiquidGlassTargetModule : Module() {
         Name("JingluoLiquidGlassTarget")
 
         View(LiquidGlassTargetView::class) {
+            Prop("pointerEvents") { view: LiquidGlassTargetView, value: String? ->
+                view.setReactPointerEvents(value)
+            }
             Prop("targetId") { view: LiquidGlassTargetView, targetId: String? ->
                 view.setTargetId(targetId)
             }

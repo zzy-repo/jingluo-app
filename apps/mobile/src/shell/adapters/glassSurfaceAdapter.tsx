@@ -332,24 +332,26 @@ function renderTieredViewportBackdropLayer(options: {
     const NativeLensView = nativeSuite.LensView
     const isAgslTier = tier === 'tier3'
     return (
-      <NativeLensView
-        pointerEvents="none"
-        targetId={targetId}
-        progressiveEdge={0}
-        cornerRadius={params.radius}
-        blurRadius={params.optics.blurDp}
-        bevelWidth={params.optics.bevelDp}
-        refraction={isAgslTier ? params.optics.refractionDp : 0}
-        dispersion={isAgslTier ? params.optics.dispersion : 0}
-        saturation={params.optics.saturation}
-        rimIntensity={params.optics.rimIntensity}
-        darkMode={params.dark}
-        tintColor={params.tintColor}
-        interactive={params.interactive}
-        pressed={params.pressed}
-        enabled={enabled}
-        style={StyleSheet.absoluteFill}
-      />
+      <View pointerEvents="none" style={StyleSheet.absoluteFill}>
+        <NativeLensView
+          pointerEvents="none"
+          targetId={targetId}
+          progressiveEdge={0}
+          cornerRadius={params.radius}
+          blurRadius={params.optics.blurDp}
+          bevelWidth={params.optics.bevelDp}
+          refraction={isAgslTier ? params.optics.refractionDp : 0}
+          dispersion={isAgslTier ? params.optics.dispersion : 0}
+          saturation={params.optics.saturation}
+          rimIntensity={params.optics.rimIntensity}
+          darkMode={params.dark}
+          tintColor={params.tintColor}
+          interactive={params.interactive}
+          pressed={params.pressed}
+          enabled={enabled}
+          style={StyleSheet.absoluteFill}
+        />
+      </View>
     )
   }
 
@@ -434,25 +436,27 @@ function ProgressiveViewportEdgeBlur(props: {
   ) {
     const NativeLensView = props.nativeSuite.LensView
     return (
-      <NativeLensView
-        pointerEvents="none"
-        targetId={targetId}
-        progressiveEdge={isTop ? 1 : 2}
-        edgePlateau={plateau}
-        cornerRadius={0}
-        blurRadius={resolvedBlur}
-        bevelWidth={0}
-        refraction={0}
-        dispersion={0}
-        saturation={resolvedSaturation}
-        rimIntensity={0}
-        darkMode={props.dark}
-        tintColor={mistTint}
-        interactive={false}
-        pressed={false}
-        enabled={props.enabled !== false}
-        style={edgeStyle}
-      />
+      <View pointerEvents="none" style={edgeStyle}>
+        <NativeLensView
+          pointerEvents="none"
+          targetId={targetId}
+          progressiveEdge={isTop ? 1 : 2}
+          edgePlateau={plateau}
+          cornerRadius={0}
+          blurRadius={resolvedBlur}
+          bevelWidth={0}
+          refraction={0}
+          dispersion={0}
+          saturation={resolvedSaturation}
+          rimIntensity={0}
+          darkMode={props.dark}
+          tintColor={mistTint}
+          interactive={false}
+          pressed={false}
+          enabled={props.enabled !== false}
+          style={StyleSheet.absoluteFill}
+        />
+      </View>
     )
   }
 
@@ -632,8 +636,8 @@ export function DrawerGlassViewport(props: DrawerGlassViewportProps): ReactNode 
   const baseRgb = isDark ? '18, 18, 18' : '255, 255, 255'
   const resolvedTopOverlayH = topHeight > 0 ? topHeight : (props.initialTopHeight ?? 0)
   const resolvedBottomOverlayH = bottomHeight > 0 ? bottomHeight : (props.initialBottomHeight ?? 0)
-  const topBlurBandHeight = resolvedTopOverlayH > 0 ? resolvedTopOverlayH + 48 : 158
-  const bottomBlurBandHeight = resolvedBottomOverlayH > 0 ? resolvedBottomOverlayH + 54 : 118
+  const topBlurBandHeight = resolvedTopOverlayH > 0 ? resolvedTopOverlayH + 18 : 132
+  const bottomBlurBandHeight = resolvedBottomOverlayH > 0 ? resolvedBottomOverlayH + 20 : 88
 
   return (
     <GlassProvider adapter={drawerAdapter} viewportInsets={viewportInsets}>
@@ -662,10 +666,10 @@ export function DrawerGlassViewport(props: DrawerGlassViewportProps): ReactNode 
           dark={isDark}
           enabled={isActive}
           baseRgb={baseRgb}
-          blurRadius={22}
+          blurRadius={20}
           saturation={1.08}
           mistPeakAlpha={isDark ? 0.92 : 0.88}
-          plateauRatio={0.46}
+          plateauRatio={0.80}
           nativeSuite={nativeSuite}
         />
         <ProgressiveViewportEdgeBlur
@@ -678,7 +682,7 @@ export function DrawerGlassViewport(props: DrawerGlassViewportProps): ReactNode 
           blurRadius={18}
           saturation={1.08}
           mistPeakAlpha={isDark ? 0.92 : 0.90}
-          plateauRatio={0.40}
+          plateauRatio={0.78}
           nativeSuite={nativeSuite}
         />
 
@@ -786,13 +790,15 @@ export function ChatGlassViewport(props: ChatGlassViewportProps): ReactNode {
 
   const backdropNode =
     NativeTargetView !== null ? (
-      <NativeTargetView
-        targetId="chat-backdrop"
-        pointerEvents="none"
-        style={[StyleSheet.absoluteFill, { backgroundColor: props.backgroundColor }]}
-      >
-        {props.backdrop}
-      </NativeTargetView>
+      <View pointerEvents="none" style={StyleSheet.absoluteFill}>
+        <NativeTargetView
+          targetId="chat-backdrop"
+          pointerEvents="none"
+          style={[StyleSheet.absoluteFill, { backgroundColor: props.backgroundColor }]}
+        >
+          {props.backdrop}
+        </NativeTargetView>
+      </View>
     ) : (
       props.backdrop
     )

@@ -265,7 +265,7 @@ export const useChatDrawerSessions = (input: UseChatDrawerSessionsInput): ChatDr
           }
           return
         }
-        if (rev === mutationRevRef.current) {
+        if (rev === mutationRevRef.current && previousList === null) {
           await reload()
         }
       } catch {
@@ -383,6 +383,7 @@ export const useChatDrawerSessions = (input: UseChatDrawerSessionsInput): ChatDr
     (
       activePorts: ChatDrawerPorts,
       updates: readonly { readonly id: string; readonly pinnedAt: number | undefined }[],
+      reloadWhenSynced = false,
     ): void => {
       const rev = ++mutationRevRef.current
       pinMutationQueueRef.current = pinMutationQueueRef.current
@@ -404,7 +405,9 @@ export const useChatDrawerSessions = (input: UseChatDrawerSessionsInput): ChatDr
             }
             return
           }
-          if (rev === mutationRevRef.current) {
+          // 乐观更新已同步写好 sessionsRef / React state / 摘要缓存（且未变动会话保持对象引用全等）；
+          // 写库成功后严禁无条件全表 reload() 生成新对象引用击穿整棵 SectionList 的 React.memo 引发二次闪绘。
+          if (reloadWhenSynced && rev === mutationRevRef.current) {
             await reload()
           }
         })
@@ -429,7 +432,7 @@ export const useChatDrawerSessions = (input: UseChatDrawerSessionsInput): ChatDr
         setCachedSummaries(summaryScope, nextList)
       }
       patchCachedSessionMeta(summaryScope, summary.id, { hasPinnedAt: true, pinnedAt })
-      enqueuePinPersistence(ports, [{ id: summary.id, pinnedAt }])
+      enqueuePinPersistence(ports, [{ id: summary.id, pinnedAt }], currentList === null)
     },
     [enqueuePinPersistence, ports, summaryScope],
   )
@@ -457,7 +460,7 @@ export const useChatDrawerSessions = (input: UseChatDrawerSessionsInput): ChatDr
           pinnedAt: update.pinnedAt,
         })
       }
-      enqueuePinPersistence(ports, plan.updates)
+      enqueuePinPersistence(ports, plan.updates, false)
     },
     [enqueuePinPersistence, ports, summaryScope],
   )

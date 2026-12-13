@@ -32,6 +32,8 @@ type JingluoNativeRuntime = {
   readonly discardBackupRestoreStage?: (path: string, stage: string) => Promise<void>
   readonly legacyBackupList?: (filesDir: string) => Promise<unknown>
   readonly legacyBackupRead?: (filesDir: string, name: string) => Promise<unknown>
+  readonly legacyBackupReadChunk?: (filesDir: string, name: string, offset: number, length: number) => Promise<unknown>
+  readonly legacyBackupExportToCache?: (filesDir: string, name: string) => Promise<unknown>
   readonly legacyBackupSha256?: (filesDir: string, name: string) => Promise<unknown>
 }
 
@@ -86,6 +88,8 @@ export type JingluoLegacyBackupHandle = {
   filesDir(): Promise<string>
   list(filesDir: string): Promise<readonly unknown[] | null | undefined>
   read(filesDir: string, name: string): Promise<Uint8Array | ArrayBuffer | null | undefined>
+  readChunk?(filesDir: string, name: string, offset: number, length: number): Promise<Uint8Array | ArrayBuffer | null | undefined>
+  exportToCache?(filesDir: string, name: string): Promise<{ readonly uri: string; readonly name: string; readonly sizeBytes: number } | null>
   sha256(filesDir: string, name: string): Promise<string | null | undefined>
 }
 
@@ -202,6 +206,27 @@ const resolveRuntimeModule = (): JingluoNativeRuntime | null => {
   } catch { return null }
 }
 
+const toExportedLegacyBackup = (
+  raw: unknown,
+): { readonly uri: string; readonly name: string; readonly sizeBytes: number } | null => {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null
+  }
+  const { uri, name, sizeBytes } = raw as Record<string, unknown>
+  if (
+    typeof uri !== 'string' ||
+    !uri.startsWith('file:///') ||
+    typeof name !== 'string' ||
+    name.trim() === '' ||
+    typeof sizeBytes !== 'number' ||
+    !Number.isFinite(sizeBytes) ||
+    sizeBytes <= 0
+  ) {
+    return null
+  }
+  return { uri, name, sizeBytes: Math.floor(sizeBytes) }
+}
+
 const optionalBinds = (native: JingluoNativeRuntime) => {
   const keys = ['networkHint', 'inspectMainDatabase', 'inspectBackupRestoreTarget', 'createBackupRestoreStage', 'publishBackupRestoreStage', 'discardBackupRestoreStage'] as const
   const out: Partial<JingluoNativeHandles> = {}
@@ -286,13 +311,35 @@ export const loadJingluoNativeHandles = (runtime?: unknown): JingluoNativeHandle
     } : {}),
   } : undefined
 
-  const { legacyFilesDir, legacyBackupList, legacyBackupRead, legacyBackupSha256, legacyUsableSpaceBytes } = native
+  const {
+    legacyFilesDir,
+    legacyBackupList,
+    legacyBackupRead,
+    legacyBackupReadChunk,
+    legacyBackupExportToCache,
+    legacyBackupSha256,
+    legacyUsableSpaceBytes,
+  } = native
   const legacyBackup: JingluoLegacyBackupHandle | undefined =
     typeof legacyFilesDir === 'function' && typeof legacyBackupList === 'function' &&
     typeof legacyBackupRead === 'function' && typeof legacyBackupSha256 === 'function' ? {
       filesDir: async () => { const v = await bind(legacyFilesDir)(); return typeof v === 'string' ? v : '' },
       list: async (dir: string) => { const v = await bind(legacyBackupList)(dir); return Array.isArray(v) ? v : null },
       read: async (dir: string, name: string) => { const v = await bind(legacyBackupRead)(dir, name); return v instanceof Uint8Array || v instanceof ArrayBuffer ? v : null },
+      ...(typeof legacyBackupReadChunk === 'function'
+        ? {
+            readChunk: async (dir: string, name: string, offset: number, length: number) => {
+              const v = await bind(legacyBackupReadChunk)(dir, name, offset, length)
+              return v instanceof Uint8Array || v instanceof ArrayBuffer ? v : null
+            },
+          }
+        : {}),
+      ...(typeof legacyBackupExportToCache === 'function'
+        ? {
+            exportToCache: async (dir: string, name: string) =>
+              toExportedLegacyBackup(await bind(legacyBackupExportToCache)(dir, name)),
+          }
+        : {}),
       sha256: async (dir: string, name: string) => { const v = await bind(legacyBackupSha256)(dir, name); return typeof v === 'string' ? v : null },
     } : undefined
 

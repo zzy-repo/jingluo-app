@@ -33,6 +33,7 @@ import { deliverArchiveZipStream } from '../../apps/mobile/src/presentation/chat
 import { getVisibleMessages } from '../../src/services/chat/pureMessages.ts'
 import { errorSubStageOf, runBootStage } from '../../apps/mobile/src/shell/startupStageError.ts'
 import { fetchZipBytesBounded } from '../../apps/mobile/src/presentation/settings/dataManagementAdapter.ts'
+import { createStandaloneFeedbackPanelBridge } from '../../apps/mobile/src/shell/adapters/feedbackDeps.ts'
 
 const createMockOpfsStorage = ({ quota = 500 * 1024 * 1024, usage = 10 * 1024 * 1024, supportMove = true } = {}) => {
   const makeFile = (name) => {
@@ -736,4 +737,92 @@ test('上游 PR #367-#379 对齐：Web SQLite app_assets 会话背景图后端�
   assert.match(htmlShellSrc, /const WEB_MANIFEST_PUBLIC_URL = '\/manifest\.json'/)
   assert.match(htmlShellSrc, /href=\{WEB_MANIFEST_PUBLIC_URL\}/)
   assert.match(htmlShellSrc, /\[data-pin-drag-handle="1"\][\s\S]*?touch-action:\s*none/)
+})
+
+test('上游 PR #380-#386 对齐：Web 多文件批量附件解析与救援态帮助反馈同源 /api/v1/feedback 直连提交', async () => {
+  // 1. 静态与运行时双重核验：文件选择器已对所有 filter（含 */* 文档入口与 image/* 相册入口）全面开启 multiple: true
+  const platformAdapterSrc = readFileSync(
+    new URL('../../apps/mobile/src/presentation/chat/chatPlatformAdapter.ts', import.meta.url),
+    'utf8',
+  )
+  const traySrc = readFileSync(
+    new URL('../../apps/mobile/src/presentation/chat/AttachmentTray.tsx', import.meta.url),
+    'utf8',
+  )
+  assert.match(platformAdapterSrc, /multiple:\s*true/, 'pickDocumentsWithSystemPicker 必须无条件启用 multiple: true')
+  assert.doesNotMatch(platformAdapterSrc, /multiple:\s*filter\s*===\s*'image\/\*'/, '不得再将多选限制为仅图片')
+  assert.match(traySrc, /else if \(docPort\.pickMultiple !== undefined\)/, 'AttachmentTray 文件入口必须优先调用 pickMultiple')
+
+  // 模拟一次在 Web 文件选择器同时多选 2 份 PDF 文档，顺序走 Web PDF 解析宿主提取文本
+  const pdfHost = createWebPdfAttachmentHost({
+    loadPdfJs: async () => ({
+      getDocument: ({ data }) => ({
+        promise: Promise.resolve({
+          numPages: 1,
+          getPage: async () => ({
+            getTextContent: async () => ({
+              items: [
+                {
+                  str: new TextDecoder().decode(data).includes('DOC-A') ? '第一章：人物设定' : '第二章：世界观纪年',
+                  transform: [1, 0, 0, 12, 20, 720],
+                  width: 120,
+                },
+              ],
+            }),
+          }),
+        }),
+      }),
+    }),
+  })
+  const multiFiles = [
+    { name: 'chapter1.pdf', bytes: new TextEncoder().encode('%PDF-1.7 DOC-A') },
+    { name: 'chapter2.pdf', bytes: new TextEncoder().encode('%PDF-1.7 DOC-B') },
+  ]
+  const parsedBatch = []
+  for (const f of multiFiles) {
+    const res = await pdfHost.parse({ bytes: f.bytes, name: f.name, mimeType: 'application/pdf' })
+    parsedBatch.push({ name: f.name, text: res.text })
+  }
+  assert.deepEqual(parsedBatch, [
+    { name: 'chapter1.pdf', text: '[第1页]\n第一章：人物设定' },
+    { name: 'chapter2.pdf', text: '[第1页]\n第二章：世界观纪年' },
+  ])
+
+  // 2. Web 救援态帮助与反馈直连桥自动对齐浏览器 location.origin 同源反代 /api/v1/feedback（避免跨域 CORS 阻断）
+  const prevLocation = globalThis.location
+  const postedRequests = []
+  try {
+    globalThis.location = { origin: 'https://chat.nekoai.com.cn' }
+    const bridge = createStandaloneFeedbackPanelBridge({
+      platform: 'web',
+      appVersion: '2.0.3',
+      bootStatus: 'blocked',
+      capabilityStatus: 'sqlite-main-store',
+      network: {
+        async fetchJson(req) {
+          postedRequests.push(req)
+          return { status: 200, headers: {}, data: { id: 'FB-WEB-2026-88' } }
+        },
+        async openSse() {
+          throw new Error('unused')
+        },
+      },
+    })
+    const draft = {
+      category: 'bug',
+      description: '多选文件与反馈直连测试 Bearer sk-secret-token-123456',
+      contact: 'tester@example.com',
+      allowUserContent: true,
+      updatedAt: 1_760_000_020_000,
+    }
+    const preview = await bridge.preview(draft)
+    const submitted = await bridge.submit(draft, preview)
+    assert.deepEqual(submitted, { ok: true, id: 'FB-WEB-2026-88' })
+    assert.equal(postedRequests.length, 1)
+    assert.equal(postedRequests[0].url, 'https://chat.nekoai.com.cn/api/v1/feedback')
+    assert.equal(postedRequests[0].method, 'POST')
+    assert.doesNotMatch(postedRequests[0].body, /sk-secret-token-123456/, '提交载荷必须经过脱敏')
+  } finally {
+    globalThis.location = prevLocation
+  }
 })

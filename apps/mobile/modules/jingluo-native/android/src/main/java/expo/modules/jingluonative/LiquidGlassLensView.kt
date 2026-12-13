@@ -17,6 +17,8 @@ import android.graphics.Shader
 import android.os.Build
 import android.os.SystemClock
 import android.view.MotionEvent
+import com.facebook.react.uimanager.PointerEvents
+import com.facebook.react.uimanager.ReactPointerEventsView
 import expo.modules.kotlin.AppContext
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
@@ -44,7 +46,23 @@ import kotlin.math.roundToInt
 class LiquidGlassLensView(
     context: Context,
     appContext: AppContext,
-) : ExpoView(context, appContext), LiquidGlassRegistry.LensObserver {
+) : ExpoView(context, appContext), LiquidGlassRegistry.LensObserver, ReactPointerEventsView {
+
+    // 透镜层作为纯视觉背景折射与边缘羽化层，默认永不拦截 React Native TouchTargetHelper 命中测试，
+    // 防止 ProgressiveViewportEdgeBlur 覆盖在列表上方时吞掉「选择」等下方按钮点击事件。
+    private var reactPointerEvents: PointerEvents = PointerEvents.NONE
+
+    override val pointerEvents: PointerEvents
+        get() = reactPointerEvents
+
+    fun setReactPointerEvents(value: String?) {
+        reactPointerEvents =
+            if (value == null) {
+                PointerEvents.NONE
+            } else {
+                runCatching { PointerEvents.parsePointerEvents(value) }.getOrDefault(PointerEvents.NONE)
+            }
+    }
 
     private companion object {
         const val CAPTURE_SCALE = 0.5f
@@ -913,6 +931,7 @@ class LiquidGlassLensModule : Module() {
         }
 
         View(LiquidGlassLensView::class) {
+            Prop("pointerEvents") { view: LiquidGlassLensView, value: String? -> view.setReactPointerEvents(value) }
             Prop("targetId") { view: LiquidGlassLensView, value: String? -> view.setTargetId(value) }
             Prop("cornerRadius") { view: LiquidGlassLensView, value: Float -> view.setCornerRadiusDp(value) }
             Prop("blurRadius") { view: LiquidGlassLensView, value: Float -> view.setBlurRadiusDp(value) }

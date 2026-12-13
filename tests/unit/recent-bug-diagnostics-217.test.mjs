@@ -61,15 +61,17 @@ test('#217 copies at most the latest 20 events and no events older than 24 hours
   assert.equal(diagnostics.hasRecent(), false)
 })
 
-test('#217 feedback copy is a separate user-triggered action, not a feedback submission', () => {
+test('Help & Feedback submits sanitized diagnostics directly via POST /api/v1/feedback without manual copy prompts and pops unified send-success modal', () => {
   const sheet = source('apps/mobile/src/presentation/settings/FeedbackSheet.tsx')
+  const panel = source('apps/mobile/src/presentation/settings/FeedbackReportPanel.tsx')
   const action = source('apps/mobile/src/presentation/settings/RecentBugDiagnosticsAction.tsx')
-  assert.match(sheet, /<RecentBugDiagnosticsAction copyText=\{copyToClipboard\}/)
-  assert.match(sheet, /title=\{t\('settingsRowHelpFeedback'\)\}/)
-  assert.doesNotMatch(sheet, /feedbackDraftStore|feedbackRuntime|saveTextFileAdapter|feedbackSubmit|feedbackContact|feedbackDescription|feedbackLogViewer|feedbackIntegrity|feedbackClearLogs/)
+
+  assert.match(sheet, /title=\{isSuccessModal \? t\('feedback\.sendSuccessTitle'\) : t\('settingsRowHelpFeedback'\)\}/)
+  assert.match(sheet, /SETTINGS_FEEDBACK_IDS\.successModal/)
+  assert.match(sheet, /SETTINGS_FEEDBACK_IDS\.successConfirm/)
+  assert.doesNotMatch(sheet, /<RecentBugDiagnosticsAction\b|copyToClipboard|copyBundle/)
+  assert.doesNotMatch(panel, /copyBundle|handleCopyBundle|copyText/)
+  assert.match(panel, /SETTINGS_FEEDBACK_IDS\.sendButton/)
   assert.match(action, /recentBugDiagnostics\.hasRecent\(\)/)
-  assert.match(action, /feedbackDiagnosticsAvailable/)
-  assert.match(action, /onPress=\{copy\}/)
-  assert.match(action, /await copyText\(text\)/)
   assert.doesNotMatch(action, /submit|fetch|uploadLogs/)
 })

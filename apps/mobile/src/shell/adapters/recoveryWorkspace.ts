@@ -103,6 +103,15 @@ const writeRecoveryReprobeBackoff = async (
   }
 }
 
+/** Clear the cold-start reprobe backoff cooldown so an explicit user retry immediately reprobes primary with full budget. */
+export const clearRecoveryReprobeCooldown = async (store: SecureStorePort): Promise<void> => {
+  try {
+    await store.remove(RECOVERY_REPROBE_BACKOFF_KEY)
+  } catch {
+    // Advisory cleanup only.
+  }
+}
+
 const extractFailureCode = (error: unknown): string | undefined => {
   const code = (error as { readonly code?: unknown } | null | undefined)?.code
   return typeof code === 'string' && code.length > 0 ? code : undefined
@@ -141,9 +150,15 @@ export const canUseRecoveryWorkspaceFor = (code: string): boolean =>
   code === 'native-staged-object-store-missing' ||
   /^startup-(?:session-list-unreadable|session-unreadable|migrated-sessions-missing|data-unreadable)$/u.test(code)
 
+export type RecoveryReprobeReason = 'build-upgrade' | 'manual' | 'cooldown-expired'
+
+export type RecoveryReprobeContext = {
+  readonly reason: RecoveryReprobeReason
+}
+
 export type RecoveryWorkspaceReprobe<T> = {
   /** Attempt to open the primary workspace when isolated recovery was previously selected. */
-  readonly attempt: () => Promise<T>
+  readonly attempt: (context?: RecoveryReprobeContext) => Promise<T>
   /** Return true when the primary failure remains eligible for isolated fallback; false rethrows. */
   readonly onFailure?: (error: unknown) => boolean
   /** Invoked before clearing the isolated selector so isolated records can merge into primary first. */
@@ -221,8 +236,10 @@ export const openSelectedWorkspace = async <T>(ports: {
         // Observational only.
       }
     } else {
+      const reason: RecoveryReprobeReason =
+        priorBackoff === null ? 'manual' : !sameBuild ? 'build-upgrade' : 'cooldown-expired'
       try {
-        const recovered = await ports.reprobePrimary.attempt()
+        const recovered = await ports.reprobePrimary.attempt({ reason })
         await ports.reprobePrimary.onRecovered?.(recovered)
         await selectRecoveryWorkspace(ports.control, false)
         return { value: recovered, isolated: false }

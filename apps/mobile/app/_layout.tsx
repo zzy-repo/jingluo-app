@@ -89,6 +89,7 @@ import {
   RECOVERY_WORKSPACE_CONTROL_PREFIX, RECOVERY_WORKSPACE_CREDENTIAL_PREFIX,
   RECOVERY_WORKSPACE_DB, RECOVERY_WORKSPACE_DIRECTORY,
 } from '../src/shell/adapters/recoveryWorkspace.js'
+import { createLegacyRecoverySurface } from '../src/shell/adapters/legacyRecoverySurface.js'
 import { AppShareToastHost } from '../src/shell/appShare.js'
 import { MobileProviders, MOBILE_THEME, ShellRuntimeProvider } from '../src/shell/providers'
 import type { ShellBootFailure, ShellRuntime } from '../src/shell/providers'
@@ -258,6 +259,15 @@ const assembleWebEnvironment = async (
 
 const recoveryWorkspaceControl = () => createNativeSecureStore({ prefix: RECOVERY_WORKSPACE_CONTROL_PREFIX })
 
+const buildShellLegacyRecovery = (isolatedWorkspace: boolean, retryBoot: () => void) =>
+  createLegacyRecoverySurface({
+    isolatedWorkspace,
+    retryBoot,
+    controlStore: recoveryWorkspaceControl(),
+    primaryStore: createNativeSecureStore(),
+    resolveNativeBackup: () => loadJingluoNativeHandles().legacyBackup,
+  })
+
 const createNativeWorkspaceCheckout = (appState: Parameters<typeof createProductionPlatformPorts>[0]['appState']) => {
   let lookupOrder: ((orderId: string) => Promise<unknown>) | undefined
   return {
@@ -309,9 +319,9 @@ const assembleNativeEnvironment = async (
   onSessionLost: () => void, onDegraded: (key: string) => void,
   reportProgress: StartupProgressReporter, expectSessions: (ids: readonly string[]) => void,
   isolatedControl?: ReturnType<typeof recoveryWorkspaceControl>,
-  options?: { readonly reprobeMode?: boolean },
+  options?: { readonly reprobeMode?: boolean; readonly fullMigrationBudget?: boolean },
 ): Promise<Awaited<ReturnType<typeof assembleFullMobileEnvironment>>> => {
-  const reprobeMode = options?.reprobeMode === true
+  const rawReprobeMode = options?.reprobeMode === true
   const lab = readDualSdkLab()
   const network = createAppNetworkPort(lab)
   const secureStore = createNativeSecureStore()
@@ -337,6 +347,13 @@ const assembleNativeEnvironment = async (
     failedBackupStore: kvOf(LEGACY_FAILED_AUTO_BACKUP_KEY),
     buildId: readInstallIdentity(),
   })
+  // Unmigrated 2.0.2 users (`jingluo-main.db` absent) or explicit build-upgrade / manual retries must NOT be
+  // clamped to the 5s/6s routine reprobe timeout, otherwise large legacy WebView IDB databases can never finish streaming.
+  const targetAbsentOnReprobe =
+    rawReprobeMode && options?.fullMigrationBudget !== true
+      ? (await backupRestore.target.inspect().catch(() => ({ status: 'unknown' as const }))).status === 'absent'
+      : false
+  const reprobeMode = rawReprobeMode && options?.fullMigrationBudget !== true && !targetAbsentOnReprobe
   const legacyMigrationMarker = withSqliteBackedMigrationMarker({
     marker: rawLegacyMigrationMarker,
     inspectTarget: () => backupRestore.target.inspect(),
@@ -639,8 +656,16 @@ const createProductionHostLoader = (
         ? (error as { readonly code: string }).code
         : ''
     if (code === '' || !canUseRecoveryWorkspaceFor(code)) return false
+    const rawSubStage = (error as { readonly subStage?: unknown } | null)?.subStage
+    const subStage =
+      typeof rawSubStage === 'string' && rawSubStage.length > 0
+        ? rawSubStage
+        : error instanceof BootDatabaseRefusedError
+          ? 'legacy-gate'
+          : undefined
     void startupFeedbackDiagnostics.record({
       outcome: 'blocked', stage: 'assemble', failureCode: code,
+      ...(subStage === undefined ? {} : { subStage }),
       legacyProbe: error instanceof BootDatabaseRefusedError ? error.rescueEvidence : undefined,
       retry: false,
       buildVersion: Constants.nativeAppVersion, buildNumber: Constants.nativeBuildVersion,
@@ -654,11 +679,18 @@ const createProductionHostLoader = (
       reportProgress(status)
     }
   }
-  const openPrimaryAndReconcile = (reprobeMode = false) =>
+  const openPrimaryAndReconcile = (
+    reprobeMode = false,
+    fullMigrationBudget = false,
+  ) =>
     runWithTransientSqliteRetry(() =>
       assembleNativeEnvironment(
-        onSessionLost, onDegraded, reprobeMode ? reprobeProgress : reportProgress, expectSessions, control,
-        reprobeMode ? { reprobeMode: true } : undefined,
+        onSessionLost,
+        onDegraded,
+        reprobeMode && !fullMigrationBudget ? reprobeProgress : reportProgress,
+        expectSessions,
+        control,
+        reprobeMode ? { reprobeMode: true, fullMigrationBudget } : undefined,
       ),
     )
   const environment = host === 'web'
@@ -666,11 +698,15 @@ const createProductionHostLoader = (
     : Platform.OS === 'android'
       ? await openSelectedWorkspace({
           control,
-          primary: () => openPrimaryAndReconcile(false),
+          primary: () => openPrimaryAndReconcile(false, false),
           isolated: () => assembleNativeRecoveryWorkspace(onSessionLost, onDegraded),
           onPrimaryFailure: recordPrimaryFailure,
           reprobePrimary: {
-            attempt: () => openPrimaryAndReconcile(true),
+            attempt: (ctx) =>
+              openPrimaryAndReconcile(
+                true,
+                ctx?.reason === 'build-upgrade' || ctx?.reason === 'manual',
+              ),
             onFailure: recordPrimaryFailure,
             buildId: readInstallIdentity(),
             onSkipped: (state) => console.warn('[boot] 隔离恢复工作区冷却期内跳过冷启动同步重探主库', state),
@@ -821,6 +857,7 @@ function AppShellLayout(): ReactNode {
   const [startupChat, setStartupChat] = useState<StartupChatHandoff | null>(null)
   useLayoutEffect(() => { if (startupChat && startupChat.requestedSessionId !== activeSessionId) setStartupChat(null) }, [activeSessionId, startupChat])
   const [startupProgress, setStartupProgress] = useState(initialStartupProgress)
+  const [isolatedWorkspace, setIsolatedWorkspace] = useState(false)
   const [reauthPending, setReauthPending] = useState(false)
   const reauthOrigin = useRef<'/' | '/wallet'>('/')
   const currentPathname = useRef(pathname)
@@ -962,6 +999,7 @@ function AppShellLayout(): ReactNode {
         )
       }
       acceptingProgress = false
+      setIsolatedWorkspace(usedIsolatedWorkspace)
       if (seq.state.kind === 'ready') { setStartupChat(verifiedChat); setStartupProgress(completeStartupProgress()) }
       setSequenceResult(seq); setResult(shell)
       const container = shell.container
@@ -973,7 +1011,7 @@ function AppShellLayout(): ReactNode {
   }, [attempt])
 
   const retry = useCallback(() => {
-    setSequenceResult(null); setResult(null); setStartupChat(null); setStartupProgress(initialStartupProgress)
+    setSequenceResult(null); setResult(null); setStartupChat(null); setIsolatedWorkspace(false); setStartupProgress(initialStartupProgress)
     setAttempt((value) => value + 1)
   }, [])
 
@@ -1029,6 +1067,14 @@ function AppShellLayout(): ReactNode {
           gaps: sequenceResult?.state.kind === 'blocked' ? sequenceResult.state.gaps?.map((g) => g.name) : undefined,
         }
 
+  const legacyRecovery = useMemo(
+    () =>
+      Platform.OS === 'android' && typeof buildShellLegacyRecovery === 'function'
+        ? buildShellLegacyRecovery(isolatedWorkspace, retry)
+        : null,
+    [isolatedWorkspace, retry],
+  )
+
   const runtime: ShellRuntime = {
     state: result === null ? 'loading' : result.state,
     container: isReady ? result.container : null,
@@ -1039,6 +1085,7 @@ function AppShellLayout(): ReactNode {
     platform: resolvedPlatform,
     bootFailure,
     failure: result?.failure ?? null,
+    legacyRecovery,
   }
 
   const committedChatPorts = useRef<{ sequence: typeof sequenceResult; insets: typeof insets; sessionId: string | null; ports: ReturnType<typeof resolveChatScreenPorts> } | null>(null)

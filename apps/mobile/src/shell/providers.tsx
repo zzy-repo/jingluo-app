@@ -109,6 +109,21 @@ export type ShellBootFailure = {
   readonly gaps?: readonly string[]
 }
 
+export type LegacyAutoBackupSummary = {
+  readonly name: string
+  readonly sizeBytes: number
+  readonly mtimeMs: number
+}
+
+export type ShellLegacyRecovery = {
+  readonly isolatedWorkspace: boolean
+  readonly retryPrimaryRecovery: () => Promise<void>
+  readonly listLegacyAutoBackups: () => Promise<readonly LegacyAutoBackupSummary[]>
+  readonly exportLegacyAutoBackup: (
+    name?: string,
+  ) => Promise<{ readonly shared: boolean; readonly fileName: string; readonly sizeBytes: number }>
+}
+
 export type ShellRuntime = {
   readonly state: ShellState
   readonly container: RootContainer | null
@@ -119,6 +134,7 @@ export type ShellRuntime = {
   readonly platform?: string
   readonly bootFailure?: ShellBootFailure | null
   readonly failure?: { readonly code: string; readonly message: string } | null
+  readonly legacyRecovery?: ShellLegacyRecovery | null
 }
 
 const ShellRuntimeContext = createContext<ShellRuntime | undefined>(undefined)

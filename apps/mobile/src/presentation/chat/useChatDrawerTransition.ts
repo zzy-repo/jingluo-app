@@ -1,6 +1,16 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Gesture } from 'react-native-gesture-handler'
-import { cancelAnimation, Easing, runOnJS, runOnUI, useAnimatedStyle, useReducedMotion, useSharedValue, withTiming } from 'react-native-reanimated'
+import {
+  cancelAnimation,
+  Easing,
+  runOnJS,
+  runOnUI,
+  useAnimatedStyle,
+  useReducedMotion,
+  useSharedValue,
+  withTiming,
+  type SharedValue,
+} from 'react-native-reanimated'
 import { useTokens, useUiTheme } from '@jingluo/ui-native'
 import { drawerDragProgress, drawerReleaseTarget, drawerTouchAllowed } from './chatDrawerSwipe.js'
 import { dismissKeyboard, subscribeToDrawerHardwareBack, supportsNativeDrawerSwipe } from './chatPlatformAdapter.js'
@@ -77,18 +87,26 @@ export const useChatDrawerTransition = (
     else pendingOpen.current = true
   }, [animate, mark, mounted])
 
-  const makePan = useCallback((direction: 1 | -1, enabled: boolean) => Gesture.Pan()
+  const makePan = useCallback((direction: 1 | -1, enabled: boolean, blocked?: SharedValue<boolean>) => Gesture.Pan()
     .enabled(enabled && supportsNativeDrawerSwipe())
     .maxPointers(1)
     .activeOffsetX(direction * 16)
     .failOffsetX(direction * -12)
     .failOffsetY([-9, 9])
     .onTouchesDown((event, manager) => {
+      if (blocked?.value) {
+        manager.fail()
+        return
+      }
       const x = event.allTouches[0]?.absoluteX ?? 0
       if (!drawerTouchAllowed(x, screenWidth, event.numberOfTouches)) manager.fail()
       tappedAt.value = Date.now()
     })
     .onTouchesMove((_event, manager) => {
+      if (blocked?.value) {
+        manager.fail()
+        return
+      }
       // A stationary long press belongs to native text selection, not the drawer.
       if (Date.now() - tappedAt.value > 300 && origin.value < 0) manager.fail()
     })

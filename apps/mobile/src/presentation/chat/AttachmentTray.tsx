@@ -345,7 +345,7 @@ export function AttachmentTray(props: AttachmentTrayProps): ReactNode {
         } else if (props.pickDocument !== undefined) {
           const single = await props.pickDocument(filter)
           pickedList = single === null ? null : [single]
-        } else if (filter === 'image/*' && docPort.pickMultiple !== undefined) {
+        } else if (docPort.pickMultiple !== undefined) {
           pickedList = await docPort.pickMultiple(filter)
         } else {
           const single = await docPort.pick(filter)
@@ -405,8 +405,14 @@ export function AttachmentTray(props: AttachmentTrayProps): ReactNode {
       props.onDraftsChange(nextDrafts)
 
       for (const { picked, attachmentId, draft } of entries) {
+        if (!draftsRef.current.some((item) => item.attachmentId === attachmentId)) {
+          continue
+        }
         try {
           const parsed = await props.parseDocument(picked, attachmentId)
+          if (!draftsRef.current.some((item) => item.attachmentId === attachmentId)) {
+            continue
+          }
           setView(
             attachmentId,
             draft.kind === 'image'

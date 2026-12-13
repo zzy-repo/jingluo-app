@@ -29,6 +29,10 @@ internal object LegacyIdbCrossEngineMirror {
     private val ENGINE_PAIRS = listOf(
         "app_hws_webview" to "app_webview",
         "app_webview" to "app_hws_webview",
+        "app_hihonor_webview" to "app_webview",
+        "app_webview" to "app_hihonor_webview",
+        "app_honor_webview" to "app_webview",
+        "app_webview" to "app_honor_webview",
     )
     private const val MAX_MIRROR_BYTES = 512L * 1024 * 1024
 
@@ -86,6 +90,35 @@ internal object LegacyIdbCrossEngineMirror {
         return children.isEmpty() || children.all { it.isFile && (it.name == "LOCK" || it.length() == 0L) }
     }
 
+    private fun discoverCandidatePairs(dataDir: File, canonicalDataPrefix: String): List<Pair<String, String>> {
+        val pairs = LinkedHashSet<Pair<String, String>>(ENGINE_PAIRS)
+        val discoveredSources = LinkedHashSet<String>(LegacyIdbEvidence.ALL_PRIMARY_WEBVIEW_ROOTS)
+        val siblings = runCatching { dataDir.listFiles() }.getOrNull().orEmpty()
+        for (sibling in siblings) {
+            if (!sibling.isDirectory || !isStrictlyInsideSandbox(sibling, canonicalDataPrefix)) continue
+            val lower = sibling.name.lowercase(Locale.US)
+            if (lower.startsWith("app_") && lower.contains("webview")) {
+                discoveredSources.add(sibling.name)
+            }
+        }
+        val activeTargets = LinkedHashSet<String>()
+        activeTargets.add("app_webview")
+        for (primaryRoot in LegacyIdbEvidence.ALL_PRIMARY_WEBVIEW_ROOTS) {
+            val dir = File(dataDir, primaryRoot)
+            if (dir.isDirectory && isStrictlyInsideSandbox(dir, canonicalDataPrefix)) {
+                activeTargets.add(primaryRoot)
+            }
+        }
+        for (source in discoveredSources) {
+            for (target in activeTargets) {
+                if (source != target) {
+                    pairs.add(source to target)
+                }
+            }
+        }
+        return pairs.toList()
+    }
+
     fun tryPrepare(context: Context, origin: String, locationId: String): MirrorLease? {
         val app = context.applicationContext ?: context
         val dataDir = runCatching { File(app.applicationInfo.dataDir) }.getOrNull() ?: return null
@@ -94,9 +127,12 @@ internal object LegacyIdbCrossEngineMirror {
         val token = originTokenOf(origin) ?: return null
         val leveldbDirName = "$token.indexeddb.leveldb"
         val blobDirName = "$token.indexeddb.blob"
+        val candidatePairs = discoverCandidatePairs(dataDir, canonicalDataPrefix)
+        val allCreated = ArrayList<File>(4)
+        var totalCopiedBytes = 0L
 
         for (subPath in subPathForLocation(locationId)) {
-            for ((sourceRoot, targetRoot) in ENGINE_PAIRS) {
+            for ((sourceRoot, targetRoot) in candidatePairs) {
                 val sourceIdbBase = File(dataDir, "$sourceRoot/$subPath")
                 val sourceLevelDb = File(sourceIdbBase, leveldbDirName)
                 if (!hasRegularLevelDbFiles(sourceLevelDb, canonicalDataPrefix)) continue
@@ -106,7 +142,7 @@ internal object LegacyIdbCrossEngineMirror {
                 if (!isAbsentOrEmptyDir(targetLevelDb)) continue
 
                 val created = ArrayList<File>(2)
-                var copiedBytes = 0L
+                var copiedBytes = totalCopiedBytes
                 val ok = runCatching {
                     val targetPreExisted = targetLevelDb.exists()
                     if (!targetIdbBase.exists()) targetIdbBase.mkdirs()
@@ -133,14 +169,16 @@ internal object LegacyIdbCrossEngineMirror {
                 }.getOrDefault(false)
 
                 if (ok && created.isNotEmpty()) {
-                    return MirrorLease(created, canonicalDataPrefix)
-                }
-                for (dir in created) {
-                    runCatching { if (isStrictlyInsideSandbox(dir, canonicalDataPrefix)) dir.deleteRecursively() }
+                    allCreated.addAll(created)
+                    totalCopiedBytes = copiedBytes
+                } else {
+                    for (dir in created) {
+                        runCatching { if (isStrictlyInsideSandbox(dir, canonicalDataPrefix)) dir.deleteRecursively() }
+                    }
                 }
             }
         }
-        return null
+        return if (allCreated.isNotEmpty()) MirrorLease(allCreated, canonicalDataPrefix) else null
     }
 
     private fun copyDirectoryRecursive(

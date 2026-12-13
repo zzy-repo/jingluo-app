@@ -1,17 +1,27 @@
 import type { ReactElement } from 'react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { ScrollView, StyleSheet, View } from 'react-native'
-import { AppText, Button, Input, liquidGlassRimStyle, SETTINGS_FEEDBACK_IDS, useTokens, useUiTheme } from '@jingluo/ui-native'
+import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
+import {
+  AppText,
+  Button,
+  IconWarningOutline16,
+  SETTINGS_FEEDBACK_IDS,
+  TEST_IDS,
+  SectionCard,
+  liquidGlassRimStyle,
+  monoFontFamily,
+  useTokens,
+  useUiTheme,
+} from '@jingluo/ui-native'
+export type FeedbackCategory = 'bug' | 'feature' | 'other'
 import { redact } from '../../shell/logging.js'
 import { recentBugDiagnostics } from '../../shell/recentBugDiagnostics.js'
 import {
   MAX_FEEDBACK_NOTE_CHARS,
   buildSanitizedFeedbackPreview,
   clampFeedbackNote,
-  formatFeedbackNoteBundle,
   isFeedbackSubmitWired,
   type FeedbackBootSummary,
-  type FeedbackFlowStep,
   type FeedbackIssueContext,
   type FeedbackLastFailure,
   type FeedbackRecentEventSummary,
@@ -20,7 +30,7 @@ import { useTranslate } from './settingsI18n.js'
 
 export interface FeedbackDraftShape {
   readonly description: string
-  readonly category: 'bug' | 'feature' | 'other'
+  readonly category: FeedbackCategory
   readonly contact: string
   readonly allowUserContent: boolean
   readonly updatedAt: number
@@ -52,20 +62,35 @@ export interface FeedbackReportPanelProps {
   readonly recentEvents?: readonly FeedbackRecentEventSummary[]
   readonly previewPort?: ((draft: FeedbackDraftShape) => Promise<FeedbackPreviewShape>) | null
   readonly submitPort?: ((draft: FeedbackDraftShape, preview: FeedbackPreviewShape) => Promise<FeedbackSubmitResultShape>) | null
-  readonly copyText: (text: string) => Promise<boolean>
+  readonly onCancel?: () => void
+  readonly onSubmitted?: (receiptId: string) => void
   readonly now?: () => number
 }
 
-const buildInitialDraft = (note: string, nowMs: number): FeedbackDraftShape => {
+const buildDraftFromInput = (
+  note: string,
+  category: FeedbackCategory,
+  nowMs: number,
+): FeedbackDraftShape => {
   const cleaned = clampFeedbackNote(note).trim()
   return {
     description: cleaned,
-    category: 'bug',
+    category,
     contact: '',
     allowUserContent: cleaned.length > 0,
     updatedAt: nowMs,
   }
 }
+
+const CATEGORY_OPTIONS: readonly {
+  readonly value: FeedbackCategory
+  readonly labelKey: 'feedback.categoryBug' | 'feedback.categoryFeature' | 'feedback.categoryOther'
+  readonly testID: string
+}[] = [
+  { value: 'bug', labelKey: 'feedback.categoryBug', testID: SETTINGS_FEEDBACK_IDS.categoryBug },
+  { value: 'feature', labelKey: 'feedback.categoryFeature', testID: SETTINGS_FEEDBACK_IDS.categoryFeature },
+  { value: 'other', labelKey: 'feedback.categoryOther', testID: SETTINGS_FEEDBACK_IDS.categoryOther },
+]
 
 export function FeedbackReportPanel(props: FeedbackReportPanelProps): ReactElement {
   const t = useTranslate()
@@ -73,24 +98,22 @@ export function FeedbackReportPanel(props: FeedbackReportPanelProps): ReactEleme
   const isLiquidGlass = useUiTheme() === 'liquid-glass'
   const isDark = tokens.scheme === 'dark'
   const readNow = props.now ?? Date.now
-  const [step, setStep] = useState<FeedbackFlowStep>('preview')
+
+  const [category, setCategory] = useState<FeedbackCategory>('bug')
   const [note, setNote] = useState('')
+  const [noteFocused, setNoteFocused] = useState(false)
   const [submitting, setSubmitting] = useState(false)
-  const [receiptId, setReceiptId] = useState<string | null>(null)
   const [submitError, setSubmitError] = useState<string | null>(null)
-  const [copyStatus, setCopyStatus] = useState<'idle' | 'copied' | 'failed'>('idle')
   const [remoteDiagnostics, setRemoteDiagnostics] = useState<Readonly<Record<string, unknown>> | null>(null)
   const [previewLoading, setPreviewLoading] = useState(false)
 
   const submitWired = isFeedbackSubmitWired(props.submitPort) && isFeedbackSubmitWired(props.previewPort)
 
   useEffect(() => {
-    setStep('preview')
+    setCategory('bug')
     setNote('')
     setSubmitting(false)
-    setReceiptId(null)
     setSubmitError(null)
-    setCopyStatus('idle')
     if (!props.previewPort) {
       setRemoteDiagnostics(null)
       setPreviewLoading(false)
@@ -98,19 +121,23 @@ export function FeedbackReportPanel(props: FeedbackReportPanelProps): ReactEleme
     }
     let active = true
     setPreviewLoading(true)
-    void props.previewPort(buildInitialDraft('', readNow())).then(
-      (preview) => {
-        if (!active) return
-        setRemoteDiagnostics(preview.diagnostics.redacted)
-      },
-      () => {
-        if (!active) return
-        setRemoteDiagnostics(null)
-      },
-    ).finally(() => {
-      if (active) setPreviewLoading(false)
-    })
-    return () => { active = false }
+    void props.previewPort(buildDraftFromInput('', 'bug', readNow()))
+      .then(
+        (preview) => {
+          if (!active) return
+          setRemoteDiagnostics(preview.diagnostics.redacted)
+        },
+        () => {
+          if (!active) return
+          setRemoteDiagnostics(null)
+        },
+      )
+      .finally(() => {
+        if (active) setPreviewLoading(false)
+      })
+    return () => {
+      active = false
+    }
   }, [props.context, props.bootSummary, props.previewPort, readNow])
 
   const preview = useMemo(
@@ -141,27 +168,20 @@ export function FeedbackReportPanel(props: FeedbackReportPanelProps): ReactEleme
     ],
   )
 
-  const handleCopyBundle = useCallback(async () => {
-    const payload = formatFeedbackNoteBundle(preview.serializedBundle, note, redact)
-    try {
-      const ok = await props.copyText(payload)
-      setCopyStatus(ok ? 'copied' : 'failed')
-    } catch {
-      setCopyStatus('failed')
-    }
-  }, [note, preview.serializedBundle, props])
-
   const handleSubmit = useCallback(async () => {
-    if (submitting || !props.previewPort || !props.submitPort) return
+    if (submitting) return
+    if (!props.previewPort || !props.submitPort) {
+      setSubmitError(t('feedback.submitFailedFallback'))
+      return
+    }
     setSubmitting(true)
     setSubmitError(null)
     try {
-      const draft = buildInitialDraft(note, readNow())
+      const draft = buildDraftFromInput(note, category, readNow())
       const freshPreview = await props.previewPort(draft)
       const result = await props.submitPort(draft, freshPreview)
       if (result.ok) {
-        setReceiptId(result.id)
-        setStep('submitted')
+        props.onSubmitted?.(result.id)
       } else {
         setSubmitError(result.detail || t('feedback.submitFailedFallback'))
       }
@@ -170,171 +190,386 @@ export function FeedbackReportPanel(props: FeedbackReportPanelProps): ReactEleme
     } finally {
       setSubmitting(false)
     }
-  }, [note, props.previewPort, props.submitPort, readNow, submitting])
+  }, [category, note, props, readNow, submitting, t])
+
+  const groupTitleColor = isLiquidGlass
+    ? (isDark ? 'rgba(255, 255, 255, 0.48)' : 'rgba(0, 0, 0, 0.46)')
+    : tokens.color.groupTitle
+
+  const dividerColor = isLiquidGlass
+    ? (isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(15, 23, 42, 0.06)')
+    : tokens.color.borderSoft
+
+  const diagRows = useMemo(() => {
+    const rows: { readonly key: string; readonly label: string; readonly value: string; readonly mono?: boolean }[] = [
+      {
+        key: 'app',
+        label: t('feedback.diagRowApp'),
+        value: `${preview.appVersion} · ${preview.platform}`,
+        mono: true,
+      },
+      {
+        key: 'runtime',
+        label: t('feedback.diagRowRuntime'),
+        value: previewLoading ? t('feedback.collectingSummary') : preview.bootStatus,
+      },
+    ]
+    if (preview.recentErrorCode !== null) {
+      rows.push({
+        key: 'issue',
+        label: t('feedback.diagRowIssue'),
+        value: preview.recentErrorCode,
+        mono: true,
+      })
+    }
+    if (preview.requestId !== null) {
+      rows.push({
+        key: 'request',
+        label: t('feedback.diagRowRequest'),
+        value: preview.requestId,
+        mono: true,
+      })
+    }
+    return rows
+  }, [preview, previewLoading, t])
 
   return (
-    <View style={[styles.root, { gap: tokens.space.sm }]}>
-      <AppText variant="bodyStrong">
-        {step === 'preview'
-          ? t('feedback.stepPreviewTitle')
-          : step === 'compose'
-            ? t('feedback.stepComposeTitle')
-            : t('feedback.stepSubmittedTitle')}
-      </AppText>
-      <AppText variant="caption" tone="muted">
-        {preview.privacyNotice}
-      </AppText>
-
-      {step === 'preview' ? (
-        <>
-          <View
-            testID={SETTINGS_FEEDBACK_IDS.previewBox}
-            style={[
-              styles.previewBox,
-              isLiquidGlass
-                ? [
-                    {
-                      backgroundColor: isDark ? 'rgba(255, 255, 255, 0.055)' : 'rgba(255, 255, 255, 0.90)',
-                      borderRadius: 16,
-                      padding: tokens.space.sm,
-                      gap: tokens.space.xs,
-                    },
-                    liquidGlassRimStyle(isDark, 'card'),
-                  ]
-                : {
-                    borderColor: tokens.color.border,
-                    backgroundColor: tokens.color.bgSunken,
-                    borderRadius: tokens.radius.md,
-                    padding: tokens.space.sm,
-                    gap: tokens.space.xs,
+    <View style={[styles.root, { gap: tokens.space.md }]}>
+      {/* 1. 反馈类型分段胶囊（与设置页分组与圆角胶囊体系对齐） */}
+      <View style={styles.sectionBlock}>
+        <Text style={[styles.sectionTitle, { color: groupTitleColor }]}>
+          {t('feedback.categoryLabel')}
+        </Text>
+        <View
+          style={[
+            styles.segmentTrack,
+            isLiquidGlass
+              ? {
+                  backgroundColor: isDark ? 'rgba(255, 255, 255, 0.055)' : 'rgba(15, 23, 42, 0.045)',
+                  borderRadius: tokens.radius.pill,
+                }
+              : {
+                  backgroundColor: tokens.color.bgSunken,
+                  borderRadius: 12,
+                },
+          ]}
+        >
+          {CATEGORY_OPTIONS.map((option) => {
+            const selected = category === option.value
+            return (
+              <Pressable
+                key={option.value}
+                testID={option.testID}
+                disabled={submitting}
+                accessibilityRole="tab"
+                accessibilityState={{ selected }}
+                onPress={() => setCategory(option.value)}
+                style={({ pressed }) => [
+                  styles.segmentOption,
+                  {
+                    borderRadius: isLiquidGlass ? tokens.radius.pill : 9,
+                    opacity: pressed && !selected ? 0.72 : 1,
                   },
-            ]}
-          >
-            <ScrollView style={styles.previewScroll}>
-              {preview.diagnosticLines.map((line) => (
-                <AppText key={line} variant="caption" selectable>
-                  {line}
-                </AppText>
-              ))}
-              {previewLoading ? (
-                <AppText variant="caption" tone="muted">
-                  {t('feedback.collectingSummary')}
-                </AppText>
-              ) : remoteDiagnostics !== null ? (
-                <AppText variant="caption" tone="muted">
-                  {t('feedback.attachedFields', {
-                    fields: Object.keys(remoteDiagnostics).sort().join(', ') || t('feedback.none'),
-                  })}
-                </AppText>
-              ) : null}
-            </ScrollView>
-          </View>
+                  selected
+                    ? isLiquidGlass
+                      ? [
+                          {
+                            backgroundColor: isDark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(255, 255, 255, 0.96)',
+                          },
+                          liquidGlassRimStyle(isDark, 'control'),
+                        ]
+                      : {
+                          backgroundColor: tokens.color.elevatedFill,
+                        }
+                    : null,
+                ]}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.segmentLabel,
+                    {
+                      color: selected ? tokens.color.text : tokens.color.textMuted,
+                      fontWeight: selected ? '600' : '400',
+                    },
+                  ]}
+                >
+                  {t(option.labelKey)}
+                </Text>
+              </Pressable>
+            )
+          })}
+        </View>
+      </View>
 
-          {!submitWired ? (
-            <AppText variant="caption" tone="warning">
-              {t('feedback.unwiredNotice')}
-            </AppText>
-          ) : null}
-
-          <View style={[styles.actions, { gap: tokens.space.sm }]}>
-            {submitWired ? (
-              <Button
-                testID={SETTINGS_FEEDBACK_IDS.nextStep}
-                label={t('feedback.nextStep')}
-                size="s"
-                variant="primary"
-                onPress={() => setStep('compose')}
-              />
-            ) : null}
-            <Button
-              testID={SETTINGS_FEEDBACK_IDS.copyBundle}
-              label={t('feedback.copyBundle')}
-              size="s"
-              variant="secondary"
-              onPress={() => { void handleCopyBundle() }}
-            />
-          </View>
-        </>
-      ) : null}
-
-      {step === 'compose' ? (
-        <>
-          <Input
+      {/* 2. 问题描述输入卡 */}
+      <View style={styles.sectionBlock}>
+        <View style={styles.sectionHeaderRow}>
+          <Text style={[styles.sectionTitle, styles.sectionTitleNoMargin, { color: groupTitleColor }]}>
+            {t('feedback.noteLabel')}
+          </Text>
+          <Text style={[styles.counterText, { color: tokens.color.textMuted }]}>
+            {t('feedback.noteOptionalHint', {
+              count: note.length,
+              max: MAX_FEEDBACK_NOTE_CHARS,
+            })}
+          </Text>
+        </View>
+        <View
+          style={[
+            styles.inputShell,
+            isLiquidGlass
+              ? [
+                  {
+                    borderRadius: 18,
+                    backgroundColor: isDark
+                      ? (noteFocused ? 'rgba(255, 255, 255, 0.08)' : 'rgba(255, 255, 255, 0.048)')
+                      : (noteFocused ? 'rgba(255, 255, 255, 0.98)' : 'rgba(255, 255, 255, 0.88)'),
+                  },
+                  liquidGlassRimStyle(isDark, 'card'),
+                ]
+              : {
+                  borderRadius: 13,
+                  borderWidth: 1,
+                  borderColor: noteFocused ? tokens.color.accent : tokens.color.borderSoft,
+                  backgroundColor: tokens.color.bgSunken,
+                },
+          ]}
+        >
+          <TextInput
             testID={SETTINGS_FEEDBACK_IDS.noteInput}
-            label={t('feedback.noteLabel')}
+            accessibilityLabel={t('feedback.noteLabel')}
             placeholder={t('feedback.notePlaceholder')}
+            placeholderTextColor={tokens.color.textMuted}
             value={note}
             onChangeText={(text) => setNote(clampFeedbackNote(text))}
+            onFocus={() => setNoteFocused(true)}
+            onBlur={() => setNoteFocused(false)}
             maxLength={MAX_FEEDBACK_NOTE_CHARS}
             multiline
             editable={!submitting}
+            textAlignVertical="top"
+            style={[
+              styles.noteInput,
+              {
+                color: tokens.color.text,
+              },
+            ]}
           />
-          {submitError !== null ? (
-            <View testID={SETTINGS_FEEDBACK_IDS.error} accessibilityLiveRegion="polite" role="alert">
-              <AppText variant="caption" tone="danger" selectable>
-                {t('feedback.submitFailed', { detail: submitError })}
-              </AppText>
+        </View>
+      </View>
+
+      {/* 3. 自动附带的脱敏诊断只读卡片（与 SettingsGroup/SectionCard 设计对齐，零复制按钮） */}
+      <View style={styles.sectionBlock}>
+        <Text style={[styles.sectionTitle, { color: groupTitleColor }]}>
+          {t('feedback.diagnosticsSectionTitle')}
+        </Text>
+        <SectionCard
+          testID={SETTINGS_FEEDBACK_IDS.previewBox}
+          style={[
+            styles.diagCard,
+            {
+              borderRadius: isLiquidGlass ? 18 : 13,
+            },
+          ]}
+        >
+          {diagRows.map((row, idx) => (
+            <View
+              key={row.key}
+              style={[
+                styles.diagRow,
+                idx > 0
+                  ? {
+                      borderTopWidth: StyleSheet.hairlineWidth,
+                      borderTopColor: dividerColor,
+                    }
+                  : null,
+              ]}
+            >
+              <Text style={[styles.diagLabel, { color: tokens.color.textMuted }]} numberOfLines={1}>
+                {row.label}
+              </Text>
+              <Text
+                style={[
+                  styles.diagValue,
+                  {
+                    color: tokens.color.textSecondary,
+                    ...(row.mono ? { fontFamily: monoFontFamily } : {}),
+                  },
+                ]}
+                numberOfLines={1}
+              >
+                {row.value}
+              </Text>
             </View>
-          ) : null}
-          <View style={[styles.actions, { gap: tokens.space.sm }]}>
-            <Button
-              testID={SETTINGS_FEEDBACK_IDS.prevStep}
-              label={t('feedback.prevStep')}
-              size="s"
-              variant="secondary"
-              disabled={submitting}
-              onPress={() => setStep('preview')}
-            />
-            <Button
-              testID={SETTINGS_FEEDBACK_IDS.sendButton}
-              label={submitting ? t('feedback.submitting') : t('feedback.submitButton')}
-              size="s"
-              variant="primary"
-              disabled={submitting || !submitWired}
-              onPress={() => { void handleSubmit() }}
-            />
-            {submitError !== null ? (
-              <Button
-                testID={SETTINGS_FEEDBACK_IDS.copyBundle}
-                label={t('feedback.copyBundle')}
-                size="s"
-                variant="secondary"
-                onPress={() => { void handleCopyBundle() }}
-              />
-            ) : null}
+          ))}
+          <View
+            style={[
+              styles.privacyFooter,
+              {
+                borderTopWidth: StyleSheet.hairlineWidth,
+                borderTopColor: dividerColor,
+              },
+            ]}
+          >
+            <AppText variant="caption" tone="muted">
+              {preview.privacyNotice}
+            </AppText>
           </View>
-        </>
+        </SectionCard>
+      </View>
+
+      {/* 4. 提交失败提示条 */}
+      {submitError !== null ? (
+        <View
+          testID={SETTINGS_FEEDBACK_IDS.error}
+          accessibilityLiveRegion="polite"
+          role="alert"
+          style={[
+            styles.errorBanner,
+            {
+              backgroundColor: isDark ? 'rgba(239, 68, 68, 0.14)' : 'rgba(239, 68, 68, 0.08)',
+              borderColor: isDark ? 'rgba(248, 113, 113, 0.28)' : 'rgba(239, 68, 68, 0.20)',
+            },
+          ]}
+        >
+          <IconWarningOutline16 size={15} color={tokens.color.danger} />
+          <View style={styles.errorTextWrap}>
+            <AppText variant="caption" tone="danger">
+              {t('feedback.submitFailed', { detail: submitError })}
+            </AppText>
+          </View>
+        </View>
       ) : null}
 
-      {step === 'submitted' ? (
-        <View style={{ gap: tokens.space.xs }}>
-          <AppText testID={SETTINGS_FEEDBACK_IDS.receipt} variant="body" selectable>
-            {t('feedback.receiptLine', { id: receiptId ?? t('feedback.none') })}
-          </AppText>
+      {/* 5. 统一标准 Modal 右下对齐动作栏 */}
+      <View style={[styles.footerActions, { gap: tokens.space.sm }]}>
+        {props.onCancel !== undefined ? (
           <Button
-            testID={SETTINGS_FEEDBACK_IDS.copyBundle}
-            label={t('feedback.copyBundle')}
-            size="s"
+            testID={TEST_IDS.common.modalCancel}
+            label={t('cancel')}
             variant="secondary"
-            onPress={() => { void handleCopyBundle() }}
+            size="m"
+            disabled={submitting}
+            onPress={props.onCancel}
           />
-        </View>
-      ) : null}
-
-      {copyStatus !== 'idle' ? (
-        <View accessibilityLiveRegion="polite" role="status">
-          <AppText variant="caption" tone={copyStatus === 'failed' ? 'danger' : 'muted'}>
-            {copyStatus === 'copied' ? t('feedback.copySuccess') : t('feedback.copyFailed')}
-          </AppText>
-        </View>
-      ) : null}
+        ) : null}
+        <Button
+          testID={SETTINGS_FEEDBACK_IDS.sendButton}
+          label={submitting ? t('feedback.submitting') : t('feedback.submitButton')}
+          busy={submitting}
+          busyLabel={t('feedback.submitting')}
+          variant="primary"
+          size="m"
+          disabled={submitting || !submitWired}
+          onPress={() => {
+            void handleSubmit()
+          }}
+        />
+      </View>
     </View>
   )
 }
 
 const styles = StyleSheet.create({
-  root: { marginTop: 8 },
-  previewBox: { borderWidth: 1, maxHeight: 180 },
-  previewScroll: { maxHeight: 164 },
-  actions: { flexDirection: 'row', flexWrap: 'wrap' },
+  root: {
+    marginTop: 2,
+  },
+  sectionBlock: {
+    gap: 6,
+  },
+  sectionHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 2,
+  },
+  sectionTitle: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '500',
+    letterSpacing: 0.24,
+    paddingHorizontal: 2,
+  },
+  sectionTitleNoMargin: {
+    paddingHorizontal: 0,
+  },
+  counterText: {
+    fontSize: 12,
+    lineHeight: 16,
+  },
+  segmentTrack: {
+    flexDirection: 'row',
+    padding: 3,
+    gap: 4,
+  },
+  segmentOption: {
+    flex: 1,
+    minHeight: 32,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 8,
+  },
+  segmentLabel: {
+    fontSize: 13,
+    lineHeight: 18,
+  },
+  inputShell: {
+    paddingHorizontal: 13,
+    paddingVertical: 10,
+  },
+  noteInput: {
+    minHeight: 78,
+    maxHeight: 132,
+    padding: 0,
+    fontSize: 14,
+    lineHeight: 20,
+    outlineStyle: 'none',
+  } as unknown as Record<string, unknown>,
+  diagCard: {
+    paddingVertical: 2,
+    paddingHorizontal: 13,
+    gap: 0,
+  },
+  diagRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    minHeight: 34,
+    paddingVertical: 6,
+    gap: 12,
+  },
+  diagLabel: {
+    fontSize: 13,
+    lineHeight: 18,
+    flexShrink: 0,
+  },
+  diagValue: {
+    fontSize: 13,
+    lineHeight: 18,
+    flex: 1,
+    textAlign: 'right',
+  },
+  privacyFooter: {
+    paddingVertical: 8,
+  },
+  errorBanner: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8,
+    paddingVertical: 9,
+    paddingHorizontal: 12,
+    borderRadius: 12,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  errorTextWrap: {
+    flex: 1,
+    minWidth: 0,
+  },
+  footerActions: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    alignItems: 'center',
+    marginTop: 4,
+  },
 })

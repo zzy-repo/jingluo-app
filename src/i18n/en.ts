@@ -300,6 +300,19 @@ export const en = {
   historyExportDescription:
     'Includes all chat history and locally stored images. Other attachments retain file details only. Your access credential is not included.',
   exportAllDownload: 'Download',
+  isolatedRecoveryTitle: 'Running in temporary recovery workspace',
+  isolatedRecoveryDescription:
+    'Your previous chats could not finish migrating on the last launch and remain intact on this device. Tap below to retry automatic migration now (new chats in this temporary workspace will be merged), or export a legacy auto-backup ZIP below and import it via "Choose ZIP file".',
+  isolatedRecoveryRetryAction: 'Retry recovering original chats',
+  legacyAutoBackupExportLabel: 'Export legacy local auto-backup',
+  legacyAutoBackupExportDescription:
+    'Found a legacy auto-backup archive on this device (latest: {size}). Export it as a standard ZIP to save or import above.',
+  legacyAutoBackupExportAction: 'Export legacy ZIP',
+  legacyAutoBackupExportBusy: 'Exporting legacy auto-backup…',
+  legacyAutoBackupExportDoneShared:
+    'Exported legacy auto-backup: {fileName}. After saving, use "Choose ZIP file" above to import it.',
+  legacyAutoBackupExportDoneCached:
+    'Legacy auto-backup saved to app cache: {fileName} (share sheet unavailable on this device).',
   accountConsumeHistoryEmpty: 'No spending yet',
   accountConsumeHistoryEmptyHint: 'Charges show up here after you use a model',
   backupSectionTitle: 'Backup & restore',

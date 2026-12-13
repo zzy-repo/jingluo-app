@@ -23,6 +23,7 @@ const TARGET_STATUSES = ['absent', 'empty', 'has-sessions', 'unknown'] as const
 const LEGACY_PROBE_FAILURES = GATE_PHASES.flatMap((phase) => [
   `legacy-store-${phase}`,
   `legacy-store-${phase}-backup-available`,
+  `legacy-store-${phase}-backup-unknown`,
 ])
 export const isLegacyProbeFailure = (code: unknown): boolean =>
   typeof code === 'string' && LEGACY_PROBE_FAILURES.includes(code)
