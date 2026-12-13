@@ -37,16 +37,26 @@ export function GradientArt(props: {
   readonly defaultFrom: string
   readonly defaultTo: string
   readonly radius: number
+  readonly fillContainer?: boolean
 }): ReactNode {
-  const { style, width, height } = props
+  const safeW = Math.max(1, Math.round(props.width))
+  const safeH = Math.max(1, Math.round(props.height))
+  const { style } = props
   const spec = style === 'default' || style === 'custom' ? null : PRESET_GRADIENT_STOPS[style]
   const angle = spec === null ? 135 : spec.angle
   const stops: ReadonlyArray<readonly [number, string]> =
     spec === null ? [[0, props.defaultFrom], [1, props.defaultTo]] : spec.stops
-  const line = cssGradientLine(angle, width, height)
-  const id = `bgtile-${style}`
+  const line = cssGradientLine(angle, safeW, safeH)
+  const id = `bgtile-${style}-${safeW}x${safeH}`
   return (
-    <Svg width={width} height={height} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+    <Svg
+      width={props.fillContainer === true ? '100%' : safeW}
+      height={props.fillContainer === true ? '100%' : safeH}
+      viewBox={`0 0 ${safeW} ${safeH}`}
+      preserveAspectRatio={props.fillContainer === true ? 'none' : undefined}
+      accessibilityElementsHidden
+      importantForAccessibility="no-hide-descendants"
+    >
       <Defs>
         <LinearGradient id={id} gradientUnits="userSpaceOnUse" x1={line.x1} y1={line.y1} x2={line.x2} y2={line.y2}>
           {stops.map(([offset, color]) => (
@@ -54,7 +64,15 @@ export function GradientArt(props: {
           ))}
         </LinearGradient>
       </Defs>
-      <Rect x={0} y={0} width={width} height={height} rx={props.radius} ry={props.radius} fill={`url(#${id})`} />
+      <Rect
+        x={0}
+        y={0}
+        width={safeW}
+        height={safeH}
+        rx={props.fillContainer === true ? 0 : props.radius}
+        ry={props.fillContainer === true ? 0 : props.radius}
+        fill={`url(#${id})`}
+      />
     </Svg>
   )
 }
@@ -92,6 +110,7 @@ export function ChatBackgroundLayer(props: {
             width={size.w}
             height={size.h}
             radius={0}
+            fillContainer
             defaultFrom={props.maskColor}
             defaultTo={props.maskColor}
           />

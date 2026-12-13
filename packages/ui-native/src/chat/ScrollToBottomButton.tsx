@@ -71,8 +71,8 @@ function LiquidGlassScrollToBottomButton(props: ScrollToBottomButtonProps) {
       reducedMotion={reducedMotion}
       tokensColor={{
         glyph: tokens.color.text,
-        glyphHover: tokens.color.accent,
-        dot: tokens.color.accent,
+        glyphHover: tokens.color.text,
+        dot: tokens.color.text,
         dotRing: tokens.color.bg,
       }}
     />

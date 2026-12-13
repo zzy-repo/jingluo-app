@@ -8,6 +8,7 @@ import { LegacyStageError, legacyStageStep } from './legacyStageError.js'
 
 const MAX_ROW_BYTES = 16 * 1024 * 1024
 const MAX_OTHER_JSON_BYTES = 8 * 1024 * 1024
+const META_FLUSH_BATCH_SIZE = 128
 export const LEGACY_ORIGINAL_MANIFEST_KEY = 'legacy_originals_sealed_v1'
 export type LegacySealedOriginal = Readonly<{
   store: string; key: string; field: string; mime: string; logicalPath: string; byteLength: number; sha256: string
@@ -42,6 +43,19 @@ export async function stageLegacyOriginalPaths(input: {
   let ordinal = 0
   try {
     await legacyStageStep('transport-commit', () => input.staging.transaction(async (tx) => {
+      let pendingMeta: [string, string][] = []
+      const flushPendingMeta = async () => {
+        if (pendingMeta.length === 0) return
+        const batch = pendingMeta
+        pendingMeta = []
+        if (tx.putMetaBatch !== undefined) {
+          await tx.putMetaBatch(batch)
+        } else {
+          for (const [k, v] of batch) {
+            await tx.putMeta(k, v)
+          }
+        }
+      }
       const stage = createLegacyUnitWireStage({
         async begin(next) {
           signal?.throwIfAborted()
@@ -101,14 +115,18 @@ export async function stageLegacyOriginalPaths(input: {
               identities.add(identity)
               descriptor = { store, key, field, byteLength, mime: typeof value.mime === 'string' ? value.mime : '' }
             }
-            await tx.putMeta(`legacy-unit/${attempt}/${ordinal}`, JSON.stringify({ kind, value }))
+            pendingMeta.push([`legacy-unit/${attempt}/${ordinal}`, JSON.stringify({ kind, value })])
+            if (pendingMeta.length >= META_FLUSH_BATCH_SIZE) {
+              await flushPendingMeta()
+            }
           }
           parts = []
         },
-        async discard() { parts = []; await writer?.discard(); writer = undefined },
+        async discard() { parts = []; pendingMeta = []; await writer?.discard(); writer = undefined },
       }, input.digest, { maxFrameBytes: 512 * 1024, maxPartBytes: 360 * 1024, maxDecodedBytes: 600 * 1024 * 1024 }, signal)
       await readAndConsumeStagedLegacy(input.native, input.source, stage, signal, input.progress)
       signal?.throwIfAborted()
+      await flushPendingMeta()
       await tx.putMeta(LEGACY_ORIGINAL_MANIFEST_KEY, JSON.stringify({ attempt, units: ordinal, originals }))
     }))
   } catch (error) {

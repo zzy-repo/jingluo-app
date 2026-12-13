@@ -23,14 +23,16 @@
 import { restoreAccountSession } from '../presentation/accounts/sessionRestore.js'
 import type { SessionRestoreOutcome, SessionVerify } from '../presentation/accounts/sessionRestore.js'
 import { recoverInterruptedReplies } from '../presentation/chat/chatScreenWiring.js'
-import { attachSettingsPersistence, themePersistenceForPlatform } from '../presentation/settings/settingsStore.js'
+import { attachSettingsPersistence, flushSettingsPersistence, themePersistenceForPlatform } from '../presentation/settings/settingsStore.js'
 import { seedReplyFixture } from '../dev/replyFixture.js'
 import { createCancelScope } from '@jingluo/account'
 import type { AccountErrorBody, CancelSignal } from '@jingluo/account'
 
+import { verifyStartupSessionReadiness } from '../bootstrap/startupSequence.js'
 import { clearSessionOnInstallUpgrade } from './bootController.js'
 import type { RootContainer, RootEnvironment } from './composeRoot.js'
 import type { ChatRecoveryPort } from './startupRecovery.js'
+import { tagBootStageError } from './startupStageError.js'
 
 /**
  * 启动恢复端口：**未装配环境**版本。
@@ -185,9 +187,78 @@ export const flushBackgroundPersistenceFromContainer = async (
     // Non-fatal: continue to WAL checkpoint even if no round flusher or round already settled.
   }
   try {
+    await flushSettingsPersistence()
+  } catch {
+    // Settings persistence queue handles its own error capture; continue to WAL checkpoint.
+  }
+  try {
     await registeredWalCheckpointer?.()
   } catch {
     // Passive WAL checkpoint is best-effort and must never crash lifecycle transitions.
+  }
+}
+
+/**
+ * Pre-verify primary session repository readability inside `openSelectedWorkspace.primary()`
+ * so an unreadable primary DB triggers isolated recovery fallback (preserving the primary DB untouched)
+ * instead of escaping later in `verifyReady` and locking the user on an unavailable read-only shell.
+ */
+export const verifyPrimaryEnvironmentSessionReadiness = async (
+  environment: RootEnvironment,
+  expectedSessionIds: readonly string[] = [],
+): Promise<void> => {
+  const store = environment.ports.features.sessions.store
+  const sessionsPort = {
+    list: async () => {
+      try {
+        return { ok: true as const, value: await store.loadSessionSummaries() }
+      } catch (error) {
+        return {
+          ok: false as const,
+          error: {
+            code: 'session-list-unreadable',
+            message: error instanceof Error ? error.message : String(error),
+          },
+        } as never
+      }
+    },
+    open: async (id: string) => {
+      try {
+        const loaded = await store.loadSession(id)
+        if (loaded === null || loaded === undefined) {
+          return {
+            ok: false as const,
+            error: { code: 'session-not-found' as const, message: id },
+          } as never
+        }
+        return { ok: true as const, value: loaded as never }
+      } catch (error) {
+        return {
+          ok: false as const,
+          error: {
+            code: 'corrupt-payload' as const,
+            message: error instanceof Error ? error.message : String(error),
+          },
+        } as never
+      }
+    },
+  }
+  try {
+    await verifyStartupSessionReadiness(
+      sessionsPort,
+      null,
+      expectedSessionIds,
+      store.loadStartupSessionSample,
+    )
+  } catch (error) {
+    const rawMsg = error instanceof Error ? error.message : String(error)
+    const knownCode =
+      rawMsg === 'startup-session-list-unreadable' ||
+      rawMsg === 'startup-session-unreadable' ||
+      rawMsg === 'startup-migrated-sessions-missing'
+        ? rawMsg
+        : 'startup-data-unreadable'
+    throw tagBootStageError(error, knownCode, 'verify-ready')
   }
 }
 

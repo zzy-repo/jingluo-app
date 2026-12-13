@@ -6,8 +6,9 @@ import type { SessionStorePort } from '../ports/sessionStore.js'
 /**
  * 用例：重命名会话。
  *
- * 先 open 再 rename：不在存储里的 id 必须变成明确失败，而不是「写进一条谁也不认识的标题」
- * （IDB 的 put 会直接造出只有摘要、没有消息的孤儿记录）。
+ * 优先走 `loadSessionMeta` 单行主键存在性校验（O(1)，避免几千条消息的大会话在改名前
+ * 先把整棵 `messages` / `message_blocks` 全量反序列化进内存）；
+ * 若仓储未提供 `loadSessionMeta`，回退到 `openSession` 保证不在存储里的 id 明确失败而不造孤儿记录。
  */
 export const renameSession = async (
   ports: { store: SessionStorePort },
@@ -18,9 +19,21 @@ export const renameSession = async (
   if (!isTitleAcceptable(title)) {
     return sessionFail('session-title-empty', '标题 trim 后为空，拒绝写入', sessionId)
   }
-  const opened = await openSession(ports, sessionId)
-  if (!opened.ok) {
-    return opened
+  if (typeof ports.store.loadSessionMeta === 'function') {
+    let meta: Awaited<ReturnType<NonNullable<SessionStorePort['loadSessionMeta']>>>
+    try {
+      meta = await ports.store.loadSessionMeta(sessionId)
+    } catch (error) {
+      return sessionFail('session-store-failed', `loadSessionMeta failed: ${describeError(error)}`, sessionId)
+    }
+    if (meta === undefined) {
+      return sessionFail('session-not-found', `session ${sessionId} 不在存储里`, sessionId)
+    }
+  } else {
+    const opened = await openSession(ports, sessionId)
+    if (!opened.ok) {
+      return opened
+    }
   }
   try {
     await ports.store.renameSession(sessionId, title)

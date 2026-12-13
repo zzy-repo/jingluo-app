@@ -15,7 +15,7 @@ import type { MessageClock, MessageIdPort } from '../ports/clock.js'
  */
 export const editMessage = (
   ports: { clock: MessageClock; ids: MessageIdPort },
-  input: { session: Session; messageId: string; content: string }
+  input: { session: Session; messageId: string; content: string; files?: readonly UserMessage['files'][number][] }
 ): MessageResult<{ session: Session; message: UserMessage }> => {
   const path = getVisibleMessages(input.session)
   const previous = path.find((item) => item.id === input.messageId)
@@ -26,7 +26,8 @@ export const editMessage = (
     })
   }
   const text = input.content.trim()
-  if (!text && previous.files.length === 0) {
+  const files = input.files === undefined ? previous.files : [...input.files]
+  if (!text && files.length === 0) {
     return messageFail('message-edit-rejected', '内容 trim 后为空且没有附件，拒绝新增版本', {
       sessionId: input.session.id,
       messageId: input.messageId,
@@ -36,8 +37,8 @@ export const editMessage = (
     id: ports.ids.next(),
     role: 'user',
     content: text,
-    // 附件沿用原提问：编辑正文不该悄悄丢掉附件（服务端只看 serverId，引用是共享的）。
-    files: previous.files,
+    // 附件缺省沿用原提问，支持编辑时携带新上传附件。
+    files,
     createdAt: ports.clock.now(),
   }
   const next = appendBranch(input.session, previous.parentId ?? null, [message])

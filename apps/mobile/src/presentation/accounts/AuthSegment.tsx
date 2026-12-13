@@ -18,7 +18,7 @@ import Animated, {
   withSpring,
 } from 'react-native-reanimated'
 
-import { GlassSurface, shadowStyle, useTokens } from '@jingluo/ui-native'
+import { GlassSurface, liquidGlassRimStyle, shadowStyle, useTokens } from '@jingluo/ui-native'
 import { ACCOUNT_TEST_IDS } from '@jingluo/ui-native/testIDs'
 
 export interface AuthSegmentProps {
@@ -269,8 +269,8 @@ function LiquidGlassAuthSegment(props: AuthSegmentProps): ReactNode {
         styles.track,
         {
           backgroundColor: isDark ? 'rgba(255, 255, 255, 0.065)' : 'rgba(0, 0, 0, 0.045)',
-          borderColor: isDark ? 'rgba(255, 255, 255, 0.06)' : 'rgba(0, 0, 0, 0.03)',
         },
+        liquidGlassRimStyle(isDark, 'card'),
       ]}
     >
       <Animated.View
@@ -296,8 +296,8 @@ function LiquidGlassAuthSegment(props: AuthSegmentProps): ReactNode {
           material="clear"
           surfaceScope="nested"
           radius={tokens.radius.pill}
-          fallbackBackgroundColor={isDark ? 'rgba(255, 255, 255, 0.13)' : '#ffffff'}
-          borderColor={isDark ? 'rgba(255, 255, 255, 0.10)' : 'rgba(0, 0, 0, 0.035)'}
+          fallbackBackgroundColor={isDark ? 'rgba(255, 255, 255, 0.15)' : '#ffffff'}
+          borderColor={isDark ? 'rgba(255, 255, 255, 0.22)' : 'rgba(0, 0, 0, 0.10)'}
           style={StyleSheet.absoluteFill}
         />
       </Animated.View>

@@ -118,7 +118,7 @@ const statusTextColor = (tokens: Tokens, status: FileCardStatus): string => {
     case 'cancelled':
       return tokens.color.textMuted
     case 'parsing':
-      return tokens.color.brandText
+      return tokens.uiTheme === 'liquid-glass' ? tokens.color.textSecondary : tokens.color.brandText
     case 'done':
       return tokens.color.ok
     case 'partial':
@@ -268,7 +268,7 @@ function FileCardProgress(props: { readonly percent: number | null }): ReactElem
           style={[
             styles.progressBarIndeterminate,
             {
-              backgroundColor: tokens.color.accent,
+              backgroundColor: tokens.uiTheme === 'liquid-glass' ? tokens.color.text : tokens.color.accent,
               borderRadius: PROGRESS_RADIUS,
               transform: [
                 {
@@ -289,7 +289,7 @@ function FileCardProgress(props: { readonly percent: number | null }): ReactElem
           style={[
             styles.progressBar,
             {
-              backgroundColor: tokens.color.accent,
+              backgroundColor: tokens.uiTheme === 'liquid-glass' ? tokens.color.text : tokens.color.accent,
               borderRadius: PROGRESS_RADIUS,
               transformOrigin: 'left center',
               transform: [{ scaleX: scale }],

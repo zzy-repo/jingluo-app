@@ -38,7 +38,7 @@ import { IconCloseOutline16 } from '../icons/index.js'
 import { TEST_IDS } from '../testIDs.js'
 import { useTokens } from '../theme/useTokens.js'
 import { Button, type ButtonSize } from './Button.js'
-import { GlassSurface, useGlassControlSheen, useGlassModalBackdropEffect } from './GlassSurface.js'
+import { GlassSurface, liquidGlassRimStyle, useGlassControlSheen, useGlassModalBackdropEffect } from './GlassSurface.js'
 
 import { pickTokens } from '../theme/tokens.js'
 import { elevationStyle } from '../theme/elevation.js'
@@ -199,7 +199,7 @@ function LiquidGlassModal(props: ModalProps) {
           pointerEvents="none"
           style={[
             StyleSheet.absoluteFill,
-            { backgroundColor: tokens.scheme === 'dark' ? 'rgba(6, 10, 18, 0.42)' : 'rgba(15, 23, 42, 0.18)', opacity: progress },
+            { backgroundColor: tokens.scheme === 'dark' ? 'rgba(0, 0, 0, 0.48)' : 'rgba(0, 0, 0, 0.18)', opacity: progress },
           ]}
         />
         {/* 旧版是靠 `onMouseDown` 判 `event.target === event.currentTarget`（`Modal.tsx:121`）实现
@@ -251,7 +251,7 @@ function LiquidGlassModal(props: ModalProps) {
             surfaceScope="modal-window"
             radius={tokens.glass.radius.dialog}
             fallbackBackgroundColor={tokens.scheme === 'dark' ? 'rgba(30, 30, 30, 0.92)' : 'rgba(248, 248, 248, 0.92)'}
-            borderColor={tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.10)' : 'rgba(255, 255, 255, 0.88)'}
+            borderColor={tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.13)' : 'rgba(0, 0, 0, 0.07)'}
             style={[
               styles.panel,
               {
@@ -292,20 +292,21 @@ function LiquidGlassModal(props: ModalProps) {
                 hitSlop={8}
                 onPress={props.onRequestClose}
                 {...(props.closeTestID === undefined ? {} : { testID: props.closeTestID })}
-                style={({ pressed }) => ({
-                  width: 32,
-                  height: 32,
-                  borderRadius: 16,
-                  overflow: 'hidden',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  borderWidth: tokens.scheme === 'dark' ? 1 : StyleSheet.hairlineWidth,
-                  borderColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.14)' : 'rgba(0, 0, 0, 0.04)',
-                  backgroundColor: pressed
-                    ? (tokens.scheme === 'dark' ? 'rgba(54, 54, 56, 0.96)' : 'rgba(238, 238, 240, 0.96)')
-                    : (tokens.scheme === 'dark' ? 'rgba(38, 38, 38, 0.94)' : 'rgba(255, 255, 255, 0.96)'),
-                  transform: [{ scale: pressed ? 0.95 : 1 }],
-                })}
+                style={({ pressed }) => [
+                  {
+                    width: 32,
+                    height: 32,
+                    borderRadius: 16,
+                    overflow: 'hidden',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    backgroundColor: pressed
+                      ? (tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.14)' : 'rgba(0, 0, 0, 0.08)')
+                      : (tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.075)' : 'rgba(255, 255, 255, 0.88)'),
+                    transform: [{ scale: pressed ? 0.95 : 1 }],
+                  },
+                  liquidGlassRimStyle(tokens.scheme === 'dark', 'control'),
+                ]}
               >
                 {closeSheen}
                 <IconCloseOutline16 size={14} color={tokens.color.text} />

@@ -32,11 +32,12 @@ import {
   writeFileObjectRow,
 } from '../../storage/sqlite/repository.js'
 import { tableSchemaVersion } from '../../storage/sqlite/dbSchema.js'
-import type { SqlParams, SqliteDriverPort } from '../../storage/sqlite/driver.js'
+import type { SqlParams, SqlValue, SqliteDriverPort } from '../../storage/sqlite/driver.js'
 import { binaryRefOf } from './bytes.js'
 import {
   chunksOf,
   createScopeStatements,
+  runMultiRowInsert,
   selectExistingIds,
   SQL_BIND_BATCH_LIMIT,
   type ScopeStatements,
@@ -457,6 +458,53 @@ export const applyStagedToTarget = async (deps: TargetApplyDeps): Promise<Target
       written.attachmentIds.add(attachmentId)
     }
 
+    // 跨会话拓扑批量缓冲（首启空目标库升级 fastFreshSession=true 时启用）：
+    // 严格按 `sessions → messages → message_blocks → message_attachments` 外键拓扑序刷盘，
+    // 将数千条消息与消息块的跨桥 SQL 次数从 O(行数) 压缩为 O(行数 / 批大小)。
+    const pendingSessionRows: (readonly SqlValue[])[] = []
+    const pendingMessageRows: (readonly SqlValue[])[] = []
+    const pendingBlockRows: (readonly SqlValue[])[] = []
+    const pendingAttachmentRefRows: (readonly SqlValue[])[] = []
+
+    const flushFreshSessionBatches = async (): Promise<void> => {
+      if (pendingSessionRows.length > 0) {
+        const batch = pendingSessionRows.splice(0, pendingSessionRows.length)
+        await runMultiRowInsert(
+          scope,
+          'INSERT INTO sessions (id, title, created_at, updated_at, pinned_at, root_message_id, branch_of_session_id, branch_of_message_id, message_count, schema_version, payload) VALUES',
+          11,
+          batch,
+        )
+      }
+      if (pendingMessageRows.length > 0) {
+        const batch = pendingMessageRows.splice(0, pendingMessageRows.length)
+        await runMultiRowInsert(
+          scope,
+          'INSERT INTO messages (message_key, id, session_id, ordinal, role, parent_key, selected_child_id, created_at, content, status, blocks_count, schema_version, payload) VALUES',
+          13,
+          batch,
+        )
+      }
+      if (pendingBlockRows.length > 0) {
+        const batch = pendingBlockRows.splice(0, pendingBlockRows.length)
+        await runMultiRowInsert(
+          scope,
+          'INSERT INTO message_blocks (message_key, ordinal, kind, schema_version, payload) VALUES',
+          5,
+          batch,
+        )
+      }
+      if (pendingAttachmentRefRows.length > 0) {
+        const batch = pendingAttachmentRefRows.splice(0, pendingAttachmentRefRows.length)
+        await runMultiRowInsert(
+          scope,
+          'INSERT INTO message_attachments (session_id, message_key, ordinal, attachment_id) VALUES',
+          4,
+          batch,
+        )
+      }
+    }
+
     /**
      * 消息的落库（`repository.writeMessage` 的同形实现）。
      *
@@ -473,7 +521,7 @@ export const applyStagedToTarget = async (deps: TargetApplyDeps): Promise<Target
        *  · 派生行（块 / 附件引用）已经**批删**过了（批删由调用方在写第一条之前做完）。
        * 两件事必须一起给：给了它就意味着「这个会话里没有重复主键」，逐条探测与批读在此同解。
        */
-      batched?: { readonly existingKeys: ReadonlySet<string> },
+      batched?: { readonly existingKeys: ReadonlySet<string>; readonly bufferFresh?: boolean },
     ): Promise<void> => {
       const rawId = message.id
       const messageId = textOf(rawId)
@@ -550,14 +598,19 @@ export const applyStagedToTarget = async (deps: TargetApplyDeps): Promise<Target
         batched === undefined
           ? (await get(db, 'SELECT message_key FROM messages WHERE message_key = ?', [messageKey])) !== undefined
           : batched.existingKeys.has(messageKey)
+      const bufferFresh = batched?.bufferFresh === true && !present
       if (!present) {
-        await run(
-          db,
-          `INSERT INTO messages
-            (message_key, id, session_id, ordinal, role, parent_key, selected_child_id, created_at, content, status, blocks_count, schema_version, payload)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [messageKey, ...projection],
-        )
+        if (bufferFresh) {
+          pendingMessageRows.push([messageKey, ...projection])
+        } else {
+          await run(
+            db,
+            `INSERT INTO messages
+              (message_key, id, session_id, ordinal, role, parent_key, selected_child_id, created_at, content, status, blocks_count, schema_version, payload)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [messageKey, ...projection],
+          )
+        }
         result.messages += 1
       } else {
         await run(
@@ -569,13 +622,34 @@ export const applyStagedToTarget = async (deps: TargetApplyDeps): Promise<Target
         )
       }
 
-      for (const [blockOrdinal, block] of blockRows.entries()) {
-        await run(
-          db,
-          'INSERT INTO message_blocks (message_key, ordinal, kind, schema_version, payload) VALUES (?, ?, ?, ?, ?)',
-          [messageKey, blockOrdinal, block.kind, sessionVersions.blocks, jsonOf(block.row)],
+      if (bufferFresh) {
+        for (const [blockOrdinal, block] of blockRows.entries()) {
+          pendingBlockRows.push([messageKey, blockOrdinal, block.kind, sessionVersions.blocks, jsonOf(block.row)])
+          result.blocks += 1
+        }
+      } else if (blockRows.length > 1) {
+        await runMultiRowInsert(
+          scope,
+          'INSERT INTO message_blocks (message_key, ordinal, kind, schema_version, payload) VALUES',
+          5,
+          blockRows.map((block, blockOrdinal) => [
+            messageKey,
+            blockOrdinal,
+            block.kind,
+            sessionVersions.blocks,
+            jsonOf(block.row),
+          ]),
         )
-        result.blocks += 1
+        result.blocks += blockRows.length
+      } else {
+        for (const [blockOrdinal, block] of blockRows.entries()) {
+          await run(
+            db,
+            'INSERT INTO message_blocks (message_key, ordinal, kind, schema_version, payload) VALUES (?, ?, ?, ?, ?)',
+            [messageKey, blockOrdinal, block.kind, sessionVersions.blocks, jsonOf(block.row)],
+          )
+          result.blocks += 1
+        }
       }
 
       if (role !== 'user') {
@@ -611,11 +685,15 @@ export const applyStagedToTarget = async (deps: TargetApplyDeps): Promise<Target
             '同一个附件 id 在同一次迁移里出现了不一致的元数据，无法判断以哪份为准',
           )
         }
-        await run(
-          db,
-          'INSERT INTO message_attachments (session_id, message_key, ordinal, attachment_id) VALUES (?, ?, ?, ?)',
-          [sessionId, messageKey, fileOrdinal, id],
-        )
+        if (bufferFresh) {
+          pendingAttachmentRefRows.push([sessionId, messageKey, fileOrdinal, id])
+        } else {
+          await run(
+            db,
+            'INSERT INTO message_attachments (session_id, message_key, ordinal, attachment_id) VALUES (?, ?, ?, ?)',
+            [sessionId, messageKey, fileOrdinal, id],
+          )
+        }
         result.messageAttachments += 1
       }
     }
@@ -658,16 +736,29 @@ export const applyStagedToTarget = async (deps: TargetApplyDeps): Promise<Target
       if (existing !== undefined && deps.preserveExisting === true) {
         fail('sessions', 'id', id, '目标会话已存在：取消导入以保留本机记录')
       }
+      const uniqueMessageKeysForSession =
+        new Set(
+          messages
+            .map((message) => textOf(message.id))
+            .filter((messageId): messageId is string => messageId !== null && messageId.length > 0),
+        ).size === messages.length
+      const useFreshBatchBuffer = fastFreshSession && uniqueMessageKeysForSession
       if (existing === undefined) {
-        await run(
-          db,
-          `INSERT INTO sessions
-            (id, title, created_at, updated_at, pinned_at, root_message_id, branch_of_session_id, branch_of_message_id, message_count, schema_version, payload)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [id, ...projection],
-        )
+        if (useFreshBatchBuffer) {
+          pendingSessionRows.push([id, ...projection])
+        } else {
+          await flushFreshSessionBatches()
+          await run(
+            db,
+            `INSERT INTO sessions
+              (id, title, created_at, updated_at, pinned_at, root_message_id, branch_of_session_id, branch_of_message_id, message_count, schema_version, payload)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [id, ...projection],
+          )
+        }
         result.sessions += 1
       } else {
+        await flushFreshSessionBatches()
         await run(
           db,
           `UPDATE sessions
@@ -731,6 +822,7 @@ export const applyStagedToTarget = async (deps: TargetApplyDeps): Promise<Target
                   'message_key',
                   writableKeys,
                 ),
+            bufferFresh: useFreshBatchBuffer,
           }
         : undefined
 
@@ -744,6 +836,14 @@ export const applyStagedToTarget = async (deps: TargetApplyDeps): Promise<Target
 
       for (const [index, message] of messages.entries()) {
         await writeMessage(id, index, message, batched)
+      }
+      if (
+        pendingSessionRows.length >= 23 ||
+        pendingMessageRows.length >= 190 ||
+        pendingBlockRows.length >= 510 ||
+        pendingAttachmentRefRows.length >= 256
+      ) {
+        await flushFreshSessionBatches()
       }
     }
 
@@ -766,6 +866,7 @@ export const applyStagedToTarget = async (deps: TargetApplyDeps): Promise<Target
         }
       }
     }
+    await flushFreshSessionBatches()
 
     // ② 旧 `files` store 的行：只用来发现「有行但在快照里没有对应账目」的异常。
     for await (const [index, file] of stagedEntries(staging, 'files')) {
@@ -972,6 +1073,18 @@ export const applyStagedToTarget = async (deps: TargetApplyDeps): Promise<Target
     }
 
     // ⑥ v14 窗口记忆（`sessionMemory`）→ `session_memory`
+    const pendingMemoryRows = new Map<string, readonly SqlValue[]>()
+    const flushPendingMemoryRows = async (): Promise<void> => {
+      if (pendingMemoryRows.size === 0) return
+      const tuples = [...pendingMemoryRows.values()]
+      pendingMemoryRows.clear()
+      await runMultiRowInsert(
+        scope,
+        'INSERT OR REPLACE INTO session_memory (session_id, memory_key, content, derived_summary, vector, updated_at, schema_version) VALUES',
+        7,
+        tuples,
+      )
+    }
     for await (const [index, memory] of stagedEntries(staging, 'legacy_session_memory')) {
       const row = asRow(memory, 'sessionMemory', `sessionMemory#${index}`)
       const id = textOf(row.id) ?? `sessionMemory#${index}`
@@ -1012,18 +1125,28 @@ export const applyStagedToTarget = async (deps: TargetApplyDeps): Promise<Target
       } else {
         vector = memoryVectorOf(row, id)
       }
-      await run(
-        db,
-        `INSERT OR REPLACE INTO session_memory
-          (session_id, memory_key, content, derived_summary, vector, updated_at, schema_version)
-          VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        [sessionId, memoryKey, content ?? '', derivedSummary, vector, updatedAt ?? deps.now(), sessionVersions.memory],
-      )
+      const compositeMemoryKey = `${sessionId}${memoryKey}`
+      if (pendingMemoryRows.has(compositeMemoryKey)) {
+        pendingMemoryRows.delete(compositeMemoryKey)
+      }
+      pendingMemoryRows.set(compositeMemoryKey, [
+        sessionId,
+        memoryKey,
+        content ?? '',
+        derivedSummary,
+        vector,
+        updatedAt ?? deps.now(),
+        sessionVersions.memory,
+      ])
+      if (pendingMemoryRows.size >= 144) {
+        await flushPendingMemoryRows()
+      }
       if (deps.stagedWitnessFingerprint && vector) {
         binaryWitness.push(['vector', sessionId, memoryKey, await deps.checksum.sha256(vector)])
       }
       result.memoryRows += 1
     }
+    await flushPendingMemoryRows()
 
     // ⑦ 应用素材（`appAssets`，聊天背景图）→ `app_assets`
     for await (const [index, asset] of stagedEntries(staging, 'appAssets')) {

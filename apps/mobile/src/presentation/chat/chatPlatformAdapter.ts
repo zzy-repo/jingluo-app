@@ -139,6 +139,7 @@ export type DocumentPickFilter = 'image/*' | '*/*'
 
 export interface DocumentPickPort {
   pick(filter?: DocumentPickFilter): Promise<PickedDocument | null>
+  pickMultiple?(filter?: DocumentPickFilter): Promise<readonly PickedDocument[] | null>
 }
 
 const EXTENSION_GUESSED_IMAGE_MIMES = new Set([
@@ -180,8 +181,26 @@ export const pickDocumentWithSystemPicker: DocumentPickPort['pick'] = async (fil
   }
 }
 
+export const pickDocumentsWithSystemPicker: NonNullable<DocumentPickPort['pickMultiple']> = async (filter = '*/*') => {
+  const result = await DocumentPicker.getDocumentAsync({
+    type: filter,
+    copyToCacheDirectory: true,
+    multiple: filter === 'image/*',
+    base64: false,
+  })
+  if (result.canceled || !Array.isArray(result.assets) || result.assets.length === 0) return null
+  return result.assets.map((asset) => ({
+    uri: asset.uri,
+    name: asset.name,
+    mimeType: normalizeDocumentPickedMime(asset.mimeType),
+    size: asset.size ?? 0,
+    ...(asset.file === undefined ? {} : { file: asset.file }),
+  }))
+}
+
 export const createExpoDocumentPickPort = (): DocumentPickPort => ({
   pick: pickDocumentWithSystemPicker,
+  pickMultiple: pickDocumentsWithSystemPicker,
 })
 
 export const expoDocumentPickPort: DocumentPickPort = createExpoDocumentPickPort()

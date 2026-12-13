@@ -27,6 +27,7 @@ import {
   binaryRefOf,
   originalBytes,
   rememberCanonicalByteLength,
+  rememberPreparedCanonicalText,
   utf8Bytes,
 } from './bytes.js'
 import {
@@ -578,6 +579,13 @@ export type ExportOptions = {
   readonly quarantineCorruptAttachments?: boolean
   /** 是否对历史悬空消息节点、旧版异构 branchOf 及孤儿窗口记忆执行确定性自愈。 */
   readonly sanitizeHistoricalRecords?: boolean
+  /**
+   * 受控内部管道开关（默认 false）：将每条规范化记录的 canonicalJson 文本暂存供紧随其后的
+   * `stageSnapshot` 一次性取走，省去 staging 落表阶段的重复递归键排序序列化。
+   */
+  readonly retainCanonicalTexts?: boolean
+  /** 可选显示观测回调：每完成一张旧库 store 的导出与摘要后通知（抛错不影响导出）。 */
+  readonly onStoreExported?: (completedStores: number, totalStores: number) => void
 }
 
 /**
@@ -591,7 +599,11 @@ export type ExportOptions = {
  * 旁存的是**字节数**而不是文本：文本只在这一行里活（拼进 `hashText` 后就可以丢），
  * 若把整批文本按记录留在 WeakMap 里，峰值会多出「一整份快照的全部 JSON」，与提速的本意相反。
  */
-const canonicalRecordsText = (records: readonly LegacyRow[], where: string): string => {
+const canonicalRecordsText = (
+  records: readonly LegacyRow[],
+  where: string,
+  retainCanonicalTexts = false,
+): string => {
   if (records.length === 0) {
     return '[]'
   }
@@ -600,6 +612,9 @@ const canonicalRecordsText = (records: readonly LegacyRow[], where: string): str
     const text = canonicalOf(record, where)
     // 逐条算 UTF-8 字节数并登记，供 `estimateStagingBytes` 直接用（同一条记录只序列化一次）。
     rememberCanonicalByteLength(record, utf8Bytes(text).byteLength)
+    if (retainCanonicalTexts) {
+      rememberPreparedCanonicalText(record, text)
+    }
     texts.push(text)
   }
   return `[${texts.join(',')}]`
@@ -629,8 +644,16 @@ export const exportLegacySnapshot = async (deps: ExportDeps, options: ExportOpti
   cache.clear('export-start')
   const quarantineCorruptAttachments = options.quarantineCorruptAttachments ?? deps.quarantineCorruptAttachments ?? false
   const sanitizeHistoricalRecords = options.sanitizeHistoricalRecords ?? deps.sanitizeHistoricalRecords ?? false
+  const retainCanonicalTexts = options.retainCanonicalTexts === true
   try {
-    return await exportSnapshot(deps, { concurrency, cache, quarantineCorruptAttachments, sanitizeHistoricalRecords })
+    return await exportSnapshot(deps, {
+      concurrency,
+      cache,
+      quarantineCorruptAttachments,
+      sanitizeHistoricalRecords,
+      retainCanonicalTexts,
+      ...(options.onStoreExported === undefined ? {} : { onStoreExported: options.onStoreExported }),
+    })
   } catch (error) {
     // 导出失败 = 这次导入结束：缓存立刻走掉（「源变了」这类失败之后，旧摘要一个字都不能留）。
     if (ownsCache) {
@@ -647,9 +670,11 @@ const exportSnapshot = async (
     readonly cache: SourceContentCache
     readonly quarantineCorruptAttachments: boolean
     readonly sanitizeHistoricalRecords: boolean
+    readonly retainCanonicalTexts: boolean
+    readonly onStoreExported?: (completedStores: number, totalStores: number) => void
   },
 ): Promise<SourceSnapshot> => {
-  const { concurrency, cache, quarantineCorruptAttachments, sanitizeHistoricalRecords } = options
+  const { concurrency, cache, quarantineCorruptAttachments, sanitizeHistoricalRecords, retainCanonicalTexts, onStoreExported } = options
   const sourceVersion = await deps.source.version()
   if (!BRIDGE_SUPPORTED_SOURCE_VERSIONS.includes(sourceVersion)) {
     throw new BridgeRefusedError(
@@ -765,7 +790,7 @@ const exportSnapshot = async (
       sessionRows = raw
     }
     const ids = collectIds(name, raw)
-    const sha256 = await deps.checksum.sha256(utf8Bytes(canonicalRecordsText(records, name)))
+    const sha256 = await deps.checksum.sha256(utf8Bytes(canonicalRecordsText(records, name, retainCanonicalTexts)))
     stores.push({ name, count: records.length, ids, sha256, records })
   }
 
@@ -813,6 +838,7 @@ const exportSnapshot = async (
         sha256: await deps.checksum.sha256(utf8Bytes(canonicalRecordsText([], entry.name))),
         records: [],
       })
+      try { onStoreExported?.(index + 1, plan.length) } catch { /* observer */ }
       continue
     }
     const pendingRead = readsInFlight.get(index)
@@ -823,6 +849,7 @@ const exportSnapshot = async (
     }
     const raw = await pendingRead
     await pushStore(entry.name, raw)
+    try { onStoreExported?.(index + 1, plan.length) } catch { /* observer */ }
     // **处理完这张表之后**才补位：`concurrency: 1` 于是成了字面上的「读一张、处理一张」
     // （处理期间没有第二张表在飞），与改动前的时序逐字一致 —— 这是回归兜底路径的硬要求。
     startReads()

@@ -10,6 +10,7 @@ import {
   Modal,
   TEST_IDS,
   pickTokens,
+  liquidGlassRimStyle,
   useTokens,
   useUiTheme,
 } from '@jingluo/ui-native'
@@ -213,12 +214,14 @@ export function ModelFeedbackSheet(props: ModelFeedbackSheetProps): ReactElement
 
   const statusToneColor =
     status?.tone === 'success'
-      ? tokens.color.brandText
+      ? (isLiquidGlass ? tokens.color.text : tokens.color.brandText)
       : status?.tone === 'error'
         ? tokens.color.danger
         : tokens.color.textSecondary
   const statusBgColor =
-    status?.tone === 'success' ? tokens.color.accentSoft : tokens.color.bgSunken
+    status?.tone === 'success'
+      ? (isLiquidGlass ? (isDark ? 'rgba(255, 255, 255, 0.09)' : 'rgba(0, 0, 0, 0.05)') : tokens.color.accentSoft)
+      : tokens.color.bgSunken
   const statusBorderColor =
     status?.tone === 'error' ? tokens.color.errorSecondary : tokens.color.borderSoft
 
@@ -232,9 +235,12 @@ export function ModelFeedbackSheet(props: ModelFeedbackSheetProps): ReactElement
             style={[
               styles.titleIconWrap,
               isLiquidGlass
-                ? {
-                    backgroundColor: isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(0, 0, 0, 0.05)',
-                  }
+                ? [
+                    {
+                      backgroundColor: isDark ? 'rgba(255, 255, 255, 0.075)' : 'rgba(0, 0, 0, 0.045)',
+                    },
+                    liquidGlassRimStyle(isDark, 'control'),
+                  ]
                 : { backgroundColor: tokens.color.accentSoft },
             ]}
           >
@@ -256,12 +262,13 @@ export function ModelFeedbackSheet(props: ModelFeedbackSheetProps): ReactElement
         style={[
           styles.reassuranceCard,
           isLiquidGlass
-            ? {
-                backgroundColor: isDark ? 'rgba(255, 255, 255, 0.055)' : '#ffffff',
-                borderColor: 'transparent',
-                borderWidth: 0,
-                borderRadius: 22,
-              }
+            ? [
+                {
+                  backgroundColor: isDark ? 'rgba(255, 255, 255, 0.055)' : 'rgba(255, 255, 255, 0.94)',
+                  borderRadius: 22,
+                },
+                liquidGlassRimStyle(isDark, 'card'),
+              ]
             : {
                 backgroundColor: tokens.color.bgSunken,
                 borderColor: tokens.color.borderSoft,
@@ -270,8 +277,8 @@ export function ModelFeedbackSheet(props: ModelFeedbackSheetProps): ReactElement
         ]}
       >
         <View style={styles.privacyHeader}>
-          <IconDocumentOutline16 size={15} color={tokens.color.brandText} />
-          <Text style={[styles.privacyBadgeText, { color: tokens.color.brandText }]}>
+          <IconDocumentOutline16 size={15} color={isLiquidGlass ? tokens.color.text : tokens.color.brandText} />
+          <Text style={[styles.privacyBadgeText, { color: isLiquidGlass ? tokens.color.text : tokens.color.brandText }]}>
             {translateUntrusted('chat.modelFeedback.privacyBadge')}
           </Text>
         </View>

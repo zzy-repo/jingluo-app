@@ -844,6 +844,9 @@ export type ScopeOwnershipLookupPort = {
 export type ScopedSessionStoreLike = {
   loadRecentHistoryPage?(sessionId: string, limit: number, beforeMessageId?: string): Promise<unknown>
   loadSessionSummaries(): Promise<readonly { readonly id: string }[]>
+  loadStartupSessionSample?(requestedId?: string): Promise<readonly { readonly id: string }[]>
+  loadSessionMeta?(id: string): Promise<{ readonly title: string; readonly pinnedAt?: number } | undefined>
+  searchHistory?(query: string, limit?: number, offset?: number): Promise<unknown>
   loadInterruptedReplySessionIds?(): Promise<readonly string[]>
   loadSession(id: string): Promise<{ readonly id: string } | null | undefined>
   saveSession(session: { readonly id: string }, guard?: () => boolean): Promise<void>
@@ -919,6 +922,15 @@ export const createScopedSessionStore = <T extends ScopedSessionStoreLike>(input
      * 这台机器上只存在一份会话数据，没有第二个账号的会话需要区分，所以这一层不再看归属。
      */
     loadSessionSummaries: async () => input.store.loadSessionSummaries(),
+    ...(input.store.loadStartupSessionSample === undefined ? {} : {
+      loadStartupSessionSample: input.store.loadStartupSessionSample.bind(input.store),
+    }),
+    ...(input.store.loadSessionMeta === undefined ? {} : {
+      loadSessionMeta: input.store.loadSessionMeta.bind(input.store),
+    }),
+    ...(input.store.searchHistory === undefined ? {} : {
+      searchHistory: input.store.searchHistory.bind(input.store),
+    }),
     ...(input.store.loadRecentHistoryPage === undefined ? {} : {
       loadRecentHistoryPage: input.store.loadRecentHistoryPage.bind(input.store),
     }),

@@ -27,8 +27,86 @@ export const RECOVERY_WORKSPACE_DB = 'jingluo-isolated-recovery-v1.db'
 export const RECOVERY_WORKSPACE_DIRECTORY = 'jingluo-isolated-recovery-v1'
 const ACTIVE_KEY = 'jingluo.isolated-recovery-v1.selected'
 const ESTABLISHED_KEY = 'jingluo.isolated-recovery-v1.established'
+export const RECOVERY_REPROBE_BACKOFF_KEY = 'jingluo.isolated-recovery-v1.reprobe-backoff'
 export const RECOVERY_WORKSPACE_CREDENTIAL_PREFIX = 'jingluo.isolated.recovery.credentials'
 export const RECOVERY_WORKSPACE_CONTROL_PREFIX = 'jingluo.isolated.recovery.control'
+
+/** Base cooldown (30 min) after falling into isolated recovery on the same build; scales 4x per retry up to 24h. */
+export const RECOVERY_REPROBE_BASE_COOLDOWN_MS = 30 * 60_000
+export const RECOVERY_REPROBE_MAX_COOLDOWN_MS = 24 * 60 * 60_000
+/** Tightened cold-start probe budgets used only when re-probing primary for an already-isolated workspace user. */
+export const RECOVERY_REPROBE_FAST_READ_TIMEOUT_MS = 5_000
+export const RECOVERY_REPROBE_STAGED_OPEN_TIMEOUT_MS = 6_000
+
+export type RecoveryReprobeBackoffState = {
+  readonly failedAt: number
+  readonly consecutiveFailures: number
+  readonly buildId: string
+  readonly failureCode?: string
+}
+
+export const computeRecoveryReprobeCooldownMs = (
+  consecutiveFailures: number,
+  baseCooldownMs = RECOVERY_REPROBE_BASE_COOLDOWN_MS,
+  maxCooldownMs = RECOVERY_REPROBE_MAX_COOLDOWN_MS,
+): number => {
+  if (!Number.isFinite(consecutiveFailures) || consecutiveFailures <= 0) return 0
+  const base = Math.max(0, Math.floor(baseCooldownMs))
+  const cap = Math.max(base, Math.floor(maxCooldownMs))
+  if (base === 0) return 0
+  const exponent = Math.min(Math.max(0, Math.floor(consecutiveFailures) - 1), 6)
+  return Math.min(cap, base * 4 ** exponent)
+}
+
+export const readRecoveryReprobeBackoff = async (
+  store: SecureStorePort,
+): Promise<RecoveryReprobeBackoffState | null> => {
+  try {
+    const raw = await store.get(RECOVERY_REPROBE_BACKOFF_KEY)
+    if (typeof raw !== 'string' || raw.length === 0) return null
+    const parsed: unknown = JSON.parse(raw)
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null
+    const record = parsed as Record<string, unknown>
+    const failedAt = record.failedAt
+    const consecutiveFailures = record.consecutiveFailures
+    const buildId = typeof record.buildId === 'string' ? record.buildId : ''
+    const failureCode = typeof record.failureCode === 'string' && record.failureCode.length > 0 ? record.failureCode : undefined
+    if (
+      typeof failedAt !== 'number' ||
+      !Number.isSafeInteger(failedAt) ||
+      failedAt <= 0 ||
+      typeof consecutiveFailures !== 'number' ||
+      !Number.isSafeInteger(consecutiveFailures) ||
+      consecutiveFailures < 1
+    ) {
+      return null
+    }
+    return {
+      failedAt,
+      consecutiveFailures,
+      buildId,
+      ...(failureCode === undefined ? {} : { failureCode }),
+    }
+  } catch {
+    return null
+  }
+}
+
+const writeRecoveryReprobeBackoff = async (
+  store: SecureStorePort,
+  state: RecoveryReprobeBackoffState,
+): Promise<void> => {
+  try {
+    await store.set(RECOVERY_REPROBE_BACKOFF_KEY, JSON.stringify(state))
+  } catch {
+    // Advisory backoff metadata must never block opening the isolated workspace.
+  }
+}
+
+const extractFailureCode = (error: unknown): string | undefined => {
+  const code = (error as { readonly code?: unknown } | null | undefined)?.code
+  return typeof code === 'string' && code.length > 0 ? code : undefined
+}
 
 export const readRecoveryWorkspaceSelected = async (store: SecureStorePort): Promise<boolean> =>
   (await store.get(ACTIVE_KEY)) === 'yes'
@@ -42,6 +120,11 @@ export const selectRecoveryWorkspace = async (store: SecureStorePort, enabled: b
     await store.set(ACTIVE_KEY, 'yes')
   } else {
     await store.remove(ACTIVE_KEY)
+    try {
+      await store.remove(RECOVERY_REPROBE_BACKOFF_KEY)
+    } catch {
+      // Advisory cleanup only.
+    }
   }
 }
 
@@ -51,7 +134,12 @@ export const canUseRecoveryWorkspaceFor = (code: string): boolean =>
   code === 'first-run-marker-write-failed' ||
   code === 'main-database-unverified' ||
   code === 'backup-recovery-unverified' ||
-  /^sqlite-(?:open|pragma|verify)-failed$/u.test(code)
+  /^sqlite-(?:open|pragma|verify|schema|revision)-failed$/u.test(code) ||
+  code === 'file-objects-migration-failed' ||
+  code === 'pending-import-settle-failed' ||
+  /^native-bridge-(?:marker-missing|source-missing|verify-failed)$/u.test(code) ||
+  code === 'native-staged-object-store-missing' ||
+  /^startup-(?:session-list-unreadable|session-unreadable|migrated-sessions-missing|data-unreadable)$/u.test(code)
 
 export type RecoveryWorkspaceReprobe<T> = {
   /** Attempt to open the primary workspace when isolated recovery was previously selected. */
@@ -60,12 +148,20 @@ export type RecoveryWorkspaceReprobe<T> = {
   readonly onFailure?: (error: unknown) => boolean
   /** Invoked before clearing the isolated selector so isolated records can merge into primary first. */
   readonly onRecovered?: (primaryValue: T) => Promise<void>
+  /** Installed app version/build identity; a version change immediately bypasses reprobe cooldown. */
+  readonly buildId?: string
+  readonly now?: () => number
+  readonly baseCooldownMs?: number
+  readonly maxCooldownMs?: number
+  /** Observational hook fired when synchronous cold-start reprobing is skipped during active cooldown. */
+  readonly onSkipped?: (state: RecoveryReprobeBackoffState) => void
 }
 
 /**
  * Open either the primary or isolated recovery workspace.
  * Without `reprobePrimary`, restarts stay on the selected isolated workspace without probing `primary()`.
- * With `reprobePrimary`, startup attempts to heal back to `primary`, runs `onRecovered` (e.g. merging
+ * With `reprobePrimary`, startup attempts to heal back to `primary` subject to exponential backoff on the
+ * same `buildId` (immediately bypassing cooldown after an app version update), runs `onRecovered` (merging
  * isolated conversations/credentials), and clears the isolated selector only after recovery succeeds.
  */
 export const openSelectedWorkspace = async <T>(ports: {
@@ -75,6 +171,8 @@ export const openSelectedWorkspace = async <T>(ports: {
   readonly onPrimaryFailure: (error: unknown) => boolean
   readonly reprobePrimary?: RecoveryWorkspaceReprobe<T>
 }): Promise<{ readonly value: T; readonly isolated: boolean }> => {
+  const now = ports.reprobePrimary?.now ?? Date.now
+  const currentBuildId = ports.reprobePrimary?.buildId ?? ''
   let previouslySelected = false
   try {
     previouslySelected = await readRecoveryWorkspaceSelected(ports.control)
@@ -83,22 +181,62 @@ export const openSelectedWorkspace = async <T>(ports: {
     previouslySelected = false
   }
   if (!previouslySelected) {
+    let initialFailureCode: string | undefined
     try {
       return { value: await ports.primary(), isolated: false }
     } catch (error) {
       if (!ports.onPrimaryFailure(error)) throw error
+      initialFailureCode = extractFailureCode(error)
     }
     // Record the selection before exposing writable ports. Losing this write must not strand new records.
     await selectRecoveryWorkspace(ports.control, true)
+    await writeRecoveryReprobeBackoff(ports.control, {
+      failedAt: now(),
+      consecutiveFailures: 1,
+      buildId: currentBuildId,
+      ...(initialFailureCode === undefined ? {} : { failureCode: initialFailureCode }),
+    })
   } else if (ports.reprobePrimary !== undefined) {
-    try {
-      const recovered = await ports.reprobePrimary.attempt()
-      await ports.reprobePrimary.onRecovered?.(recovered)
-      await selectRecoveryWorkspace(ports.control, false)
-      return { value: recovered, isolated: false }
-    } catch (error) {
-      const allowFallback = (ports.reprobePrimary.onFailure ?? ports.onPrimaryFailure)(error)
-      if (!allowFallback) throw error
+    const priorBackoff = await readRecoveryReprobeBackoff(ports.control)
+    const sameBuild = priorBackoff !== null && priorBackoff.buildId === currentBuildId
+    const cooldownMs =
+      priorBackoff === null
+        ? 0
+        : computeRecoveryReprobeCooldownMs(
+            priorBackoff.consecutiveFailures,
+            ports.reprobePrimary.baseCooldownMs,
+            ports.reprobePrimary.maxCooldownMs,
+          )
+    const checkNow = now()
+    const inCooldown =
+      sameBuild &&
+      priorBackoff !== null &&
+      checkNow >= priorBackoff.failedAt &&
+      checkNow - priorBackoff.failedAt < cooldownMs
+
+    if (inCooldown && priorBackoff !== null) {
+      try {
+        ports.reprobePrimary.onSkipped?.(priorBackoff)
+      } catch {
+        // Observational only.
+      }
+    } else {
+      try {
+        const recovered = await ports.reprobePrimary.attempt()
+        await ports.reprobePrimary.onRecovered?.(recovered)
+        await selectRecoveryWorkspace(ports.control, false)
+        return { value: recovered, isolated: false }
+      } catch (error) {
+        const allowFallback = (ports.reprobePrimary.onFailure ?? ports.onPrimaryFailure)(error)
+        if (!allowFallback) throw error
+        const failureCode = extractFailureCode(error)
+        await writeRecoveryReprobeBackoff(ports.control, {
+          failedAt: now(),
+          consecutiveFailures: sameBuild && priorBackoff !== null ? priorBackoff.consecutiveFailures + 1 : 1,
+          buildId: currentBuildId,
+          ...(failureCode === undefined ? {} : { failureCode }),
+        })
+      }
     }
   }
   return { value: await ports.isolated(), isolated: true }

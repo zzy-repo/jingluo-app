@@ -65,6 +65,15 @@ export const originalBytes = async (value: unknown): Promise<Uint8Array | undefi
  */
 const canonicalByteLengths = new WeakMap<object, number>()
 
+/**
+ * 内部直连导出→暂存管道（`runBridgeMigration`）专用的**一次性消费**规范化 JSON 文本旁存。
+ *
+ * 仅当调用方显式声明 `retainCanonicalTexts: true`（快照不暴露给外部篡改、紧接着进入 `stageSnapshot`）
+ * 时写入；`sqliteStaging.putRows` 消费一行即 `delete` 释放字符串，且 `stageSnapshot` 结束时兜底清空，
+ * 既省去 staging 写入阶段对全库长会话的二次递归键排序 `canonicalJson`，又不在后续阶段驻留 JSON 文本。
+ */
+const preparedCanonicalTexts = new WeakMap<object, string>()
+
 /** 登记一条记录的规范化 UTF-8 字节数（导出阶段调用），并原样返回便于串联。 */
 export const rememberCanonicalByteLength = (value: object, byteLength: number): number => {
   canonicalByteLengths.set(value, byteLength)
@@ -78,3 +87,24 @@ export const rememberCanonicalByteLength = (value: object, byteLength: number): 
  * 免得出现「旁存的文本」与「记录当前内容」不一致的第二种真源。
  */
 export const canonicalByteLengthOf = (value: object): number | undefined => canonicalByteLengths.get(value)
+
+/** 登记受控管道内一条不可变快照记录的规范化 JSON 文本（仅供紧随其后的 staging 一次性取走）。 */
+export const rememberPreparedCanonicalText = (value: object, text: string): void => {
+  preparedCanonicalTexts.set(value, text)
+}
+
+/** 一次性取走并立即释放旁存的规范化 JSON 文本；未命中返回 undefined。 */
+export const takePreparedCanonicalText = (value: object): string | undefined => {
+  const hit = preparedCanonicalTexts.get(value)
+  if (hit !== undefined) {
+    preparedCanonicalTexts.delete(value)
+  }
+  return hit
+}
+
+/** 兜底清理一批记录上尚未消费的规范化 JSON 文本（异常中止或自定义 StagingPort 未走 sqliteStaging 时释放内存）。 */
+export const clearPreparedCanonicalTexts = (rows: Iterable<object>): void => {
+  for (const row of rows) {
+    preparedCanonicalTexts.delete(row)
+  }
+}

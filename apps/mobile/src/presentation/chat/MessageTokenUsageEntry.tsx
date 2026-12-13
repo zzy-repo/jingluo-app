@@ -524,7 +524,7 @@ function MessageTokenUsageSheetModal({
                           ? {
                               backgroundColor: isDark ? 'rgba(255, 255, 255, 0.09)' : 'rgba(15, 23, 42, 0.06)',
                               borderWidth: StyleSheet.hairlineWidth,
-                              borderColor: isDark ? 'rgba(216, 230, 255, 0.20)' : 'rgba(15, 23, 42, 0.10)',
+                              borderColor: isDark ? 'rgba(255, 255, 255, 0.18)' : 'rgba(0, 0, 0, 0.10)',
                             }
                           : { backgroundColor: '#36363a' },
                       ]}
@@ -585,7 +585,7 @@ function MessageTokenUsageSheetModal({
                       styles.contextRing,
                       {
                         borderColor: isLiquidGlass
-                          ? (isDark ? 'rgba(156, 192, 255, 0.44)' : 'rgba(57, 100, 254, 0.36)')
+                          ? (isDark ? 'rgba(255, 255, 255, 0.36)' : 'rgba(0, 0, 0, 0.28)')
                           : '#49494e',
                       },
                     ]}

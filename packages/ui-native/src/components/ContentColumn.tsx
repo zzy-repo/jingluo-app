@@ -2,8 +2,9 @@ import type { ReactNode } from 'react'
 import { View, type StyleProp, type ViewStyle } from 'react-native'
 import { presentation } from '@jingluo/design-tokens/presentation'
 import { useTokens, useUiTheme } from '../theme/useTokens.js'
+import { liquidGlassRimStyle } from './GlassSurface.js'
 
-/** Reusable section card supporting both Classic (main) and neutral iOS 26 Liquid Glass themes. */
+/** Reusable section card supporting both Classic (main) and neutral Liquid Glass 3.1 themes. */
 export function SectionCard({ children, style, testID }: { readonly children: ReactNode; readonly style?: StyleProp<ViewStyle>; readonly testID?: string }) {
   const tokens = useTokens()
   const isLiquidGlass = useUiTheme() === 'liquid-glass'
@@ -32,12 +33,13 @@ export function SectionCard({ children, style, testID }: { readonly children: Re
       testID={testID}
       style={[
         {
-          backgroundColor: isDark ? 'rgba(255, 255, 255, 0.055)' : '#ffffff',
+          backgroundColor: isDark ? 'rgba(255, 255, 255, 0.055)' : 'rgba(255, 255, 255, 0.94)',
           borderRadius: 24,
           padding: presentation.cardPadding,
           gap: tokens.space.sm,
           overflow: 'hidden',
         },
+        liquidGlassRimStyle(isDark, 'card'),
         style,
       ]}
     >

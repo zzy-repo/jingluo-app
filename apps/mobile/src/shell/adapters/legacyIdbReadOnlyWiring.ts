@@ -130,8 +130,11 @@ const NATIVE_TIMEOUT_FLOOR_MS = 1000
 /** 批消息的 JSON 外壳余量：页面按 base64 长度分批，UTF-8 字节 = base64 长度 + 字段名与引号。 */
 const BATCH_MESSAGE_OVERHEAD_BYTES = 4096
 
-/** LevelDB 磁盘体积超过 4 MiB 且已接入流式通道时，直接走流式游标提取，跳过必败的首轮全量 getAll() WebView。 */
-export const LEGACY_IDB_PREFER_STAGED_BYTES = 4 * 1024 * 1024
+/** LevelDB 磁盘体积超过 2 MiB 且已接入流式通道时，直接走 10 分钟流式游标提取，省去中等/带图库首轮 getAll() 耗时。 */
+export const LEGACY_IDB_PREFER_STAGED_BYTES = 2 * 1024 * 1024
+
+/** 已接入流式游标兜底（onStagedFallbackCandidate）时的首轮单页快读预算（8s → 原生 6s），超时即切流式通道，避免白等 58s。 */
+export const LEGACY_IDB_STAGED_FAST_READ_TIMEOUT_MS = 8000
 
 /**
  * 把原生 `legacyIdbRead` 包成 `exchange`：**这是让 `read()` 能出 `found` 的那一段**。
@@ -152,6 +155,7 @@ export const createLegacyIdbWebViewExchange = (options: {
   readonly dbName: string
   readonly limits: LegacyIdbReadOnlyLimits
   readonly onOversize?: (source: Readonly<{ dbName: string; origin: string; locationId: string }>) => void
+  readonly onStagedFallbackCandidate?: (source: Readonly<{ dbName: string; origin: string; locationId: string }>) => void
 }): LegacyWebViewExchange => {
   const { read, dbName, limits } = options
   return async (request) => {
@@ -183,6 +187,8 @@ export const createLegacyIdbWebViewExchange = (options: {
       const code = allowLegacyNativeBridgeCode(response.code)
       if (code === 'header-too-large' || code === 'batch-too-large' || code === 'accumulated-cap' || code === 'batch-count-cap') {
         try { options.onOversize?.({ dbName, origin, locationId: request.locationId }) } catch { /* observational */ }
+      } else if (code === 'timeout' || code === 'render-process-gone' || code === 'load-failed') {
+        try { options.onStagedFallbackCandidate?.({ dbName, origin, locationId: request.locationId }) } catch { /* observational */ }
       }
       throw new LegacyNativeBridgeFailure(
         code,
@@ -250,6 +256,8 @@ export type LegacyIdbReadOnlyWiringOptions = {
   readonly knownLocationIds?: readonly string[]
   readonly onIdentityEvidence?: (evidence: LegacyDataDirIdentityEvidence, locations: readonly LegacyLocationReport[]) => void
   readonly onOversize?: NonNullable<Parameters<typeof createLegacyIdbWebViewExchange>[0]['onOversize']>
+  /** 首轮快读超时、渲染进程被系统回收或首次装载抖动时通知流式游标候选源，供上层自动切换 10 分钟流式通道重试。 */
+  readonly onStagedFallbackCandidate?: NonNullable<Parameters<typeof createLegacyIdbWebViewExchange>[0]['onStagedFallbackCandidate']>
   /** 当目标位置 LevelDB 字节数超过该阈值且配置了 onOversize 时，直接触发流式降级而不先开 getAll() WebView。 */
   readonly preferStagedAboveBytes?: number
   /**
@@ -564,7 +572,15 @@ export const createLegacyIdbReadOnlyAccessFromNative = (
 ): LegacyIdbReadOnlyAccess => {
   const dbName = options.dbName ?? LEGACY_IDB_DB_NAME
   const knownLocationIds = options.knownLocationIds ?? LEGACY_IDB_KNOWN_LOCATION_IDS
-  const limits: LegacyIdbReadOnlyLimits = { ...LEGACY_IDB_DEFAULT_LIMITS, ...(options.limits ?? {}) }
+  const defaultTimeoutMs =
+    options.onStagedFallbackCandidate !== undefined
+      ? LEGACY_IDB_STAGED_FAST_READ_TIMEOUT_MS
+      : LEGACY_IDB_DEFAULT_LIMITS.timeoutMs
+  const limits: LegacyIdbReadOnlyLimits = {
+    ...LEGACY_IDB_DEFAULT_LIMITS,
+    timeoutMs: defaultTimeoutMs,
+    ...(options.limits ?? {}),
+  }
 
   // WebView 通道：显式注入的优先；没有就用「原生句柄的 read + 旧壳 origin」现造一个。
   // 造不出来（原生模块没有读取能力 / 不知道 origin）就是 null —— 那时读不到只会落 `unknown`，
@@ -583,6 +599,7 @@ export const createLegacyIdbReadOnlyAccessFromNative = (
       : typeof nativeRead === 'function' && webViewOrigin !== undefined
         ? createLegacyIdbWebViewExchange({ read: nativeRead, origin: webViewOrigin, dbName, limits,
             ...(options.onOversize ? { onOversize: options.onOversize } : {}),
+            ...(options.onStagedFallbackCandidate ? { onStagedFallbackCandidate: options.onStagedFallbackCandidate } : {}),
           })
         : null
 
@@ -680,7 +697,10 @@ export const createLegacyIdbReadOnlyAccessFromNative = (
     ...(webViewOrigin && options.onOversize ? { onAttachmentOversize: (locationId: string) => {
       options.onOversize?.({ dbName, origin: webViewOrigin, locationId })
     } } : {}),
-    ...(options.limits === undefined ? {} : { limits: options.limits }),
+    ...(webViewOrigin && options.onStagedFallbackCandidate ? { onStagedFallbackCandidate: (locationId: string) => {
+      options.onStagedFallbackCandidate?.({ dbName, origin: webViewOrigin, locationId })
+    } } : {}),
+    limits,
     dbName,
     knownLocationIds,
   })

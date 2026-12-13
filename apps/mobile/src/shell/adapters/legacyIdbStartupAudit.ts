@@ -20,6 +20,8 @@ export const LEGACY_STAGED_AUDIT_TEMP_DB = 'legacy-staged-audit-only.db'
 export type OversizeLegacyStartupDriverHooks = {
   readonly openDriver?: (options: ExpoSqliteDriverOptions) => Promise<SqliteDriverPort>
   readonly deleteTempDatabase?: (databaseName: string) => Promise<void>
+  /** Optional bounded per-frame / initial stall timeout override for `native.open` (e.g. cold-start reprobe). */
+  readonly openTimeoutMs?: number
 }
 
 const configureBoundedTempStaging = async (driver: SqliteDriverPort): Promise<void> => {
@@ -45,6 +47,14 @@ export async function prepareOversizeLegacyStartup(
 ) {
   const openDriver = hooks?.openDriver ?? createExpoSqliteDriver
   const removeTempDb = hooks?.deleteTempDatabase ?? ((name: string) => deleteTemporaryExpoSqliteDatabase(name))
+  const openTimeoutMs = hooks?.openTimeoutMs
+  const effectiveNative: Parameters<typeof prepareSealedLegacyUnits>[0]['native'] =
+    openTimeoutMs !== undefined && Number.isSafeInteger(openTimeoutMs) && openTimeoutMs > 0
+      ? {
+          ...native,
+          open: (opts) => native.open({ ...opts, timeoutMs: Math.min(opts.timeoutMs, openTimeoutMs) }),
+        }
+      : native
   onPhase?.('open-staging')
   // Remove any leftover temp file from a previously killed boot before opening a fresh file-backed staging DB.
   await removeTempDb(LEGACY_STAGED_STARTUP_TEMP_DB).catch(() => undefined)
@@ -74,7 +84,7 @@ export async function prepareOversizeLegacyStartup(
     const encoder = new TextEncoder()
     const attempt = sha256Hex(encoder.encode(`${Date.now()}:${Math.random()}`)).slice(0, 36)
     const checksum = { sha256: async (bytes: Uint8Array) => sha256Hex(bytes) }
-    const prepared = await prepareSealedLegacyUnits({ native, source, files, attempt,
+    const prepared = await prepareSealedLegacyUnits({ native: effectiveNative, source, files, attempt,
       staging,
       digest: { update: (frame) => hash.update(encoder.encode(frame)), finish: () => hash.digest() },
       ...(report === undefined ? {} : { progress: report }),

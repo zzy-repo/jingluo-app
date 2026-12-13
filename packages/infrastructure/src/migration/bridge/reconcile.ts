@@ -228,18 +228,45 @@ const runCheck = async (id: ReconcileCheckId, body: () => Promise<string>): Prom
   }
 }
 
+export type ReconcileOptions = {
+  /** 可选显示观测回调：每完成一项对账检查通知一次（抛错不影响对账判定）。 */
+  readonly onCheckCompleted?: (completedChecks: number, totalChecks: number) => void
+}
+
+type StagedSessionDigest = {
+  readonly treeSig: string
+  readonly branchSig: string
+  readonly branchFields: Readonly<Record<string, string | undefined>>
+}
+
 /** 对账：快照（基准）vs staging（实际写进去的东西）。 */
 export const reconcileStaged = async (
   deps: ReconcileDeps,
   snapshot: SourceSnapshot,
+  options: ReconcileOptions = {},
 ): Promise<ReconcileReport> => {
   const storeOf = (name: string): SourceSnapshot['stores'][number] | undefined =>
     snapshot.stores.find((store) => store.name === name)
 
   const checks: ReconcileCheck[] = []
+  const totalChecks = RECONCILE_CHECKS.length
+  const pushCheck = async (id: ReconcileCheckId, body: () => Promise<string>): Promise<ReconcileCheck> => {
+    const check = await runCheck(id, body)
+    checks.push(check)
+    try { options.onCheckCompleted?.(checks.length, totalChecks) } catch { /* observer */ }
+    return check
+  }
 
-  checks.push(
-    await runCheck('record-counts', async () => {
+  // 在 `record-ids` 首次流式遍历 staging 表时，对合法行同步提取轻量的会话树签名、分支签名与 files 主键集合，
+  // 随即释放庞大的会话 `messages` 对象引用，避免后续 3 项检查对 `sessions` 发起 3N 次重复 SQL 与 3 遍大 JSON 反序列化。
+  // 一旦遇到损坏/缺失异常（`digestClean === false`），后续检查自动回退原有的逐键 `lookupStaged` 独立诊断路径。
+  const sessionDigests = new Map<string, StagedSessionDigest>()
+  const branchFieldDigestsByStore = new Map<string, Map<string, Readonly<Record<string, string | undefined>>>>()
+  let sessionDigestsClean = false
+  let branchFieldDigestsClean = false
+  let cachedStagedFileIds: Set<string> | undefined
+
+  await pushCheck('record-counts', async () => {
       const parts: string[] = []
       for (const store of snapshot.stores) {
         const actual = await deps.staging.count(legacyStagingTableOf(store.name))
@@ -249,41 +276,96 @@ export const reconcileStaged = async (
         parts.push(`${store.name}=${actual}`)
       }
       return `逐 store 条数一致（${parts.join(', ')}）`
-    }),
-  )
+  })
 
-  checks.push(
-    await runCheck('record-ids', async () => {
-      for (const store of snapshot.stores) {
-        const table = legacyStagingTableOf(store.name)
-        const rows = deps.staging.iterateRows?.(table) ?? await deps.staging.readAll(table)
-        const key = legacyPrimaryKeyOf(store.name)
-        const ids: string[] = []
-        for await (const row of rows) ids.push(textOf(row[key]) ?? '')
-        const actualIds = idSetOf(ids)
-        if (actualIds.some((id) => id.length === 0)) {
-          throw new ReconcileMismatch(`${store.name}: staging 有记录缺主键 ${key}`)
+  await pushCheck('record-ids', async () => {
+    let allSessionsClean = true
+    let allBranchFieldsClean = true
+    for (const store of snapshot.stores) {
+      const table = legacyStagingTableOf(store.name)
+      const rows = deps.staging.iterateRows?.(table) ?? await deps.staging.readAll(table)
+      const key = legacyPrimaryKeyOf(store.name)
+      const branchFields = LEGACY_SESSION_BRANCH_FIELDS[store.name] ?? []
+      const storeBranchMap = branchFields.length > 0 ? new Map<string, Readonly<Record<string, string | undefined>>>() : undefined
+      if (storeBranchMap !== undefined) {
+        branchFieldDigestsByStore.set(store.name, storeBranchMap)
+      }
+      const fileIdsSet = store.name === 'files' ? new Set<string>() : undefined
+      const ids: string[] = []
+      for await (const row of rows) {
+        const rowId = textOf(row[key]) ?? ''
+        ids.push(rowId)
+        if (fileIdsSet !== undefined) {
+          fileIdsSet.add(rowId)
         }
-        const expectedIds = idSetOf(store.ids)
-        const missing = expectedIds.filter((id) => !actualIds.includes(id))
-        if (missing.length > 0) {
-          throw new ReconcileMismatch(`${store.name}: staging 缺 ${missing.length} 个主键（首个 ${missing[0] ?? ''}）`)
+        if (rowId.length > 0 && storeBranchMap !== undefined) {
+          if (storeBranchMap.has(rowId)) {
+            allBranchFieldsClean = false
+          } else {
+            try {
+              const serializedFields: Record<string, string | undefined> = {}
+              for (const field of branchFields) {
+                serializedFields[field] = row[field] === undefined ? undefined : canonicalJson(row[field])
+              }
+              storeBranchMap.set(rowId, serializedFields)
+            } catch {
+              allBranchFieldsClean = false
+            }
+          }
         }
-        const extra = actualIds.filter((id) => !expectedIds.includes(id))
-        if (extra.length > 0) {
-          throw new ReconcileMismatch(`${store.name}: staging 多出 ${extra.length} 个主键（首个 ${extra[0] ?? ''}）`)
+        if (store.name === 'sessions') {
+          if (rowId.length === 0 || sessionDigests.has(rowId)) {
+            allSessionsClean = false
+          } else {
+            try {
+              const serializedFields = storeBranchMap?.get(rowId) ?? {}
+              sessionDigests.set(rowId, {
+                treeSig: treeSignature([row]),
+                branchSig: branchSignature([row]),
+                branchFields: serializedFields,
+              })
+            } catch {
+              allSessionsClean = false
+            }
+          }
         }
       }
-      return '主键集合双向相等'
-    }),
-  )
-
-  checks.push(
-    await runCheck('session-tree', async () => {
-      const sessions = storeOf('sessions')
-      if (sessions === undefined) {
-        throw new ReconcileMismatch('快照里没有 sessions，无法对账树形')
+      const actualIds = idSetOf(ids)
+      if (actualIds.some((id) => id.length === 0)) {
+        throw new ReconcileMismatch(`${store.name}: staging 有记录缺主键 ${key}`)
       }
+      const expectedIds = idSetOf(store.ids)
+      const missing = expectedIds.filter((id) => !actualIds.includes(id))
+      if (missing.length > 0) {
+        throw new ReconcileMismatch(`${store.name}: staging 缺 ${missing.length} 个主键（首个 ${missing[0] ?? ''}）`)
+      }
+      const extra = actualIds.filter((id) => !expectedIds.includes(id))
+      if (extra.length > 0) {
+        throw new ReconcileMismatch(`${store.name}: staging 多出 ${extra.length} 个主键（首个 ${extra[0] ?? ''}）`)
+      }
+      if (fileIdsSet !== undefined) {
+        cachedStagedFileIds = fileIdsSet
+      }
+    }
+    sessionDigestsClean = allSessionsClean
+    branchFieldDigestsClean = allBranchFieldsClean
+    return '主键集合双向相等'
+  })
+
+  await pushCheck('session-tree', async () => {
+    const sessions = storeOf('sessions')
+    if (sessions === undefined) {
+      throw new ReconcileMismatch('快照里没有 sessions，无法对账树形')
+    }
+    if (sessionDigestsClean) {
+      for (const session of sessions.records) {
+        const sid = sessionIdOf(session)
+        const cached = sessionDigests.get(sid)
+        if (cached === undefined || cached.treeSig !== treeSignature([session])) {
+          throw new ReconcileMismatch('会话树形不一致：parentId / selectedChildId / rootMessageId 有一处对不上')
+        }
+      }
+    } else {
       const lookup = await lookupStaged(deps.staging, 'sessions', 'id')
       for (const session of sessions.records) {
         const actual = await lookup(sessionIdOf(session))
@@ -291,17 +373,25 @@ export const reconcileStaged = async (
           throw new ReconcileMismatch('会话树形不一致：parentId / selectedChildId / rootMessageId 有一处对不上')
         }
       }
-      const messageCount = sessions.records.reduce((sum, session) => sum + asRows(session.messages).length, 0)
-      return `树形一致（${sessions.records.length} 个会话 / ${messageCount} 条消息，含同父多分支）`
-    }),
-  )
+    }
+    const messageCount = sessions.records.reduce((sum, session) => sum + asRows(session.messages).length, 0)
+    return `树形一致（${sessions.records.length} 个会话 / ${messageCount} 条消息，含同父多分支）`
+  })
 
-  checks.push(
-    await runCheck('session-branch', async () => {
-      const sessions = storeOf('sessions')
-      if (sessions === undefined) {
-        throw new ReconcileMismatch('快照里没有 sessions，无法对账 branchOf')
+  await pushCheck('session-branch', async () => {
+    const sessions = storeOf('sessions')
+    if (sessions === undefined) {
+      throw new ReconcileMismatch('快照里没有 sessions，无法对账 branchOf')
+    }
+    if (sessionDigestsClean) {
+      for (const session of sessions.records) {
+        const sid = sessionIdOf(session)
+        const cached = sessionDigests.get(sid)
+        if (cached === undefined || cached.branchSig !== branchSignature([session])) {
+          throw new ReconcileMismatch('会话 branchOf 不一致：分支来源被改写或丢失')
+        }
       }
+    } else {
       const lookup = await lookupStaged(deps.staging, 'sessions', 'id')
       for (const session of sessions.records) {
         const actual = await lookup(sessionIdOf(session))
@@ -309,13 +399,12 @@ export const reconcileStaged = async (
           throw new ReconcileMismatch('会话 branchOf 不一致：分支来源被改写或丢失')
         }
       }
-      const branches = sessions.records.filter((session) => branchValueOf(session) !== null).length
-      return `branchOf 一致（${branches} 个分支会话）`
-    }),
-  )
+    }
+    const branches = sessions.records.filter((session) => branchValueOf(session) !== null).length
+    return `branchOf 一致（${branches} 个分支会话）`
+  })
 
-  checks.push(
-    await runCheck('attachment-sha256', async () => {
+  await pushCheck('attachment-sha256', async () => {
       const rows = await deps.staging.readAll(STAGING_TABLES.attachments)
       const actual = new Map<string, LegacyRow>()
       for (const row of rows) {
@@ -330,9 +419,9 @@ export const reconcileStaged = async (
       if (extra.length > 0) {
         throw new ReconcileMismatch(`staging 多出 ${extra.length} 个附件条目（首个 ${extra[0] ?? ''}）`)
       }
-      const stagedFileIds = new Set(
-        (await deps.staging.readAll(legacyStagingTableOf('files'))).map((file) => textOf(file.id) ?? ''),
-      )
+      const stagedFileIds =
+        cachedStagedFileIds ??
+        new Set((await deps.staging.readAll(legacyStagingTableOf('files'))).map((file) => textOf(file.id) ?? ''))
       let originals = 0
       for (const attachment of snapshot.attachments) {
         const row = actual.get(attachment.fileId)
@@ -388,11 +477,9 @@ export const reconcileStaged = async (
         binaries += 1
       }
       return `附件 ${snapshot.attachments.length} 项：原件 ${originals} 个字节哈希逐一相等，其余为旧数据本来就缺原件；二进制列 ${binaries} 项字节哈希逐一相等`
-    }),
-  )
+  })
 
-  checks.push(
-    await runCheck('branch-projection', async () => {
+  await pushCheck('branch-projection', async () => {
       // W14-08：`branchOf` 不再是「没有列可落」的字段。`sessions` 有了
       // `branch_of_session_id` / `branch_of_message_id`（+ 索引），所以这一项从「数出来记账」
       // 升级成**三分账**：已投影 / 源无分支 / 异常，且异常必须点名到 sessionId。
@@ -404,21 +491,36 @@ export const reconcileStaged = async (
           continue
         }
         const primaryKey = legacyPrimaryKeyOf(store.name)
-        const lookup = await lookupStaged(deps.staging, legacyStagingTableOf(store.name), primaryKey)
+        const cachedStoreFields = branchFieldDigestsClean ? branchFieldDigestsByStore.get(store.name) : undefined
+        const lookup = cachedStoreFields !== undefined
+          ? undefined
+          : await lookupStaged(deps.staging, legacyStagingTableOf(store.name), primaryKey)
         for (const record of store.records) {
           const key = textOf(record[primaryKey]) ?? ''
           for (const field of fields) {
             if (record[field] === undefined) {
               continue
             }
-            const stagedRow = await lookup(key)
-            if (stagedRow === undefined) {
-              throw new ReconcileMismatch(`${store.name} 主键 ${key} 在 staging 里没有行，${field} 无从投影`)
-            }
-            if (canonicalJson(stagedRow[field]) !== canonicalJson(record[field])) {
-              throw new ReconcileMismatch(
-                `${store.name} 主键 ${key} 的 ${field} 在 staging 里变了：应当原样往返（投影 ≠ 可以改）`,
-              )
+            if (cachedStoreFields !== undefined) {
+              const stagedFields = cachedStoreFields.get(key)
+              if (stagedFields === undefined) {
+                throw new ReconcileMismatch(`${store.name} 主键 ${key} 在 staging 里没有行，${field} 无从投影`)
+              }
+              if (stagedFields[field] !== canonicalJson(record[field])) {
+                throw new ReconcileMismatch(
+                  `${store.name} 主键 ${key} 的 ${field} 在 staging 里变了：应当原样往返（投影 ≠ 可以改）`,
+                )
+              }
+            } else {
+              const stagedRow = await lookup!(key)
+              if (stagedRow === undefined) {
+                throw new ReconcileMismatch(`${store.name} 主键 ${key} 在 staging 里没有行，${field} 无从投影`)
+              }
+              if (canonicalJson(stagedRow[field]) !== canonicalJson(record[field])) {
+                throw new ReconcileMismatch(
+                  `${store.name} 主键 ${key} 的 ${field} 在 staging 里变了：应当原样往返（投影 ≠ 可以改）`,
+                )
+              }
             }
           }
           records.push({ store: store.name, sessionId: key, branchOf: record[fields[0] as string] })
@@ -436,11 +538,9 @@ export const reconcileStaged = async (
         )
       }
       return ledger.detail
-    }),
-  )
+  })
 
-  checks.push(
-    await runCheck('settings-semantics', async () => {
+  await pushCheck('settings-semantics', async () => {
       const expected = settingsFactsOf(snapshot)
       const actual = new Map<string, SettingsFact>()
       for (const row of await deps.staging.readAll(STAGING_TABLES.settings)) {
@@ -455,11 +555,9 @@ export const reconcileStaged = async (
         })
       }
       return compareSettings(expected, actual)
-    }),
-  )
+  })
 
-  checks.push(
-    await runCheck('source-fingerprint', async () => {
+  await pushCheck('source-fingerprint', async () => {
       const stagedFingerprint = await deps.staging.readMeta(STAGING_META_KEYS.sourceFingerprint)
       if (stagedFingerprint !== snapshot.sourceFingerprint) {
         throw new ReconcileMismatch(
@@ -475,8 +573,7 @@ export const reconcileStaged = async (
         throw new ReconcileMismatch(`staging 记录的目标版本是 ${String(stagedTarget)}，应为 v${snapshot.targetVersion}`)
       }
       return `源指纹 v${snapshot.sourceVersion}→v${snapshot.targetVersion} 与 staging 记录一致`
-    }),
-  )
+  })
 
   const ordered = RECONCILE_CHECKS.map((id) => {
     const found = checks.find((check) => check.id === id)

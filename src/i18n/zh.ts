@@ -73,7 +73,7 @@ export const zh = {
   scrollToBottom: '回到底部',
   scrollToBottomHasNew: '回到底部（有新内容）',
   editMessage: '编辑消息',
-  editInput: '修改输入',
+  editInput: '正在编辑此条消息（发送后将从此处重新生成）',
   regenerate: '重新生成',
   continueGenerating: '继续生成',
   waitingForNetwork: '正在等待网络连接',

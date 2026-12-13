@@ -335,9 +335,21 @@ export default function ChatWorkbenchRoute(): ReactNode {
     sessions: sessions.sessions,
     reload: sessions.reload,
   })
-  const pickImage = useMemo(() => {
+  const { pickImage, pickImages } = useMemo(() => {
     const photoPicker = loadJingluoNativeHandles().photoPicker
-    return photoPicker === undefined ? undefined : () => photoPicker.pick()
+    if (photoPicker === undefined) {
+      return { pickImage: undefined, pickImages: undefined }
+    }
+    return {
+      pickImage: () => photoPicker.pick(),
+      pickImages:
+        typeof photoPicker.pickMultiple === 'function'
+          ? () => photoPicker.pickMultiple!()
+          : async () => {
+              const single = await photoPicker.pick()
+              return single === null ? null : [single]
+            },
+    }
   }, [])
   const [unsupportedImageModalOpen, setUnsupportedImageModalOpen] = useState(false)
   const [attachmentPanelOpen, setAttachmentPanelOpen] = useState(false)
@@ -345,7 +357,13 @@ export default function ChatWorkbenchRoute(): ReactNode {
     rich,
     ports: shellPorts,
     submit: () => actions.submit(),
+    submitEdit: () => {
+      if (view.editing.messageId !== null) {
+        actions.commitEdit(view.editing.messageId, view.editing.draft)
+      }
+    },
     ...(pickImage === undefined ? {} : { pickImage }),
+    ...(pickImages === undefined ? {} : { pickImages }),
     onNotice: (message) => preferences.showNotice(message),
     onImageUnsupported: () => {
       setAttachmentPanelOpen(false)
@@ -357,6 +375,10 @@ export default function ChatWorkbenchRoute(): ReactNode {
   const drawerSelectingActive = drawer.open && !persistentSidebar && sessions.selecting
   const drawerOverlayOpen = drawer.open && !persistentSidebar
   const editingActive = view.editing.messageId !== null
+  const activeAttachmentTray = editingActive ? attachments.editTray : attachments.tray
+  useEffect(() => {
+    setAttachmentPanelOpen(false)
+  }, [view.editing.messageId])
   useEffect(() => {
     if (!screenFocused) return
     if (!drawerOverlayOpen && !attachmentPanelOpen && !editingActive) return
@@ -389,19 +411,19 @@ export default function ChatWorkbenchRoute(): ReactNode {
           setUnsupportedImageModalOpen(true)
           return
         }
-        attachments.tray?.pickerRef?.current?.('image/*')
+        activeAttachmentTray?.pickerRef?.current?.('image/*')
       },
-      onPickFile: () => { attachments.tray?.pickerRef?.current?.() },
+      onPickFile: () => { activeAttachmentTray?.pickerRef?.current?.() },
       busy: false,
       notice: null,
     }),
-    [attachmentPanelOpen, attachments.tray, composerCatalog, modelImageKnownUnsupported, refreshComposerCatalog],
+    [activeAttachmentTray, attachmentPanelOpen, composerCatalog, modelImageKnownUnsupported, refreshComposerCatalog],
   )
   const richProps = useChatRichContent({
     rich,
     ports: shellPorts,
     sessionId: knownSessionId,
-    attachmentTray: attachments.tray,
+    attachmentTray: activeAttachmentTray,
     onBranchCreated: requestSessionSwitch,
     onNotice: (message) => preferences.showNotice(message),
   })
@@ -552,7 +574,7 @@ export default function ChatWorkbenchRoute(): ReactNode {
         renamingSessionId={sessions.renaming === null ? null : sessions.renaming.id}
         renameDraft={sessions.renameDraft}
         onRenameDraftChange={sessions.setRenameDraft}
-        onCommitRename={() => void sessions.commitRename()}
+        onCommitRename={(draft) => void sessions.commitRename(draft)}
         onCancelRename={sessions.cancelRename}
         unreadAnnouncements={announcements.unread}
         sessionBusy={sessions.busy}
@@ -573,6 +595,7 @@ export default function ChatWorkbenchRoute(): ReactNode {
         onSwitchSession={switchSession}
         onPrefetchSession={sessions.prefetchSession}
         onTogglePin={sessions.togglePinned}
+        onReorderPinned={sessions.reorderPinned}
         onRename={sessions.openRename}
         onDelete={sessions.openDelete}
       />

@@ -66,6 +66,8 @@ export type StagingTx = {
   putRows(table: string, rows: readonly LegacyRow[]): Promise<void>
   putOriginal(fileId: string, bytes: Uint8Array): Promise<void>
   putMeta(key: string, value: string): Promise<void>
+  /** 可选：批量写入多条元数据键值（与按序逐条 `putMeta` 等价，省去 N-1 次跨桥 SQL 往返）。 */
+  putMetaBatch?(entries: readonly (readonly [key: string, value: string])[]): Promise<void>
 }
 
 /**
@@ -83,6 +85,8 @@ export type StagingPort = {
   readAll(table: string): Promise<readonly LegacyRow[]>
   readOriginal(fileId: string): Promise<Uint8Array | undefined>
   readMeta(key: string): Promise<string | undefined>
+  /** 可选：按前缀范围一次读出匹配的 meta 键值映射（走主键 B-Tree 范围扫描，避免几千次单键 SELECT）。 */
+  readMetaPrefix?(prefix: string): Promise<ReadonlyMap<string, string>>
   close(): Promise<void>
 }
 

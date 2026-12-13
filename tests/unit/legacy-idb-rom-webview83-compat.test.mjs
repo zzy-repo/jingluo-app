@@ -393,7 +393,7 @@ test('Kotlin 原生静态契约：华为根目录探测、动态 Activity 获取
   assert.match(evidenceKt, /app_hws_webview_/)
   assert.match(moduleKt, /LegacyIdbWebViewReader\.read\([^)]*\{\s*appContext\.currentActivity\s*\}/)
 
-  assert.match(readerKt, /ACTIVITY_ATTACH_WAIT_MS\s*=\s*1500L/)
+  assert.match(readerKt, /ACTIVITY_ATTACH_WAIT_MS\s*=\s*5000L/)
   assert.match(readerKt, /resolveAttachableActivity\(\)/)
   assert.match(readerKt, /webView\.resumeTimers\(\)/)
   assert.match(readerKt, /FLAG_KEEP_SCREEN_ON/)

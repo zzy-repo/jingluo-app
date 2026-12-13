@@ -71,7 +71,7 @@ test('P0-2: FlashList 区分 user/assistant 回收池，隔离行级可见态与
   const workbenchSrc = stripComments(readRepoFile('apps/mobile/src/presentation/chat/ChatWorkbench.tsx'))
   const indexSrc = stripComments(readRepoFile('apps/mobile/app/index.tsx'))
 
-  assert.match(workbenchSrc, /getItemType=\{\(item:\s*MessageItemView\)\s*=>\s*item\.role\}/)
+  assert.match(workbenchSrc, /getItemType=\{\(item:\s*MessageItemView\)\s*=>\s*\(item\.role === 'user' && item\.id === editingId \? 'user-editing' : item\.role\)\}/)
   assert.match(workbenchSrc, /const createViewabilityStore = \(\):\s*ViewabilityStore =>/)
   assert.match(workbenchSrc, /const MemoHistoryRow = memo\(/)
   assert.match(workbenchSrc, /const getStableRenderText =/)
@@ -214,8 +214,10 @@ test('P1-1 & P1-2: Android 配置 softwareKeyboardLayoutMode=resize 避免与 Ke
   const composerSrc = stripComments(readRepoFile('apps/mobile/src/presentation/chat/ChatComposer.tsx'))
   assert.doesNotMatch(workbenchSrc, /inputGutterHidden/)
   assert.match(workbenchSrc, /<ChatComposer[\s\S]*?editing=\{/)
-  assert.match(composerSrc, /!editingMode && props\.attachmentTray !== undefined/)
-  assert.match(composerSrc, /\{editingMode \? null : \(/)
+  assert.match(composerSrc, /props\.attachmentTray !== undefined/)
+  assert.doesNotMatch(composerSrc, /!editingMode && props\.attachmentTray/)
+  assert.doesNotMatch(composerSrc, /\{editingMode \? null : \(/)
+  assert.match(composerSrc, /CHAT_TOOL_IDS\.chatToolAttachmentPanel/)
 
   const drawerSrc = stripComments(readRepoFile('apps/mobile/src/presentation/chat/ChatDrawer.tsx'))
   assert.match(drawerSrc, /key=\{hasRows \? 'rows' : 'empty'\}/)

@@ -39,7 +39,8 @@ import Animated, {
 } from 'react-native-reanimated'
 
 import { IconMicFill16, IconMicOutline16 } from '../icons/index.js'
-import { useTokens } from '../theme/useTokens.js'
+import { liquidGlassRimStyle, useGlassControlSheen } from '../components/GlassSurface.js'
+import { useTokens, useUiTheme } from '../theme/useTokens.js'
 
 /** 旧版 `chatInput/useVoiceInput.ts` 的三态；值不变，只在 RN 侧当类型用 */
 export type VoiceInputStatus = 'idle' | 'recording' | 'transcribing'
@@ -125,6 +126,9 @@ const EASE_IN_OUT = Easing.bezier(0.42, 0, 0.58, 1)
  */
 function RecordingIndicator(): ReactElement {
   const tokens = useTokens()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
+  const activeColor = isLiquidGlass ? tokens.color.text : tokens.color.accent
+  const glyphColor = isLiquidGlass ? tokens.color.bg : tokens.color.onAccent
   const reducedMotion = useReducedMotion()
   const haloScale = useSharedValue(ENTER_FROM_SCALE)
   const haloOpacity = useSharedValue(0)
@@ -205,21 +209,21 @@ function RecordingIndicator(): ReactElement {
     <View style={styles.active}>
       {/* `.halo`（`:77-86`）：`inset: 0` 整圆、品牌色、opacity .2 + 呼吸 */}
       <Animated.View
-        style={[styles.halo, { backgroundColor: tokens.color.accent, borderRadius: HALO_RADIUS }, haloStyle]}
+        style={[styles.halo, { backgroundColor: activeColor, borderRadius: HALO_RADIUS }, haloStyle]}
       />
       {/* `.core`（`:88-95`）：`inset: 2px` 整圆、品牌色、opacity .75 */}
       <Animated.View
-        style={[styles.core, { backgroundColor: tokens.color.accent, borderRadius: CORE_RADIUS }, coreStyle]}
+        style={[styles.core, { backgroundColor: activeColor, borderRadius: CORE_RADIUS }, coreStyle]}
       />
       {/* `.outline`（`:97-102`）：品牌色描边麦克风，0.14s 后淡出（减弱动效时整块不挂，同 `:163-165`） */}
       {reducedMotion ? null : (
         <Animated.View style={[styles.outline, outlineStyle]}>
-          <IconMicOutline16 size={16} color={tokens.color.accent} />
+          <IconMicOutline16 size={16} color={activeColor} />
         </Animated.View>
       )}
       {/* `.glyph`（`:104-109`）：反白实心麦克风（`--dsw-static-neutral-bluish-00` = `color.onAccent`） */}
       <Animated.View style={[styles.glyph, glyphStyle]}>
-        <IconMicFill16 size={16} color={tokens.color.onAccent} />
+        <IconMicFill16 size={16} color={glyphColor} />
       </Animated.View>
     </View>
   )
@@ -260,6 +264,9 @@ function TranscribingSpinner(): ReactElement {
 
 export function VoiceButton(props: VoiceButtonProps): ReactElement {
   const tokens = useTokens()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
+  const isDark = tokens.scheme === 'dark'
+  const orbSheen = useGlassControlSheen(isDark, props.status === 'recording' ? 'tinted' : 'clear')
   const { width } = useWindowDimensions()
   const recording = props.status === 'recording'
   const disabled = props.disabled === true
@@ -306,14 +313,26 @@ export function VoiceButton(props: VoiceButtonProps): ReactElement {
           /* `.button`（`VoiceButton.module.css:19-33`）：34×34、圆角 50%、`border: none`、
              `background-color: transparent`、`padding: 0`、`flex-shrink: 0` */
           styles.button,
-          {
-            // `:35-37` `&:active:not(.recording):not(.disabled) { background-color: interactive-bg-hover }`
-            backgroundColor: pressed && !recording && !disabled ? tokens.color.interactiveHover : 'transparent',
-            // `:30` `color: var(--dsw-alias-label-primary)`；`:63-66` `.disabled { color: label-caption }`
-            // （图标色由这里决定，逐条对上 `currentColor` 继承）
-          },
+          isLiquidGlass
+            ? [
+                {
+                  width: width < 400 ? 34 : 38,
+                  height: width < 400 ? 34 : 38,
+                  borderRadius: width < 400 ? 17 : 19,
+                  overflow: 'hidden' as const,
+                  backgroundColor: recording || (pressed && !disabled)
+                    ? (isDark ? 'rgba(255, 255, 255, 0.15)' : 'rgba(0, 0, 0, 0.088)')
+                    : (isDark ? 'rgba(255, 255, 255, 0.075)' : 'rgba(0, 0, 0, 0.045)'),
+                },
+                liquidGlassRimStyle(isDark, recording ? 'active' : 'control'),
+              ]
+            : {
+                // `:35-37` `&:active:not(.recording):not(.disabled) { background-color: interactive-bg-hover }`
+                backgroundColor: pressed && !recording && !disabled ? tokens.color.interactiveHover : 'transparent',
+              },
         ]}
       >
+        {isLiquidGlass ? orbSheen : null}
         {recording ? (
           <RecordingIndicator />
         ) : props.status === 'transcribing' ? (

@@ -12,7 +12,7 @@
  *      在 RN 没有过渡/悬停：悬停只在 RN-Web / 带指针设备可触发，底色**即时**切换；
  *      时长与曲线仍取 `tokens.motion.transitionMs` / `easeStandardBezier`（旧版就是这两枚令牌）。
  */
-import { useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import {
   Modal as RNModal,
   Pressable,
@@ -119,16 +119,44 @@ export function ClassicSelect<T extends string>(props: SelectProps<T>) {
   const [hovered, setHovered] = useState(false)
   const [focused, setFocused] = useState(false)
   const [anchor, setAnchor] = useState<Rect | null>(null)
+  const [modalRootRect, setModalRootRect] = useState<Rect | null>(null)
   const [panel, setPanel] = useState<{ readonly width: number; readonly height: number } | null>(null)
   const anchorRef = useRef<ViewInstance>(null)
+  const modalRootRef = useRef<ViewInstance>(null)
   const disabled = props.disabled === true
   // `Select.tsx:32` value 不匹配任何选项时触发器显示 placeholder
   const current = props.options.find((option) => option.value === props.value)
 
-  const close = () => {
+  const close = useCallback(() => {
     setOpen(false)
     setPanel(null)
-  }
+    setModalRootRect(null)
+  }, [])
+
+  const syncModalCoordinates = useCallback(() => {
+    const rootNode = modalRootRef.current
+    const buttonNode = anchorRef.current
+    if (rootNode === null || buttonNode === null) {
+      return
+    }
+    rootNode.measureInWindow((rx, ry, rw, rh) => {
+      buttonNode.measureInWindow((ax, ay, aw, ah) => {
+        if (modalRootRef.current !== rootNode || anchorRef.current !== buttonNode) {
+          return
+        }
+        setModalRootRect((prev) =>
+          prev !== null && prev.x === rx && prev.y === ry && prev.width === rw && prev.height === rh
+            ? prev
+            : { x: rx, y: ry, width: rw, height: rh },
+        )
+        setAnchor((prev) =>
+          prev !== null && prev.x === ax && prev.y === ay && prev.width === aw && prev.height === ah
+            ? prev
+            : { x: ax, y: ay, width: aw, height: ah },
+        )
+      })
+    })
+  }, [])
 
   const toggle = () => {
     if (open) {
@@ -146,34 +174,65 @@ export function ClassicSelect<T extends string>(props: SelectProps<T>) {
     })
   }
 
+  useEffect(() => {
+    if (open) {
+      syncModalCoordinates()
+    }
+  }, [open, windowWidth, windowHeight, syncModalCoordinates])
+
   /*
    * 位置换算（对应 `anchored.ts:145-165` 带 maxHeight 的分支）：
    *   side      = resolveSide(spaceAbove, spaceBelow, 'bottom', minSpace=160)
    *   available = side 那一侧剩下的空间
-   *   maxHeight = max(40, min(320, available, 内容高 + 2))
-   *   align:'end' → 浮层右缘贴触发元素右缘，再按视口左边界收口（`anchored.ts:155-163`）
+   *   maxHeight = max(40, min(320, available))
+   *   向上展开（side === 'top'）时以 `bottom` 直接贴合触发元素上缘，避免短列表减去 320px 向上悬空。
    */
   const placed = (() => {
     if (anchor === null) {
       return null
     }
-    const spaceAbove = anchor.y - ANCHOR_OFFSET - VIEWPORT_PADDING
-    const spaceBelow = windowHeight - (anchor.y + anchor.height) - ANCHOR_OFFSET - VIEWPORT_PADDING
+    const rootX = modalRootRect?.x ?? 0
+    const rootY = modalRootRect?.y ?? 0
+    const viewportW = modalRootRect !== null && modalRootRect.width > 0 ? modalRootRect.width : windowWidth
+    const viewportH = modalRootRect !== null && modalRootRect.height > 0 ? modalRootRect.height : windowHeight
+    const relX = anchor.x - rootX
+    const relY = anchor.y - rootY
+    const spaceAbove = relY - ANCHOR_OFFSET - VIEWPORT_PADDING
+    const spaceBelow = viewportH - (relY + anchor.height) - ANCHOR_OFFSET - VIEWPORT_PADDING
     const side = resolveSide(spaceAbove, spaceBelow, 'bottom', MENU_MIN_SPACE)
     const available = Math.max(0, side === 'top' ? spaceAbove : spaceBelow)
     const maxHeight = Math.max(MENU_MIN_HEIGHT, Math.min(MENU_MAX_HEIGHT, available))
     // 贴右展开：right = 视口宽 − 触发元素右缘；再用面板宽度收口，保证左边缘不出界
     const width = panel?.width ?? MENU_MIN_WIDTH
-    const right = Math.min(
-      windowWidth - (anchor.x + anchor.width),
-      Math.max(0, windowWidth - VIEWPORT_PADDING - width)
+    const right = Math.max(
+      VIEWPORT_PADDING,
+      Math.min(
+        viewportW - (relX + anchor.width),
+        Math.max(0, viewportW - VIEWPORT_PADDING - width)
+      )
     )
-    const top =
-      side === 'top'
-        ? Math.max(VIEWPORT_PADDING, anchor.y - ANCHOR_OFFSET - maxHeight)
-        : anchor.y + anchor.height + ANCHOR_OFFSET
-    return { top, right: Math.max(VIEWPORT_PADDING, right), maxHeight }
+    if (side === 'top') {
+      const rawBottom = viewportH - relY + ANCHOR_OFFSET
+      const cappedBottom =
+        panel !== null && panel.height > 0
+          ? Math.min(rawBottom, Math.max(VIEWPORT_PADDING, viewportH - VIEWPORT_PADDING - panel.height))
+          : rawBottom
+      return { side: 'top' as const, bottom: Math.max(VIEWPORT_PADDING, cappedBottom), right, maxHeight }
+    }
+    return {
+      side: 'bottom' as const,
+      top: Math.max(VIEWPORT_PADDING, relY + anchor.height + ANCHOR_OFFSET),
+      right,
+      maxHeight,
+    }
   })()
+
+  const placedStyle: ViewStyle =
+    placed === null
+      ? { top: 0, left: 0, opacity: 0 }
+      : placed.side === 'top'
+        ? { bottom: placed.bottom, right: placed.right }
+        : { top: placed.top, right: placed.right }
 
   // 触发器文字色：`Select.module.css:14` 常态 label-primary；`:58` 打开态 label-tertiary（由 .open 覆盖）；
   // `:47` 禁用 label-caption；placeholder 单独一档 label-tertiary（`:62`）。
@@ -250,76 +309,87 @@ export function ClassicSelect<T extends string>(props: SelectProps<T>) {
           <IconChevronDownOutline14 color={tokens.color.textSecondary} />
         </View>
       </Pressable>
+      {open && !disabled ? (
       <RNModal
-        visible={open && !disabled}
+        visible
         transparent
         statusBarTranslucent
         animationType="none"
         // 旧版 `Select.tsx:39` `useDismiss(..., { captureEscape: true })`：Esc 只关菜单
         onRequestClose={close}
       >
-        <Pressable
-          style={StyleSheet.absoluteFill}
-          accessibilityRole="button"
-          accessibilityLabel="关闭选项面板"
-          onPress={close}
-        />
-        {/* 对应旧版 `Select.module.css:75-91` `.menu`：
-            position fixed / z-index 1050 / min-width 124px / max-width 280px / overflow-y auto /
-            padding 4px / border-radius 12px / border 1px border-inverted /
-            background var(--dsw-specific-menu) / box-shadow（3 层，见 gaps） */}
         <View
-          onLayout={(event) =>
-            setPanel({
-              width: event.nativeEvent.layout.width,
-              height: event.nativeEvent.layout.height,
-            })
-          }
-          style={[
-            styles.menu,
-            {
-              // `:77` z-index: 1050
-              zIndex: MENU_Z_INDEX,
-              // `:79-80` min-width 124 / max-width 280
-              minWidth: MENU_MIN_WIDTH,
-              maxWidth: MENU_MAX_WIDTH,
-              // `:83` padding: 4px
-              padding: tokens.space.xs,
-              // `:84` border-radius: 12px
-              borderRadius: tokens.radius.panel,
-              // `:85` border: 1px solid var(--dsw-alias-border-inverted)
-              borderWidth: 1,
-              borderColor: tokens.color.borderInverted,
-              // `:86` background: var(--dsw-specific-menu)（theme.css:163 = --dsw-alias-bg-layer-3）
-              backgroundColor: tokens.color.bgLayer3,
-              // `:87-90` 三层阴影取最外层 `0 12px 32px rgba(0,0,0,.08)` = tokens.shadow.popover
-              ...shadowStyle(tokens.shadow.popover),
-            },
-            placed ?? { top: 0, left: 0, opacity: 0 },
-          ]}
-          accessibilityRole="menu"
+          ref={modalRootRef}
+          collapsable={false}
+          onLayout={syncModalCoordinates}
+          style={StyleSheet.absoluteFill}
         >
-          {/* `:81-82` overflow-y: auto（overscroll-behavior: contain 在 RN 无对应，见 gaps） */}
-          <ScrollView
-            style={placed === null ? undefined : { maxHeight: placed.maxHeight }}
-            bounces={false}
-            showsVerticalScrollIndicator={false}
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            accessibilityRole="button"
+            accessibilityLabel="关闭选项面板"
+            onPress={close}
+          />
+          {/* 对应旧版 `Select.module.css:75-91` `.menu`：
+              position fixed / z-index 1050 / min-width 124px / max-width 280px / overflow-y auto /
+              padding 4px / border-radius 12px / border 1px border-inverted /
+              background var(--dsw-specific-menu) / box-shadow（3 层，见 gaps） */}
+          <View
+            onLayout={(event) => {
+              const { width, height } = event.nativeEvent.layout
+              setPanel((prev) =>
+                prev !== null && prev.width === width && prev.height === height
+                  ? prev
+                  : { width, height },
+              )
+            }}
+            style={[
+              styles.menu,
+              {
+                // `:77` z-index: 1050
+                zIndex: MENU_Z_INDEX,
+                // `:79-80` min-width 124 / max-width 280
+                minWidth: MENU_MIN_WIDTH,
+                maxWidth: MENU_MAX_WIDTH,
+                // `:83` padding: 4px
+                padding: tokens.space.xs,
+                // `:84` border-radius: 12px
+                borderRadius: tokens.radius.panel,
+                // `:85` border: 1px solid var(--dsw-alias-border-inverted)
+                borderWidth: 1,
+                borderColor: tokens.color.borderInverted,
+                // `:86` background: var(--dsw-specific-menu)（theme.css:163 = --dsw-alias-bg-layer-3）
+                backgroundColor: tokens.color.bgLayer3,
+                // `:87-90` 三层阴影取最外层 `0 12px 32px rgba(0,0,0,.08)` = tokens.shadow.popover
+                ...shadowStyle(tokens.shadow.popover),
+              },
+              placedStyle,
+            ]}
+            accessibilityRole="menu"
           >
-            {props.options.map((option) => (
-              <SelectOptionRow
-                key={option.value}
-                option={option}
-                selected={option.value === props.value}
-                onSelect={() => {
-                  // `Select.tsx:78-81` 先关面板再回调
-                  close()
-                  props.onChange(option.value)
-                }}
-              />
-            ))}
-          </ScrollView>
+            {/* `:81-82` overflow-y: auto（overscroll-behavior: contain 在 RN 无对应，见 gaps） */}
+            <ScrollView
+              style={placed === null ? undefined : { maxHeight: placed.maxHeight }}
+              bounces={false}
+              showsVerticalScrollIndicator={false}
+            >
+              {props.options.map((option) => (
+                <SelectOptionRow
+                  key={option.value}
+                  option={option}
+                  selected={option.value === props.value}
+                  onSelect={() => {
+                    // `Select.tsx:78-81` 先关面板再回调
+                    close()
+                    props.onChange(option.value)
+                  }}
+                />
+              ))}
+            </ScrollView>
+          </View>
         </View>
       </RNModal>
+      ) : null}
     </>
   )
 }
@@ -328,7 +398,8 @@ export function ClassicSelect<T extends string>(props: SelectProps<T>) {
 function SelectOptionRow<T extends string>(props: {
   readonly option: SelectOption<T>
   readonly selected: boolean
-  readonly onSelect: () => void }): ReactNode {
+  readonly onSelect: () => void
+}): ReactNode {
   const tokens = useTokens()
   const [hovered, setHovered] = useState(false)
   return (
@@ -339,79 +410,84 @@ function SelectOptionRow<T extends string>(props: {
       onHoverIn={() => setHovered(true)}
       onHoverOut={() => setHovered(false)}
       onPress={props.onSelect}
-      style={(state) => [
+      style={[
         styles.option,
         {
-          // `:98` gap: 8px
+          // `:97` gap: 8px
           gap: tokens.space.sm,
-          // `:99-100` min-height 40px / padding: 4px 10px
+          // `:99` min-height: 40px
           minHeight: OPTION_MIN_HEIGHT,
-          paddingVertical: tokens.space.xs,
+          // `:100` padding: 6px 12px
+          paddingVertical: tokens.space.tight,
           paddingHorizontal: tokens.space.gap,
-          // `:101` border-radius: 10px
-          borderRadius: tokens.radius.md,
-          // `:110-112` :hover → --dsw-alias-interactive-bg-hover
-          backgroundColor:
-            hovered || state.pressed ? tokens.color.interactiveHover : 'transparent',
+          // `:101` border-radius: 8px（= tokens.radius.card）
+          borderRadius: tokens.radius.card,
+          // `:102` background: transparent；`:111` :hover → --dsw-alias-interactive-bg-hover
+          backgroundColor: hovered ? tokens.color.interactiveHover : 'transparent',
         },
       ]}
     >
-      {/* `:102-104` font-size 14px / line-height 22px / color label-primary；`:105` white-space: normal */}
-      <Text style={[styles.optionLabel, { color: tokens.color.text }]}>{props.option.label}</Text>
-      {/* `Select.tsx:84` 选中项右侧打勾（旧版 svg 继承 `.option` 的 currentColor → 这里显式给 label-primary） */}
+      {/* `:115-119` `.optionLabel`：flex-shrink 1 / overflow hidden / text-overflow ellipsis / white-space nowrap */}
+      <Text
+        numberOfLines={1}
+        ellipsizeMode="tail"
+        // `lang`：RN Text 无对应属性，用 accessibilityLanguage 传递朗读语种（最接近语义，见 gaps）
+        {...(props.option.lang === undefined ? {} : { accessibilityLanguage: props.option.lang })}
+        // `:104-105` font-size 14 / line-height 22（= tokens.type.ui）；`:103` color label-primary
+        style={[styles.optionLabel, { color: tokens.color.text }]}
+      >
+        {props.option.label}
+      </Text>
+      {/* `:85` `{selected && <CheckMark size={16} />}`；`:121-126` `.check { display flex; flex-shrink 0; color label-primary }` */}
       {props.selected ? (
-        <IconCheckOutline16 color={tokens.color.text} style={styles.check} />
+        <View style={styles.check}>
+          <IconCheckOutline16 color={tokens.color.text} />
+        </View>
       ) : null}
     </Pressable>
   )
 }
 
 const styles = StyleSheet.create({
-  /** 对应旧版 `Select.module.css:1-55` `.trigger`（`display: inline-flex` + `align-items: center`） */
   trigger: {
-    // `:2-4` position relative（箭头绝对定位的参照）+ inline-flex + align-items center
     position: 'relative',
+    // `:2-4` display inline-flex / align-items center / box-sizing border-box
     flexDirection: 'row',
     alignItems: 'center',
-    // `:5` flex-shrink: 0
-    flexShrink: 0,
-    // `:11` border: none
-    borderWidth: 0,
+    alignSelf: 'flex-start',
   },
-  /** 对应旧版 `Select.module.css:16-18` `.trigger` 的文字：font-size 14 / line-height 22 / white-space nowrap */
   label: {
+    // `:16-17` font-size: 14px / line-height: 22px（= tokens.type.ui）
     fontSize: metrics.type.ui.fontSize,
-    lineHeight: 22,
-    // `:18` white-space: nowrap + `:51-54` 溢出省略（由 numberOfLines 承担）
-    flexShrink: 1,
+    lineHeight: metrics.type.ui.lineHeight,
   },
-  /** 对应旧版 `Select.module.css:65-73` `.arrow`（top 50% / right 14 / display flex / translateY(-50%)） */
   arrow: {
+    // `:66-69` position absolute / top 50% / display flex
     position: 'absolute',
     top: '50%',
-    flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'center',
   },
-  /** 对应旧版 `Select.module.css:75-91` `.menu` 的定位本体（尺寸/内边距/底色/圆角/阴影见内联） */
   menu: {
-    // `:76` position: fixed → RN 绝对定位（窗口坐标）
+    // `:76` position: fixed（Modal 内等价为 absolute）
     position: 'absolute',
   },
-  /** 对应旧版 `Select.module.css:93-108` `.option`（display flex / align-center / space-between） */
   option: {
-    // `:95-97` display flex / align-items center / justify-content space-between
+    // `:94-98` display flex / align-items center / justify-content space-between / width 100%
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
   },
-  /** 对应旧版 `Select.module.css:102-103` `.option` 的文字：font-size 14 / line-height 22 */
   optionLabel: {
-    fontSize: metrics.type.ui.fontSize,
-    lineHeight: 22,
+    // `:115-119` flex-shrink 1（文字可让位给对勾，超长省略）
     flexShrink: 1,
+    fontSize: metrics.type.ui.fontSize,
+    lineHeight: metrics.type.ui.lineHeight,
   },
-  /** 打勾图标不参与收缩（旧版 svg 固定 16×16） */
   check: {
+    // `:121-125` display flex / flex-shrink 0（对勾不被挤扁）
     flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
 })

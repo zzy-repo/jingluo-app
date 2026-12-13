@@ -19,6 +19,7 @@ import {
   ScrollToBottomButton,
   TEST_IDS,
   isDomHost,
+  itemTestId,
   pickTokens,
   testId,
   useChatPreferences,
@@ -472,6 +473,7 @@ interface HistoryRowDeps {
   readonly hasFeedbackAction: boolean
   readonly hasReadAloud: boolean
   readonly labels: ChatWorkbenchLabels
+  readonly themeSignature: string
   readonly renderRow: () => ReactElement
 }
 
@@ -501,7 +503,8 @@ const MemoHistoryRow = memo(
     prev.hasBranchAction === next.hasBranchAction &&
     prev.hasFeedbackAction === next.hasFeedbackAction &&
     prev.hasReadAloud === next.hasReadAloud &&
-    prev.labels === next.labels,
+    prev.labels === next.labels &&
+    prev.themeSignature === next.themeSignature,
 )
 
 const ActiveReplyRow = ({ core, item, view, options, render }: {
@@ -978,7 +981,7 @@ export function ClassicChatWorkbench(props: ChatWorkbenchProps): ReactNode {
     readonly fallbackVisible: boolean
   }): ((markdown: string) => ReactElement) => {
     const cacheKey = `${input.messageId}:${input.isCell ? 'cell' : 'meas'}`
-    const sig = `${useWhaleFall ? 1 : 0}|${input.role}|${input.sessionId ?? ''}|${input.streamingThis ? 1 : 0}|${input.streamingLabel}|${input.interrupted ? 1 : 0}|${input.isCell ? 1 : 0}|${input.fallbackVisible ? 1 : 0}|${assistantContentWidth}`
+    const sig = `${useWhaleFall ? 1 : 0}|${input.role}|${input.sessionId ?? ''}|${input.streamingThis ? 1 : 0}|${input.streamingLabel}|${input.interrupted ? 1 : 0}|${input.isCell ? 1 : 0}|${input.fallbackVisible ? 1 : 0}|${assistantContentWidth}|${tokens.scheme}|${tokens.type.body.fontSize}|${tokens.type.body.lineHeight}|${String(tokens.type.body.fontWeight ?? '')}`
     const cache = renderTextCacheRef.current
     const existing = cache.get(cacheKey)
     if (existing !== undefined && existing.sig === sig) {
@@ -1022,6 +1025,106 @@ export function ClassicChatWorkbench(props: ChatWorkbenchProps): ReactNode {
     return fn
   }
 
+  const editingTargetInList = editingId !== null && visibleMessages.some((message) => message.id === editingId)
+  useEffect(() => {
+    if (editingId !== null && !editingTargetInList && !revealingAll && view.messages.some((message) => message.id === editingId)) {
+      void revealAllHistory()
+    }
+  }, [editingId, editingTargetInList, revealAllHistory, revealingAll, view.messages])
+
+  const renderComposerElement = (isCell = true): ReactElement => (
+    <ChatComposer
+      autoFocusEditing={isCell}
+      editing={
+        editingId === null
+          ? undefined
+          : {
+              messageId: editingId,
+              title: labels.editInput ?? translateUntrusted('editInput'),
+              cancelLabel,
+              draft: view.editing.draft,
+              canSend: view.editing.canSend,
+              onChangeDraft: props.actions.changeEditDraft,
+              onCancel: () => {
+                dismissKeyboard()
+                props.actions.cancelEdit()
+              },
+              onSubmit: () => {
+                props.actions.commitEdit(editingId, view.editing.draft)
+                dismissKeyboard()
+              },
+            }
+      }
+      availableChatHeight={availableChatHeight}
+      onComposerHeightChange={handleComposerHeightChange}
+      enterKeyMode={props.enterKeyMode}
+      modelPicker={props.modelPicker}
+      onInputActivate={onInputActivate}
+      onInputBlur={keyboardFollow.cancel}
+      draft={view.composer.draft}
+      composing={view.composer.composing}
+      streaming={view.streaming}
+      guardChecking={view.guardChecking}
+      blockedReason={view.blockedReason}
+      blockedLabel={blockedLabelOf(view, labels)}
+      placeholder={labels.placeholder}
+      sendLabel={labels.send}
+      stopLabel={labels.stop}
+      insetsBottom={0}
+      homeMode={isEmpty}
+      onSubmit={submitComposer}
+      onStop={stop}
+      onChangeDraft={props.actions.draftChange}
+      onCompositionStart={props.actions.compositionStart}
+      onCompositionEnd={props.actions.compositionEnd}
+      attachmentTray={
+        isCell
+          ? props.attachmentTray
+          : (props.attachmentTray === undefined ? undefined : { ...props.attachmentTray, pickerRef: undefined })
+      }
+      attachmentPanel={isCell ? props.attachmentPanel : undefined}
+      thinkingOn={prefs.thinkingOn}
+      onToggleThinking={prefs.setThinkingOn}
+      searchOn={prefs.searchOn}
+      onToggleSearch={prefs.setSearchOn}
+      thinkingLabel={labels.thinking}
+      searchLabel={labels.search}
+      thinkingHint={labels.thinkingHint ?? translateUntrusted('deactivatedThinkTooltip')}
+      searchHint={labels.searchHint ?? translateUntrusted('deactivatedSearchTooltip')}
+      attachLabel={labels.attachLabel}
+      voiceLabel={labels.voiceLabel}
+      attachUnavailableHint={labels.attachUnavailable}
+      voiceEnabled={voiceEntry}
+      voiceStatus={props.voice?.status ?? 'idle'}
+      voiceSeconds={props.voice?.seconds}
+      voiceTimerLabel={props.voice?.timerLabel}
+      voiceStopLabel={props.voice?.stopLabel ?? labels.stop}
+      voiceTranscribingLabel={props.voice?.transcribingLabel}
+      onVoiceToggle={props.voice?.onToggle}
+      getVoiceLevel={props.voice?.getLevel}
+      voiceUnavailableHint={props.voice == null ? labels.voiceUnavailable : props.voice.unavailableHint}
+      notice={prefs.notice}
+      onNotice={prefs.showNotice}
+      onDismissNotice={() => prefs.showNotice(null)}
+    />
+  )
+
+  const themeSignature = `${tokens.scheme}|${tokens.type.body.fontSize}|${tokens.type.body.lineHeight}|${String(tokens.type.body.fontWeight ?? '')}`
+  const editingDraft = editing ? view.editing.draft : ''
+  const editingCanSend = editing ? view.editing.canSend : false
+  const editingThinkingOn = editing ? prefs.thinkingOn : false
+  const editingSearchOn = editing ? prefs.searchOn : false
+  const editingNotice = editing ? prefs.notice : null
+  const editingBlockedReason = editing ? view.blockedReason : null
+  const editingGuardChecking = editing ? view.guardChecking : false
+  const editingVoiceStatus = editing ? (props.voice?.status ?? 'idle') : 'idle'
+  const editingVoiceSeconds = editing ? (props.voice?.seconds ?? 0) : 0
+  const editingModelPicker = editing ? props.modelPicker : null
+  const editingAttachmentPanelVisible = editing ? (props.attachmentPanel?.visible ?? false) : false
+  const editingAttachmentPanelBusy = editing ? (props.attachmentPanel?.busy ?? false) : false
+  const editingAttachmentPanelNotice = editing ? (props.attachmentPanel?.notice ?? null) : null
+  const editingAttachmentDrafts = editing ? (props.attachmentTray?.drafts ?? null) : null
+  const editingAttachmentProviderKind = editing ? (props.attachmentTray?.providerKind ?? '') : ''
   const rowExtraData = useMemo(() => ({
     branches: view.branches,
     recovery: view.recovery,
@@ -1033,9 +1136,30 @@ export function ClassicChatWorkbench(props: ChatWorkbenchProps): ReactNode {
     failedError,
     structuredError,
     replyExtras: props.replyExtras,
+    themeSignature,
+    editingId,
+    editingDraft,
+    editingCanSend,
+    editingThinkingOn,
+    editingSearchOn,
+    editingNotice,
+    editingBlockedReason,
+    editingGuardChecking,
+    editingVoiceStatus,
+    editingVoiceSeconds,
+    editingModelPicker,
+    editingAttachmentPanelVisible,
+    editingAttachmentPanelBusy,
+    editingAttachmentPanelNotice,
+    editingAttachmentDrafts,
+    editingAttachmentProviderKind,
   }), [
     view.branches, view.recovery, view.connectivity, view.streaming, view.streamingMessageId, view.canContinueMessageId,
-    failedMessageId, failedError, structuredError, props.replyExtras,
+    failedMessageId, failedError, structuredError, props.replyExtras, themeSignature,
+    editingId, editingDraft, editingCanSend, editingThinkingOn, editingSearchOn, editingNotice,
+    editingBlockedReason, editingGuardChecking, editingVoiceStatus, editingVoiceSeconds, editingModelPicker,
+    editingAttachmentPanelVisible, editingAttachmentPanelBusy, editingAttachmentPanelNotice,
+    editingAttachmentDrafts, editingAttachmentProviderKind,
   ])
   const anchorOptions = useMemo(() => {
     if (revealingAll) return { disabled: true }
@@ -1045,6 +1169,9 @@ export function ClassicChatWorkbench(props: ChatWorkbenchProps): ReactNode {
 
   const renderItem = (info: ListRenderItemInfo<MessageItemView>): ReactElement => {
     const item = info.item
+    if (item.role === 'user' && item.id === editingId) {
+      return renderItemContent(info, null)
+    }
     if (props.core !== undefined && item.id === view.streamingMessageId) {
       return (
         <ActiveReplyRow
@@ -1088,6 +1215,7 @@ export function ClassicChatWorkbench(props: ChatWorkbenchProps): ReactNode {
         hasFeedbackAction={props.onOpenFeedback !== undefined}
         hasReadAloud={props.renderReadAloud !== undefined}
         labels={labels}
+        themeSignature={themeSignature}
         renderRow={() => renderItemContent(info, extras)}
       />
     )
@@ -1114,6 +1242,9 @@ export function ClassicChatWorkbench(props: ChatWorkbenchProps): ReactNode {
       item.id === view.streamingMessageId &&
       item.text === '' &&
       replySteps.length === 0
+    const isEditingThis = item.role === 'user' && item.id === editingId
+    const hasUserFiles = item.role === 'user' && (item.files?.length ?? 0) > 0
+    const isFirstRow = historyStart === 0 && info.index === 0
     return (
       <View collapsable={Platform.OS !== 'android'} style={styles.messageRow}>
         {item.role !== 'assistant' || (replyTitle === null && replySteps.length === 0) ? null : (
@@ -1139,36 +1270,49 @@ export function ClassicChatWorkbench(props: ChatWorkbenchProps): ReactNode {
             />
           </View>
         )}
-        <ChatBubble
-          id={item.id}
-          role={item.role}
-          text={item.text}
-          status={item.status}
-          statusLabel={failureNotice === null ? statusLabelOf(item, labels) : null}
-          streamingLabel={labels.streaming}
-          externalWaitIndicator
-          files={item.files}
-          resolveImagePreview={info.target === 'Cell' ? props.resolveImagePreview : undefined}
-          topInset={props.insets.top}
-          isFirst={historyStart === 0 && info.index === 0}
-          renderText={
-            useRichBody
-              ? getStableRenderText({
-                  messageId: item.id,
-                  role: item.role,
-                  sessionId: view.session?.id,
-                  streamingThis: view.streamingMessageId === item.id,
-                  streamingLabel: labels.streaming,
-                  interrupted: item.status === 'stopped' || item.status === 'error' || savedChars !== null,
-                  isCell: info.target === 'Cell',
-                  fallbackVisible:
-                    item.id === view.streamingMessageId ||
-                    view.messages.length <= 4 ||
-                    (view.scroll.pinnedToBottom && info.index >= view.messages.length - 2),
-                })
-              : undefined
-          }
-        />
+        {isEditingThis && !hasUserFiles ? null : (
+          <ChatBubble
+            id={item.id}
+            role={item.role}
+            text={item.text}
+            status={item.status}
+            statusLabel={failureNotice === null ? statusLabelOf(item, labels) : null}
+            streamingLabel={labels.streaming}
+            externalWaitIndicator
+            files={item.files}
+            resolveImagePreview={info.target === 'Cell' ? props.resolveImagePreview : undefined}
+            topInset={props.insets.top}
+            isFirst={isFirstRow}
+            hideTextBubble={isEditingThis}
+            renderText={
+              useRichBody
+                ? getStableRenderText({
+                    messageId: item.id,
+                    role: item.role,
+                    sessionId: view.session?.id,
+                    streamingThis: view.streamingMessageId === item.id,
+                    streamingLabel: labels.streaming,
+                    interrupted: item.status === 'stopped' || item.status === 'error' || savedChars !== null,
+                    isCell: info.target === 'Cell',
+                    fallbackVisible:
+                      item.id === view.streamingMessageId ||
+                      view.messages.length <= 4 ||
+                      (view.scroll.pinnedToBottom && info.index >= view.messages.length - 2),
+                  })
+                : undefined
+            }
+          />
+        )}
+        {isEditingThis ? (
+          <View
+            testID={hasUserFiles ? undefined : itemTestId('chat', 'bubble', item.id)}
+            style={[styles.inlineEditRow, !hasUserFiles && isFirstRow ? styles.inlineEditRowFirst : null]}
+          >
+            <View style={[styles.composerAnchor, { maxWidth: inputColumnMaxWidth }]}>
+              {renderComposerElement(info.target === 'Cell')}
+            </View>
+          </View>
+        ) : null}
         {failureNotice === null ? null : (
           <View style={[styles.rowBlock, { paddingHorizontal: messageRowPadding }]}>{failureNotice}</View>
         )}
@@ -1180,6 +1324,7 @@ export function ClassicChatWorkbench(props: ChatWorkbenchProps): ReactNode {
           </View>
         )}
         {item.role === 'user' ? (
+          isEditingThis ? null : (
           <View style={[styles.userBottom, { paddingHorizontal: messageRowPadding }]}>
             <View style={[styles.actions, { gap: tokens.space.gap }]}>
               {item.text === '' ? null : (
@@ -1205,6 +1350,7 @@ export function ClassicChatWorkbench(props: ChatWorkbenchProps): ReactNode {
               />
             )}
           </View>
+          )
         ) : (
           <>
             {waiting ? (
@@ -1378,7 +1524,7 @@ export function ClassicChatWorkbench(props: ChatWorkbenchProps): ReactNode {
           ref={listRef}
           testID={TEST_IDS.chat.messageList}
           data={visibleMessages}
-          getItemType={(item: MessageItemView) => item.role}
+          getItemType={(item: MessageItemView) => (item.role === 'user' && item.id === editingId ? 'user-editing' : item.role)}
           initialScrollIndex={pinned && canAnchorFromBottom && visibleMessages.length > 0 ? visibleMessages.length - 1 : undefined}
           onLoad={() => {
             if (!editingRef.current && pinnedRef.current && !draggingRef.current && !momentumRef.current && !scrollingToFirstRef.current) {
@@ -1454,100 +1600,43 @@ export function ClassicChatWorkbench(props: ChatWorkbenchProps): ReactNode {
         </Animated.View>
       </ChatDrawerDragRegion>
 
-      <View style={styles.inputGutter}>
-        <View style={[styles.composerAnchor, { maxWidth: inputColumnMaxWidth }]}>
-          <View pointerEvents="none" style={[styles.composerFade, { backgroundColor: props.transparentBackground === true ? 'transparent' : tokens.color.bg }]} />
-          <ScrollToBottomButton
-            testID={TEST_IDS.chat.jumpToBottom}
-            visible={view.scroll.showJumpToBottom}
-            hasNew={view.streaming}
-            accessibilityLabel={labels.jumpToBottom}
-            accessibilityLabelHasNew={labels.scrollToBottomHasNew ?? translateUntrusted('scrollToBottomHasNew')}
-            onPress={() => {
-              props.actions.jumpToBottom()
-              listRef.current?.scrollToEnd({ animated: !reducedMotion })
-            }}
-          />
-          {view.connectivity === 'offline' ? (
-            <View accessibilityLiveRegion="polite" style={{ alignItems: 'center' }}>
-              <AppText variant="caption" tone="warning">{translateUntrusted('waitingForNetwork')}</AppText>
+      {editingTargetInList ? (
+        view.connectivity === 'offline' ? (
+          <View accessibilityLiveRegion="polite" style={[styles.inputGutter, { alignItems: 'center', paddingBottom: isDomHost() ? 8 : Math.max(8, caveatSafeArea) }]}>
+            <AppText variant="caption" tone="warning">{translateUntrusted('waitingForNetwork')}</AppText>
+          </View>
+        ) : null
+      ) : (
+        <>
+          <View style={styles.inputGutter}>
+            <View style={[styles.composerAnchor, { maxWidth: inputColumnMaxWidth }]}>
+              <View pointerEvents="none" style={[styles.composerFade, { backgroundColor: props.transparentBackground === true ? 'transparent' : tokens.color.bg }]} />
+              <ScrollToBottomButton
+                testID={TEST_IDS.chat.jumpToBottom}
+                visible={view.scroll.showJumpToBottom}
+                editing={editing}
+                hasNew={view.streaming}
+                accessibilityLabel={labels.jumpToBottom}
+                accessibilityLabelHasNew={labels.scrollToBottomHasNew ?? translateUntrusted('scrollToBottomHasNew')}
+                onPress={() => {
+                  props.actions.jumpToBottom()
+                  listRef.current?.scrollToEnd({ animated: !reducedMotion })
+                }}
+              />
+              {view.connectivity === 'offline' ? (
+                <View accessibilityLiveRegion="polite" style={{ alignItems: 'center' }}>
+                  <AppText variant="caption" tone="warning">{translateUntrusted('waitingForNetwork')}</AppText>
+                </View>
+              ) : null}
+              {renderComposerElement(true)}
             </View>
-          ) : null}
-          <ChatComposer
-            editing={
-              editingId === null
-                ? undefined
-                : {
-                    messageId: editingId,
-                    title: labels.editInput ?? translateUntrusted('editInput'),
-                    cancelLabel,
-                    draft: view.editing.draft,
-                    canSend: view.editing.canSend,
-                    onChangeDraft: props.actions.changeEditDraft,
-                    onCancel: () => {
-                      dismissKeyboard()
-                      props.actions.cancelEdit()
-                    },
-                    onSubmit: () => {
-                      props.actions.commitEdit(editingId, view.editing.draft)
-                      dismissKeyboard()
-                    },
-                  }
-            }
-            availableChatHeight={availableChatHeight}
-            onComposerHeightChange={handleComposerHeightChange}
-            enterKeyMode={props.enterKeyMode}
-            modelPicker={props.modelPicker}
-            onInputActivate={onInputActivate}
-            onInputBlur={keyboardFollow.cancel}
-            draft={view.composer.draft}
-            composing={view.composer.composing}
-            streaming={view.streaming}
-            guardChecking={view.guardChecking}
-            blockedReason={view.blockedReason}
-            blockedLabel={blockedLabelOf(view, labels)}
-            placeholder={labels.placeholder}
-            sendLabel={labels.send}
-            stopLabel={labels.stop}
-            insetsBottom={0}
-            homeMode={isEmpty}
-            onSubmit={submitComposer}
-            onStop={stop}
-            onChangeDraft={props.actions.draftChange}
-            onCompositionStart={props.actions.compositionStart}
-            onCompositionEnd={props.actions.compositionEnd}
-            attachmentTray={props.attachmentTray}
-            attachmentPanel={props.attachmentPanel}
-            thinkingOn={prefs.thinkingOn}
-            onToggleThinking={prefs.setThinkingOn}
-            searchOn={prefs.searchOn}
-            onToggleSearch={prefs.setSearchOn}
-            thinkingLabel={labels.thinking}
-            searchLabel={labels.search}
-            thinkingHint={labels.thinkingHint ?? translateUntrusted('deactivatedThinkTooltip')}
-            searchHint={labels.searchHint ?? translateUntrusted('deactivatedSearchTooltip')}
-            attachLabel={labels.attachLabel}
-            voiceLabel={labels.voiceLabel}
-            attachUnavailableHint={labels.attachUnavailable}
-            voiceEnabled={voiceEntry}
-            voiceStatus={props.voice?.status ?? 'idle'}
-            voiceSeconds={props.voice?.seconds}
-            voiceTimerLabel={props.voice?.timerLabel}
-            voiceStopLabel={props.voice?.stopLabel ?? labels.stop}
-            voiceTranscribingLabel={props.voice?.transcribingLabel}
-            onVoiceToggle={props.voice?.onToggle}
-            getVoiceLevel={props.voice?.getLevel}
-            voiceUnavailableHint={props.voice == null ? labels.voiceUnavailable : props.voice.unavailableHint}
-            notice={prefs.notice}
-            onNotice={prefs.showNotice}
-            onDismissNotice={() => prefs.showNotice(null)}
-          />
-        </View>
-      </View>
+          </View>
 
-      <View style={[styles.caveat, { paddingBottom: CAVEAT_BOTTOM_PADDING + (isDomHost() ? 0 : caveatSafeArea) }]}>
-        <Text style={[CAVEAT_TYPE, styles.caveatText, { color: tokens.color.groupTitle }]}>{caveat}</Text>
-      </View>
+          <View style={[styles.caveat, { paddingBottom: CAVEAT_BOTTOM_PADDING + (isDomHost() ? 0 : caveatSafeArea) }]}>
+            <Text style={[CAVEAT_TYPE, styles.caveatText, { color: tokens.color.groupTitle }]}>{caveat}</Text>
+          </View>
+        </>
+      )}
 
       {props.branchDialog == null ? null : (
         <BranchFromHereDialog
@@ -1569,6 +1658,8 @@ const styles = StyleSheet.create({
   listWrap: { flex: 1, minHeight: 0 },
   listHidden: { opacity: 0 },
   inputGutter: { width: '100%', paddingHorizontal: INPUT_COLUMN_VIEWPORT_GUTTER, flexShrink: 0 },
+  inlineEditRow: { width: '100%', paddingHorizontal: INPUT_COLUMN_VIEWPORT_GUTTER, paddingTop: 2, paddingBottom: 16 },
+  inlineEditRowFirst: { paddingTop: 26 },
   composerAnchor: { position: 'relative', zIndex: 10, flexShrink: 0, width: '100%', alignSelf: 'center', flexDirection: 'column', alignItems: 'center' },
   errorFooter: { marginTop: metrics.space.sm },
   welcome: { flex: 1, width: '100%', alignSelf: 'center', alignItems: 'center', justifyContent: 'center' },
@@ -1580,7 +1671,7 @@ const styles = StyleSheet.create({
   userBottom: { flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 10, height: 28, marginTop: metrics.space.half },
   actions: { flexDirection: 'row', alignItems: 'center', opacity: 1 },
   branchRow: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap' },
-  messageRow: { flexDirection: 'column' },
+  messageRow: { flexDirection: 'column', paddingBottom: metrics.space.lg },
   rowBlock: { width: '100%' },
   welcomeHero: { width: '100%', alignItems: 'center' },
   composerFade: { position: 'absolute', left: 0, right: 0, top: '30%', bottom: 0 },

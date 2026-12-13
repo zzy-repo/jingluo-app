@@ -15,6 +15,7 @@ type JingluoNativeRuntime = {
   readonly appInstall?: (sha256: string, size: number, versionCode: number) => Promise<unknown>
   readonly appVerifySignature?: (url: string, sha256: string) => Promise<unknown>
   readonly photoPick?: () => Promise<unknown>
+  readonly photoPickMultiple?: (maxItems: number) => Promise<unknown>
   readonly networkHint?: () => unknown
   readonly addListener?: (event: string, listener: (payload: unknown) => void) => { remove?: () => void } | void
   readonly legacyIdbEvidence?: () => Promise<unknown>
@@ -40,7 +41,10 @@ export const CHECKOUT_RETURN_EVENT = 'onCheckoutReturn'
 export const LEGACY_IDB_WEBVIEW_ORIGIN = 'https://localhost'
 
 export type JingluoPickedPhoto = { readonly uri: string; readonly name: string; readonly mimeType: string; readonly size: number }
-export type JingluoPhotoPickerHandle = { pick(): Promise<JingluoPickedPhoto | null> }
+export type JingluoPhotoPickerHandle = {
+  pick(): Promise<JingluoPickedPhoto | null>
+  pickMultiple?(options?: { readonly maxItems?: number }): Promise<readonly JingluoPickedPhoto[] | null>
+}
 export type JingluoDeviceIdentityHandle = { deviceFingerprint(): Promise<unknown> }
 export type JingluoCheckoutHandle = {
   open(input: { readonly url: string }): Promise<unknown>
@@ -113,6 +117,22 @@ const toPickedPhoto = (raw: unknown): JingluoPickedPhoto | null => {
     throw new Error('PHOTO_PICKER_MALFORMED_RESULT')
   }
   return { uri, name, mimeType, size }
+}
+
+const toPickedPhotos = (raw: unknown): readonly JingluoPickedPhoto[] | null => {
+  if (raw === null) return null
+  if (!Array.isArray(raw)) {
+    const single = toPickedPhoto(raw)
+    return single === null ? null : [single]
+  }
+  if (raw.length === 0) return null
+  const out: JingluoPickedPhoto[] = []
+  for (const item of raw) {
+    if (item === null) throw new Error('PHOTO_PICKER_MALFORMED_RESULT')
+    const parsed = toPickedPhoto(item)
+    if (parsed !== null) out.push(parsed)
+  }
+  return out.length === 0 ? null : out
 }
 
 const normalizeNativeError = (error: unknown): unknown => {
@@ -221,8 +241,29 @@ export const loadJingluoNativeHandles = (runtime?: unknown): JingluoNativeHandle
       ...(hasEvents ? { onDownloadProgress: (listener: (frame: unknown) => void) => subscribeOf(native, DOWNLOAD_PROGRESS_EVENT, listener) ?? ((): void => undefined) } : {}),
     } : null
 
-  const photoPicker = typeof native.photoPick === 'function'
-    ? { pick: async () => toPickedPhoto(await bind(native.photoPick)()) } : undefined
+  const hasPhotoPick = typeof native.photoPick === 'function'
+  const hasPhotoPickMultiple = typeof native.photoPickMultiple === 'function'
+  const photoPicker: JingluoPhotoPickerHandle | undefined = hasPhotoPick || hasPhotoPickMultiple
+    ? {
+        pick: hasPhotoPick
+          ? async () => toPickedPhoto(await bind(native.photoPick)())
+          : async () => {
+              const list = toPickedPhotos(await bind(native.photoPickMultiple)(2))
+              return list === null ? null : (list[0] ?? null)
+            },
+        ...(hasPhotoPickMultiple
+          ? {
+              pickMultiple: async (options?: { readonly maxItems?: number }) => {
+                const limit =
+                  typeof options?.maxItems === 'number' && Number.isFinite(options.maxItems)
+                    ? Math.max(2, Math.min(20, Math.floor(options.maxItems)))
+                    : 9
+                return toPickedPhotos(await bind(native.photoPickMultiple)(limit))
+              },
+            }
+          : {}),
+      }
+    : undefined
 
   const { legacyIdbEvidence, legacyIdbRead, legacyIdbPullFrame, legacyIdbReleaseFrames } = native
   const legacyIdb: JingluoLegacyIdbHandle | undefined = typeof legacyIdbEvidence === 'function' ? {

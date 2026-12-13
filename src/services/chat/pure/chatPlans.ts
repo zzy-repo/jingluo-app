@@ -35,6 +35,17 @@ export type RoundPlan = {
 /** 发送时的附件：多出来的字段（如 blob）不会进入消息 */
 export type SendFile = FileAttachment & { serverId: string }
 
+const mapSendFile = ({ id, serverId, name, size, isImage, mimeType, parserVersion }: SendFile): UserMessage['files'][number] => ({
+  id,
+  serverId,
+  name,
+  size,
+  isImage,
+  mimeType,
+  // 此版本是正文读槽的键，不是临时发送字段；老消息仍保留「无版本」语义。
+  ...(parserVersion === undefined ? {} : { parserVersion }),
+})
+
 /**
  * 按当前开关创建回复：快速/专家模式（settings.chatMode）对应 thinking，
  * 智能搜索控制 deepseek_web_search。模式一并写进回复快照，请求体由 streamReply 组装。
@@ -109,16 +120,7 @@ export const planSend = (
     id: ports.ids.next(),
     role: 'user',
     content: input.text,
-    files: input.files.map(({ id, serverId, name, size, isImage, mimeType, parserVersion }) => ({
-      id,
-      serverId,
-      name,
-      size,
-      isImage,
-      mimeType,
-      // 此版本是正文读槽的键，不是临时发送字段；老消息仍保留「无版本」语义。
-      ...(parserVersion === undefined ? {} : { parserVersion }),
-    })),
+    files: input.files.map(mapSendFile),
     createdAt: now,
   }
   const reply = createReply(ports)
@@ -153,25 +155,30 @@ export const planRegenerate = (
   }
 }
 
-/** 编辑提问：仅 user 消息；trim 后为空且无文件则拒绝；沿用原文件；新增同父版本。 */
+/** 编辑提问：仅 user 消息；trim 后为空且无文件则拒绝；缺省沿用原文件，支持传入新附件列表；新增同父版本。 */
 export const planEdit = (
   session: Session,
   messageId: string,
   content: string,
-  ports: PlanPorts
+  ports: PlanPorts,
+  overrideFiles?: readonly SendFile[]
 ): RoundPlan | null => {
   const path = getVisibleMessages(session)
   const index = path.findIndex((message) => message.id === messageId)
   const previous = path[index]
+  if (previous?.role !== 'user') {
+    return null
+  }
   const text = content.trim()
-  if (previous?.role !== 'user' || (!text && previous.files.length === 0)) {
+  const files = overrideFiles === undefined ? previous.files : overrideFiles.map(mapSendFile)
+  if (!text && files.length === 0) {
     return null
   }
   const question: UserMessage = {
     id: ports.ids.next(),
     role: 'user',
     content: text,
-    files: previous.files,
+    files,
     createdAt: ports.clock.now(),
   }
   const reply = createReply(ports)

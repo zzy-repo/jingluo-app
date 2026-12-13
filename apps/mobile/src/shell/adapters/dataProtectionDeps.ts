@@ -303,6 +303,7 @@ export type RecoveryNote = {
 
 export type MobileDataProtectionWiring = FeaturePorts['dataProtection'] & {
   readonly immediateGuard: SnapshotGuardFn
+  readonly captureMigrationCheckpoint: () => Promise<{ readonly checkpointId: string }>
   readonly adapter: PrivateDirBackupAdapter
   readonly buildScheduledSnapshot: (scopeId: string, at: number) => Promise<BackupSetInput>
   /** 写入侧加密实况（P0-04）。 */
@@ -660,7 +661,11 @@ export const createMobileDataProtectionDeps = (
    * 每个类别各自 try/catch，失败进 `problems` —— 顶层据此判「缺项」并失败关闭。
    * 附件按消息里的 `files[]` 去重后逐个读元数据 + 原件字节，并逐对象算 sha256。
    */
-  const collectOnce = async (conversationOnly: boolean): Promise<Collected> => {
+  const collectOnce = async (
+    conversationOnly: boolean,
+    options?: { readonly tolerateLegacyAttachmentGaps?: boolean },
+  ): Promise<Collected> => {
+    const tolerateLegacyAttachmentGaps = options?.tolerateLegacyAttachmentGaps === true
     const problems: string[] = []
     const sessions: Session[] = []
     const attachmentDocs: SnapshotAttachmentEntry[] = []
@@ -710,19 +715,25 @@ export const createMobileDataProtectionDeps = (
               continue
             }
             if (meta === undefined) {
+              if (tolerateLegacyAttachmentGaps) {
+                continue
+              }
               problems.push(`attachments:${file.id}: 没有元数据（无法确认原件大小与摘要）`)
               continue
             }
             if (!(bytes instanceof Uint8Array)) {
+              if (tolerateLegacyAttachmentGaps) {
+                continue
+              }
               problems.push(`attachments:${file.id}: 原件字节缺失（附件是不可重建数据，备份必须含原件）`)
               continue
             }
-            if (bytes.length !== meta.size) {
+            const sha256 = (await input.sha256Hex(bytes)).toLowerCase()
+            if (!tolerateLegacyAttachmentGaps && bytes.length !== meta.size) {
               problems.push(`attachments:${file.id}: 字节数 ${bytes.length} ≠ 元数据 ${meta.size}（原件被截断或元数据过期）`)
               continue
             }
-            const sha256 = (await input.sha256Hex(bytes)).toLowerCase()
-            if (meta.sha256 !== '' && sha256 !== meta.sha256.toLowerCase()) {
+            if (!tolerateLegacyAttachmentGaps && meta.sha256 !== '' && sha256 !== meta.sha256.toLowerCase()) {
               problems.push(`attachments:${file.id}: sha256 与元数据不符（原件已被替换）`)
               continue
             }
@@ -732,13 +743,16 @@ export const createMobileDataProtectionDeps = (
               id: file.id,
               name: meta.name !== '' ? meta.name : file.name,
               mimeType: mime,
-              size: meta.size,
+              size: tolerateLegacyAttachmentGaps ? bytes.length : meta.size,
               sha256,
               byteLength: bytes.length,
               origin: 'message',
             })
             attachmentBytes += bytes.length
           } catch (error) {
+            if (tolerateLegacyAttachmentGaps) {
+              continue
+            }
             problems.push(`attachments:${file.id}: 读取失败（${describeError(error)}）`)
           }
         }
@@ -794,6 +808,9 @@ export const createMobileDataProtectionDeps = (
         }
         seen.add(id)
         if (!(asset.bytes instanceof Uint8Array)) {
+          if (tolerateLegacyAttachmentGaps) {
+            continue
+          }
           problems.push(`app-assets:${asset.key}: 缺少素材字节（不可重建）`)
           continue
         }
@@ -851,6 +868,7 @@ export const createMobileDataProtectionDeps = (
     scopeId: string,
     conversationOnly: boolean,
     scheduledAt?: number,
+    options?: { readonly tolerateLegacyAttachmentGaps?: boolean },
   ): Promise<{ readonly meta: SnapshotMetaBody; readonly backup: BackupSetInput }> => {
     if (typeof scopeId !== 'string' || scopeId === '') {
       throw new SnapshotCaptureError('incomplete', 'scopeId 为空：快照必须带账号归属（P0-07）')
@@ -860,7 +878,7 @@ export const createMobileDataProtectionDeps = (
       const revisionBefore = await readRevision().catch((error: unknown) => {
         throw new SnapshotCaptureError('incomplete', `采集起点读不到 revision：${describeError(error)}`)
       })
-      const collected = await collectOnce(conversationOnly)
+      const collected = await collectOnce(conversationOnly, options)
       const revisionAfter = await readRevision().catch((error: unknown) => {
         throw new SnapshotCaptureError('incomplete', `采集终点读不到 revision：${describeError(error)}`)
       })
@@ -933,12 +951,20 @@ export const createMobileDataProtectionDeps = (
     )
   }
 
-  const captureOne = async (mode: 'full' | 'conversation' | 'immediate', scopeId: string): Promise<Captured> => {
+  const captureOne = async (
+    mode: 'full' | 'conversation' | 'immediate' | 'migration-checkpoint',
+    scopeId: string,
+  ): Promise<Captured> => {
     const storage = mode === 'immediate' ? input.immediateStorage?.(scopeId) : undefined
     const target = storage === undefined
       ? adapter
       : newAdapter(storage.files, storage.dir, createFilePortRename(storage.files))
-    const { meta, backup } = await buildSnapshot(scopeId, mode !== 'full')
+    const { meta, backup } = await buildSnapshot(
+      scopeId,
+      mode === 'conversation' || mode === 'immediate',
+      undefined,
+      mode === 'migration-checkpoint' ? { tolerateLegacyAttachmentGaps: true } : undefined,
+    )
     if (scopeOf() !== scopeId) {
       throw new SnapshotCaptureError('stale', '备份期间账号已切换')
     }
@@ -995,7 +1021,9 @@ export const createMobileDataProtectionDeps = (
 
   // One writer per live assembly: archive IDs, temporary cleanup and retention must not race.
   let captureTail: Promise<unknown> = Promise.resolve()
-  const captureCurrentSnapshot = (mode: 'full' | 'conversation' | 'immediate' = 'full'): Promise<Captured> => {
+  const captureCurrentSnapshot = (
+    mode: 'full' | 'conversation' | 'immediate' | 'migration-checkpoint' = 'full',
+  ): Promise<Captured> => {
     const scopeId = scopeOf()
     const capture = () => {
       if (scopeOf() !== scopeId) {
@@ -1746,6 +1774,11 @@ export const createMobileDataProtectionDeps = (
     return run()
   }
 
+  const captureMigrationCheckpoint = async (): Promise<{ readonly checkpointId: string }> => {
+    const captured = await captureCurrentSnapshot('migration-checkpoint')
+    return { checkpointId: captured.id }
+  }
+
   const restore: RestorePort = {
     restore: (id: string) => enqueueRestore(async (): Promise<RestorePortResult> => {
       // 0) 已在队列内，直接结清上次未提交的事务。
@@ -1902,6 +1935,7 @@ export const createMobileDataProtectionDeps = (
     catalog,
     guard,
     immediateGuard,
+    captureMigrationCheckpoint,
     restore,
     status: {
       now,

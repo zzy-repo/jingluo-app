@@ -16,7 +16,12 @@ import {
   createWaSqliteDriver,
 } from '../../packages/infrastructure/src/storage/sqlite/waSqliteDriver.ts'
 import { classifyWaSqliteError, validateSqlParams } from '../../packages/infrastructure/src/storage/sqlite/waSqliteProtocol.ts'
-import { migrateWebSnapshotToWaSqliteIfNeeded } from '../../apps/mobile/src/shell/adapters/webStoragePorts.ts'
+import { readFileSync } from 'node:fs'
+import {
+  createWebSessionBackgroundPreviewMedia,
+  createWebSqliteSessionBackgroundImageBackend,
+  migrateWebSnapshotToWaSqliteIfNeeded,
+} from '../../apps/mobile/src/shell/adapters/webStoragePorts.ts'
 import { createWebPdfAttachmentHost, pdfTextItemsToLines } from '../../apps/mobile/src/shell/adapters/webPdfAttachmentHost.ts'
 import { pickWebLegacyBackupFiles } from '../../apps/mobile/src/shell/adapters/legacyBackupImportWeb.ts'
 import { createWebCryptoPort, encryptArchive } from '../../packages/infrastructure/src/archive/index.ts'
@@ -667,4 +672,68 @@ test('上游 PR #362-#364 对齐：Web 启动 subStage 故障标签保留与浏�
   assert.equal(events[0]?.total, 10)
   assert.equal(events.at(-1)?.loaded, 10)
   assert.equal(events.at(-1)?.total, 10)
+})
+
+test('上游 PR #367-#379 对齐：Web SQLite app_assets 会话背景图后端持久化、Blob 预览回收与 +html 壳守卫', async () => {
+  const { backend } = createBackedWaBackend()
+  const driver = await createWaSqliteDriver({
+    databaseName: 'jingluo-main.db',
+    createBackend: () => backend,
+  })
+  await applySqliteSchema(driver, { now: () => 1_760_000_010_000 })
+
+  const createdUrls = []
+  const revokedUrls = []
+  const previewMedia = createWebSessionBackgroundPreviewMedia({
+    urlApi: {
+      createObjectURL(blob) {
+        const u = `blob:https://chat.nekoai.com.cn/bg-${createdUrls.length + 1}-${blob.type}-${blob.size}`
+        createdUrls.push(u)
+        return u
+      },
+      revokeObjectURL(u) {
+        revokedUrls.push(u)
+      },
+    },
+  })
+
+  const bgBackend = createWebSqliteSessionBackgroundImageBackend(
+    driver,
+    () => 1_760_000_010_000,
+    previewMedia,
+  )
+
+  // 最小合法 1x1 PNG 魔数与字节
+  const pngBytes = Uint8Array.from(
+    Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aV9kAAAAASUVORK5CYII=',
+      'base64',
+    ),
+  )
+  const bgBlob = new Blob([pngBytes], { type: 'image/png' })
+  await bgBackend.put('chat-session-bg.sess-1', bgBlob)
+
+  const uri1 = await bgBackend.uriOf('chat-session-bg.sess-1')
+  assert.equal(uri1, `blob:https://chat.nekoai.com.cn/bg-1-image/png-${pngBytes.byteLength}`)
+  assert.equal(revokedUrls.length, 0)
+
+  // 覆盖写入同一会话背景时必须自动回收旧预览 URL 并持久化新字节至 app_assets
+  await bgBackend.put('chat-session-bg.sess-1', pngBytes)
+  assert.deepEqual(revokedUrls, [uri1])
+
+  const uri2 = await bgBackend.uriOf('chat-session-bg.sess-1')
+  assert.equal(uri2, `blob:https://chat.nekoai.com.cn/bg-2-image/png-${pngBytes.byteLength}`)
+
+  // 删除会话背景时同步清理 app_assets 行并回收当前预览 URL
+  await bgBackend.delete('chat-session-bg.sess-1')
+  assert.deepEqual(revokedUrls, [uri1, uri2])
+  assert.equal(await bgBackend.uriOf('chat-session-bg.sess-1'), null)
+
+  await driver.close()
+
+  // 静态核验 +html.tsx 的 WEB_MANIFEST_PUBLIC_URL 定义与触屏置顶拖拽样式完整
+  const htmlShellSrc = readFileSync(new URL('../../apps/mobile/app/+html.tsx', import.meta.url), 'utf8')
+  assert.match(htmlShellSrc, /const WEB_MANIFEST_PUBLIC_URL = '\/manifest\.json'/)
+  assert.match(htmlShellSrc, /href=\{WEB_MANIFEST_PUBLIC_URL\}/)
+  assert.match(htmlShellSrc, /\[data-pin-drag-handle="1"\][\s\S]*?touch-action:\s*none/)
 })

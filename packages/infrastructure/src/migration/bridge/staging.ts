@@ -18,7 +18,7 @@ import {
   prefetchOrdered,
   resolveConcurrency,
 } from './boundedPipeline.js'
-import { canonicalByteLengthOf, utf8Bytes } from './bytes.js'
+import { canonicalByteLengthOf, clearPreparedCanonicalTexts, utf8Bytes } from './bytes.js'
 import {
   releaseSourceContentCache,
   sourceBinaryDigestKey,
@@ -375,6 +375,8 @@ export type StageOptions = {
   readonly verifySource?: 'rehash' | 'cached'
   /** 本次导入的源侧摘要缓存。默认按 `deps.source` 实例分配（与导出阶段共用一份）。 */
   readonly cache?: SourceContentCache
+  /** 可选显示观测回调：每提交一批 staging 事务通知一次（抛错不影响写入）。 */
+  readonly onBatchStaged?: (completedBatches: number, estimatedTotalBatches: number) => void
 }
 
 type ResolvedStageOptions = {
@@ -382,6 +384,7 @@ type ResolvedStageOptions = {
   readonly concurrency: number
   readonly verifySource: 'rehash' | 'cached'
   readonly cache: SourceContentCache
+  readonly onBatchStaged?: (completedBatches: number, estimatedTotalBatches: number) => void
 }
 
 /**
@@ -405,10 +408,14 @@ export const stageSnapshot = async (
     concurrency: resolveConcurrency(options.concurrency, DEFAULT_IMPORT_CONCURRENCY),
     verifySource: options.verifySource ?? 'rehash',
     cache,
+    ...(options.onBatchStaged === undefined ? {} : { onBatchStaged: options.onBatchStaged }),
   }
   try {
     return await stageSnapshotInto(deps, snapshot, resolved)
   } finally {
+    for (const store of snapshot.stores) {
+      clearPreparedCanonicalTexts(store.records)
+    }
     if (ownsCache) {
       releaseSourceContentCache(deps.source, 'staging-end')
     }
@@ -438,6 +445,17 @@ const stageSnapshotInto = async (
 
   let batches = 0
   const staged: Record<string, number> = {}
+  const settingRows = settingsRows(snapshot)
+  const binaries = snapshot.binaries ?? []
+  const estimatedTotalBatches =
+    snapshot.stores.reduce((sum, s) => sum + Math.ceil(s.records.length / batchRows), 0) +
+    Math.ceil(snapshot.attachments.length / batchRows) +
+    (binaries.length > 0 ? Math.ceil(binaries.length / batchRows) : 0) +
+    Math.ceil(settingRows.length / batchRows) +
+    1
+  const notifyBatch = (): void => {
+    try { options.onBatchStaged?.(batches, Math.max(batches, estimatedTotalBatches)) } catch { /* observer */ }
+  }
 
   for (const store of snapshot.stores) {
     // 落 staging 的表名走映射（见 `legacyStagingTableOf`）：旧 store 的 `attachments` 不能和
@@ -448,6 +466,7 @@ const stageSnapshotInto = async (
         await tx.putRows(table, slice)
       })
       batches += 1
+      notifyBatch()
     }
     staged[table] = store.records.length
   }
@@ -491,6 +510,7 @@ const stageSnapshotInto = async (
       })
     }
     batches += 1
+    notifyBatch()
   }
   staged[STAGING_TABLES.attachments] = attachments.length
 
@@ -508,7 +528,6 @@ const stageSnapshotInto = async (
    *     N 条背景图就是 N 次整表读取；
    *   · 读/摘要按 `concurrency` 与 `putOriginal` 重叠（窗口预读），峰值只多 `concurrency - 1` 份字节。
    */
-  const binaries = snapshot.binaries ?? []
   if (binaries.length > 0) {
     const indexes = new Map<string, Promise<ReadonlyMap<string, LegacyRow>>>()
     const indexOf = (store: string): Promise<ReadonlyMap<string, LegacyRow>> => {
@@ -530,18 +549,19 @@ const stageSnapshotInto = async (
         }
       })
       batches += 1
+      notifyBatch()
     }
   }
   if (binaries.length > 0) {
     staged[STAGED_BINARIES_KEY] = binaries.length
   }
 
-  const settingRows = settingsRows(snapshot)
   for (const slice of chunked(settingRows, batchRows)) {
     await deps.staging.transaction(async (tx) => {
       await tx.putRows(STAGING_TABLES.settings, slice)
     })
     batches += 1
+    notifyBatch()
   }
   staged[STAGING_TABLES.settings] = settingRows.length
 
@@ -559,6 +579,7 @@ const stageSnapshotInto = async (
     }
   })
   batches += 1
+  notifyBatch()
 
   return { staged, batches, estimate }
 }

@@ -4,10 +4,16 @@
  */
 export const tagBootStageError = (error: unknown, code: string, subStage: string): Error => {
   if (error !== null && typeof error === 'object') {
-    const record = error as { name?: unknown; code?: unknown; subStage?: unknown }
+    const record = error as { name?: unknown; code?: unknown; reason?: unknown; kind?: unknown; subStage?: unknown }
     if (record.name !== 'BootDatabaseRefusedError' && (typeof record.code !== 'string' || record.code.length === 0)) {
+      const derivedCode =
+        record.name === 'WireAssemblyError' && typeof record.reason === 'string' && record.reason.length > 0
+          ? record.reason
+          : record.name === 'FilePortError' && typeof record.kind === 'string' && record.kind.length > 0
+            ? `file-port-${record.kind.replace(/_/g, '-')}`
+            : code
       try {
-        record.code = code
+        record.code = derivedCode
       } catch {
         // Non-extensible error object.
       }

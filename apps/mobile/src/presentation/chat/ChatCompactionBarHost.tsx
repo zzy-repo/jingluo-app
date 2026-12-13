@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react'
 import { Pressable, StyleSheet, TextInput, View } from 'react-native'
 
-import { AppText, COMPACTION_MOUNT_IDS, compactionCorrectionSectionId, useTokens } from '@jingluo/ui-native'
+import { AppText, COMPACTION_MOUNT_IDS, compactionCorrectionSectionId, liquidGlassRimStyle, useTokens, useUiTheme } from '@jingluo/ui-native'
 
 import { CompactionBar } from './CompactionBar.js'
 import { CHAT_COMPACTION_MOUNT_COPY } from './chatCompactionCopy.js'
@@ -15,6 +15,7 @@ export interface ChatCompactionBarHostProps {
 
 export function ChatCompactionBarHost(props: ChatCompactionBarHostProps): ReactNode {
   const tokens = useTokens()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
   const bar = useCompactionBar(props.ports)
   const editor = bar.correction.editor
   if (!bar.view.visible && !editor.visible && bar.status === null) {
@@ -62,10 +63,19 @@ export function ChatCompactionBarHost(props: ChatCompactionBarHostProps): ReactN
                   onPress={() => bar.correction.onSelectSection(section.id)}
                   style={[
                     styles.sectionChip,
-                    {
-                      backgroundColor: selected ? tokens.color.accentSoft : 'transparent',
-                      borderColor: selected ? tokens.color.accent : tokens.color.border,
-                    },
+                    isLiquidGlass
+                      ? [
+                          {
+                            backgroundColor: selected
+                              ? (tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.15)' : 'rgba(0, 0, 0, 0.085)')
+                              : (tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.06)' : 'rgba(0, 0, 0, 0.038)'),
+                          },
+                          liquidGlassRimStyle(tokens.scheme === 'dark', selected ? 'active' : 'control'),
+                        ]
+                      : {
+                          backgroundColor: selected ? tokens.color.accentSoft : 'transparent',
+                          borderColor: selected ? tokens.color.accent : tokens.color.border,
+                        },
                   ]}
                 >
                   <AppText variant="caption" tone={selected ? 'primary' : 'secondary'} numberOfLines={1}>

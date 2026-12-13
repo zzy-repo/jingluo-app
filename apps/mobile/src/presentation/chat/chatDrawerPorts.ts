@@ -15,6 +15,7 @@ import {
   writeSessionBackgroundImage,
   parseSessionBackground,
   sessionBackgroundSpec,
+  type SessionBackgroundImageData,
   type SessionBackgroundValue,
 } from '../../shell/adapters/sessionBackground.js'
 import type { Session, SessionSummary } from '../../../../../src/services/chat/index.js'
@@ -61,7 +62,7 @@ export type ChatDrawerPorts = {
 
   readSessionBackgroundImage(sessionId: string): Promise<string | null>
 
-  writeSessionBackgroundImage(sessionId: string, blob: Blob): Promise<void>
+  writeSessionBackgroundImage(sessionId: string, data: SessionBackgroundImageData): Promise<void>
 
   removeSessionBackgroundImage(sessionId: string): Promise<void>
 
@@ -168,7 +169,7 @@ export const createChatDrawerPorts = (
       await updateSetting(settings, sessionBackgroundSpec(sessionId), value)
     },
     readSessionBackgroundImage: (sessionId: string) => readSessionBackgroundImageUri(sessionId),
-    writeSessionBackgroundImage: (sessionId: string, blob: Blob) => writeSessionBackgroundImage(sessionId, blob),
+    writeSessionBackgroundImage: (sessionId: string, data: SessionBackgroundImageData) => writeSessionBackgroundImage(sessionId, data),
     removeSessionBackgroundImage: (sessionId: string) => removeSessionBackgroundImage(sessionId),
     resetSessionBackground: (sessionId: string) => clearSessionBackground(settings, sessionId),
     resetSessionPrompt: async (sessionId: string) => {

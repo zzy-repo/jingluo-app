@@ -439,7 +439,7 @@ export function UpdateDialog(props: UpdateDialogProps): ReactNode {
                       styles.progressFill,
                       {
                         width: `${progressPercent(props.progress.received, props.progress.total)}%` as DimensionValue,
-                        backgroundColor: tokens.color.accent,
+                        backgroundColor: isLiquidGlass ? tokens.color.text : tokens.color.accent,
                       },
                     ]}
                   />
@@ -490,7 +490,7 @@ export function UpdateDialog(props: UpdateDialogProps): ReactNode {
                 </View>
                 <View style={styles.cacheManual}>
                   <RNText
-                    style={[styles.copyButtonText, { color: tokens.color.brandText }]}
+                    style={[styles.copyButtonText, { color: isLiquidGlass ? tokens.color.text : tokens.color.brandText }]}
                     accessibilityRole="button"
                     onPress={props.cache.onManual}
                   >
@@ -504,7 +504,7 @@ export function UpdateDialog(props: UpdateDialogProps): ReactNode {
             {props.manualEntry === undefined || props.manualEntry === null ? null : (
               <View style={styles.cacheManual}>
                 <RNText
-                  style={[styles.copyButtonText, { color: tokens.color.brandText }]}
+                  style={[styles.copyButtonText, { color: isLiquidGlass ? tokens.color.text : tokens.color.brandText }]}
                   accessibilityRole="button"
                   onPress={props.manualEntry.onPress}
                   testID={testId('update', 'dialogManualEntry')}
@@ -539,7 +539,7 @@ export function UpdateDialog(props: UpdateDialogProps): ReactNode {
                   ))}
                 </View>
                 <RNText
-                  style={[styles.copyButton, { color: tokens.color.brandText }]}
+                  style={[styles.copyButton, { color: isLiquidGlass ? tokens.color.text : tokens.color.brandText }]}
                   accessibilityRole="button"
                   onPress={props.diagnostics.onCopy}
                   testID={testId('update', 'dialogCopy')}

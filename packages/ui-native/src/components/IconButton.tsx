@@ -158,7 +158,7 @@ export function IconButton(props: IconButtonProps) {
             // `:17-21` `transform: scale(0.92)`
             transform: [{ scale: active ? PRESS_SCALE : 1 }],
             // `:34-44` `box-shadow: 0 0 0 2px var(--dsw-alias-button-primary-fill)`
-            boxShadow: focused ? `0 0 0 2px ${tokens.color.accent}` : undefined,
+            boxShadow: focused ? `0 0 0 2px ${tokens.uiTheme === 'liquid-glass' ? (tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.36)' : 'rgba(0, 0, 0, 0.24)') : tokens.color.accent}` : undefined,
           },
         ]
       }}

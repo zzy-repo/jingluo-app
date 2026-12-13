@@ -138,6 +138,7 @@ export type {
   MergedApplyResult,
 } from './mergedApply.js'
 export {
+  canonicalStableJson,
   contentDigestOf,
   legacyCopyIdOf,
   MergeConflictError,

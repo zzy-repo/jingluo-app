@@ -8,7 +8,8 @@ import type { ReactNode } from 'react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { ActivityIndicator, Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
 
-import { useGlassAmbientBackdrop, useTokens, useUiTheme, type Tokens } from '@jingluo/ui-native'
+import { liquidGlassRimStyle,
+  useGlassAmbientBackdrop, useTokens, useUiTheme, type Tokens } from '@jingluo/ui-native'
 import { IconPinOutline16 } from '@jingluo/ui-native/icons'
 
 import { translateUntrusted } from '../../../../src/i18n/index.js'
@@ -45,7 +46,7 @@ export default function SessionsScreen(): ReactNode {
   const isLiquidGlass = useUiTheme() === 'liquid-glass'
   const sessionsAmbient = useGlassAmbientBackdrop(tokens.scheme === 'dark')
   const styles = useMemo(() => createStyles(tokens, isLiquidGlass), [tokens, isLiquidGlass])
-  const activeTextColor = tokens.scheme === 'dark' ? tokens.palette.bluish00 : tokens.color.accent
+  const activeTextColor = isLiquidGlass ? tokens.color.text : (tokens.scheme === 'dark' ? tokens.palette.bluish00 : tokens.color.accent)
 
   const params = useLocalSearchParams<{ current?: string; query?: string }>()
   const initialQuery = typeof params.query === 'string' ? params.query.trim() : ''
@@ -244,7 +245,7 @@ export default function SessionsScreen(): ReactNode {
             <View
               style={[
                 styles.row,
-                !isLiquidGlass ? { backgroundColor: active ? tokens.color.sidebarNavActiveAccent : 'transparent' } : active ? { backgroundColor: tokens.scheme === 'dark' ? 'rgba(86, 134, 254, 0.22)' : 'rgba(57, 100, 254, 0.11)', borderWidth: StyleSheet.hairlineWidth, borderColor: tokens.scheme === 'dark' ? 'rgba(156, 192, 255, 0.34)' : 'rgba(57, 100, 254, 0.22)' } : { backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.04)' : 'rgba(255, 255, 255, 0.62)', borderWidth: StyleSheet.hairlineWidth, borderColor: tokens.scheme === 'dark' ? 'rgba(216, 230, 255, 0.10)' : 'rgba(15, 23, 42, 0.06)' },
+                !isLiquidGlass ? { backgroundColor: active ? tokens.color.sidebarNavActiveAccent : 'transparent' } : active ? [{ backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.145)' : 'rgba(0, 0, 0, 0.08)' }, liquidGlassRimStyle(tokens.scheme === 'dark', 'active')] : [{ backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.05)' : 'rgba(255, 255, 255, 0.88)' }, liquidGlassRimStyle(tokens.scheme === 'dark', 'card')],
               ]}
             >
               <View style={styles.rowMain}>
@@ -365,9 +366,8 @@ const createStyles = (tokens: Tokens, isLiquidGlass: boolean) =>
       borderRadius: 100,
       ...(isLiquidGlass
         ? {
-            borderWidth: StyleSheet.hairlineWidth,
-            borderColor: tokens.scheme === 'dark' ? 'rgba(216, 230, 255, 0.16)' : 'rgba(15, 23, 42, 0.08)',
-            backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.065)' : 'rgba(255, 255, 255, 0.74)',
+            backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.065)' : 'rgba(255, 255, 255, 0.88)',
+            ...liquidGlassRimStyle(tokens.scheme === 'dark', 'field'),
           }
         : {
             backgroundColor: tokens.color.inputFill,
@@ -417,7 +417,7 @@ const createStyles = (tokens: Tokens, isLiquidGlass: boolean) =>
       paddingHorizontal: 12,
       borderRadius: 16,
       borderWidth: isLiquidGlass ? StyleSheet.hairlineWidth : 1,
-      borderColor: tokens.color.accent,
+      borderColor: isLiquidGlass ? (tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.30)' : 'rgba(0, 0, 0, 0.22)') : tokens.color.accent,
       backgroundColor: isLiquidGlass
         ? (tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.08)' : 'rgba(255, 255, 255, 0.84)')
         : tokens.color.inputBg,
@@ -429,13 +429,12 @@ const createStyles = (tokens: Tokens, isLiquidGlass: boolean) =>
           paddingHorizontal: 12,
           paddingVertical: 6,
           borderRadius: 999,
-          backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.08)' : 'rgba(255, 255, 255, 0.78)',
-          borderWidth: StyleSheet.hairlineWidth,
-          borderColor: tokens.scheme === 'dark' ? 'rgba(216, 230, 255, 0.20)' : 'rgba(15, 23, 42, 0.10)',
+          backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.075)' : 'rgba(0, 0, 0, 0.045)',
+          ...liquidGlassRimStyle(tokens.scheme === 'dark', 'control'),
         }
       : { paddingHorizontal: 6, paddingVertical: 4, borderRadius: 8 },
     actionDisabled: { opacity: 0.6 },
-    actionText: { fontSize: 14, lineHeight: 20, color: tokens.color.brandText },
+    actionText: { fontSize: 14, lineHeight: 20, fontWeight: isLiquidGlass ? '500' : '400', color: isLiquidGlass ? tokens.color.text : tokens.color.brandText },
     dangerActionText: { fontSize: 14, lineHeight: 20, color: tokens.color.danger },
     warn: { paddingHorizontal: 12, fontSize: 13, lineHeight: 20, color: tokens.color.warning },
     warnBox: {

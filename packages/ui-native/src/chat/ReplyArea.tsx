@@ -58,6 +58,7 @@ import {
   IconWarningOutline16,
 } from '../icons/index.js'
 import type { Tokens } from '../theme/tokens.js'
+import { liquidGlassRimStyle } from '../components/GlassSurface.js'
 import { useTokens, useUiTheme } from '../theme/useTokens.js'
 
 import { pickTokens } from '../theme/tokens.js'
@@ -260,7 +261,7 @@ function PulseDot(props: { readonly active: boolean }): ReactElement {
     <Animated.View
       style={[
         styles.dotInner,
-        { backgroundColor: props.active ? tokens.color.accent : tokens.color.textMuted },
+        { backgroundColor: props.active ? (tokens.uiTheme === 'liquid-glass' ? tokens.color.text : tokens.color.accent) : tokens.color.textMuted },
         animated,
       ]}
     />
@@ -599,7 +600,7 @@ export function ReplyArea(props: ReplyAreaProps): ReactElement | null {
           <View style={styles.titleIcon}>
             <IconThinkOutline16
               size={16}
-              color={title.stopped === true ? tokens.color.textMuted : tokens.color.accent}
+              color={title.stopped === true ? tokens.color.textMuted : (tokens.uiTheme === 'liquid-glass' ? tokens.color.text : tokens.color.accent)}
             />
           </View>
           {/* `.titleText`（`:30-33`）`--dsw-font-markdown-base` = 16/28；
@@ -893,7 +894,7 @@ export function AssistantNotice(props: AssistantNoticeProps): ReactElement {
                     style={[
                       styles.noticeActionText,
                       {
-                        color: tokens.color.brandText,
+                        color: tokens.uiTheme === 'liquid-glass' ? tokens.color.text : tokens.color.brandText,
                         textDecorationLine: pressed ? 'underline' : 'none',
                       },
                     ]}
@@ -916,7 +917,7 @@ export function AssistantNotice(props: AssistantNoticeProps): ReactElement {
               style={styles.noticeUpstreamToggle}
               testID={props.upstreamTestID}
             >
-              <Text style={[styles.noticeUpstreamToggleText, { color: tokens.color.brandText }]}>
+              <Text style={[styles.noticeUpstreamToggleText, { color: tokens.uiTheme === 'liquid-glass' ? tokens.color.text : tokens.color.brandText }]}>
                 {props.upstreamLabel}
               </Text>
             </Pressable>
@@ -976,17 +977,15 @@ export function AssistantSourceSummary(props: AssistantSourceSummaryProps): Reac
             style={[
               styles.summaryFill,
               isLiquidGlass
-                ? {
-                    backgroundColor:
-                      props.active === true || pressed
-                        ? (isDark ? 'rgba(86, 134, 254, 0.22)' : 'rgba(57, 100, 254, 0.12)')
-                        : (isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(255, 255, 255, 0.72)'),
-                    borderWidth: StyleSheet.hairlineWidth,
-                    borderColor:
-                      props.active === true
-                        ? (isDark ? 'rgba(156, 192, 255, 0.36)' : 'rgba(57, 100, 254, 0.26)')
-                        : (isDark ? 'rgba(216, 230, 255, 0.18)' : 'rgba(15, 23, 42, 0.10)'),
-                  }
+                ? [
+                    {
+                      backgroundColor:
+                        props.active === true || pressed
+                          ? (isDark ? 'rgba(255, 255, 255, 0.16)' : 'rgba(0, 0, 0, 0.088)')
+                          : (isDark ? 'rgba(255, 255, 255, 0.075)' : 'rgba(0, 0, 0, 0.045)'),
+                    },
+                    liquidGlassRimStyle(isDark, props.active === true ? 'active' : 'control'),
+                  ]
                 : { backgroundColor: props.active === true || pressed ? tokens.color.bgPressed : tokens.color.interactiveHover },
             ]}
           />
@@ -1079,7 +1078,7 @@ export function CopyActionButton(props: {
       testID={props.testID}
     >
       {copied ? (
-        <IconCheckOutline16 size={16} color={tokens.color.accent} />
+        <IconCheckOutline16 size={16} color={tokens.uiTheme === 'liquid-glass' ? tokens.color.text : tokens.color.accent} />
       ) : (
         <IconCopyOutline16 size={16} color={tokens.color.textMuted} />
       )}
@@ -1401,8 +1400,8 @@ const styles = StyleSheet.create({
    */
   noticeUpstreamText: { marginBottom: metrics.space.xs, paddingHorizontal: metrics.space.sm, paddingVertical: metrics.space.half, maxHeight: 180, fontSize: metrics.type.micro.fontSize, lineHeight: 18, fontWeight: '400' },
 
-  /** `:225-234` `.bottom { position:relative; left:-6px; display:flex; align-items:center; flex-wrap:wrap; gap:10px; padding-top:12px; padding-bottom:10px }` */
-  bottom: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginLeft: -6, paddingTop: metrics.space.md, paddingBottom: metrics.space.gap },
+  /** 底部动作行：收紧顶部内距让图标贴近正文，仍保留 IconButton 自身 28px 点击区 */
+  bottom: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginLeft: -6, paddingTop: metrics.space.xxs, paddingBottom: metrics.space.xs },
 
   /** `:236-242` `.actions { display:flex; align-items:center; gap:10px; opacity:0 }`（RN 无 hover → 常显；360px 窄屏允许折行） */
   actions: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', flexShrink: 1, gap: 10 },

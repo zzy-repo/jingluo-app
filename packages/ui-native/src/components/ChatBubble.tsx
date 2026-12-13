@@ -198,6 +198,8 @@ export interface ChatBubbleProps {
    * （旧版是三元互斥：编辑态**不渲染**气泡与动作行）。不给 = 正常气泡。
    */
   readonly editing?: ChatBubbleEditing
+  /** 原位复用完整对话框编辑时仅保留消息原有附件与顶部间距，隐藏旧文字气泡 */
+  readonly hideTextBubble?: boolean
 }
 
 /**
@@ -231,8 +233,11 @@ const rowPaddingOf = (tokens: Tokens, windowWidth: number): number =>
 /** 首条消息的顶部留白（MSG-06）。旧版 `UserMessage.module.css:7-9` `&.isFirst { padding-top: 34px }` */
 const FIRST_MESSAGE_PADDING_TOP = 34
 
-/** 容器底部留白 16：`UserMessage.module.css:5` `.container { padding-bottom: 16px }` */
-const CONTAINER_PADDING_BOTTOM = 16
+/**
+ * 容器底部留白（与操作行分离后归零，消息间 16px 底距统一由外部 messageRow 承担，
+ * 避免正文与底部动作图标之间被夹出一块空白）。
+ */
+const CONTAINER_PADDING_BOTTOM = 0
 
 /**
  * 气泡内边距 `padding: 10px 16px`（`UserMessage.module.css:36`）—— 四边分别抄：
@@ -243,11 +248,9 @@ const BUBBLE_PADDING_VERTICAL = 10
 const BUBBLE_PADDING_HORIZONTAL = 16
 
 /**
- * 助手正文区底部间距 6（旧版 `AssistantMessage.module.css:9-11`
- * `.ds-assistant-message-main-content { padding-bottom: 6px }`）。
- * tokens.space 阶梯是 2/4/8/10/12/14/16/18/20/22/24/32，没有 6 这一档，所以就地写数值并在此留出处。
+ * 助手正文区底部微距 4（紧贴下方动作图标行；图标按钮本身仍含上下各 6px 点击内距）。
  */
-const ASSISTANT_BODY_PADDING_BOTTOM = 6
+const ASSISTANT_BODY_PADDING_BOTTOM = 4
 
 /* ── 就地编辑（`.editor` / `.textarea` / `.editorActions`，`UserMessage.module.css:79-115`） ── */
 /** `.editor { border-radius: 22px }`（`UserMessage.module.css:83`）= `tokens.radius.bubble` */
@@ -509,14 +512,14 @@ export function ChatBubbleEditor(props: ChatBubbleEditing): ReactElement {
           fallbackBackgroundColor={isDark ? 'rgba(40, 40, 44, 0.86)' : 'rgba(248, 248, 250, 0.88)'}
           borderColor={
             focused
-              ? tokens.color.accent
+              ? (isDark ? 'rgba(255, 255, 255, 0.34)' : 'rgba(0, 0, 0, 0.24)')
               : isDark
                 ? 'rgba(255, 255, 255, 0.14)'
                 : 'rgba(0, 0, 0, 0.075)'
           }
           style={[
             styles.editor,
-            focused ? { borderWidth: 1.5, borderColor: tokens.color.accent } : null,
+            focused ? { borderWidth: 1, borderColor: isDark ? 'rgba(255, 255, 255, 0.34)' : 'rgba(0, 0, 0, 0.24)' } : null,
           ]}
         >
           <View style={styles.liquidBubbleContent}>{editorInner}</View>
@@ -973,6 +976,7 @@ function ChatBubbleImpl(props: ChatBubbleProps) {
         { paddingHorizontal: rowPadding },
         // `.container.isFirst { padding-top: 34px }`（`:7-9`）
         props.isFirst === true ? styles.isFirst : null,
+        props.hideTextBubble === true ? { paddingBottom: 6 } : null,
       ]}
     >
       {/*
@@ -995,7 +999,7 @@ function ChatBubbleImpl(props: ChatBubbleProps) {
           windowHeight={height}
         />
       ) : null}
-      {props.editing === undefined ? (
+      {props.hideTextBubble === true ? null : props.editing === undefined ? (
         mine && isLiquidGlass ? (
           <View
             style={[

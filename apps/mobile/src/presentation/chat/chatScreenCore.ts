@@ -205,6 +205,9 @@ export type ChatScreenPorts = {
   readonly pendingFiles?: () => readonly MessageFileView[]
   readonly hasPendingFiles?: () => boolean
   readonly subscribePendingFiles?: (listener: () => void) => () => void
+  readonly hasPendingEditFiles?: () => boolean
+  readonly subscribePendingEditFiles?: (listener: () => void) => () => void
+  readonly clearPendingEditFiles?: () => void
   readonly subscribeSessionMeta?: (
     listener: (event: {
       readonly sessionId: string
@@ -285,7 +288,8 @@ export const createChatScreenCore = (ports: ChatScreenPorts | null): ChatScreenC
   let ime: ImeState = IDLE_IME
   const selectSnapshot = createWorkbenchSelector(assembly)
   const hasPendingFiles = (): boolean => ports?.hasPendingFiles?.() ?? (ports?.pendingFiles?.().length ?? 0) > 0
-  let snapshot = selectSnapshot(state, hasPendingFiles())
+  const hasPendingEditFiles = (): boolean => ports?.hasPendingEditFiles?.() ?? false
+  let snapshot = selectSnapshot(state, hasPendingFiles(), hasPendingEditFiles())
   let recentHistory: Awaited<ReturnType<NonNullable<ChatScreenPorts['loadRecentHistory']>>>
   // During staged loading, only the first interaction can wait for authoritative data.
   let waitingForHistory = !hasPreload && ports?.loadRecentHistory !== undefined
@@ -350,7 +354,7 @@ export const createChatScreenCore = (ports: ChatScreenPorts | null): ChatScreenC
         }
       }
     }
-    const selected = selectSnapshot(state, hasPendingFiles())
+    const selected = selectSnapshot(state, hasPendingFiles(), hasPendingEditFiles())
     const guardChecking = settleSendGuard !== null
     const baseSnapshot = recentHistory !== undefined
       ? { ...selected, ...recentHistory, historyPreview: true, empty: recentHistory.messages.length === 0 }
@@ -1108,6 +1112,7 @@ export const createChatScreenCore = (ports: ChatScreenPorts | null): ChatScreenC
     }, DRAFT_SAVE_DEBOUNCE_MS)
   }
   onEditingCleared = () => {
+    ports?.clearPendingEditFiles?.()
     if (!restoringDraft) {
       saveDraft(true)
     }
@@ -1118,6 +1123,10 @@ export const createChatScreenCore = (ports: ChatScreenPorts | null): ChatScreenC
       draftRevision += 1
       saveDraft(true)
     }
+    settleSendGuard?.()
+    emit()
+  })
+  const unsubscribePendingEditFiles = ports?.subscribePendingEditFiles?.(() => {
     settleSendGuard?.()
     emit()
   })
@@ -1505,6 +1514,9 @@ export const createChatScreenCore = (ports: ChatScreenPorts | null): ChatScreenC
       if (state.chat.activeRequestId !== null) {
         return
       }
+      if (state.editing.messageId !== messageId) {
+        ports?.clearPendingEditFiles?.()
+      }
       editDraftRevision += 1
       dispatch({ type: 'editBegin', messageId, draft: target.text })
       saveDraft(true)
@@ -1535,7 +1547,7 @@ export const createChatScreenCore = (ports: ChatScreenPorts | null): ChatScreenC
         return
       }
       const content = text.trim()
-      if (content === '' && !hasMessageFiles(state.chat, messageId)) {
+      if (content === '' && !hasPendingEditFiles() && !hasMessageFiles(state.chat, messageId)) {
         return
       }
       if (ports === null) {
@@ -1905,6 +1917,7 @@ export const createChatScreenCore = (ports: ChatScreenPorts | null): ChatScreenC
       stoppedRequest = null
       presentationWaiter = null
       unsubscribePendingFiles?.()
+      unsubscribePendingEditFiles?.()
       unsubscribeSessionMeta?.()
       settleSendGuard?.()
       afterHistoryLoaded = undefined

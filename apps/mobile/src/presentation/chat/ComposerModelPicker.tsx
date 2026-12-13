@@ -2,6 +2,7 @@ import {
   GlassSurface,
   elevationStyle,
   isDomHost,
+  liquidGlassRimStyle,
   useGlassAmbientBackdrop,
   useGlassControlSheen,
   useGlassPopoverPortal,
@@ -59,7 +60,6 @@ function ModelGlassOptionRow(props: {
   readonly lensMeasured: boolean
   readonly disabled: boolean
   readonly isDark: boolean
-  readonly brandColor: string
   readonly textColor: string
   readonly secondaryColor: string
   readonly onLayout: (event: LayoutChangeEvent) => void
@@ -108,7 +108,7 @@ function ModelGlassOptionRow(props: {
             numberOfLines={1}
             style={{
               flex: 1,
-              color: props.selected ? (props.isDark ? '#eaf2ff' : props.brandColor) : props.textColor,
+              color: props.textColor,
               fontSize: 14.5,
               fontWeight: props.selected ? '600' : '500',
             }}
@@ -121,17 +121,15 @@ function ModelGlassOptionRow(props: {
                 styles.multiplierPill,
                 {
                   backgroundColor: props.selected
-                    ? (props.isDark ? 'rgba(86, 134, 254, 0.28)' : 'rgba(57, 100, 254, 0.12)')
-                    : (props.isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(15, 23, 42, 0.055)'),
-                  borderColor: props.selected
-                    ? (props.isDark ? 'rgba(172, 206, 255, 0.42)' : 'rgba(57, 100, 254, 0.24)')
-                    : (props.isDark ? 'rgba(220, 236, 255, 0.14)' : 'rgba(15, 23, 42, 0.08)'),
+                    ? (props.isDark ? 'rgba(255, 255, 255, 0.15)' : 'rgba(0, 0, 0, 0.082)')
+                    : (props.isDark ? 'rgba(255, 255, 255, 0.075)' : 'rgba(0, 0, 0, 0.045)'),
                 },
+                liquidGlassRimStyle(props.isDark, props.selected ? 'active' : 'control'),
               ]}
             >
               <Text
                 style={{
-                  color: props.selected ? (props.isDark ? '#dce8ff' : props.brandColor) : props.secondaryColor,
+                  color: props.selected ? props.textColor : props.secondaryColor,
                   fontSize: 11.5,
                   fontWeight: '600',
                   fontVariant: ['tabular-nums'],
@@ -142,7 +140,7 @@ function ModelGlassOptionRow(props: {
             </View>
           )}
           <View testID={props.selected ? COMPOSER_MODEL_PICKER_IDS.selected : undefined} style={{ width: 18, alignItems: 'center' }}>
-            {props.selected ? <IconCheckOutline16 size={15} color={props.isDark ? '#9ec2ff' : props.brandColor} /> : null}
+            {props.selected ? <IconCheckOutline16 size={15} color={props.textColor} /> : null}
           </View>
         </Reanimated.View>
       )}
@@ -173,7 +171,7 @@ function LiquidGlassComposerModelPicker({ port, chinese = true, initialCatalog, 
   const [expanded, setExpanded] = useState(false)
   const triggerSheen = useGlassControlSheen(isDark, expanded ? 'tinted' : 'clear')
   // 输入栏模型选择小浮层保持底层会话与输入框清晰锐利，不触发全屏背景模糊；同窗口挂载时直接启用 Tier 3 AGSL 透镜实时折射
-  const [position, setPosition] = useState<{ left: number; bottom: number; maxHeight: number } | null>(null)
+  const [position, setPosition] = useState<{ left: number; bottom?: number; top?: number; maxHeight: number } | null>(null)
   const menuWidth = Math.min(286, width - 28)
   const [snapshot, setSnapshot] = useState<{ port: typeof port; catalog: ComposerModelCatalog } | null>(null)
   const catalog = (snapshot?.port === port ? snapshot.catalog : null) ?? initialCatalog ?? null
@@ -322,19 +320,30 @@ function LiquidGlassComposerModelPicker({ port, chinese = true, initialCatalog, 
       if (rootHeight <= 0 || anchorWidth <= 0) return null
       const x = anchorX - rootX
       const y = anchorY - rootY
+      const buttonHeight = 38
+      const spaceAbove = y - 24
+      const spaceBelow = rootHeight - (y + buttonHeight) - 24
+      const left = Math.max(14, Math.min(x + (anchorWidth - menuWidth) / 2, rootWidth - menuWidth - 14))
+      if (spaceAbove < 180 && spaceBelow > spaceAbove) {
+        return {
+          left,
+          top: Math.max(0, y + buttonHeight + 10),
+          maxHeight: Math.min(272, Math.max(0, spaceBelow)),
+        }
+      }
       return {
-        left: Math.max(14, Math.min(x + (anchorWidth - menuWidth) / 2, rootWidth - menuWidth - 14)),
+        left,
         bottom: Math.max(0, rootHeight - y + 10),
-        maxHeight: Math.min(272, Math.max(0, y - 24)),
+        maxHeight: Math.min(272, Math.max(0, spaceAbove)),
       }
     },
     [height, menuWidth, width],
   )
   const applyMenuPosition = useCallback(
-    (next: { left: number; bottom: number; maxHeight: number } | null) => {
+    (next: { left: number; bottom?: number; top?: number; maxHeight: number } | null) => {
       if (next === null) return
       setPosition((prev) =>
-        prev && prev.left === next.left && prev.bottom === next.bottom && prev.maxHeight === next.maxHeight ? prev : next,
+        prev && prev.left === next.left && prev.bottom === next.bottom && prev.top === next.top && prev.maxHeight === next.maxHeight ? prev : next,
       )
     },
     [],
@@ -407,7 +416,7 @@ function LiquidGlassComposerModelPicker({ port, chinese = true, initialCatalog, 
     ? ({
         boxShadow: isDark
           ? '0 16px 40px rgba(0, 0, 0, 0.48)'
-          : '0 14px 36px rgba(15, 23, 42, 0.13), 0 2px 8px rgba(57, 100, 254, 0.07)',
+          : '0 14px 36px rgba(0, 0, 0, 0.11), 0 2px 8px rgba(0, 0, 0, 0.04)',
       } as const)
     : null
 
@@ -427,7 +436,7 @@ function LiquidGlassComposerModelPicker({ port, chinese = true, initialCatalog, 
               {
                 position: 'absolute',
                 left: position.left,
-                bottom: position.bottom,
+                ...(position.top !== undefined ? { top: position.top } : { bottom: position.bottom }),
                 width: menuWidth,
                 maxHeight: position.maxHeight,
                 borderRadius: 24,
@@ -484,9 +493,9 @@ function LiquidGlassComposerModelPicker({ port, chinese = true, initialCatalog, 
                         surfaceScope="nested"
                         interactive
                         radius={15}
-                        tintColor={isDark ? 'rgba(255, 255, 255, 0.10)' : 'rgba(0, 0, 0, 0.055)'}
-                        fallbackBackgroundColor={isDark ? 'rgba(255, 255, 255, 0.10)' : 'rgba(0, 0, 0, 0.055)'}
-                        bordered={false}
+                        tintColor={isDark ? 'rgba(255, 255, 255, 0.115)' : 'rgba(0, 0, 0, 0.058)'}
+                        fallbackBackgroundColor={isDark ? 'rgba(255, 255, 255, 0.115)' : 'rgba(0, 0, 0, 0.058)'}
+                        bordered
                         style={StyleSheet.absoluteFill}
                       />
                     </Reanimated.View>
@@ -499,7 +508,7 @@ function LiquidGlassComposerModelPicker({ port, chinese = true, initialCatalog, 
                   ) : null}
                   {failed || catalog?.retryable === true ? (
                     <Pressable accessibilityRole="button" onPress={() => readCatalog(true)} style={{ minHeight: 44, justifyContent: 'center', paddingHorizontal: 14 }}>
-                      <Text accessibilityLiveRegion="polite" style={{ color: tokens.color.brandText }}>{chinese ? '无法读取模型，重试' : 'Could not load models. Retry'}</Text>
+                      <Text accessibilityLiveRegion="polite" style={{ color: tokens.color.text, fontWeight: '500' }}>{chinese ? '无法读取模型，重试' : 'Could not load models. Retry'}</Text>
                     </Pressable>
                   ) : null}
                   {catalog?.currentUnavailable ? (
@@ -529,7 +538,6 @@ function LiquidGlassComposerModelPicker({ port, chinese = true, initialCatalog, 
                         lensMeasured={lensMeasured}
                         disabled={disabled}
                         isDark={isDark}
-                        brandColor={tokens.color.brandText}
                         textColor={tokens.color.text}
                         secondaryColor={tokens.color.textSecondary}
                         onLayout={(event) => {
@@ -587,7 +595,6 @@ function LiquidGlassComposerModelPicker({ port, chinese = true, initialCatalog, 
     readCatalog,
     saving,
     slidingLensStyle,
-    tokens.color.brandText,
     tokens.color.text,
     tokens.color.textSecondary,
     useSameWindowGlass,
@@ -632,11 +639,11 @@ function LiquidGlassComposerModelPicker({ port, chinese = true, initialCatalog, 
                 width: orbSize,
                 height: orbSize,
                 borderRadius: orbSize / 2,
-                borderColor: isDark ? 'rgba(255, 255, 255, 0.09)' : 'rgba(0, 0, 0, 0.045)',
                 backgroundColor: expanded || pressed
-                  ? (isDark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(0, 0, 0, 0.085)')
-                  : (isDark ? 'rgba(255, 255, 255, 0.075)' : 'rgba(0, 0, 0, 0.045)'),
+                  ? (isDark ? 'rgba(255, 255, 255, 0.165)' : 'rgba(0, 0, 0, 0.092)')
+                  : (isDark ? 'rgba(255, 255, 255, 0.072)' : 'rgba(0, 0, 0, 0.045)'),
               },
+              liquidGlassRimStyle(isDark, expanded ? 'active' : 'control'),
               triggerAnimatedStyle,
             ]}
           >

@@ -18,7 +18,7 @@
 import type { ReactNode } from 'react'
 import { StyleSheet, Text as RNText, View } from 'react-native'
 
-import { Button, pickTokens, useTokens, useUiTheme } from '@jingluo/ui-native'
+import { Button, liquidGlassRimStyle, pickTokens, useTokens, useUiTheme } from '@jingluo/ui-native'
 import { monoFontFamily } from '@jingluo/ui-native'
 
 const metrics = pickTokens('light')
@@ -158,11 +158,12 @@ const StatCells = (props: { readonly stats: readonly InviteStat[] }): ReactNode 
             styles.stat,
             index === props.stats.length - 1 ? styles.statLast : null,
             isLiquidGlass
-              ? {
-                  backgroundColor: isDark ? 'rgba(255, 255, 255, 0.05)' : 'rgba(255, 255, 255, 0.62)',
-                  borderWidth: StyleSheet.hairlineWidth,
-                  borderColor: isDark ? 'rgba(216, 230, 255, 0.14)' : 'rgba(15, 23, 42, 0.07)',
-                }
+              ? [
+                  {
+                    backgroundColor: isDark ? 'rgba(255, 255, 255, 0.055)' : 'rgba(0, 0, 0, 0.035)',
+                  },
+                  liquidGlassRimStyle(isDark, 'control'),
+                ]
               : { backgroundColor: tokens.color.bgLayer3 },
           ]}
         >
@@ -188,12 +189,13 @@ export function InvitePanel(props: InvitePanelProps): ReactNode {
       style={[
         styles.panel,
         isLiquidGlass
-          ? {
-              borderWidth: StyleSheet.hairlineWidth,
-              borderRadius: 20,
-              borderColor: isDark ? 'rgba(216, 230, 255, 0.14)' : 'rgba(15, 23, 42, 0.08)',
-              backgroundColor: isDark ? 'rgba(255, 255, 255, 0.055)' : 'rgba(255, 255, 255, 0.74)',
-            }
+          ? [
+              {
+                borderRadius: 24,
+                backgroundColor: isDark ? 'rgba(255, 255, 255, 0.055)' : 'rgba(255, 255, 255, 0.94)',
+              },
+              liquidGlassRimStyle(isDark, 'card'),
+            ]
           : { borderColor: tokens.color.border, backgroundColor: tokens.color.bg },
       ]}
     >
@@ -203,7 +205,7 @@ export function InvitePanel(props: InvitePanelProps): ReactNode {
 
       {state.kind === 'guide' ? (
         <>
-          <View style={[styles.guide, isLiquidGlass ? { backgroundColor: isDark ? 'rgba(255, 255, 255, 0.05)' : 'rgba(255, 255, 255, 0.62)', borderWidth: StyleSheet.hairlineWidth, borderColor: isDark ? 'rgba(216, 230, 255, 0.14)' : 'rgba(15, 23, 42, 0.07)' } : { backgroundColor: tokens.color.bgLayer3 }]}>
+          <View style={[styles.guide, isLiquidGlass ? [{ backgroundColor: isDark ? 'rgba(255, 255, 255, 0.055)' : 'rgba(0, 0, 0, 0.035)' }, liquidGlassRimStyle(isDark, 'control')] : { backgroundColor: tokens.color.bgLayer3 }]}>
             <RNText style={[styles.guideTitle, { color: tokens.color.text }]}>{state.title}</RNText>
             <RNText style={[metrics.type.caption, styles.hint, { color: tokens.color.textMuted }]}>
               {state.body}

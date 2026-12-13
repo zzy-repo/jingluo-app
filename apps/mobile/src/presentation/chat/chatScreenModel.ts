@@ -480,14 +480,14 @@ export type EditingView = {
   readonly canSend: boolean
 }
 
-const selectEditingView = (state: WorkbenchState): EditingView => {
+const selectEditingView = (state: WorkbenchState, hasPendingEditFiles = false): EditingView => {
   const draft = state.editing.draft
   return {
     messageId: state.editing.messageId,
     draft,
     canSend:
       state.editing.messageId !== null &&
-       (draft.trim() !== '' || hasMessageFiles(state.chat, state.editing.messageId)) &&
+      (draft.trim() !== '' || hasPendingEditFiles || hasMessageFiles(state.chat, state.editing.messageId)) &&
       state.chat.activeRequestId === null,
   }
 }
@@ -513,7 +513,8 @@ export const selectWorkbench = (
   assembly: AssemblyState,
   messages = selectMessageItems(state.chat),
   sessionProjection = projectSession(state.session).projection,
-  hasPendingFiles = false
+  hasPendingFiles = false,
+  hasPendingEditFiles = false
 ): WorkbenchView => {
   const composer = selectComposerView(state.chat, hasPendingFiles)
   // 顺序即优先级：装配 > 会话可用性 > 消息状态机。
@@ -543,7 +544,7 @@ export const selectWorkbench = (
     streaming: composer.streaming,
     streamingMessageId: streamingMessageIdOf(state.chat),
     empty: state.chat.messages.length === 0,
-    editing: selectEditingView(state),
+    editing: selectEditingView(state, hasPendingEditFiles),
     session: state.session,
   }
 }
@@ -580,7 +581,7 @@ export const createWorkbenchSelector = (assembly: AssemblyState) => {
   let messages: WorkbenchView['messages'] = []
   let sessionProjection = projectSession(null).projection
 
-  return (state: WorkbenchState, hasPendingFiles = false): WorkbenchView => {
+  return (state: WorkbenchState, hasPendingFiles = false, hasPendingEditFiles = false): WorkbenchView => {
     if (state.chat.messages !== previousMessages) {
       messages = selectMessageItems(state.chat, previousMessages, messages)
       previousMessages = state.chat.messages
@@ -594,7 +595,7 @@ export const createWorkbenchSelector = (assembly: AssemblyState) => {
       previousVersions = next.versions
       previousSession = state.session
     }
-    return selectWorkbench(state, assembly, messages, sessionProjection, hasPendingFiles)
+    return selectWorkbench(state, assembly, messages, sessionProjection, hasPendingFiles, hasPendingEditFiles)
   }
 }
 

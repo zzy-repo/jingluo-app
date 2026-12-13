@@ -34,6 +34,7 @@ export interface RnEnvironmentSnapshot {
   readonly themeMode: 'light' | 'dark'
   readonly widthPx: number
   readonly fontScale: number
+  readonly bodyFontWeight?: TextStyle['fontWeight']
 }
 
 export interface ClientPrimitivesHandlers {
@@ -228,7 +229,12 @@ function environmentOf(handlers?: ClientPrimitivesHandlers): RnEnvironmentSnapsh
   const themeMode = read?.themeMode === 'dark' ? 'dark' : 'light'
   const widthPx = Number.isFinite(read?.widthPx) && (read?.widthPx ?? 0) > 0 ? Math.floor(read!.widthPx) : 340
   const fontScale = Number.isFinite(read?.fontScale) && (read?.fontScale ?? 0) > 0 ? read!.fontScale : 1
-  return { themeMode, widthPx, fontScale }
+  return {
+    themeMode,
+    widthPx,
+    fontScale,
+    ...(read?.bodyFontWeight !== undefined ? { bodyFontWeight: read.bodyFontWeight } : {}),
+  }
 }
 
 function MathSourceFallback({
@@ -744,6 +750,18 @@ export function createClientPrimitives(handlers: ClientPrimitivesHandlers = {}) 
       }
       if (component === 'Text') {
         safeProps.selectable = props.selectable !== false
+        const bodyWeight = environmentOf(handlers).bodyFontWeight
+        if (
+          bodyWeight !== undefined &&
+          bodyWeight !== '400' &&
+          bodyWeight !== 'normal' &&
+          props.style !== null &&
+          typeof props.style === 'object' &&
+          !Array.isArray(props.style) &&
+          (props.style.fontWeight === undefined || props.style.fontWeight === '400' || props.style.fontWeight === 'normal')
+        ) {
+          safeProps.style = { ...props.style, fontWeight: bodyWeight }
+        }
       }
       if (component === 'ScrollView') {
         if (typeof props.testID === 'string' && props.testID.includes('/table-scroll/')) {
@@ -803,6 +821,10 @@ export function createClientPrimitives(handlers: ClientPrimitivesHandlers = {}) 
     if (textPart?.fontSize !== undefined) safeOuterStyle.fontSize = textPart.fontSize
     if (textPart?.lineHeight !== undefined) safeOuterStyle.lineHeight = textPart.lineHeight
     if (textPart?.color !== undefined) safeOuterStyle.color = textPart.color
+    const flowBodyWeight = environmentOf(handlers).bodyFontWeight
+    if (flowBodyWeight !== undefined && flowBodyWeight !== '400' && flowBodyWeight !== 'normal') {
+      safeOuterStyle.fontWeight = flowBodyWeight
+    }
     return React.createElement(
       Text,
       {

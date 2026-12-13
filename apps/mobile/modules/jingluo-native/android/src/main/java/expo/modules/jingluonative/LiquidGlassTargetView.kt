@@ -12,7 +12,9 @@ import android.graphics.RenderNode
 import android.graphics.Shader
 import android.os.Build
 import android.view.View
+import android.view.ViewGroup
 import android.view.ViewTreeObserver
+import androidx.core.view.ScrollingView
 import expo.modules.kotlin.AppContext
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
@@ -28,9 +30,12 @@ import kotlin.math.roundToInt
  * 100x Multi-Lens Capture Architecture:
  *  - Lazily allocates [sharedSnapshotNode] (`RenderNode`) only when a lens actually samples this target
  *    (so blur-only route containers and Classic `默认` mode allocate 0 snapshot `RenderNode`s).
- *  - Attaches [ViewTreeObserver.OnScrollChangedListener] and advances [frameGeneration] ONLY while
- *    [hasActiveObservers] is true, and coalesces observer notifications to at most 1 fan-out per VSync
- *    traversal (`drawingTime`).
+ *  - Attaches [ViewTreeObserver.OnScrollChangedListener] ONLY while [hasActiveObservers] is true,
+ *    scopes window-global scroll callbacks strictly to scroll offset changes inside the enclosing
+ *    route subtree (ignoring unrelated overlay `ScrollView`s such as `/settings`, `/models`, `/wallet`),
+ *    and suspends observer invalidations whenever an enclosing route root has an active backdrop blur.
+ *  - Coalesces observer notifications to at most 1 fan-out per VSync traversal (`drawingTime`) and
+ *    eliminates unconditional `dispatchDraw -> notifyObservers` feedback loops.
  */
 class LiquidGlassTargetView(
     context: Context,
@@ -47,6 +52,8 @@ class LiquidGlassTargetView(
     private var recordedWidth: Int = 0
     private var recordedHeight: Int = 0
     private var lastNotifiedDrawingTime: Long = -1L
+    private var lastScopeScrollDigest: Long = Long.MIN_VALUE
+    private var pendingPostDrawNotify: Boolean = true
     private var scrollListenerRegistered: Boolean = false
     private val density: Float = resources.displayMetrics.density.coerceAtLeast(1f)
     private var topFadeClearDp: Float = 0f
@@ -68,8 +75,61 @@ class LiquidGlassTargetView(
 
     private var sharedSnapshotNode: RenderNode? = null
 
+    internal fun currentTargetId(): String = targetId
+
+    private fun findEnclosingScopeRoot(): View {
+        var topTarget: View = this
+        var p = parent
+        while (p is View) {
+            if (p is LiquidGlassTargetView) {
+                topTarget = p
+            }
+            p = p.parent
+        }
+        return topTarget
+    }
+
+    /**
+     * Zero-allocation recursive scroll digest across scrollable descendants of [root] (capped at depth 14).
+     * Filters out window-global [ViewTreeObserver.OnScrollChangedListener] events originating from sibling
+     * modal sheets (`SettingsDialogShell`, `ModelsScreen`, `WalletScreen`, `Select`, `Menu`).
+     */
+    private fun accumulateScrollDigest(view: View, depth: Int, acc: Long): Long {
+        var h = acc
+        val sx = view.scrollX
+        val sy = view.scrollY
+        if (sx != 0 || sy != 0) {
+            h = h * 31L + (sx.toLong() shl 16) + sy.toLong()
+        }
+        if (view is ScrollingView) {
+            val vx = view.computeHorizontalScrollOffset()
+            val vy = view.computeVerticalScrollOffset()
+            val firstTop = if (view is ViewGroup && view.childCount > 0) view.getChildAt(0).top else 0
+            h = h * 31L + (vx.toLong() shl 20) + (vy.toLong() shl 4) + firstTop.toLong()
+        }
+        if (depth < 14 && view is ViewGroup && view.visibility == VISIBLE) {
+            val count = view.childCount
+            for (i in 0 until count) {
+                val child = view.getChildAt(i) ?: continue
+                if (child.visibility == VISIBLE) {
+                    h = accumulateScrollDigest(child, depth + 1, h)
+                }
+            }
+        }
+        return h
+    }
+
     private val scrollChangedListener = ViewTreeObserver.OnScrollChangedListener {
-        if (hasActiveObservers && activeCaptureDepth == 0 && isAttachedToWindow && width > 0 && height > 0) {
+        if (!hasActiveObservers || activeCaptureDepth != 0 || !isAttachedToWindow || width <= 0 || height <= 0) {
+            return@OnScrollChangedListener
+        }
+        if (LiquidGlassRegistry.isTargetUnderBlurredAncestor(this)) {
+            return@OnScrollChangedListener
+        }
+        val scopeRoot = findEnclosingScopeRoot()
+        val digest = accumulateScrollDigest(scopeRoot, 0, 17L)
+        if (digest != lastScopeScrollDigest) {
+            lastScopeScrollDigest = digest
             onTargetContentUpdated()
         }
     }
@@ -77,6 +137,7 @@ class LiquidGlassTargetView(
     private fun syncScrollListener() {
         val shouldListen = isAttachedToWindow && hasActiveObservers
         if (shouldListen && !scrollListenerRegistered && viewTreeObserver.isAlive) {
+            lastScopeScrollDigest = Long.MIN_VALUE
             viewTreeObserver.addOnScrollChangedListener(scrollChangedListener)
             scrollListenerRegistered = true
         } else if (!shouldListen && scrollListenerRegistered) {
@@ -94,15 +155,28 @@ class LiquidGlassTargetView(
         if (active) {
             frameGeneration += 1L
             lastNotifiedDrawingTime = -1L
+            lastScopeScrollDigest = Long.MIN_VALUE
+            pendingPostDrawNotify = true
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             sharedSnapshotNode?.discardDisplayList()
             recordedGeneration = 0L
             lastNotifiedDrawingTime = -1L
+            pendingPostDrawNotify = false
         }
+    }
+
+    internal fun resumeAfterAncestorUnblur() {
+        if (!hasActiveObservers || !isAttachedToWindow) return
+        pendingPostDrawNotify = true
+        lastScopeScrollDigest = Long.MIN_VALUE
+        onTargetContentUpdated()
     }
 
     private fun onTargetContentUpdated() {
         frameGeneration += 1L
+        if (LiquidGlassRegistry.isTargetUnderBlurredAncestor(this)) {
+            return
+        }
         val drawTime = drawingTime
         if (drawTime <= 0L || drawTime != lastNotifiedDrawingTime) {
             lastNotifiedDrawingTime = drawTime
@@ -115,6 +189,7 @@ class LiquidGlassTargetView(
         if (next != topFadeClearDp) {
             topFadeClearDp = next
             maskShadersDirty = true
+            pendingPostDrawNotify = true
             invalidate()
         }
     }
@@ -124,6 +199,7 @@ class LiquidGlassTargetView(
         if (next != topFadeEndDp) {
             topFadeEndDp = next
             maskShadersDirty = true
+            pendingPostDrawNotify = true
             invalidate()
         }
     }
@@ -133,6 +209,7 @@ class LiquidGlassTargetView(
         if (next != bottomFadeStartDp) {
             bottomFadeStartDp = next
             maskShadersDirty = true
+            pendingPostDrawNotify = true
             invalidate()
         }
     }
@@ -142,6 +219,7 @@ class LiquidGlassTargetView(
         if (next != bottomFadeClearDp) {
             bottomFadeClearDp = next
             maskShadersDirty = true
+            pendingPostDrawNotify = true
             invalidate()
         }
     }
@@ -218,12 +296,15 @@ class LiquidGlassTargetView(
         super.onAttachedToWindow()
         frameGeneration += 1L
         lastNotifiedDrawingTime = -1L
+        lastScopeScrollDigest = Long.MIN_VALUE
+        pendingPostDrawNotify = true
         LiquidGlassRegistry.registerTarget(targetId, this)
         syncScrollListener()
     }
 
     internal fun cleanupResources() {
         hasActiveObservers = false
+        pendingPostDrawNotify = false
         syncScrollListener()
         LiquidGlassRegistry.unregisterTarget(targetId, this)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -236,6 +317,13 @@ class LiquidGlassTargetView(
     override fun onDetachedFromWindow() {
         cleanupResources()
         super.onDetachedFromWindow()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w != oldw || h != oldh) {
+            pendingPostDrawNotify = true
+        }
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -259,6 +347,7 @@ class LiquidGlassTargetView(
     override fun onDescendantInvalidated(child: View, target: View) {
         super.onDescendantInvalidated(child, target)
         if (hasActiveObservers && activeCaptureDepth == 0) {
+            pendingPostDrawNotify = true
             onTargetContentUpdated()
         }
     }
@@ -286,7 +375,8 @@ class LiquidGlassTargetView(
         } else {
             super.dispatchDraw(canvas)
         }
-        if (hasActiveObservers && activeCaptureDepth == 0) {
+        if (pendingPostDrawNotify && hasActiveObservers && activeCaptureDepth == 0) {
+            pendingPostDrawNotify = false
             onTargetContentUpdated()
         }
     }

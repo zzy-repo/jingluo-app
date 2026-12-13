@@ -3,6 +3,8 @@ import {
   GlassPopoverScope,
   GlassProvider,
   isDomHost,
+  liquidGlassInsetRimShadow,
+  type LiquidGlassRimTone,
   useTokens,
   useUiTheme,
   type GlassBackdropRenderParams,
@@ -221,7 +223,37 @@ export function AmbientAuroraWash(_props: { readonly dark: boolean; readonly int
 
 const renderAmbientBackdropNode = (_dark: boolean): ReactNode => null
 
-const renderControlSheenNode = (_params: GlassControlSheenParams): ReactNode => null
+const renderControlSheenNode = (params: GlassControlSheenParams): ReactNode => {
+  const colors: readonly [string, string, string] =
+    params.tone === 'danger'
+      ? params.dark
+        ? ['rgba(255, 200, 200, 0.09)', 'rgba(255, 255, 255, 0.01)', 'rgba(242, 90, 90, 0.04)']
+        : ['rgba(255, 255, 255, 0.52)', 'rgba(255, 255, 255, 0.08)', 'rgba(229, 57, 53, 0.04)']
+      : params.tone === 'tinted'
+        ? params.dark
+          ? ['rgba(255, 255, 255, 0.10)', 'rgba(255, 255, 255, 0.015)', 'rgba(255, 255, 255, 0.045)']
+          : ['rgba(255, 255, 255, 0.62)', 'rgba(255, 255, 255, 0.12)', 'rgba(255, 255, 255, 0.28)']
+        : params.dark
+          ? ['rgba(255, 255, 255, 0.075)', 'rgba(255, 255, 255, 0.01)', 'rgba(255, 255, 255, 0.03)']
+          : ['rgba(255, 255, 255, 0.50)', 'rgba(255, 255, 255, 0.08)', 'rgba(255, 255, 255, 0.22)']
+  return (
+    <LinearGradient
+      pointerEvents="none"
+      colors={colors}
+      locations={[0, 0.48, 1]}
+      start={{ x: 0.08, y: 0 }}
+      end={{ x: 0.85, y: 1 }}
+      style={StyleSheet.absoluteFill}
+    />
+  )
+}
+
+const rimToneOfBackdropParams = (params: GlassBackdropRenderParams): LiquidGlassRimTone =>
+  params.variant === 'dialog' || params.variant === 'popup' || params.variant === 'capsule'
+    ? 'card'
+    : params.material === 'tinted'
+      ? 'active'
+      : 'control'
 
 const renderDomBackdropGlass = (params: GlassBackdropRenderParams): ReactNode => {
   const blurPx = Math.max(14, Math.round(params.optics.blurDp * 1.35))
@@ -229,25 +261,23 @@ const renderDomBackdropGlass = (params: GlassBackdropRenderParams): ReactNode =>
     backdropFilter: `blur(${blurPx}px) saturate(135%)`,
     WebkitBackdropFilter: `blur(${blurPx}px) saturate(135%)`,
   } as unknown as ViewStyle
-  const showCapsuleCrystalSheen = params.variant === 'capsule' && params.material === 'clear'
+  const rimTone = rimToneOfBackdropParams(params)
 
   return (
     <View pointerEvents="none" style={[StyleSheet.absoluteFill, { zIndex: 0, borderRadius: params.radius, overflow: 'hidden' }, webBackdropStyle]}>
       <View pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: params.tintColor }]} />
-      {showCapsuleCrystalSheen ? (
-        <LinearGradient
-          pointerEvents="none"
-          colors={
-            params.dark
-              ? ['rgba(255, 255, 255, 0.08)', 'rgba(255, 255, 255, 0.015)', 'rgba(0, 0, 0, 0.06)']
-              : ['rgba(255, 255, 255, 0.55)', 'rgba(255, 255, 255, 0.12)', 'rgba(0, 0, 0, 0.02)']
-          }
-          locations={[0, 0.45, 1]}
-          start={{ x: 0.12, y: 0 }}
-          end={{ x: 0.88, y: 1 }}
-          style={StyleSheet.absoluteFill}
-        />
-      ) : null}
+      <LinearGradient
+        pointerEvents="none"
+        colors={
+          params.dark
+            ? ['rgba(255, 255, 255, 0.08)', 'rgba(255, 255, 255, 0.012)', 'rgba(255, 255, 255, 0.035)']
+            : ['rgba(255, 255, 255, 0.54)', 'rgba(255, 255, 255, 0.10)', 'rgba(255, 255, 255, 0.22)']
+        }
+        locations={[0, 0.46, 1]}
+        start={{ x: 0.08, y: 0 }}
+        end={{ x: 0.86, y: 1 }}
+        style={StyleSheet.absoluteFill}
+      />
       {params.borderColor !== 'transparent' ? (
         <View
           pointerEvents="none"
@@ -257,6 +287,7 @@ const renderDomBackdropGlass = (params: GlassBackdropRenderParams): ReactNode =>
               borderRadius: params.radius,
               borderWidth: StyleSheet.hairlineWidth,
               borderColor: params.borderColor,
+              boxShadow: liquidGlassInsetRimShadow(params.dark, rimTone),
             },
           ]}
         />
@@ -353,6 +384,7 @@ function renderTieredViewportBackdropLayer(options: {
               borderRadius: params.radius,
               borderWidth: StyleSheet.hairlineWidth,
               borderColor: params.borderColor,
+              boxShadow: liquidGlassInsetRimShadow(params.dark, rimToneOfBackdropParams(params)),
             },
           ]}
         />
@@ -688,7 +720,7 @@ export function ChatGlassViewport(props: ChatGlassViewportProps): ReactNode {
   const blurTargetRef = useRef<ComponentRef<typeof BlurTargetView> | null>(null)
   const [targetMounted, setTargetMounted] = useState(false)
   const [headerHeight, setHeaderHeight] = useState(0)
-  const [bottomHeight, setBottomHeight] = useState(0)
+  const [bottomHeight, setBottomHeight] = useState<number | null>(null)
 
   const nativeSuite = useMemo(
     () => (Platform.OS === 'android' && !isDomHost() ? loadLiquidGlassNativeSuite() : null),
@@ -710,9 +742,10 @@ export function ChatGlassViewport(props: ChatGlassViewportProps): ReactNode {
     setBottomHeight((prev) => (prev === next ? prev : next))
   }, [])
 
+  const resolvedBottomH = bottomHeight !== null ? bottomHeight : (props.bottomOverlay == null ? 0 : 134)
   const viewportInsets = useMemo<GlassViewportInsets>(
-    () => ({ top: headerHeight, bottom: bottomHeight }),
-    [headerHeight, bottomHeight],
+    () => ({ top: headerHeight, bottom: resolvedBottomH }),
+    [headerHeight, resolvedBottomH],
   )
 
   const renderScopedBackdropLayer = useCallback(
@@ -765,16 +798,20 @@ export function ChatGlassViewport(props: ChatGlassViewportProps): ReactNode {
     )
 
   const resolvedHeaderH = headerHeight > 0 ? headerHeight : 94
-  const resolvedBottomH = bottomHeight > 0 ? bottomHeight : 134
   const topBlurBandHeight = resolvedHeaderH + 42
   const topFadeClearDp = Math.max(0, resolvedHeaderH - 6)
-  const bottomBlurBandHeight = resolvedBottomH + 40
-  const bottomFadeClearDp = Math.max(24, resolvedBottomH - 12)
+  const hasBottomChrome = resolvedBottomH > 0
+  const bottomBlurBandHeight = hasBottomChrome ? resolvedBottomH + 40 : 0
+  const bottomFadeClearDp = hasBottomChrome ? Math.max(24, resolvedBottomH - 12) : 0
+  const topMaskStops = `rgba(0,0,0,0) 0px, rgba(0,0,0,0) ${topFadeClearDp}px, rgba(0,0,0,0.32) ${Math.round(topFadeClearDp + (topBlurBandHeight - topFadeClearDp) * 0.38)}px, rgba(0,0,0,0.78) ${Math.round(topFadeClearDp + (topBlurBandHeight - topFadeClearDp) * 0.74)}px, rgba(0,0,0,1) ${topBlurBandHeight}px`
+  const bottomMaskStops = hasBottomChrome
+    ? `rgba(0,0,0,1) calc(100% - ${bottomBlurBandHeight}px), rgba(0,0,0,0.68) calc(100% - ${Math.round(bottomFadeClearDp + (bottomBlurBandHeight - bottomFadeClearDp) * 0.65)}px), rgba(0,0,0,0.22) calc(100% - ${Math.round(bottomFadeClearDp + (bottomBlurBandHeight - bottomFadeClearDp) * 0.30)}px), rgba(0,0,0,0) calc(100% - ${bottomFadeClearDp}px), rgba(0,0,0,0) 100%`
+    : 'rgba(0,0,0,1) 100%'
 
   const domListEdgeMaskStyle: ViewStyle | null = isDomHost()
     ? ({
-        maskImage: `linear-gradient(to bottom, rgba(0,0,0,0) 0px, rgba(0,0,0,0) ${topFadeClearDp}px, rgba(0,0,0,0.32) ${Math.round(topFadeClearDp + (topBlurBandHeight - topFadeClearDp) * 0.38)}px, rgba(0,0,0,0.78) ${Math.round(topFadeClearDp + (topBlurBandHeight - topFadeClearDp) * 0.74)}px, rgba(0,0,0,1) ${topBlurBandHeight}px, rgba(0,0,0,1) calc(100% - ${bottomBlurBandHeight}px), rgba(0,0,0,0.68) calc(100% - ${Math.round(bottomFadeClearDp + (bottomBlurBandHeight - bottomFadeClearDp) * 0.65)}px), rgba(0,0,0,0.22) calc(100% - ${Math.round(bottomFadeClearDp + (bottomBlurBandHeight - bottomFadeClearDp) * 0.30)}px), rgba(0,0,0,0) calc(100% - ${bottomFadeClearDp}px), rgba(0,0,0,0) 100%)`,
-        WebkitMaskImage: `linear-gradient(to bottom, rgba(0,0,0,0) 0px, rgba(0,0,0,0) ${topFadeClearDp}px, rgba(0,0,0,0.32) ${Math.round(topFadeClearDp + (topBlurBandHeight - topFadeClearDp) * 0.38)}px, rgba(0,0,0,0.78) ${Math.round(topFadeClearDp + (topBlurBandHeight - topFadeClearDp) * 0.74)}px, rgba(0,0,0,1) ${topBlurBandHeight}px, rgba(0,0,0,1) calc(100% - ${bottomBlurBandHeight}px), rgba(0,0,0,0.68) calc(100% - ${Math.round(bottomFadeClearDp + (bottomBlurBandHeight - bottomFadeClearDp) * 0.65)}px), rgba(0,0,0,0.22) calc(100% - ${Math.round(bottomFadeClearDp + (bottomBlurBandHeight - bottomFadeClearDp) * 0.30)}px), rgba(0,0,0,0) calc(100% - ${bottomFadeClearDp}px), rgba(0,0,0,0) 100%)`,
+        maskImage: `linear-gradient(to bottom, ${topMaskStops}, ${bottomMaskStops})`,
+        WebkitMaskImage: `linear-gradient(to bottom, ${topMaskStops}, ${bottomMaskStops})`,
       } as unknown as ViewStyle)
     : null
 
@@ -843,18 +880,20 @@ export function ChatGlassViewport(props: ChatGlassViewportProps): ReactNode {
           plateauRatio={0.56}
           nativeSuite={nativeSuite}
         />
-        <ProgressiveViewportEdgeBlur
-          targetId="chat-messages"
-          position="bottom"
-          height={bottomBlurBandHeight}
-          dark={isDark}
-          baseRgb={chatBaseRgb}
-          blurRadius={20}
-          saturation={1.0}
-          mistPeakAlpha={0}
-          plateauRatio={0.62}
-          nativeSuite={nativeSuite}
-        />
+        {hasBottomChrome ? (
+          <ProgressiveViewportEdgeBlur
+            targetId="chat-messages"
+            position="bottom"
+            height={bottomBlurBandHeight}
+            dark={isDark}
+            baseRgb={chatBaseRgb}
+            blurRadius={20}
+            saturation={1.0}
+            mistPeakAlpha={0}
+            plateauRatio={0.62}
+            nativeSuite={nativeSuite}
+          />
+        ) : null}
 
         <View collapsable={false} pointerEvents="box-none" style={[StyleSheet.absoluteFill, styles.overlayColumn]}>
           <View collapsable={false} pointerEvents="box-none" onLayout={handleHeaderLayout}>

@@ -1,5 +1,5 @@
 /**
- * 会话级聊天背景（#184 A 半）：style / opacity / blur 按会话 id 存进设置表。
+ * 会话级聊天背景（#184）：style / opacity / blur 按会话 id 存进设置表，自定义图片存进 `app_assets`。
  *
  * 口径沿用 `chat.sessionPrompt.<id>`（`chatRequestPreferences.ts` 的 `sessionPromptSpec`）：
  * 走 `features.settings`（SQLite `settings` 表 / Web 持久层），**不改 `Session` 契约**、不动迁移与归档格式。
@@ -8,17 +8,21 @@
  * 即删覆盖而不是存一条「默认」）。
  *
  * 解析宽容、永不抛（基准 `sessionBackground.ts:parseSessionBackground`）：脏值按字段 clamp / 回落；
- * 整个值不是对象 → 视为没有覆盖。图片（`custom` 的字节）不在本半单范围，等 v1 文件引擎合入后接（B 半）：
- * `custom` 的字节另存（`SessionBackgroundImageBackend`，键 `chat-session-bg.<id>`），设置值里只有 style。
+ * 整个值不是对象 → 视为没有覆盖。`custom` 的字节另存（`SessionBackgroundImageBackend`，键 `chat-session-bg.<id>`），
+ * Web 走 IndexedDB `appAssets`，原生由 `productionAssembly` 注入 SQLite `app_assets` + 缓存预览文件后端。
  *
  * 删除会话时必须一并清键（`clearSessionBackground`），否则会话没了、键还在 —— 孤儿设置键。
  */
+import type { SqliteDriverPort } from '@jingluo/infrastructure/storage/sqlite'
+import { tableSchemaVersion } from '@jingluo/infrastructure/storage/sqlite/dbSchema'
+
 import {
   jsonCodec,
   restoreDefault as restoreDefaultSetting,
   type SettingSpec,
   type SettingsDeps,
 } from '../../../../../src/features/settings/index.js'
+import { backgroundMime, ChatBackgroundError, MAX_BACKGROUND_BYTES, type RasterMime } from './defaultChatBackground.js'
 
 export type SessionBackgroundStyle = 'default' | 'mountain' | 'sunset' | 'forest' | 'aurora' | 'custom'
 
@@ -73,20 +77,106 @@ export const sessionBackgroundSpec = (sessionId: string): SettingSpec<SessionBac
   owner: 'settings',
 })
 
+/** 自定义背景图的二进制载荷：Web 用 `Blob`，原生 Hermes 直接传 `Uint8Array`。 */
+export type SessionBackgroundImageData = Blob | Uint8Array
+
+export type SessionBackgroundPreviewMedia = {
+  preparePreview(bytes: Uint8Array, mime: RasterMime): Promise<{ readonly uri: string; release(): void }>
+}
+
 /**
  * 自定义图片的存放后端（#184 B 半）。键 = `chat-session-bg.<会话id>`，每会话至多一张。
- * 默认后端 = Web 的 IndexedDB `appAssets`（与全局默认背景同库）；没有 IndexedDB 的宿主（原生）**没有后端**：
- * 原生缺图片压缩库（`expo-image-manipulator` 未装），写入如实抛错，读回 `null`，不编假图。
- * 测试 / 别的宿主用 `setSessionBackgroundImageBackend` 换后端。
+ * 默认后端 = Web 的 IndexedDB `appAssets`；原生宿主在 `productionAssembly` 中装配 SQLite `app_assets` 后端；
+ * 未装配存储后端的裸宿主写入如实抛错，读回 `null`。
  */
 export interface SessionBackgroundImageBackend {
-  put(key: string, blob: Blob): Promise<void>
+  put(key: string, data: SessionBackgroundImageData): Promise<void>
   /** 读回可给 `<Image>` 的 uri；没有 = null */
   uriOf(key: string): Promise<string | null>
   delete(key: string): Promise<void>
+  dispose?(): void
 }
 
 export const sessionBackgroundImageKey = (sessionId: string): string => `chat-session-bg.${sessionId}`
+
+const toImageBytes = async (data: SessionBackgroundImageData): Promise<Uint8Array> => {
+  if (data instanceof Uint8Array) {
+    return data
+  }
+  if (ArrayBuffer.isView(data)) {
+    const view = data as ArrayBufferView
+    return new Uint8Array(view.buffer, view.byteOffset, view.byteLength)
+  }
+  if (typeof data === 'object' && data !== null && typeof (data as Blob).arrayBuffer === 'function') {
+    return new Uint8Array(await (data as Blob).arrayBuffer())
+  }
+  throw new ChatBackgroundError('invalid-image')
+}
+
+/**
+ * 原生宿主（Android / iOS）的 SQLite 会话背景图后端：
+ * 复用 `app_assets` 表按 `chat-session-bg.<sessionId>` 存储压缩后的 JPEG 字节，
+ * 读侧通过注入的 `media.preparePreview` 落地为缓存目录 `file://` 预览句柄并自动回收旧副本。
+ */
+export const createSqliteSessionBackgroundImageBackend = (
+  driver: SqliteDriverPort,
+  now: () => number,
+  media: SessionBackgroundPreviewMedia,
+): SessionBackgroundImageBackend => {
+  const previews = new Map<string, { readonly uri: string; release(): void }>()
+  const releaseKey = (key: string): void => {
+    const previous = previews.get(key)
+    if (previous !== undefined) {
+      previews.delete(key)
+      previous.release()
+    }
+  }
+
+  return {
+    async put(key, data) {
+      const bytes = await toImageBytes(data)
+      if (bytes.byteLength === 0) throw new ChatBackgroundError('invalid-image')
+      if (bytes.byteLength > MAX_BACKGROUND_BYTES) throw new ChatBackgroundError('too-large')
+      const mime = backgroundMime(bytes)
+      const statement = await driver.prepare(`INSERT INTO app_assets (key, bytes, mime_type, updated_at, schema_version)
+        VALUES (?, ?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET
+          bytes = excluded.bytes, mime_type = excluded.mime_type, updated_at = excluded.updated_at,
+          schema_version = excluded.schema_version`)
+      await statement.run([key, bytes, mime, now(), tableSchemaVersion('app_assets')])
+      releaseKey(key)
+    },
+    async uriOf(key) {
+      const row = await (await driver.prepare(
+        'SELECT CASE WHEN length(bytes) <= ? THEN bytes ELSE NULL END AS bytes, mime_type FROM app_assets WHERE key = ?',
+      )).get([MAX_BACKGROUND_BYTES, key])
+      if (row === undefined) {
+        releaseKey(key)
+        return null
+      }
+      if (!(row.bytes instanceof Uint8Array) || row.bytes.byteLength === 0) {
+        throw new ChatBackgroundError('too-large')
+      }
+      const mime = backgroundMime(row.bytes)
+      if (row.mime_type !== mime && row.mime_type !== '' && row.mime_type !== 'application/octet-stream') {
+        throw new ChatBackgroundError('invalid-image')
+      }
+      const next = await media.preparePreview(row.bytes, mime)
+      releaseKey(key)
+      previews.set(key, next)
+      return next.uri
+    },
+    async delete(key) {
+      releaseKey(key)
+      await (await driver.prepare('DELETE FROM app_assets WHERE key = ?')).run([key])
+    },
+    dispose() {
+      for (const preview of previews.values()) {
+        preview.release()
+      }
+      previews.clear()
+    },
+  }
+}
 
 const webBackend = (): SessionBackgroundImageBackend => {
   const urls = new Map<string, string>()
@@ -99,7 +189,8 @@ const webBackend = (): SessionBackgroundImageBackend => {
   }
   const db = () => import('../../../../../src/services/chat/db.js')
   return {
-    put: async (key, blob) => {
+    put: async (key, data) => {
+      const blob = data instanceof Uint8Array ? new Blob([data.slice()], { type: 'image/jpeg' }) : data
       await (await db()).saveAppAsset(key, blob)
       revoke(key)
     },
@@ -117,6 +208,12 @@ const webBackend = (): SessionBackgroundImageBackend => {
       await (await db()).deleteAppAsset(key)
       revoke(key)
     },
+    dispose: () => {
+      for (const url of urls.values()) {
+        URL.revokeObjectURL(url)
+      }
+      urls.clear()
+    },
   }
 }
 
@@ -129,15 +226,18 @@ const backend = (): SessionBackgroundImageBackend | null => {
 }
 /** 换后端（测试 / 宿主装配）；传 `undefined` 恢复按宿主自动选择 */
 export const setSessionBackgroundImageBackend = (next: SessionBackgroundImageBackend | null | undefined): void => {
+  if (imageBackend !== undefined && imageBackend !== null && imageBackend !== next) {
+    imageBackend.dispose?.()
+  }
   imageBackend = next
 }
 
-export const writeSessionBackgroundImage = async (sessionId: string, blob: Blob): Promise<void> => {
+export const writeSessionBackgroundImage = async (sessionId: string, data: SessionBackgroundImageData): Promise<void> => {
   const target = backend()
   if (target === null) {
     throw new Error('当前宿主没有会话背景图的存储后端')
   }
-  await target.put(sessionBackgroundImageKey(sessionId), blob)
+  await target.put(sessionBackgroundImageKey(sessionId), data)
 }
 /** 缺图 / 读失败 / 无后端一律 `null`（降级，不抛） */
 export const readSessionBackgroundImageUri = async (sessionId: string): Promise<string | null> => {

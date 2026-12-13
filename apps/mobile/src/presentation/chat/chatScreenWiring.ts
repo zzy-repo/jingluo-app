@@ -325,6 +325,12 @@ export interface RichChatHandlers {
 
   subscribeAttachments(listener: () => void): () => void
 
+  getEditAttachments(): readonly RichAttachmentItem[]
+
+  setEditAttachments(next: readonly RichAttachmentItem[]): void
+
+  subscribeEditAttachments(listener: () => void): () => void
+
   getProviderKind(): string
 
   setProviderKind(providerKind: string): void
@@ -340,6 +346,22 @@ export interface RichChatHandlers {
     readonly text: string
     readonly session?: Session | null
     readonly beforeSettles?: PresentationWaiter
+    readonly attachments?: readonly RichAttachmentItem[]
+    readonly budget?: ContextBudget
+    readonly providerKind?: string
+  }): Promise<RoundResultView & { readonly plan?: ContextInjectionPlan; readonly gate?: GateResult }>
+
+  editWithAttachments(input: {
+    readonly sessionId: string
+    readonly session?: Session | null
+    readonly messageId: string
+    readonly content: string
+    readonly streamRoundId?: string
+    readonly billingRoundId?: string
+    readonly attempt?: number
+    readonly cancellation?: Cancellation
+    readonly beforeSettles?: PresentationWaiter
+    readonly onInitialPersisted?: (session: Session, replyId: string) => void
     readonly attachments?: readonly RichAttachmentItem[]
     readonly budget?: ContextBudget
     readonly providerKind?: string
@@ -393,6 +415,13 @@ export const createRichChatHandlers = (
   const updateAttachments = (next: readonly RichAttachmentItem[]): void => {
     attachments = next
     for (const listener of attachmentListeners) listener()
+  }
+  let editAttachments: readonly RichAttachmentItem[] = []
+  const editAttachmentListeners = new Set<() => void>()
+  const updateEditAttachments = (next: readonly RichAttachmentItem[]): void => {
+    if (editAttachments.length === 0 && next.length === 0) return
+    editAttachments = next
+    for (const listener of editAttachmentListeners) listener()
   }
   let dynamicProviderKind: string | null = null
 
@@ -477,6 +506,19 @@ export const createRichChatHandlers = (
     subscribeAttachments(listener): () => void {
       attachmentListeners.add(listener)
       return () => { attachmentListeners.delete(listener) }
+    },
+
+    getEditAttachments(): readonly RichAttachmentItem[] {
+      return editAttachments
+    },
+
+    setEditAttachments(next: readonly RichAttachmentItem[]): void {
+      updateEditAttachments([...next])
+    },
+
+    subscribeEditAttachments(listener): () => void {
+      editAttachmentListeners.add(listener)
+      return () => { editAttachmentListeners.delete(listener) }
     },
 
     getProviderKind(): string {
@@ -693,6 +735,209 @@ export const createRichChatHandlers = (
         ...(input.budget === undefined ? {} : { budget: input.budget }),
       })
       return { ...sent, remainingAttachments: remaining }
+    },
+
+    async editWithAttachments(input): Promise<
+      RoundResultView & { readonly plan?: ContextInjectionPlan; readonly gate?: GateResult }
+    > {
+      const activeAttachments = input.attachments ?? editAttachments
+      const providerKind =
+        input.providerKind === undefined ? readProviderKind() : normalizeProviderKind(input.providerKind)
+      const drafts = activeAttachments.map(toDraftAttachment)
+      const gate = gateAttachmentSend({ providerKind, drafts })
+      if (!gate.allowed) {
+        const first = gate.blocked[0]
+        return {
+          ...roundFailure(
+            first?.code ?? 'official-no-document-attachment',
+            first?.label ?? '当前渠道不支持所选文档附件，请先移除再发送'
+          ),
+          gate,
+        }
+      }
+
+      const documentAttachments = activeAttachments
+        .filter((item) => (item.kind ?? 'document') === 'document')
+        .map(toContextAttachment)
+      const built = buildAttachmentContext({
+        text: input.content,
+        attachments: documentAttachments,
+        budget: input.budget ?? options.attachmentBudget,
+      })
+      const unsendableDoc = built.plan.dropped.find(
+        (item) => item.reason === 'empty-text' || item.reason === 'budget-exhausted' || item.reason === 'unavailable',
+      )
+      if (documentAttachments.length > 0 && unsendableDoc !== undefined) {
+        if (unsendableDoc.reason === 'empty-text') {
+          return { ...roundFailure('attachment-empty-text', translateUntrusted('chat.attachment.error.emptyText')), plan: built.plan, gate }
+        }
+        if (unsendableDoc.reason === 'budget-exhausted') {
+          return { ...roundFailure('attachment-budget-exhausted', translateUntrusted('chat.attachment.error.budgetExhausted')), plan: built.plan, gate }
+        }
+        return { ...roundFailure('attachment-unavailable', translateUntrusted('chat.attachment.error.unreadable')), plan: built.plan, gate }
+      }
+      if (documentAttachments.length > 0 && built.plan.pending.length > 0) {
+        return { ...roundFailure('attachment-not-ready', '文档还在解析中，请稍候再发送'), plan: built.plan, gate }
+      }
+      const newFiles: readonly SendFileInput[] = activeAttachments
+        .map((item) => item.file)
+        .filter((file): file is SendFileInput => file !== undefined)
+
+      const images = activeAttachments.filter((item) => item.kind === 'image')
+      const prepare = async (canWrite: () => boolean): Promise<(RoundResultView & { plan?: ContextInjectionPlan; gate?: GateResult }) | undefined> => {
+        try {
+          recordAction('nav', 'upload-attachment', {
+            count: activeAttachments.length,
+            ...buildMeta({ flow: 'chat', stage: 'chat.upload', attempt: 1, status: 'ok' }),
+          })
+        } catch {}
+        if (images.length > 0) {
+          try {
+            const attachmentStore = container.ports.features.attachments.port
+            const seenImageIds = new Set<string>()
+            for (const { file, imageBytes, sha256 } of images) {
+              if (file === undefined || imageBytes === undefined || sha256 === undefined) continue
+              if (seenImageIds.has(file.id)) continue
+              seenImageIds.add(file.id)
+              const meta = await attachmentStore.readMeta(file.id)
+              if (!canWrite()) return
+              const existingOriginal = await attachmentStore.readOriginal(file.id).catch(() => undefined)
+              if (!canWrite()) return
+              const needsOriginalWrite =
+                existingOriginal === undefined || existingOriginal.byteLength !== imageBytes.byteLength
+              if (meta === undefined || meta.sha256 !== sha256 || needsOriginalWrite) {
+                await attachmentStore.writeMeta({
+                  id: file.id,
+                  name: file.name,
+                  size: file.size,
+                  mimeType: file.mimeType,
+                  sha256,
+                })
+                if (!canWrite()) return
+              }
+              if (needsOriginalWrite) {
+                await attachmentStore.writeOriginal(file.id, imageBytes)
+                if (!canWrite()) return
+              }
+            }
+          } catch (error) {
+            const reason = recordUploadError('image prepare failed', error)
+            return { ...roundFailure('attachment-image-store-failed', `图片保存失败：${reason}`), gate }
+          }
+        }
+
+        try {
+          const persistable = activeAttachments.flatMap((item) =>
+            item.file === undefined || item.text === undefined || (item.kind ?? 'document') !== 'document'
+              ? []
+              : [{
+                  id: item.file.id,
+                  name: item.file.name,
+                  mimeType: item.file.mimeType,
+                  size: item.file.size,
+                  sha256: item.sha256 ?? '',
+                  text: item.text,
+                  ...(item.parserVersion === undefined ? {} : { parserVersion: item.parserVersion }),
+                }]
+          )
+          if (persistable.length > 0) {
+            if (!canWrite()) return
+            await persistAttachmentTexts(container.ports.features.attachments.port, persistable)
+            if (!canWrite()) return
+          }
+        } catch (error) {
+          const reason = recordUploadError('attachment prepare failed', error)
+          return {
+            ...roundFailure('attachment-text-store-failed', `附件正文保存失败：${reason}`),
+            plan: built.plan,
+            gate,
+          }
+        }
+        return undefined
+      }
+
+      const attachmentLeases: (() => void)[] = []
+      for (const item of activeAttachments) {
+        if (item.file?.id !== undefined) {
+          attachmentLeases.push(acquireInFlightAttachment(item.file.id))
+        }
+      }
+      try {
+        if (images.length > 0) {
+          if (images.some((item) => item.status === 'parsing')) {
+            return { ...roundFailure('attachment-image-not-ready', '图片正在处理中，请稍候再发送'), plan: built.plan, gate }
+          }
+          if (images.some((item) => item.imageBytes === undefined || item.file === undefined || item.sha256 === undefined)) {
+            return { ...roundFailure('attachment-image-not-ready', '图片原件不可用，请移除该图片或重新选择原件'), plan: built.plan, gate }
+          }
+          if (images.reduce((sum, item) => sum + (item.imageBytes?.length ?? 0), 0) > MAX_RESPONSES_ROUND_IMAGE_BYTES) {
+            return { ...roundFailure('attachment-images-too-large', '图片总大小超出当前请求限制'), plan: built.plan, gate }
+          }
+          const canSend = await container.ports.readResponsesImageCapability?.().catch(() => false)
+          if (input.cancellation?.cancelled) throw new RoundInterrupted('附件准备', true)
+          if (canSend !== true) return { ...roundFailure('attachment-image-unsupported', '当前渠道不支持发送图片，请移除图片后再发'), plan: built.plan, gate }
+        }
+        const preparationFailure = await withinRoundStage('附件准备', prepare, input.cancellation)
+        if (preparationFailure !== undefined) return { ...preparationFailure, plan: built.plan, gate }
+        if (input.cancellation?.cancelled) throw new RoundInterrupted('附件准备', true)
+
+        const store = container.ports.features.sessions.store
+        const baseSession =
+          input.session !== undefined && input.session !== null && input.session.id === input.sessionId
+            ? input.session
+            : (sessionAccess?.getCurrent()?.id === input.sessionId
+                ? sessionAccess.getCurrent()!
+                : await store.loadSession(input.sessionId))
+        const targetMsg = baseSession?.messages.find((message) => message.id === input.messageId)
+        const previousFiles: readonly SendFileInput[] = targetMsg?.role === 'user'
+          ? targetMsg.files.map((file) => ({ ...file, serverId: file.serverId ?? '' }))
+          : []
+        const seenIds = new Set(previousFiles.map((file) => file.id))
+        const mergedFiles: readonly SendFileInput[] = [
+          ...previousFiles,
+          ...newFiles.filter((file) => {
+            if (seenIds.has(file.id)) return false
+            seenIds.add(file.id)
+            return true
+          }),
+        ]
+
+        const sentDrafts = new Set(activeAttachments.filter((item) => item.file !== undefined))
+        const result = await container.features.chat.edit({
+          sessionId: input.sessionId,
+          ...(baseSession == null ? {} : { session: baseSession }),
+          messageId: input.messageId,
+          content: input.content,
+          files: mergedFiles,
+          ...(input.streamRoundId === undefined ? {} : { streamRoundId: input.streamRoundId }),
+          ...(input.billingRoundId === undefined ? {} : { billingRoundId: input.billingRoundId }),
+          ...(input.attempt === undefined ? {} : { attempt: input.attempt }),
+          ...(input.beforeSettles === undefined ? {} : { beforeSettles: input.beforeSettles }),
+          onInitialPersisted: ({ session, reply }) => {
+            const next = editAttachments.filter((item) => !sentDrafts.has(item))
+            if (next.length !== editAttachments.length) updateEditAttachments(next)
+            sessionAccess?.setCurrent(session)
+            input.onInitialPersisted?.(session, reply.id)
+          },
+        })
+        if (!result.ok) {
+          return { ...roundFailure(result.error.code, result.error.message), plan: built.plan, gate }
+        }
+        return { ...syncRound(result.value), plan: built.plan, gate }
+      } catch (error) {
+        if (error instanceof RoundInterrupted) {
+          return { ...roundFailure(error.stopped ? 'chat-round-stopped' : 'chat-attachment-timeout', error.message), plan: built.plan, gate }
+        }
+        return {
+          ...roundFailure('chat-transport-failed', error instanceof Error ? error.message : String(error)),
+          plan: built.plan,
+          gate,
+        }
+      } finally {
+        while (attachmentLeases.length > 0) {
+          attachmentLeases.pop()?.()
+        }
+      }
     },
   }
 }
@@ -1198,12 +1443,17 @@ export const createChatScreenPorts = (
     resolveImagePreview: createMessageImagePreviewResolver(
       (id) => container.features.attachments.resolve(id),
       container.platform === 'web',
-      (id) => rich.getAttachments().find((item) => item.file?.id === id)?.imageBytes,
+      (id) =>
+        rich.getAttachments().find((item) => item.file?.id === id)?.imageBytes ??
+        rich.getEditAttachments().find((item) => item.file?.id === id)?.imageBytes,
       container.features.attachments,
     ),
     // 发送中的提问可立即使用草稿图片；草稿清除后由附件仓库接手。
     hasPendingFiles: () => rich.getAttachments().some((item) => item.file !== undefined),
     subscribePendingFiles: (listener) => rich.subscribeAttachments(listener),
+    hasPendingEditFiles: () => rich.getEditAttachments().some((item) => item.file !== undefined),
+    subscribePendingEditFiles: (listener) => rich.subscribeEditAttachments(listener),
+    clearPendingEditFiles: () => rich.setEditAttachments([]),
     subscribeSessionMeta: (listener) => {
       if (sessionMetaListeners.size === 0) {
         const unsubCache = subscribeCachedSessionMeta(container, (event) => {
@@ -1238,6 +1488,7 @@ export const createChatScreenPorts = (
       resettingDraft = true
       try {
         rich.setAttachments([])
+        rich.setEditAttachments([])
       } finally {
         resettingDraft = false
       }
@@ -1589,8 +1840,66 @@ export const createChatScreenPorts = (
         return { ok: true, session: selected.value }
       },
 
-      edit: (input) =>
-        runSessionRound(input.streamRoundId, '还没有会话，无法修改提问', (sessionId) =>
+      edit: async (input) => {
+        if (rich.getEditAttachments().length > 0) {
+          if (current === null) {
+            return { ok: false, code: 'chat-no-session', message: '还没有会话，无法修改提问', retryable: false }
+          }
+          const sessionId = current.id
+          const cancellation = createRoundCancellation()
+          activeSend = cancellation
+          chatStreamBus.startRound?.(sessionId, input.streamRoundId)
+          try {
+            const view = await rich.editWithAttachments({
+              sessionId,
+              session: current,
+              messageId: input.messageId,
+              content: input.content,
+              streamRoundId: input.streamRoundId,
+              ...(input.billingRoundId === undefined ? {} : { billingRoundId: input.billingRoundId }),
+              ...(input.attempt === undefined ? {} : { attempt: input.attempt }),
+              ...(input.beforeSettles === undefined ? {} : { beforeSettles: input.beforeSettles }),
+              cancellation,
+              onInitialPersisted: (session, replyId) => {
+                updateCurrent(session)
+                input.onInitialPersisted?.(session, replyId)
+              },
+            })
+            const overrideText = stoppedOverrides.get(input.streamRoundId)
+            if (view.ok && overrideText !== undefined) {
+              stoppedOverrides.delete(input.streamRoundId)
+              const clampedSession: Session = {
+                ...view.session,
+                messages: view.session.messages.map((message) =>
+                  message.id === view.replyId && message.role === 'assistant'
+                    ? {
+                        ...message,
+                        status: 'stopped',
+                        blocks: clampReplyBlocks(message.blocks, overrideText) as typeof message.blocks,
+                      }
+                    : message,
+                ),
+              }
+              updateCurrent(clampedSession)
+              try {
+                const store = container.ports.features.sessions.store
+                if (typeof store.saveRoundChanges === 'function') {
+                  await store.saveRoundChanges(clampedSession, view.replyId)
+                } else {
+                  await store.saveSession(clampedSession)
+                }
+              } catch {}
+              return { ...view, text: overrideText, status: 'stopped', session: clampedSession }
+            }
+            return view
+          } finally {
+            cancellation.dispose()
+            if (activeSend === cancellation) activeSend = undefined
+            chatStreamBus.finishRound?.(sessionId, input.streamRoundId)
+            completedRounds.delete(input.streamRoundId)
+          }
+        }
+        return runSessionRound(input.streamRoundId, '还没有会话，无法修改提问', (sessionId) =>
           container.features.chat.edit({
             sessionId,
             ...(current !== null && current.id === sessionId ? { session: current } : {}),
@@ -1604,7 +1913,8 @@ export const createChatScreenPorts = (
               updateCurrent(session)
               input.onInitialPersisted?.(session, reply.id)
             },
-          })),
+          }))
+      },
     },
   }
 }

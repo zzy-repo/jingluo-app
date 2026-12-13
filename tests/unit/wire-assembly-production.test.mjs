@@ -1465,3 +1465,70 @@ test('⑤ built-in multi-turn continuation keeps X-Jingluo-Context-Version and B
     assert.equal(call.ownerHash, calls[0].ownerHash)
   }
 })
+
+test('⑥ S05 迁移保护点：老库含缺原件/脏摘要历史附件时不锁死启动，仍创建并校验真实保护点且完成 BLOB 迁出', async () => {
+  const { base, driver } = await createHost()
+  const originalBytes = utf8('2.0.2 legacy attachment bytes with stale meta')
+  const realSha256 = await sha256Hex(originalBytes)
+
+  // 1) 写入一条带两个附件引用的历史会话：
+  //    - att-dirty：file_objects.storage_path IS NULL 且 attachment_meta 的 size/sha256 与真实原件不符；
+  //    - att-missing：消息引用存在，但旧版隔离/缺失导致无 meta 且无 file_objects 原件。
+  const seedStore = createMobileSessionStore(driver)
+  await seedStore.saveSession({
+    id: 's-legacy-att',
+    title: '旧版带附件会话',
+    rootMessageId: 'm-u1',
+    createdAt: NOW,
+    updatedAt: NOW,
+    messages: [
+      {
+        id: 'm-u1',
+        role: 'user',
+        content: '查看附件',
+        createdAt: NOW,
+        files: [
+          { id: 'att-dirty', name: 'dirty.txt', size: 999999, isImage: false, mimeType: 'text/plain' },
+          { id: 'att-missing', name: 'quarantined.pdf', size: 1234, isImage: false, mimeType: 'application/pdf' },
+        ],
+      },
+    ],
+  })
+  await (
+    await driver.prepare('UPDATE attachment_meta SET size = ?, payload = ? WHERE id = ?')
+  ).run([999999, JSON.stringify({ sha256: '0'.repeat(64) }), 'att-dirty'])
+  await (
+    await driver.prepare(
+      'INSERT INTO file_objects (attachment_id, sha256, byte_length, mime_type, bytes, storage_path, created_at) VALUES (?, ?, ?, ?, ?, NULL, ?)',
+    )
+  ).run(['att-dirty', '0'.repeat(64), 999999, 'text/plain', originalBytes, NOW])
+
+  const events = []
+  const env = await assembly.assembleFullMobileEnvironment({
+    ...base,
+    platform: 'android',
+    onWireEvent: (event, fields) => events.push({ event, fields }),
+  })
+
+  // 启动必须成功，并真实创建并校验保护点
+  const protectionEvent = events.find((e) => e.event === 'migration:protection')
+  assert.ok(protectionEvent?.fields?.checkpointId, '必须真实创建保护点并产出 checkpointId')
+  const points = await env.ports.features.dataProtection.catalog.list()
+  const verified = points.find((p) => p.id === protectionEvent.fields.checkpointId)
+  assert.ok(verified && verified.valid === true && verified.state === 'committed', '保护点必须独立校验通过')
+
+  // att-dirty 必须完成 CAS 迁出并纠正投影列，且旧 BLOB 保持不变
+  const row = await (
+    await driver.prepare('SELECT storage_path, sha256, byte_length, bytes FROM file_objects WHERE attachment_id = ?')
+  ).get(['att-dirty'])
+  assert.ok(typeof row.storage_path === 'string' && row.storage_path.length > 0, 'storage_path 必须已落库')
+  assert.equal(row.sha256, realSha256, 'sha256 必须以真实原件为准纠正')
+  assert.equal(row.byte_length, originalBytes.byteLength, 'byte_length 必须以真实原件为准纠正')
+  assert.deepEqual(Buffer.from(row.bytes), Buffer.from(originalBytes), '旧 BLOB 兼容期内绝不动一个字节')
+
+  // 对照：普通全量备份 guard 仍保持严格校验（缺原件时继续拒绝生成不完整常规备份）
+  await assert.rejects(
+    () => env.ports.features.dataProtection.guard(async () => 'should-not-run'),
+    /快照缺项|没有元数据|原件字节缺失/,
+  )
+})

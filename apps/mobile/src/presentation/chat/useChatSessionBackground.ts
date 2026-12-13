@@ -4,6 +4,7 @@ import {
   BACKGROUND_DEFAULT_BLUR,
   BACKGROUND_DEFAULT_OPACITY,
   isDefaultBackground,
+  type SessionBackgroundImageData,
   type SessionBackgroundStyle,
   type SessionBackgroundValue,
 } from '../../shell/adapters/sessionBackground.js'
@@ -14,6 +15,60 @@ export type SessionBackgroundDraft = {
   readonly style: SessionBackgroundStyle
   readonly opacity: number
   readonly blur: number
+}
+
+export type PickedSessionBackgroundImage = {
+  readonly data: SessionBackgroundImageData
+  readonly previewUri: string | null
+  readonly releasePreview?: () => void
+}
+
+export type SessionBackgroundPickResult = SessionBackgroundImageData | PickedSessionBackgroundImage
+
+type DraftImageState = {
+  readonly data: SessionBackgroundImageData
+  readonly uri: string | null
+  readonly release?: () => void
+}
+
+const isPickedImageDescriptor = (value: SessionBackgroundPickResult): value is PickedSessionBackgroundImage =>
+  typeof value === 'object' &&
+  value !== null &&
+  !(value instanceof Uint8Array) &&
+  'data' in value &&
+  'previewUri' in value
+
+const normalizePickedImage = (picked: SessionBackgroundPickResult): DraftImageState => {
+  if (isPickedImageDescriptor(picked)) {
+    return {
+      data: picked.data,
+      uri: picked.previewUri,
+      ...(picked.releasePreview === undefined ? {} : { release: picked.releasePreview }),
+    }
+  }
+  if (
+    !(picked instanceof Uint8Array) &&
+    typeof URL !== 'undefined' &&
+    typeof URL.createObjectURL === 'function'
+  ) {
+    try {
+      const uri = URL.createObjectURL(picked)
+      return {
+        data: picked,
+        uri,
+        release: () => {
+          try {
+            URL.revokeObjectURL(uri)
+          } catch {
+            // ignore revoke faults
+          }
+        },
+      }
+    } catch {
+      // React Native URL polyfill throws when BLOB_URL_PREFIX is null; degrade cleanly without failing upload.
+    }
+  }
+  return { data: picked, uri: null }
 }
 
 const DEFAULT_DRAFT: SessionBackgroundDraft = Object.freeze({
@@ -36,7 +91,7 @@ export type UseChatSessionBackgroundInput = {
     | 'removeSessionBackgroundImage'
   > | null
 
-  readonly pickImage?: () => Promise<Blob | null>
+  readonly pickImage?: () => Promise<SessionBackgroundPickResult | null>
 
   readonly sessionId: string | null
 
@@ -73,19 +128,37 @@ export const useChatSessionBackground = (input: UseChatSessionBackgroundInput): 
   const [applied, setApplied] = useState<SessionBackgroundValue | null>(null)
   const [draft, setDraft] = useState<SessionBackgroundDraft>(DEFAULT_DRAFT)
   const [appliedImageUri, setAppliedImageUri] = useState<string | null>(null)
-  const [draftImage, setDraftImage] = useState<{ readonly blob: Blob; readonly uri: string | null } | null>(null)
+  const [draftImage, setDraftImage] = useState<DraftImageState | null>(null)
+  const draftImageRef = useRef<DraftImageState | null>(null)
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState<'failed' | null>(null)
   // 防「读回来时已经换了会话」的串台：每次读都带自己的会话 id，落地前比对
   const currentIdRef = useRef<string | null>(sessionId)
   currentIdRef.current = sessionId
 
+  const replaceDraftImage = useCallback((next: DraftImageState | null): void => {
+    const previous = draftImageRef.current
+    draftImageRef.current = next
+    if (previous !== null && previous !== next) {
+      previous.release?.()
+    }
+    setDraftImage(next)
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      const remaining = draftImageRef.current
+      draftImageRef.current = null
+      remaining?.release?.()
+    }
+  }, [])
+
   useEffect(() => {
     // 先清掉上一个会话的背景，读回来之前不许带着它画
     setApplied(null)
     setDraft(DEFAULT_DRAFT)
     setAppliedImageUri(null)
-    setDraftImage(null)
+    replaceDraftImage(null)
     setStatus(null)
     if (sessionId === null || ports === null) {
       return undefined
@@ -117,7 +190,7 @@ export const useChatSessionBackground = (input: UseChatSessionBackgroundInput): 
     return () => {
       alive = false
     }
-  }, [ports, sessionId, nonce])
+  }, [ports, sessionId, nonce, replaceDraftImage])
 
   const patch = useCallback((next: Partial<SessionBackgroundDraft>): void => {
     setStatus(null)
@@ -136,10 +209,8 @@ export const useChatSessionBackground = (input: UseChatSessionBackgroundInput): 
         if (currentIdRef.current === sessionId) {
           setApplied(null)
           setDraft(DEFAULT_DRAFT)
-        }
-        if (currentIdRef.current === sessionId) {
           setAppliedImageUri(null)
-          setDraftImage(null)
+          replaceDraftImage(null)
         }
       } else {
         const value: SessionBackgroundValue = { style: draft.style, opacity: draft.opacity, blur: draft.blur }
@@ -151,7 +222,7 @@ export const useChatSessionBackground = (input: UseChatSessionBackgroundInput): 
           }
           if (draftImage !== null) {
             // 先写图再写键：图写失败时键不动，不会出现「键指向没有的图」
-            await ports.writeSessionBackgroundImage(sessionId, draftImage.blob)
+            await ports.writeSessionBackgroundImage(sessionId, draftImage.data)
             imageUri = await ports.readSessionBackgroundImage(sessionId)
           }
         }
@@ -164,7 +235,7 @@ export const useChatSessionBackground = (input: UseChatSessionBackgroundInput): 
         if (currentIdRef.current === sessionId) {
           setApplied(value)
           setAppliedImageUri(draft.style === 'custom' ? imageUri : null)
-          setDraftImage(null)
+          replaceDraftImage(null)
         }
       }
       return true
@@ -174,7 +245,7 @@ export const useChatSessionBackground = (input: UseChatSessionBackgroundInput): 
     } finally {
       setBusy(false)
     }
-  }, [ports, sessionId, busy, draft, draftImage, appliedImageUri])
+  }, [ports, sessionId, busy, draft, draftImage, appliedImageUri, replaceDraftImage])
 
   const reset = useCallback(async (): Promise<boolean> => {
     if (ports === null || sessionId === null || busy) {
@@ -188,7 +259,7 @@ export const useChatSessionBackground = (input: UseChatSessionBackgroundInput): 
         setApplied(null)
         setDraft(DEFAULT_DRAFT)
         setAppliedImageUri(null)
-        setDraftImage(null)
+        replaceDraftImage(null)
       }
       return true
     } catch {
@@ -197,7 +268,7 @@ export const useChatSessionBackground = (input: UseChatSessionBackgroundInput): 
     } finally {
       setBusy(false)
     }
-  }, [ports, sessionId, busy])
+  }, [ports, sessionId, busy, replaceDraftImage])
 
   const pickImage = input.pickImage
   const upload = useCallback(async (): Promise<void> => {
@@ -206,22 +277,17 @@ export const useChatSessionBackground = (input: UseChatSessionBackgroundInput): 
     }
     setStatus(null)
     try {
-      const blob = await pickImage()
-      if (blob === null) {
+      const picked = await pickImage()
+      if (picked === null) {
         return // 取消不是错误
       }
-      const uri = typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function' ? URL.createObjectURL(blob) : null
-      setDraftImage((old) => {
-        if (old?.uri != null) {
-          URL.revokeObjectURL(old.uri)
-        }
-        return { blob, uri }
-      })
+      const nextDraft = normalizePickedImage(picked)
+      replaceDraftImage(nextDraft)
       setDraft((current) => ({ ...current, style: 'custom' }))
     } catch {
       setStatus('failed')
     }
-  }, [pickImage, busy])
+  }, [pickImage, busy, replaceDraftImage])
 
   return {
     applied,
@@ -239,13 +305,13 @@ export const useChatSessionBackground = (input: UseChatSessionBackgroundInput): 
     revertDraft: () => {
       setStatus(null)
       setDraft(draftOf(applied))
-      setDraftImage(null)
+      replaceDraftImage(null)
     },
     clearLocal: () => {
       setApplied(null)
       setDraft(DEFAULT_DRAFT)
       setAppliedImageUri(null)
-      setDraftImage(null)
+      replaceDraftImage(null)
     },
   }
 }

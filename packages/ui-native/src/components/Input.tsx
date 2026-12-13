@@ -39,6 +39,7 @@ import { StyleSheet, TextInput, useWindowDimensions } from 'react-native'
 import { TEST_IDS } from '../testIDs.js'
 import { useTokens } from '../theme/useTokens.js'
 import { useUiTheme } from '../theme/useTokens.js'
+import { liquidGlassRimStyle } from './GlassSurface.js'
 import { AppText } from './Text.js'
 
 /** `card` = 聊天输入卡（24 圆角 / 白底 / 60 两行高）；`field` = 普通单行输入（10 圆角 / 36 高） */
@@ -115,7 +116,7 @@ export function Input(props: InputProps) {
         placeholderTextColor={isCard ? tokens.color.labelCaption : tokens.color.textMuted}
         /* 旧版 `ChatInput.module.css:236` 聊天输入区 `caret-color: var(--dsw-alias-brand-text)`；
          * RN 的 `cursorColor` 对应 caret-color，只给 card 档，单行表单沿用默认。 */
-        cursorColor={isCard ? tokens.color.brandText : undefined}
+        cursorColor={isCard ? (isLiquidGlass ? tokens.color.text : tokens.color.brandText) : undefined}
         maxLength={props.maxLength}
         multiline={props.multiline}
         editable={props.editable}
@@ -142,12 +143,16 @@ export function Input(props: InputProps) {
             /* card 走旧版 issue #47「无边设计」：`ChatInput.module.css:12-14` 只有 `background: var(--dsw-alias-bg-skeleton)`
              * 与圆角，**没有 border** → 无描边 + `inputFill`；field 仍是 `OursServices.module.css:204-214` 的 1px 描边 + 白底。
              * 错误态永远保留描边（红边是把 `borderColor` 染红，边没了就什么都看不见）。 */
-            borderWidth: isLiquidGlass ? (invalid ? 1 : (!isCard ? StyleSheet.hairlineWidth : 0)) : (invalid || !isCard ? 1 : 0),
-            borderColor: invalid
-              ? tokens.color.danger
-              : focused && !isCard
-                ? tokens.color.accent
-                : (isLiquidGlass && !isCard ? (isDark ? 'rgba(216, 230, 255, 0.15)' : 'rgba(15, 23, 42, 0.09)') : 'transparent'),
+            ...(isLiquidGlass && !isCard
+              ? liquidGlassRimStyle(isDark, invalid ? 'danger' : 'field', {
+                  focused,
+                  borderWidth: invalid ? 1 : StyleSheet.hairlineWidth,
+                  borderColor: invalid ? tokens.color.danger : undefined,
+                })
+              : {
+                  borderWidth: invalid || !isCard ? 1 : 0,
+                  borderColor: invalid ? tokens.color.danger : focused && !isCard ? tokens.color.accent : 'transparent',
+                }),
             /* `.wrapper` 底色 `--dsw-alias-bg-skeleton`（`:14`），聚焦换 `--dsw-alias-interactive-bg-active`
              * （`:20-22`）。RN 这里立即切换（组件内不做 Animated 插值，过渡见 ChatComposer 的 0.18s 版） */
             backgroundColor: isCard
@@ -157,8 +162,8 @@ export function Input(props: InputProps) {
               : !isLiquidGlass
                 ? tokens.color.bgSunken
                 : focused
-                  ? (isDark ? 'rgba(86, 134, 254, 0.12)' : 'rgba(57, 100, 254, 0.045)')
-                  : (isDark ? 'rgba(255, 255, 255, 0.06)' : 'rgba(255, 255, 255, 0.76)'),
+                  ? (isDark ? 'rgba(255, 255, 255, 0.098)' : '#ffffff')
+                  : (isDark ? 'rgba(255, 255, 255, 0.062)' : 'rgba(0, 0, 0, 0.042)'),
             color: tokens.color.text,
             fontSize: tokens.type.body.fontSize,
             // `:10` 输入区行高 = `--line-height: 24px`（不是正文的 28）；field 沿用正文行高

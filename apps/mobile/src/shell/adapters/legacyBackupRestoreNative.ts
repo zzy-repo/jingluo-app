@@ -6,6 +6,66 @@ import type { LegacyBackupRestorer } from './legacyBackupBootPort.js'
 import { migrateLegacySourceToMainOnNative } from './migrationBridgeSqlite.js'
 import type { SqliteDriverPort } from '@jingluo/infrastructure/storage/sqlite'
 
+export const LEGACY_FAILED_AUTO_BACKUP_KEY = 'jingluo.first-run.failed-auto-backup.v1'
+export const LEGACY_FAILED_AUTO_BACKUP_COOLDOWN_MS = 6 * 60 * 60_000
+
+export type FailedAutoBackupStore = {
+  readonly read: () => Promise<string | null>
+  readonly write: (value: string) => Promise<void>
+  readonly remove: () => Promise<void>
+}
+
+export type FailedAutoBackupRecord = {
+  readonly capturedAt: number
+  readonly archiveSha256: string
+  readonly attachmentsSha256: string | null
+  readonly buildId: string
+  readonly reason: string
+  readonly failedAt: number
+}
+
+const isDeterministicBackupFailure = (reason: string): boolean => {
+  if (reason === 'backup-session-count-mismatch') return true
+  if (!reason.startsWith('backup-import-')) return false
+  return reason !== 'backup-import-insufficient-space' && reason !== 'backup-import-interrupted'
+}
+
+const readFailedAutoBackup = async (store: FailedAutoBackupStore | undefined): Promise<FailedAutoBackupRecord | null> => {
+  if (store === undefined) return null
+  try {
+    const raw = await store.read()
+    if (typeof raw !== 'string' || raw.length === 0) return null
+    const parsed: unknown = JSON.parse(raw)
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null
+    const record = parsed as Record<string, unknown>
+    if (
+      typeof record.capturedAt !== 'number' ||
+      !Number.isSafeInteger(record.capturedAt) ||
+      record.capturedAt <= 0 ||
+      typeof record.archiveSha256 !== 'string' ||
+      record.archiveSha256.length === 0 ||
+      (record.attachmentsSha256 !== null && typeof record.attachmentsSha256 !== 'string') ||
+      typeof record.buildId !== 'string' ||
+      typeof record.reason !== 'string' ||
+      typeof record.failedAt !== 'number' ||
+      !Number.isSafeInteger(record.failedAt) ||
+      record.failedAt <= 0
+    ) {
+      return null
+    }
+    return {
+      capturedAt: record.capturedAt,
+      archiveSha256: record.archiveSha256,
+      attachmentsSha256: record.attachmentsSha256,
+      buildId: record.buildId,
+      reason: record.reason,
+      failedAt: record.failedAt,
+    }
+  } catch {
+    return null
+  }
+}
+
 const unknown = (): TargetDatabaseState => ({ status: 'unknown', sessionCount: null, detail: '无法核验主库状态' })
 const countOf = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 const present = (count: number): TargetDatabaseState => count === 0
@@ -19,10 +79,43 @@ export const createNativeLegacyBackupRestore = (input: {
   scopeId: string
   openStage?: (options: { directory: string; databaseName: string }) => Promise<SqliteDriverPort>
   freeBytes?: () => Promise<number>
-}): LegacyBackupRestorer & { target: TargetDatabasePort } => {
+  onTargetPhase?: Parameters<typeof migrateLegacySourceToMainOnNative>[0]['onTargetPhase']
+  onTargetProgress?: Parameters<typeof migrateLegacySourceToMainOnNative>[0]['onTargetProgress']
+  failedBackupStore?: FailedAutoBackupStore
+  buildId?: string
+  now?: () => number
+  failedBackupCooldownMs?: number
+}): LegacyBackupRestorer & {
+  target: TargetDatabasePort
+  shouldAttemptAutoRestore: (capturedAt: number | null) => Promise<boolean>
+} => {
   const { directory, databaseName, native } = input
+  const clock = input.now ?? Date.now
+  const buildId = input.buildId ?? ''
+  const cooldownMs = Math.max(0, Math.floor(input.failedBackupCooldownMs ?? LEGACY_FAILED_AUTO_BACKUP_COOLDOWN_MS))
   const path = directory?.startsWith('/') === true && databaseName === 'jingluo-main.db'
     ? `${directory.replace(/\/+$/, '')}/${databaseName}` : undefined
+  const recordFailureIfDeterministic = async (
+    capturedAt: number,
+    archiveSha256: string,
+    attachmentsSha256: string | null,
+    reason: string,
+  ): Promise<void> => {
+    if (input.failedBackupStore === undefined || !isDeterministicBackupFailure(reason)) return
+    const record: FailedAutoBackupRecord = {
+      capturedAt,
+      archiveSha256,
+      attachmentsSha256,
+      buildId,
+      reason,
+      failedAt: clock(),
+    }
+    try {
+      await input.failedBackupStore.write(JSON.stringify(record))
+    } catch {
+      // Advisory backoff must never mask the primary restore outcome.
+    }
+  }
   const target: TargetDatabasePort = {
     inspect: async () => {
       if (path === undefined) return unknown()
@@ -47,6 +140,14 @@ export const createNativeLegacyBackupRestore = (input: {
   }
   return {
     target,
+    shouldAttemptAutoRestore: async (capturedAt) => {
+      if (capturedAt === null || !countOf(capturedAt) || capturedAt <= 0) return true
+      const failed = await readFailedAutoBackup(input.failedBackupStore)
+      if (failed === null) return true
+      if (failed.capturedAt !== capturedAt || failed.buildId !== buildId) return true
+      const nowMs = clock()
+      return !(nowMs >= failed.failedAt && nowMs - failed.failedAt < cooldownMs)
+    },
     canRestore: () => path !== undefined && native.inspectBackupRestoreTarget !== undefined &&
       native.createBackupRestoreStage !== undefined && native.publishBackupRestoreStage !== undefined &&
       native.discardBackupRestoreStage !== undefined,
@@ -59,6 +160,7 @@ export const createNativeLegacyBackupRestore = (input: {
       }
       if ((await target.inspect()).status !== 'absent') return { status: 'failed', reason: 'backup-target-not-absent' }
       const capturedAt = backup.backupTime.epochMs
+      const attachmentsSha256 = backup.summary.attachmentsSha256 ?? null
       let stage: string | undefined
       try {
         stage = await native.createBackupRestoreStage(path)
@@ -69,10 +171,20 @@ export const createNativeLegacyBackupRestore = (input: {
           const migration = await migrateLegacySourceToMainOnNative({
             driver, source: backup.source, settings: { readAll: async () => ({}) }, scopeId: input.scopeId,
             ...(input.freeBytes === undefined ? {} : { freeBytes: input.freeBytes }),
+            ...(input.onTargetPhase === undefined ? {} : { onTargetPhase: input.onTargetPhase }),
+            ...(input.onTargetProgress === undefined ? {} : { onTargetProgress: input.onTargetProgress }),
           })
-          if (migration.status !== 'migrated') return { status: 'failed', reason: `backup-import-${migration.status === 'already-migrated' ? 'unexpected-existing-stage' : migration.code}` }
+          if (migration.status !== 'migrated') {
+            const reason = `backup-import-${migration.status === 'already-migrated' ? 'unexpected-existing-stage' : migration.code}`
+            await recordFailureIfDeterministic(capturedAt, digest, attachmentsSha256, reason)
+            return { status: 'failed', reason }
+          }
           const sqliteCount = (await (await driver.prepare('SELECT count(*) AS n FROM sessions')).get())?.n
-          if (sqliteCount !== backup.counts.sessions) return { status: 'failed', reason: 'backup-session-count-mismatch' }
+          if (sqliteCount !== backup.counts.sessions) {
+            const reason = 'backup-session-count-mismatch'
+            await recordFailureIfDeterministic(capturedAt, digest, attachmentsSha256, reason)
+            return { status: 'failed', reason }
+          }
 
           // The reused import engine's progress is not a receipt for live legacy migration.
           // Remove its private working state and record only the point-in-time recovery.
@@ -86,13 +198,18 @@ export const createNativeLegacyBackupRestore = (input: {
               session_count INTEGER NOT NULL
             )`)
             await (await txn.prepare('INSERT INTO legacy_backup_recovery_v1 VALUES (1, ?, ?, ?, ?, ?)')).run([
-              backup.setId, digest, backup.summary.attachmentsSha256 ?? null, capturedAt, backup.counts.sessions,
+              backup.setId, digest, attachmentsSha256, capturedAt, backup.counts.sessions,
             ])
           })
         } finally {
           await driver.close()
         }
         await native.publishBackupRestoreStage(path, stage, SQLITE_DRIVER_USER_VERSION)
+        try {
+          await input.failedBackupStore?.remove()
+        } catch {
+          // Advisory cleanup only.
+        }
         return { status: 'restored', capturedAt, sessionCount: backup.counts.sessions, omittedAfterBackup: null }
       } catch {
         return { status: 'failed', reason: 'backup-publish-failed' }

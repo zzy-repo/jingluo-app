@@ -2,6 +2,7 @@ import { stageLegacyJson, type LegacyJsonStage } from './legacyIdbJsonStage.js'
 import { buildLegacyStagedReadHtml } from './legacyIdbStagedWebView.js'
 
 export const LEGACY_STAGED_WIRE_LIMITS = { frameBytes: 512 * 1024, totalBytes: 1024 * 1024 * 1024, frameCount: 4096 } as const
+export const LEGACY_STAGED_OPEN_TIMEOUT_MS = 10 * 60_000
 
 /** Native-only protocol consumer. The production array consumer must not opt in to this path. */
 export interface LegacyNativeStagedHandle {
@@ -85,7 +86,7 @@ export async function readAndConsumeStagedLegacy(
   let raw: unknown
   try {
     raw = await legacyStageStep('native-open', () => native.open({ ...source,
-      html: buildLegacyStagedReadHtml(source.dbName), timeoutMs: 5 * 60_000,
+      html: buildLegacyStagedReadHtml(source.dbName), timeoutMs: LEGACY_STAGED_OPEN_TIMEOUT_MS,
       maxBatchBytes: limits.frameBytes, maxHeaderBytes: limits.frameBytes,
       maxAccumulatedBytes: limits.totalBytes, maxBatchCount: limits.frameCount,
     }))

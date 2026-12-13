@@ -29,8 +29,10 @@ import {
   contentColumnStyle,
   IconChevronDownOutline14,
   IconCheckOutline16,
+  liquidGlassRimStyle,
   pickTokens,
   testId,
+  useGlassControlSheen,
   useTokens,
   useUiTheme,
 } from '@jingluo/ui-native'
@@ -116,9 +118,8 @@ const hintTextOf = (hint: ModelsHint, t: (key: string) => string, alignWired: bo
 const fieldSurfaceOf = (tokens: ReturnType<typeof useTokens>, isLiquidGlass: boolean) =>
   isLiquidGlass
     ? {
-        borderWidth: StyleSheet.hairlineWidth,
-        borderColor: tokens.scheme === 'dark' ? 'rgba(216, 230, 255, 0.15)' : 'rgba(15, 23, 42, 0.09)',
-        backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.065)' : 'rgba(255, 255, 255, 0.76)',
+        backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.062)' : 'rgba(0, 0, 0, 0.042)',
+        ...liquidGlassRimStyle(tokens.scheme === 'dark', 'field'),
       }
     : {
         borderColor: 'transparent',
@@ -185,6 +186,8 @@ const ConnectivityTest = (props: {
 }): ReactNode => {
   const tokens = useTokens()
   const isLiquidGlass = useUiTheme() === 'liquid-glass'
+  const isDark = tokens.scheme === 'dark'
+  const testSheen = useGlassControlSheen(isDark, 'clear')
   const connectivity = props.view.connectivity
   const disabled = connectivity.isTesting || !props.testWired
   return (
@@ -198,15 +201,27 @@ const ConnectivityTest = (props: {
         accessibilityState={{ disabled }}
         disabled={disabled}
         onPress={props.onTest}
-        style={[
+        style={({ pressed }) => [
           styles.wideAction,
           {
             borderRadius: metrics.radius.pill,
-            ...fieldSurfaceOf(tokens, isLiquidGlass),
-            opacity: disabled ? 0.55 : 1,
+            overflow: 'hidden',
+            ...(isLiquidGlass
+              ? {
+                  backgroundColor: pressed && !disabled
+                    ? (isDark ? 'rgba(255, 255, 255, 0.135)' : 'rgba(0, 0, 0, 0.082)')
+                    : (isDark ? 'rgba(255, 255, 255, 0.075)' : 'rgba(0, 0, 0, 0.045)'),
+                  ...liquidGlassRimStyle(isDark, 'control'),
+                }
+              : {
+                  borderColor: 'transparent',
+                  backgroundColor: tokens.color.inputFill,
+                }),
+            opacity: disabled ? 0.45 : 1,
           },
         ]}
       >
+        {isLiquidGlass ? testSheen : null}
         <AppText variant="bodyStrong">{props.t(connectivity.actionKey)}</AppText>
       </Pressable>
       {connectivity.textKey === null ? null : (
@@ -372,9 +387,9 @@ const ManagedKeyBlock = (props: {
   const isLiquidGlass = useUiTheme() === 'liquid-glass'
   const pillSurface = isLiquidGlass
     ? {
-        borderWidth: StyleSheet.hairlineWidth,
-        borderColor: tokens.scheme === 'dark' ? 'rgba(216, 230, 255, 0.22)' : 'rgba(15, 23, 42, 0.13)',
-        backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.09)' : 'rgba(15, 23, 42, 0.055)',
+        overflow: 'hidden' as const,
+        backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.075)' : 'rgba(0, 0, 0, 0.045)',
+        ...liquidGlassRimStyle(tokens.scheme === 'dark', 'control'),
       }
     : { borderColor: 'transparent', backgroundColor: tokens.color.inputFill }
   const panel = managedKeyPanelOf(props.view.alignment, props.alignWired)
@@ -482,6 +497,7 @@ const ModelsSheetScrollView = (props: { readonly children: ReactNode }): ReactNo
       scrollEnabled={sheetScroll.scrollEnabled}
       overScrollMode={sheetScroll.overScrollMode}
       bounces={sheetScroll.bounces}
+      nestedScrollEnabled
       scrollEventThrottle={sheetScroll.scrollEventThrottle}
       onLayout={sheetScroll.onLayout}
       onContentSizeChange={sheetScroll.onContentSizeChange}
@@ -498,6 +514,8 @@ export const ModelsScreen = (props: ModelsScreenProps): ReactNode => {
   const { view, t } = props
   const tokens = useTokens()
   const isLiquidGlass = useUiTheme() === 'liquid-glass'
+  const isDark = tokens.scheme === 'dark'
+  const saveSheen = useGlassControlSheen(isDark, 'tinted')
   const sub = view.subPage
   const hint = view.hint === null ? null : hintTextOf(view.hint, t, props.alignWired) || null
   /** #161 领取中整行禁用（基准 `sourceAccordionView.ts:214-215`：防重复领取） */
@@ -510,11 +528,11 @@ export const ModelsScreen = (props: ModelsScreenProps): ReactNode => {
           `SettingsPageFrame` 的缺省归属 `transparent`：不铺不透明底，遮罩与背后的聊天页才露得出来（Issue #195）。 */}
       <SettingsPageFrame title={t('models.title')} onLocalBack={sub.visible ? props.onBack : undefined} backTestID={MODELS_IDS.back}>
         <ModelsSheetScrollView>
-          <View testID={MODELS_IDS.rowList} style={[styles.cards, isLiquidGlass ? { backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.055)' : 'rgba(255, 255, 255, 0.74)', borderRadius: 20, borderWidth: StyleSheet.hairlineWidth, borderColor: tokens.scheme === 'dark' ? 'rgba(216, 230, 255, 0.14)' : 'rgba(15, 23, 42, 0.08)', overflow: 'hidden' } : { backgroundColor: tokens.color.bgElevated }]}>
+          <View testID={MODELS_IDS.rowList} style={[styles.cards, isLiquidGlass ? { backgroundColor: isDark ? 'rgba(255, 255, 255, 0.055)' : 'rgba(255, 255, 255, 0.94)', borderRadius: 24, overflow: 'hidden', ...liquidGlassRimStyle(isDark, 'card') } : { backgroundColor: tokens.color.bgElevated }]}>
             {view.rows.map((row, index) => (
               <Fragment key={row.id}>
                 {index === 0 ? null : <View style={[styles.divider, { backgroundColor: tokens.color.borderSoft }]} />}
-                <Pressable testID={modelsRowId(row.id)} accessibilityRole="button"
+                <Pressable testID={modelsRowId(row.id)} accessibilityRole="button" unstable_pressDelay={55}
                   accessibilityState={{ expanded: sub.visible && sub.row === row.id, selected: row.isActive, disabled: row.id === 'builtin' && claiming }}
                   disabled={row.id === 'builtin' && claiming}
                   onPress={() => {
@@ -594,20 +612,25 @@ export const ModelsScreen = (props: ModelsScreenProps): ReactNode => {
               accessibilityState={{ disabled: saveDisabled }}
               disabled={saveDisabled}
               onPress={props.onConfirm ?? props.onBack}
-              style={[
+              style={({ pressed }) => [
                 styles.saveButton,
                 isLiquidGlass
-                  ? {
-                      borderRadius: metrics.radius.pill,
-                      backgroundColor: tokens.scheme === 'dark' ? 'rgba(78, 124, 255, 0.90)' : 'rgba(57, 100, 254, 0.90)',
-                      borderWidth: StyleSheet.hairlineWidth,
-                      borderColor: tokens.scheme === 'dark' ? 'rgba(186, 214, 255, 0.48)' : 'rgba(162, 196, 255, 0.68)',
-                    }
+                  ? [
+                      {
+                        overflow: 'hidden',
+                        borderRadius: metrics.radius.pill,
+                        backgroundColor: pressed && !saveDisabled
+                          ? (isDark ? 'rgba(255, 255, 255, 0.22)' : 'rgba(0, 0, 0, 0.132)')
+                          : (isDark ? 'rgba(255, 255, 255, 0.16)' : 'rgba(0, 0, 0, 0.088)'),
+                      },
+                      liquidGlassRimStyle(isDark, 'active'),
+                    ]
                   : { borderRadius: metrics.radius.pill, backgroundColor: tokens.color.accent, borderColor: tokens.color.accent },
                 saveDisabled ? { opacity: 0.45 } : null,
               ]}
             >
-              <AppText variant="bodyStrong" tone="onAccent">
+              {isLiquidGlass ? saveSheen : null}
+              <AppText variant="bodyStrong" tone={isLiquidGlass ? 'primary' : 'onAccent'}>
                 {t('models.confirmUse')}
               </AppText>
             </Pressable>

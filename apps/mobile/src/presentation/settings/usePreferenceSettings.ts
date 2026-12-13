@@ -8,12 +8,8 @@
  *   2. `root src/i18n` 的 `translateUntrusted()` 读的就是这份 store 的 `locale`
  *      （`src/i18n/index.ts:157` `currentLocale()`），所以只有写这一份，「切 English 界面真的变英文」
  *      才成立；
- *   3. 落盘（localStorage）、脏值回落默认档、默认档 = 改造前现状，三条都在那份 store 里已经写好，
- *      重写一遍等于把「旧版手感不变」这条口径抄错一次。
- *
- * 本文件只做两件事：把 store 包成一个 hook（订阅语言变化 → 页面重渲染 → `props.t` 立刻换语种），
- * 以及把**阅读设置**镜像进 `@jingluo/ui-native` 的 `readingPreference` 外部 store ——
- * `useTokens()` 靠它把字号 / 字重 / 行高真正铺到消息区（见 `theme/useTokens.ts`）。
+ *   3. Web 落盘走 `localStorage`，原生宿主（Android / iOS）由 `settingsStore.ts` 的
+ *      `attachSettingsPersistence` 统一订阅落入 SQLite `settings` 表并在冷启动读回同步至 UI Kit。
  *
  * 注意：这里**不缓存** store 快照。`useSettings()` 返回的就是 store 里那个稳定对象，
  * 包成新对象会破坏 zustand 的快照相等性，反而导致多余重渲染。
@@ -38,16 +34,12 @@ import {
 import { dispatchSettings, useSettingsStore } from './settingsStore.js'
 import type { TtsVoice } from '../../../../../src/services/ttsVoice.js'
 
-import { setReadingSelection } from '@jingluo/ui-native'
+import { setReadingSelection } from '@jingluo/ui-native/theme/readingPreference'
 
 export type { EnterKeyMode, Locale, ReadingFontSize, ReadingFontWeight, ReadingLineHeight, ThinkingDisplay, TtsVoice, UiTheme }
 
 /**
- * 阅读设置 → 消息区字号表的桥。
- *
- * 模块级订阅（与 `settingsStore.ts` 里 `theme` → `setThemePreference` 的做法同一套理由）：
- * 用户点一次「特大」，store 变、`readingPreference` 跟着变、`useTokens()` 的订阅者下次渲染就用新字号。
- * 先立即同步一次当前值，冷启动读回的历史设置也能正确生效。
+ * 阅读设置 → 消息区字号表的桥（与 `settingsStore.ts` 保持同口径幂等同步，确保单页独立挂载测试也生效）。
  */
 const syncReadingSelection = (state: {
   readonly readingFontSize: ReadingFontSize

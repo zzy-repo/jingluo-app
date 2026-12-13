@@ -4,7 +4,17 @@ import {
   createOpfsDurableFilePort,
   probeOpfsAvailable,
 } from '@jingluo/infrastructure/filesystem/opfs'
-import { applySqliteSchema } from '@jingluo/infrastructure/storage/sqlite/dbSchema'
+import { applySqliteSchema, tableSchemaVersion } from '@jingluo/infrastructure/storage/sqlite/dbSchema'
+import {
+  backgroundMime,
+  ChatBackgroundError,
+  MAX_BACKGROUND_BYTES,
+  type RasterMime,
+} from './defaultChatBackground.js'
+import type {
+  SessionBackgroundImageBackend,
+  SessionBackgroundImageData,
+} from './sessionBackground.js'
 import {
   SqliteError,
   type SqlValue,
@@ -275,5 +285,114 @@ export const createProductionWebStoragePorts = async (input: {
   } catch (error) {
     await driver.close().catch(() => undefined)
     throw error
+  }
+}
+
+export const createWebSessionBackgroundPreviewMedia = (options?: {
+  readonly urlApi?: {
+    createObjectURL(blob: Blob): string
+    revokeObjectURL(url: string): void
+  }
+}): {
+  preparePreview(
+    bytes: Uint8Array,
+    mime: RasterMime,
+  ): Promise<{ readonly uri: string; release(): void }>
+} => {
+  const urlApi = options?.urlApi ?? URL
+  return {
+    async preparePreview(bytes, mime) {
+      const copy = new Uint8Array(bytes.byteLength)
+      copy.set(bytes)
+      const uri = urlApi.createObjectURL(new Blob([copy], { type: mime }))
+      return {
+        uri,
+        release() {
+          try {
+            urlApi.revokeObjectURL(uri)
+          } catch {
+            // ignore revoke faults
+          }
+        },
+      }
+    },
+  }
+}
+
+const toWebSessionImageBytes = async (data: SessionBackgroundImageData): Promise<Uint8Array> => {
+  if (data instanceof Uint8Array) {
+    return data
+  }
+  if (ArrayBuffer.isView(data)) {
+    const view = data as ArrayBufferView
+    return new Uint8Array(view.buffer, view.byteOffset, view.byteLength)
+  }
+  if (typeof data === 'object' && data !== null && typeof (data as Blob).arrayBuffer === 'function') {
+    return new Uint8Array(await (data as Blob).arrayBuffer())
+  }
+  throw new ChatBackgroundError('invalid-image')
+}
+
+/**
+ * Web 端 SQLite `app_assets` 会话背景图后端：
+ * 采用 `INSERT OR REPLACE` 与标准主键查询，同时兼容 Worker `WaSqliteDriver`（C WASM SQLite）
+ * 与受限无 Worker 环境下的 `PersistentSqliteDriver` 纯 TS SQLite 降级引擎。
+ */
+export const createWebSqliteSessionBackgroundImageBackend = (
+  driver: SqliteDriverPort,
+  now: () => number,
+  media = createWebSessionBackgroundPreviewMedia(),
+): SessionBackgroundImageBackend => {
+  const previews = new Map<string, { readonly uri: string; release(): void }>()
+  const releaseKey = (key: string): void => {
+    const previous = previews.get(key)
+    if (previous !== undefined) {
+      previews.delete(key)
+      previous.release()
+    }
+  }
+
+  return {
+    async put(key, data) {
+      const bytes = await toWebSessionImageBytes(data)
+      if (bytes.byteLength === 0) throw new ChatBackgroundError('invalid-image')
+      if (bytes.byteLength > MAX_BACKGROUND_BYTES) throw new ChatBackgroundError('too-large')
+      const mime = backgroundMime(bytes)
+      const stmt = await driver.prepare(
+        'INSERT OR REPLACE INTO app_assets (key, bytes, mime_type, updated_at, schema_version) VALUES (?, ?, ?, ?, ?)',
+      )
+      await stmt.run([key, bytes, mime, now(), tableSchemaVersion('app_assets')])
+      releaseKey(key)
+    },
+    async uriOf(key) {
+      const row = await (
+        await driver.prepare('SELECT bytes, mime_type FROM app_assets WHERE key = ?')
+      ).get([key])
+      if (row === undefined) {
+        releaseKey(key)
+        return null
+      }
+      if (!(row.bytes instanceof Uint8Array) || row.bytes.byteLength === 0 || row.bytes.byteLength > MAX_BACKGROUND_BYTES) {
+        throw new ChatBackgroundError('too-large')
+      }
+      const mime = backgroundMime(row.bytes)
+      if (row.mime_type !== mime && row.mime_type !== '' && row.mime_type !== 'application/octet-stream') {
+        throw new ChatBackgroundError('invalid-image')
+      }
+      const next = await media.preparePreview(row.bytes, mime)
+      releaseKey(key)
+      previews.set(key, next)
+      return next.uri
+    },
+    async delete(key) {
+      releaseKey(key)
+      await (await driver.prepare('DELETE FROM app_assets WHERE key = ?')).run([key])
+    },
+    dispose() {
+      for (const preview of previews.values()) {
+        preview.release()
+      }
+      previews.clear()
+    },
   }
 }

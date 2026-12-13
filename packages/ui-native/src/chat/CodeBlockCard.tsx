@@ -23,6 +23,7 @@ import { memo, useEffect, useRef, useState, type ReactNode } from 'react'
 import { Pressable, ScrollView, StyleSheet, Text as RNText, View } from 'react-native'
 
 import { IconCheckOutline16, IconCopyOutline16, IconDownloadOutline16 } from '../icons/index.js'
+import { liquidGlassRimStyle } from '../components/GlassSurface.js'
 import { useTokens } from '../theme/useTokens.js'
 import { useUiTheme } from '../theme/useTokens.js'
 import { CHAT_TOOL_IDS, codeGutterId, codeLineId } from './chatToolIds.js'
@@ -100,7 +101,7 @@ function ToolbarButton(props: {
     props.icon === 'download' ? (
       <IconDownloadOutline16 size={BUTTON_ICON_PX} color={tokens.color.textSecondary} />
     ) : props.icon === 'check' ? (
-      <IconCheckOutline16 size={BUTTON_ICON_PX} color={tokens.color.accent} />
+      <IconCheckOutline16 size={BUTTON_ICON_PX} color={tokens.uiTheme === 'liquid-glass' ? tokens.color.text : tokens.color.accent} />
     ) : props.icon === 'copy' ? (
       <IconCopyOutline16 size={BUTTON_ICON_PX} color={tokens.color.textSecondary} />
     ) : null
@@ -216,7 +217,7 @@ export const CodeBlockCard = memo(function CodeBlockCard(props: CodeBlockCardPro
         {
           // 对应旧版 markdown.css:332-341 `.md-code-block`：
           // background: markdown-code-block / border-radius: 12px（无描边）
-          ...(isLiquidGlass ? { backgroundColor: tokens.scheme === 'dark' ? 'rgba(20, 22, 29, 0.72)' : 'rgba(248, 250, 255, 0.82)', borderWidth: StyleSheet.hairlineWidth, borderColor: tokens.scheme === 'dark' ? 'rgba(216, 230, 255, 0.12)' : 'rgba(15, 23, 42, 0.08)' } : { backgroundColor: tokens.color.markdownCodeBlock }),
+          ...(isLiquidGlass ? { backgroundColor: tokens.scheme === 'dark' ? 'rgba(36, 36, 38, 0.76)' : 'rgba(250, 250, 250, 0.88)', ...liquidGlassRimStyle(tokens.scheme === 'dark', 'card') } : { backgroundColor: tokens.color.markdownCodeBlock }),
           borderRadius: tokens.radius.panel,
         },
       ]}

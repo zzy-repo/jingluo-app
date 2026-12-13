@@ -13,6 +13,7 @@
 import { useState } from 'react'
 import { Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions } from 'react-native'
 
+import { liquidGlassRimStyle, useGlassControlSheen } from '../components/GlassSurface.js'
 import { IconWarningOutline16 } from '../icons/index.js'
 import { itemTestId, testId } from '../testIDs.js'
 import { useTokens, useUiTheme } from '../theme/useTokens.js'
@@ -86,6 +87,7 @@ function AnnouncementRow(props: {
   const tokens = useTokens()
   const isLiquidGlass = useUiTheme() === 'liquid-glass'
   const isDark = tokens.scheme === 'dark'
+  const readSheen = useGlassControlSheen(isDark, 'clear')
   const { item, labels } = props
   // 太长的正文 / 带换行的正文才给「展开全文」——短公告三行就放得下，多一个开关只是噪音
   // （旧 `AnnouncementList.tsx:78`）。
@@ -152,19 +154,22 @@ function AnnouncementRow(props: {
             style={({ pressed }) => [
               styles.itemReadButton,
               isLiquidGlass
-                ? {
-                    borderWidth: StyleSheet.hairlineWidth,
-                    borderColor: isDark ? 'rgba(216, 230, 255, 0.22)' : 'rgba(15, 23, 42, 0.13)',
-                    backgroundColor: pressed
-                      ? (isDark ? 'rgba(255, 255, 255, 0.16)' : 'rgba(15, 23, 42, 0.105)')
-                      : (isDark ? 'rgba(255, 255, 255, 0.09)' : 'rgba(15, 23, 42, 0.055)'),
-                  }
+                ? [
+                    {
+                      overflow: 'hidden',
+                      backgroundColor: pressed
+                        ? (isDark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(0, 0, 0, 0.085)')
+                        : (isDark ? 'rgba(255, 255, 255, 0.075)' : 'rgba(0, 0, 0, 0.045)'),
+                    },
+                    liquidGlassRimStyle(isDark, 'control'),
+                  ]
                 : {
                     borderColor: tokens.color.border,
                     backgroundColor: pressed ? tokens.color.interactiveHover : tokens.color.bgElevated,
                   },
             ]}
           >
+            {isLiquidGlass ? readSheen : null}
             <Text style={[styles.itemReadButtonText, { color: tokens.color.text }]}>{labels.markRead}</Text>
           </Pressable>
         </View>
@@ -180,6 +185,7 @@ function AnnouncementBody(props: {
   readonly labels: AnnouncementLabels
 }) {
   const tokens = useTokens()
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
   const [expanded, setExpanded] = useState(false)
   const { height } = useWindowDimensions()
   // 展开后自己滚，别把整页顶长：旧版 `.itemBodyExpanded`（`:147-152`）`max-height: 40vh`
@@ -215,7 +221,7 @@ function AnnouncementBody(props: {
       )}
       {/* 旧版 `.itemToggle`（`:154-160`）：`margin-top: 2px; font-size: 12px; line-height: 18px`，
           色 `--dsw-alias-brand-text` */}
-      <Text style={[styles.itemToggle, { color: tokens.color.brandText }]}>
+      <Text style={[styles.itemToggle, { color: isLiquidGlass ? tokens.color.text : tokens.color.brandText, fontWeight: isLiquidGlass ? '500' : '400' }]}>
         {expanded ? props.labels.collapse : props.labels.expand}
       </Text>
     </Pressable>

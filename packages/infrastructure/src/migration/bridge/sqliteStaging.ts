@@ -1,37 +1,32 @@
 /**
  * W17-Lane1：`StagingPort` 的**真实现**（SQLite，不是内存替身）。
  *
- * 为什么必须有个真实现：桥接链路原先只有合同（`ports.ts`）与用例替身
- * （`tests/helpers/bridge-staging.mjs`）。没有真实现的后果是 `runBridgeMigration` 在真机上
- * **根本没有可注入的 staging 端**，于是「把桥接接进启动流程」只能接一半：报告说迁移成功、
- * 主界面却是空的。这个文件把那一半补上。
- *
  * 落点与形状：
  *  · 落**主库所在的那条连接**（同一个 `SqliteDriverPort`），物理表统一 `bridge_stg_` 前缀。
- *    放在主库里而不是另开一个库文件，是因为「另开一个库」需要在壳层再造一个平台驱动器
- *    （`expo-sqlite` / 浏览器 WASM 各一份），而 staging 的合同里没有任何东西要求它必须是独立文件；
- *    放在主库里，进程被杀之后 staging 行随主库一起落盘，重放靠 `transaction` + 主键 upsert，
- *    与 `committed_at` 见证人同库同事务域，不会出现「staging 说提交了、见证人在另一边」。
- *  · 一行一个 `LegacyRow`，**整份规范化 JSON 存在 `payload` 列**。旧 store 的行是开放形状
- *    （未知字段必须原样保留），列式展开等于把「未来版本的旧壳加了字段」变成迁移失败；
- *    于是物理上只需要 (staging_table, row_key) + payload 三列，逻辑上仍然按表名分区。
- *  · `row_key` 取**该表主键字段**（`LEGACY_STORE_PRIMARY_KEYS` / 桥自己两张账的主键），
- *    于是 `putRows` 天然是按主键 upsert：同一份快照写两遍，行数与内容都不变。
+ *  · 一行一个 `LegacyRow`，**整份规范化 JSON 存在 `payload` 列**。
+ *  · `row_key` 取**该表主键字段**，于是 `putRows` 天然是按主键 upsert：同一份快照写两遍，行数与内容都不变。
  *
  * 三条硬口径（对应 ports.ts 里 `StagingPort` 的注释）：
  *  1. `transaction(work)` 整批回滚：回调抛错时这一批一个字节都不留（驱动语义，不自造）。
  *  2. 没有 delete / clear：失败只能重跑或恢复，**不许**「清表重来」——那会掩盖半迁移。
  *  3. `committed_at` 只能由 `commitStaging` 写；本文件不认识它，也不给它开后门。
  */
-import type { SqliteDriverPort, SqliteTransactionScope } from '../../storage/sqlite/driver.js'
+import { isSqliteError, type SqliteDriverPort, type SqliteTransactionScope } from '../../storage/sqlite/driver.js'
 import { canonicalJson } from '../canonical.js'
+import { takePreparedCanonicalText } from './bytes.js'
 import type { StagingPort, StagingTx } from './ports.js'
+import { runMultiRowInsert } from './preparedStatements.js'
 import { LEGACY_STORE_PRIMARY_KEYS, LEGACY_STORE_STAGING_TABLES, STAGING_TABLES, type LegacyRow } from './types.js'
 
 /** 物理表名（全部带前缀，避免与产品表/未来表撞名）。 */
 export const STAGING_ROWS_TABLE = 'bridge_stg_rows'
 export const STAGING_ORIGINALS_TABLE = 'bridge_stg_originals'
 export const STAGING_META_TABLE = 'bridge_stg_meta'
+
+/** 游标分页读取每页最多扫描的主键数与单次 payload 字节预算（防多条 9 MiB 超大行同时进 JS 堆）。 */
+const ITERATE_KEY_PAGE_SIZE = 64
+const ITERATE_FALLBACK_KEY_BATCH = 16
+const ITERATE_PAYLOAD_BUDGET_BYTES = 2 * 1024 * 1024
 
 /**
  * 建表语句。`CREATE TABLE IF NOT EXISTS` 逐条可重复执行（重放路径每次都会跑一遍）。
@@ -58,16 +53,10 @@ export const STAGING_SCHEMA_STATEMENTS: readonly string[] = [
 
 /**
  * staging 表名 → 该表的主键字段名。
- *
- * 由 `LEGACY_STORE_PRIMARY_KEYS` + `LEGACY_STORE_STAGING_TABLES` 反推（不另抄一份清单：
- * 抄一份就等于给「表名映射改了、主键映射没跟上」留了个静默错位的口子），再补上桥自己的两张账：
- *  · `attachments`（桥的附件账）主键 `id`；
- *  · `settings` 主键 `key`。
  */
 export const STAGING_PRIMARY_KEYS: Readonly<Record<string, string>> = (() => {
   const out: Record<string, string> = {}
   for (const [store, primaryKey] of Object.entries(LEGACY_STORE_PRIMARY_KEYS)) {
-    // `legacyStagingTableOf` 的映射就是这张表；未登记 = 同名（v12 那四张）。
     out[LEGACY_STORE_STAGING_TABLES[store] ?? store] = primaryKey
   }
   out[STAGING_TABLES.attachments] = 'id'
@@ -88,8 +77,12 @@ export const stagingRowKeyOf = (table: string, row: LegacyRow): string => {
   return raw
 }
 
-/** 规范化序列化：写进 `payload` 的唯一形态（同一份行两次写入必须逐字节相同）。 */
+/** 规范化序列化：写进 `payload` 的唯一形态（受控直连管道命中一次性预计算文本时直接取走并释放，省去重复递归序列化）。 */
 const payloadOf = (table: string, row: LegacyRow): string => {
+  const prepared = takePreparedCanonicalText(row)
+  if (prepared !== undefined) {
+    return prepared
+  }
   try {
     return canonicalJson(row)
   } catch (error) {
@@ -112,6 +105,21 @@ const parseRow = (table: string, key: string, payload: string): LegacyRow => {
   return parsed as LegacyRow
 }
 
+/** 计算前缀扫描的严格排他上界（ASCII / Unicode 码点序）。无法构造上界时返回 undefined 走全表过滤。 */
+const prefixExclusiveUpperBound = (prefix: string): string | undefined => {
+  if (prefix.length === 0) {
+    return undefined
+  }
+  const chars = [...prefix]
+  for (let idx = chars.length - 1; idx >= 0; idx -= 1) {
+    const cp = chars[idx]?.codePointAt(0)
+    if (cp !== undefined && cp < 0x10ffff && (cp < 0xd7ff || cp >= 0xe000)) {
+      return `${chars.slice(0, idx).join('')}${String.fromCodePoint(cp + 1)}`
+    }
+  }
+  return undefined
+}
+
 /** 事务内可用的只读/写入句柄（驱动与事务 scope 都满足）。 */
 type SqlPreparer = Pick<SqliteTransactionScope, 'prepare'>
 
@@ -124,8 +132,7 @@ export const ensureStagingSchema = async (driver: Pick<SqliteDriverPort, 'exec'>
 
 export type SqliteStagingOptions = {
   /**
-   * 是否在创建时建表。默认 `true`；传 `false` 时由调用方自己先 `ensureStagingSchema`
-   * （生产装配在 `applySqliteSchema` 之后统一建，用例里则直接依赖默认值）。
+   * 是否在创建时建表。默认 `true`；传 `false` 时由调用方自己先 `ensureStagingSchema`。
    */
   readonly ensureSchema?: boolean
 }
@@ -144,17 +151,62 @@ export const createSqliteStaging = async (
     await ensureStagingSchema(driver)
   }
 
+  let lengthFunctionSupported = true
+
   const putRows = async (scope: SqlPreparer, table: string, rows: readonly LegacyRow[]): Promise<void> => {
     if (rows.length === 0) {
       return
     }
-    // 一条 SQL 一个参数组：批内同一主键出现两次时，后者覆盖前者（与 upsert 语义一致）。
-    const statement = await scope.prepare(
-      `INSERT OR REPLACE INTO ${STAGING_ROWS_TABLE} (staging_table, row_key, payload) VALUES (?, ?, ?)`,
-    )
+    // 先按原序逐行校验并序列化（保证任何坏行报错位置与旧实现完全相同）；
+    // 同批出现重复主键时保留最后一条（与逐行 INSERT OR REPLACE 的最终表状态严格等价）。
+    const deduped = new Map<string, string>()
     for (const row of rows) {
-      await statement.run([table, stagingRowKeyOf(table, row), payloadOf(table, row)])
+      const key = stagingRowKeyOf(table, row)
+      const payload = payloadOf(table, row)
+      if (deduped.has(key)) {
+        deduped.delete(key)
+      }
+      deduped.set(key, payload)
     }
+    const tuples: (readonly [string, string, string])[] = []
+    for (const [key, payload] of deduped) {
+      tuples.push([table, key, payload])
+    }
+    await runMultiRowInsert(
+      scope,
+      `INSERT OR REPLACE INTO ${STAGING_ROWS_TABLE} (staging_table, row_key, payload) VALUES`,
+      3,
+      tuples,
+    )
+  }
+
+  const putMetaBatch = async (
+    scope: SqlPreparer,
+    entries: readonly (readonly [key: string, value: string])[],
+  ): Promise<void> => {
+    if (entries.length === 0) {
+      return
+    }
+    const deduped = new Map<string, string>()
+    for (const [key, value] of entries) {
+      if (key.length === 0) {
+        throw new Error('staging meta 键不能为空')
+      }
+      if (deduped.has(key)) {
+        deduped.delete(key)
+      }
+      deduped.set(key, value)
+    }
+    const tuples: (readonly [string, string])[] = []
+    for (const [key, value] of deduped) {
+      tuples.push([key, value])
+    }
+    await runMultiRowInsert(
+      scope,
+      `INSERT OR REPLACE INTO ${STAGING_META_TABLE} (key, value) VALUES`,
+      2,
+      tuples,
+    )
   }
 
   return {
@@ -180,6 +232,7 @@ export const createSqliteStaging = async (
             )
             await statement.run([key, value])
           },
+          putMetaBatch: async (entries) => putMetaBatch(scope, entries),
         }
         return work(tx)
       }),
@@ -203,21 +256,83 @@ export const createSqliteStaging = async (
     },
 
     iterateRows: async function* (table) {
-      // Pull one row per query so that several large session rows cannot accumulate in JS.
-      const first = await driver.prepare(
-        `SELECT row_key, payload FROM ${STAGING_ROWS_TABLE} WHERE staging_table = ? ORDER BY row_key ASC LIMIT 1`,
-      )
-      const next = await driver.prepare(
-        `SELECT row_key, payload FROM ${STAGING_ROWS_TABLE} WHERE staging_table = ? AND row_key > ? ORDER BY row_key ASC LIMIT 1`,
-      )
-      let row = await first.get([table])
-      while (row !== undefined) {
-        const key = row.row_key
-        if (typeof key !== 'string' || typeof row.payload !== 'string') {
-          throw new Error('invalid staging row envelope')
+      // 按主键游标分页 + 动态字节预算批量拉取：既消除 LIMIT 1 的 N 次跨桥往返，
+      // 又保证遇到数 MiB 的超大单行会话时单次只拉 1 行，JS 堆内存峰值严格有界。
+      let cursor: string | undefined
+      for (;;) {
+        let keyPage: { readonly key: string; readonly len: number }[] | undefined
+        if (lengthFunctionSupported) {
+          try {
+            const sql =
+              cursor === undefined
+                ? `SELECT row_key, length(CAST(payload AS BLOB)) AS payload_len FROM ${STAGING_ROWS_TABLE} WHERE staging_table = ? ORDER BY row_key ASC LIMIT ${ITERATE_KEY_PAGE_SIZE}`
+                : `SELECT row_key, length(CAST(payload AS BLOB)) AS payload_len FROM ${STAGING_ROWS_TABLE} WHERE staging_table = ? AND row_key > ? ORDER BY row_key ASC LIMIT ${ITERATE_KEY_PAGE_SIZE}`
+            const rawPage = await (await driver.prepare(sql)).all(cursor === undefined ? [table] : [table, cursor])
+            keyPage = rawPage.map((entry) => {
+              if (typeof entry.row_key !== 'string') {
+                throw new Error('invalid staging row envelope')
+              }
+              const len = typeof entry.payload_len === 'number' && entry.payload_len >= 0 ? entry.payload_len : 0
+              return { key: entry.row_key, len }
+            })
+          } catch (error) {
+            if (!isSqliteError(error, 'sql-unsupported')) {
+              throw error
+            }
+            lengthFunctionSupported = false
+          }
         }
-        yield parseRow(table, key, row.payload)
-        row = await next.get([table, key])
+        if (keyPage === undefined) {
+          const sql =
+            cursor === undefined
+              ? `SELECT row_key FROM ${STAGING_ROWS_TABLE} WHERE staging_table = ? ORDER BY row_key ASC LIMIT ${ITERATE_FALLBACK_KEY_BATCH}`
+              : `SELECT row_key FROM ${STAGING_ROWS_TABLE} WHERE staging_table = ? AND row_key > ? ORDER BY row_key ASC LIMIT ${ITERATE_FALLBACK_KEY_BATCH}`
+          const rawPage = await (await driver.prepare(sql)).all(cursor === undefined ? [table] : [table, cursor])
+          keyPage = rawPage.map((entry) => {
+            if (typeof entry.row_key !== 'string') {
+              throw new Error('invalid staging row envelope')
+            }
+            return { key: entry.row_key, len: 0 }
+          })
+        }
+        if (keyPage.length === 0) {
+          break
+        }
+        let offset = 0
+        while (offset < keyPage.length) {
+          const subKeys: string[] = []
+          let budgetUsed = 0
+          while (offset < keyPage.length) {
+            const candidate = keyPage[offset]!
+            if (subKeys.length > 0 && budgetUsed + candidate.len > ITERATE_PAYLOAD_BUDGET_BYTES) {
+              break
+            }
+            subKeys.push(candidate.key)
+            budgetUsed += candidate.len
+            offset += 1
+          }
+          const placeholders = subKeys.map(() => '?').join(', ')
+          const payloadRows = await (
+            await driver.prepare(
+              `SELECT row_key, payload FROM ${STAGING_ROWS_TABLE} WHERE staging_table = ? AND row_key IN (${placeholders}) ORDER BY row_key ASC`,
+            )
+          ).all([table, ...subKeys])
+          if (payloadRows.length !== subKeys.length) {
+            throw new Error('invalid staging row envelope')
+          }
+          for (const row of payloadRows) {
+            const key = row.row_key
+            if (typeof key !== 'string' || typeof row.payload !== 'string') {
+              throw new Error('invalid staging row envelope')
+            }
+            yield parseRow(table, key, row.payload)
+          }
+        }
+        const expectedPageSize = lengthFunctionSupported ? ITERATE_KEY_PAGE_SIZE : ITERATE_FALLBACK_KEY_BATCH
+        if (keyPage.length < expectedPageSize) {
+          break
+        }
+        cursor = keyPage[keyPage.length - 1]!.key
       }
     },
 
@@ -227,8 +342,6 @@ export const createSqliteStaging = async (
           `SELECT row_key, payload FROM ${STAGING_ROWS_TABLE} WHERE staging_table = ? ORDER BY row_key ASC`,
         )
       ).all([table])
-      // 按主键升序返回：IndexedDB 的 `getAll()` 本来也是「按主键升序」，于是「读出来的顺序」
-      // 在真机与用例之间是同一个口径（对账里的 ids/signature 比较因此可复现）。
       return rows.map((row) => {
         const key = typeof row.row_key === 'string' ? row.row_key : String(row.row_key ?? '')
         const payload = typeof row.payload === 'string' ? row.payload : ''
@@ -258,7 +371,25 @@ export const createSqliteStaging = async (
       return typeof row?.value === 'string' ? row.value : undefined
     },
 
-    // 连接由调用方持有（真机上还要处理前后台/加密密钥），staging 端不关别人的连接。
+    readMetaPrefix: async (prefix) => {
+      const out = new Map<string, string>()
+      const upper = prefixExclusiveUpperBound(prefix)
+      const rows =
+        upper !== undefined
+          ? await (
+              await driver.prepare(
+                `SELECT key, value FROM ${STAGING_META_TABLE} WHERE key >= ? AND key < ? ORDER BY key ASC`,
+              )
+            ).all([prefix, upper])
+          : await (await driver.prepare(`SELECT key, value FROM ${STAGING_META_TABLE} ORDER BY key ASC`)).all([])
+      for (const row of rows) {
+        if (typeof row.key === 'string' && typeof row.value === 'string' && row.key.startsWith(prefix)) {
+          out.set(row.key, row.value)
+        }
+      }
+      return out
+    },
+
     close: async () => undefined,
   }
 }

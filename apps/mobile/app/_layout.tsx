@@ -61,7 +61,7 @@ import { auditOversizeLegacyStartup, prepareOversizeLegacyStartup } from '../src
 import { createSqlSettingsStore } from '../src/shell/adapters/settingsDeps.js'
 import { createLegacyReadProbePort, withSealedOversizeProbe } from '../src/shell/adapters/legacyReadBootProbe.js'
 import { createLegacyBackupBootPort } from '../src/shell/adapters/legacyBackupBootPort.js'
-import { createNativeLegacyBackupRestore } from '../src/shell/adapters/legacyBackupRestoreNative.js'
+import { LEGACY_FAILED_AUTO_BACKUP_KEY, createNativeLegacyBackupRestore } from '../src/shell/adapters/legacyBackupRestoreNative.js'
 import { createLegacyReadSourcePort } from '../src/shell/adapters/legacyReadSourcePort.js'
 import { migrateLegacySourceToMainOnNative } from '../src/shell/adapters/migrationBridgeSqlite.js'
 import { commitVerifiedNativeMigrationReceipt, withSqliteBackedMigrationMarker } from '../src/shell/adapters/nativeMigrationReceipt.js'
@@ -85,6 +85,7 @@ import { startupFeedbackDiagnostics } from '../src/shell/startupFeedbackDiagnost
 import {
   canUseRecoveryWorkspaceFor, hasRecoveryWorkspace, mergeIsolatedWorkspaceIntoPrimary,
   openSelectedWorkspace, prepareRecoveryWorkspaceSchema,
+  RECOVERY_REPROBE_FAST_READ_TIMEOUT_MS, RECOVERY_REPROBE_STAGED_OPEN_TIMEOUT_MS,
   RECOVERY_WORKSPACE_CONTROL_PREFIX, RECOVERY_WORKSPACE_CREDENTIAL_PREFIX,
   RECOVERY_WORKSPACE_DB, RECOVERY_WORKSPACE_DIRECTORY,
 } from '../src/shell/adapters/recoveryWorkspace.js'
@@ -99,6 +100,7 @@ import {
   applyReplyFixture, createChatRecoveryPortFromContainer, createChatRecoveryPortFromEnvironment,
   flushBackgroundPersistenceFromEnvironment, hydrateSettingsPersistenceFromContainer,
   registerWalCheckpointer, restoreAccountSessionFromContainer,
+  verifyPrimaryEnvironmentSessionReadiness,
 } from '../src/shell/rootLayoutWiring'
 import { useStartupUpdateGate } from '../src/shell/useStartupUpdateGate'
 import { NO_UPDATE_GATE } from '../src/shell/updateGateRuntime'
@@ -174,6 +176,7 @@ const ANNOUNCEMENT_BASE_URLS = [endpointsConfig.download.primaryBase, endpointsC
 
 const assembleWebEnvironment = async (
   onSessionLost: () => void, onDegraded: (key: string) => void,
+  reportProgress?: StartupProgressReporter,
 ): Promise<Awaited<ReturnType<typeof assembleFullMobileEnvironment>>> => {
   const lab = readDualSdkLab()
   const { driver, network: defaultNetwork, secureStore, files, durableFiles } = await runBootStage(
@@ -219,9 +222,10 @@ const assembleWebEnvironment = async (
     probeWebLegacyAbsence(webHostGlobal.indexedDB as Parameters<typeof probeWebLegacyAbsence>[0]),
   )
   const webLegacyMigration = webLegacyProbe.evidence === 'name-present-unproven'
-    ? await runBootStage('legacy-migration-failed', 'legacy-gate', () =>
-        runWebLegacyBridgeAtBoot({ driver, indexedDb: webHostGlobal.indexedDB as Parameters<typeof runWebLegacyBridgeAtBoot>[0]['indexedDb'] }),
-      )
+    ? await runBootStage('legacy-migration-failed', 'legacy-gate', () => {
+        reportProgress?.({ phase: 'migrating' })
+        return runWebLegacyBridgeAtBoot({ driver, indexedDb: webHostGlobal.indexedDB as Parameters<typeof runWebLegacyBridgeAtBoot>[0]['indexedDb'] })
+      })
     : undefined
   if (webLegacyMigration !== undefined && (webLegacyMigration.status === 'refused' || webLegacyMigration.status === 'failed')) {
     throw tagBootStageError(legacyMigrationIncompleteError(webLegacyMigration), 'legacy-migration-incomplete', 'legacy-gate')
@@ -245,6 +249,8 @@ const assembleWebEnvironment = async (
       translate: (key) => translateUntrusted(key), onSessionLost, onDegraded,
     }),
   )
+  reportProgress?.({ phase: 'verifying' })
+  await verifyPrimaryEnvironmentSessionReadiness(environment)
   registerWalCheckpointer(async () => { await driver.exec('PRAGMA wal_checkpoint(PASSIVE)').catch(() => undefined) })
   await stampWebBootstrapReceipt(webHostGlobal.indexedDB as Parameters<typeof stampWebBootstrapReceipt>[0], webLegacyProbe)
   return environment
@@ -293,11 +299,19 @@ const assembleNativeRecoveryWorkspace = async (
   } catch (error) { await driver.close().catch(() => undefined); throw error }
 }
 
+const readInstallIdentity = (): string => {
+  const appVersion = typeof Constants.nativeAppVersion === 'string' ? Constants.nativeAppVersion : ''
+  const buildVersion = typeof Constants.nativeBuildVersion === 'string' ? Constants.nativeBuildVersion : ''
+  return appVersion === '' && buildVersion === '' ? '' : `${appVersion}·${buildVersion}`
+}
+
 const assembleNativeEnvironment = async (
   onSessionLost: () => void, onDegraded: (key: string) => void,
   reportProgress: StartupProgressReporter, expectSessions: (ids: readonly string[]) => void,
   isolatedControl?: ReturnType<typeof recoveryWorkspaceControl>,
+  options?: { readonly reprobeMode?: boolean },
 ): Promise<Awaited<ReturnType<typeof assembleFullMobileEnvironment>>> => {
+  const reprobeMode = options?.reprobeMode === true
   const lab = readDualSdkLab()
   const network = createAppNetworkPort(lab)
   const secureStore = createNativeSecureStore()
@@ -317,7 +331,12 @@ const assembleNativeEnvironment = async (
   const nativeHandles = loadJingluoNativeHandles()
   const databaseName = 'jingluo-main.db'
   const directory = getExpoSqliteDefaultDirectory()
-  const backupRestore = createNativeLegacyBackupRestore({ directory, databaseName, native: nativeHandles, scopeId: SHELL_DEVICE_SCOPE_ID })
+  const backupRestore = createNativeLegacyBackupRestore({ directory, databaseName, native: nativeHandles, scopeId: SHELL_DEVICE_SCOPE_ID,
+    onTargetPhase: (phase) => reportProgress({ phase }),
+    onTargetProgress: (progress) => reportProgress(progress),
+    failedBackupStore: kvOf(LEGACY_FAILED_AUTO_BACKUP_KEY),
+    buildId: readInstallIdentity(),
+  })
   const legacyMigrationMarker = withSqliteBackedMigrationMarker({
     marker: rawLegacyMigrationMarker,
     inspectTarget: () => backupRestore.target.inspect(),
@@ -333,8 +352,15 @@ const assembleNativeEnvironment = async (
     : createLegacyBackupBootPort(nativeHandles.legacyBackup, backupRestore)
 
   const publishStaged = Platform.OS === 'android' && process.env.EXPO_PUBLIC_LEGACY_STAGED_STARTUP_PUBLISH !== '0'
-  const staged = Platform.OS === 'android' && (publishStaged || process.env.EXPO_PUBLIC_LEGACY_STAGED_STARTUP_AUDIT === '1')
+  const rawStaged = Platform.OS === 'android' && (publishStaged || process.env.EXPO_PUBLIC_LEGACY_STAGED_STARTUP_AUDIT === '1')
     ? nativeHandles.legacyIdb?.staged : undefined
+  const staged = rawStaged !== undefined && reprobeMode
+    ? {
+        ...rawStaged,
+        open: (opts: Parameters<typeof rawStaged.open>[0]) =>
+          rawStaged.open({ ...opts, timeoutMs: Math.min(opts.timeoutMs, RECOVERY_REPROBE_STAGED_OPEN_TIMEOUT_MS) }),
+      }
+    : rawStaged
   let sealedSource: Awaited<ReturnType<typeof prepareOversizeLegacyStartup>> | undefined
   let oversizedSource: Parameters<typeof auditOversizeLegacyStartup>[1] | undefined
   const legacyByteProbe = createLegacyReadProbePort(createLegacyIdbReadOnlyAccessFromNative({
@@ -348,11 +374,25 @@ const assembleNativeEnvironment = async (
       ])
       if (pin.status === 'confirmed' && pin.marker?.initializationPending !== true) return true
       if (pin.status === 'legacy-unverified') return true
-      return targetState.status === 'has-sessions' || targetState.status === 'empty'
+      if (targetState.status === 'has-sessions' || targetState.status === 'empty') return true
+      // First-time 2.0.2 -> 2.0.3 upgrade on an account with zero WebView IDB files (and zero local auto-backups):
+      // Only confirm when primary DB is absent AND legacy auto-backups are explicitly confirmed 'absent'
+      // (so existing auto-backups still flow through gate.restoreBackup()).
+      if (targetState.status === 'absent') {
+        const backupState = await legacyBackupPort.inspect().catch(() => ({ status: 'unavailable' as const }))
+        if (backupState.status === 'absent') return true
+      }
+      return false
     },
     ...(publishStaged ? { onIdentityEvidence: (identity, locations) => console.warn('[boot] staged legacy identity', { ...identity, locationStates: locations.map((l) => l.status) }) } : {}),
     ...(staged ? { onOversize: (source: Parameters<typeof auditOversizeLegacyStartup>[1]) => { oversizedSource = source } } : {}),
-    ...(publishStaged && staged ? { preferStagedAboveBytes: LEGACY_IDB_PREFER_STAGED_BYTES } : {}),
+    ...(publishStaged && staged ? {
+      onStagedFallbackCandidate: (source: Parameters<typeof auditOversizeLegacyStartup>[1]) => {
+        oversizedSource ??= source
+      },
+      preferStagedAboveBytes: LEGACY_IDB_PREFER_STAGED_BYTES,
+    } : {}),
+    ...(reprobeMode ? { limits: { timeoutMs: RECOVERY_REPROBE_FAST_READ_TIMEOUT_MS } } : {}),
     timeout: { after: (ms, onTimeout) => { const h = setTimeout(onTimeout, ms); return { cancel: () => clearTimeout(h) } } },
   }))
 
@@ -392,18 +432,22 @@ const assembleNativeEnvironment = async (
     }),
   )
   if (gate.kind === 'refused' && Platform.OS === 'android' && gate.offersBackupRestore && gate.restoreBackup !== undefined) {
-    reportProgress({ phase: 'migrating' })
-    const restored = await gate.restoreBackup()
-    if (restored.kind === 'restored') {
-      console.warn('[boot] 实时旧库读取受阻，已自动从本机旧版自动备份恢复主库', {
-        capturedAt: restored.capturedAt,
-        sessionCount: restored.sessionCount,
-      })
-      gate = await runFirstRunGatedBoot({
-        target: backupRestore.target, probe: legacyReadProbe, marker: legacyMigrationMarker,
-        freshInstall: freshInstallMarker, backup: legacyBackupPort, now: () => Date.now(),
-        io: gateIo,
-      })
+    if (await backupRestore.shouldAttemptAutoRestore(gate.backupCapturedAt)) {
+      reportProgress({ phase: 'migrating' })
+      const restored = await gate.restoreBackup()
+      if (restored.kind === 'restored') {
+        console.warn('[boot] 实时旧库读取受阻，已自动从本机旧版自动备份恢复主库', {
+          capturedAt: restored.capturedAt,
+          sessionCount: restored.sessionCount,
+        })
+        gate = await runFirstRunGatedBoot({
+          target: backupRestore.target, probe: legacyReadProbe, marker: legacyMigrationMarker,
+          freshInstall: freshInstallMarker, backup: legacyBackupPort, now: () => Date.now(),
+          io: gateIo,
+        })
+      }
+    } else {
+      console.warn('[boot] 跳过已知失败冷却期内的本机旧版自动备份自动恢复', { capturedAt: gate.backupCapturedAt })
     }
   }
   const legacyOutcome = legacyReadProbe.outcome()
@@ -425,6 +469,7 @@ const assembleNativeEnvironment = async (
   }
   const driver = gate.driver
   try {
+    let migratedSessionIds: readonly string[] = []
     let nativeBridge: FullMobileHostInput['nativeBridge']
     if (gate.path === 'already-migrated') {
       reportProgress({ phase: 'verifying' })
@@ -464,7 +509,10 @@ const assembleNativeEnvironment = async (
       }
       reportProgress({ phase: 'verifying' })
       const migratedIds = migration.merge?.sessionDecisions.filter(({ kind }) => kind !== 'skip-tombstoned').map(({ targetId }) => targetId)
-      if (migratedIds !== undefined) expectSessions(migratedIds)
+      if (migratedIds !== undefined) {
+        migratedSessionIds = migratedIds
+        expectSessions(migratedIds)
+      }
       nativeBridge = await commitVerifiedNativeMigrationReceipt(driver, {
         sourceVersion: sealedSource?.version ?? await source.version(),
         ...(migration.status === 'migrated' && migration.attemptId !== undefined ? { markerAttemptId: migration.attemptId } : {}),
@@ -540,6 +588,7 @@ const assembleNativeEnvironment = async (
       await runBootStage('isolated-merge-failed', 'isolated-merge', () => mergeIsolatedIfPresent(isolatedControl))
       await driver.exec('PRAGMA wal_checkpoint(PASSIVE)').catch(() => undefined)
     }
+    await verifyPrimaryEnvironmentSessionReadiness(environment, migratedSessionIds)
     registerWalCheckpointer(async () => { await driver.exec('PRAGMA wal_checkpoint(PASSIVE)').catch(() => undefined) })
     return environment
   } catch (error) {
@@ -598,21 +647,33 @@ const createProductionHostLoader = (
     })
     return true
   }
-  const openPrimaryAndReconcile = () =>
+  const reprobeProgress: StartupProgressReporter = (status) => {
+    const hasBytes = 'processedBytes' in status && status.processedBytes !== undefined
+    const hasItems = 'processedItems' in status && status.processedItems !== undefined
+    if (hasBytes || hasItems || status.phase === 'applying' || status.phase === 'readback' || status.phase === 'verifying') {
+      reportProgress(status)
+    }
+  }
+  const openPrimaryAndReconcile = (reprobeMode = false) =>
     runWithTransientSqliteRetry(() =>
-      assembleNativeEnvironment(onSessionLost, onDegraded, reportProgress, expectSessions, control),
+      assembleNativeEnvironment(
+        onSessionLost, onDegraded, reprobeMode ? reprobeProgress : reportProgress, expectSessions, control,
+        reprobeMode ? { reprobeMode: true } : undefined,
+      ),
     )
   const environment = host === 'web'
-    ? await runWithTransientSqliteRetry(() => assembleWebEnvironment(onSessionLost, onDegraded))
+    ? await runWithTransientSqliteRetry(() => assembleWebEnvironment(onSessionLost, onDegraded, reportProgress))
     : Platform.OS === 'android'
       ? await openSelectedWorkspace({
           control,
-          primary: openPrimaryAndReconcile,
+          primary: () => openPrimaryAndReconcile(false),
           isolated: () => assembleNativeRecoveryWorkspace(onSessionLost, onDegraded),
           onPrimaryFailure: recordPrimaryFailure,
           reprobePrimary: {
-            attempt: openPrimaryAndReconcile,
+            attempt: () => openPrimaryAndReconcile(true),
             onFailure: recordPrimaryFailure,
+            buildId: readInstallIdentity(),
+            onSkipped: (state) => console.warn('[boot] 隔离恢复工作区冷却期内跳过冷启动同步重探主库', state),
           },
         }).then((result) => { isolated = result.isolated; return result.value })
       : await assembleNativeEnvironment(onSessionLost, onDegraded, reportProgress, expectSessions)
@@ -623,11 +684,6 @@ const createProductionHostLoader = (
   return environment
 }
 
-const readInstallIdentity = (): string => {
-  const appVersion = typeof Constants.nativeAppVersion === 'string' ? Constants.nativeAppVersion : ''
-  const buildVersion = typeof Constants.nativeBuildVersion === 'string' ? Constants.nativeBuildVersion : ''
-  return appVersion === '' && buildVersion === '' ? '' : `${appVersion}·${buildVersion}`
-}
 
 export const toShellResult = (seq: StartupSequenceResult, phases: readonly BootPhase[]): ShellResult => {
   const ready = mayRenderMainUi(seq.state)

@@ -113,7 +113,7 @@ export type LegacyIdbReadOnlyLimits = {
 }
 
 export const LEGACY_IDB_DEFAULT_LIMITS: LegacyIdbReadOnlyLimits = Object.freeze({
-  timeoutMs: 20000,
+  timeoutMs: 60000,
   maxBatchBytes: 256 * 1024,
   maxAccumulatedBytes: 8 * 1024 * 1024,
   maxBatchCount: 256,
@@ -1373,6 +1373,8 @@ export type LegacyIdbReadOnlyOptions = {
   /** null = 这台运行环境没有宿主（未接 WebView / 未接原生证据）—— 报 blocked，读 ⇒ unknown。 */
   readonly host: LegacyIdbReadHost | null
   readonly onAttachmentOversize?: (locationId: string) => void
+  /** 首轮快读超时或渲染受限时登记候选位置，供上层自动切换长预算流式游标重试（不改变既有 onAttachmentOversize 契约）。 */
+  readonly onStagedFallbackCandidate?: (locationId: string) => void
   /** 注入时钟端口；缺省/为 null 时读 ⇒ `unknown('capability-blocked')`（本文件不写 `setTimeout`）。 */
   readonly timeout: LegacyReadOnlyTimeoutPort | null
   readonly limits?: Partial<LegacyIdbReadOnlyLimits>
@@ -1525,6 +1527,9 @@ export const createLegacyIdbReadOnlyAccess = (options: LegacyIdbReadOnlyOptions)
       } catch (error) {
         const reason: LegacyReadOnlyUnknownReason =
           error instanceof LegacyReadOnlyTimeoutError ? 'timeout' : 'webview-load-failed'
+        if (reason === 'timeout') {
+          try { options.onStagedFallbackCandidate?.(locationId) } catch { /* observational */ }
+        }
         return {
           ...unknownOf(reason, `WebView 宿主没有交付消息：${messageOf(error)}`),
           failureStage: 'webview-exchange',

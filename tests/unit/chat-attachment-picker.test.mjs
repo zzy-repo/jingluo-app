@@ -29,13 +29,14 @@ const doc = { uri: 'fixture://test', name: 'sample.txt', mimeType: 'text/plain',
 const image = { ...doc, name: 'sample.PNG', mimeType: 'application/octet-stream' }
 const photo = { uri: 'file:///cache/photo.png', name: 'photo.png', mimeType: 'image/png', size: 1234 }
 
-async function mountTray(t, pickImage, attachmentLibrary) {
+async function mountTray(t, pickImage, attachmentLibrary, pickImages) {
   const existing = { attachmentId: 'old', kind: 'document', name: 'old.txt' }
   const pickerRef = { current: null }
   const changes = [], parsed = [], errors = []
   const root = createRoot(AttachmentTray, {
     providerKind: 'third-party', drafts: [existing], pickerRef,
     ...(pickImage === undefined ? {} : { pickImage }),
+    ...(pickImages === undefined ? {} : { pickImages }),
     ...(attachmentLibrary === undefined ? {} : { attachmentLibrary }),
     onDraftsChange: (next) => changes.push(next),
     onPickError: (reason) => errors.push(reason),
@@ -54,7 +55,7 @@ for (const [filter, asset, kind] of [['image/*', image, 'image'], ['*/*', image,
     sdk.reset({ canceled: false, assets: [asset] })
     const tray = await mountTray(t)
     await tray.pick(filter)
-    assert.deepEqual(sdk.calls, [{ type: filter ?? '*/*', copyToCacheDirectory: true, multiple: false, base64: false }])
+    assert.deepEqual(sdk.calls, [{ type: filter ?? '*/*', copyToCacheDirectory: true, multiple: filter === 'image/*', base64: false }])
     assert.equal(tray.changes.length, 1)
     assert.equal(tray.changes[0].length, 2)
     const [old, added] = tray.changes[0]
@@ -169,4 +170,47 @@ test('Android photo choice uses the injected system photo picker and parses the 
   assert.equal(tray.changes[0][1].kind, 'image')
   assert.deepEqual(tray.parsed, [{ file: photo, id: tray.changes[0][1].attachmentId }])
   assert.deepEqual(tray.errors, [])
+})
+
+test('multi-select native photo picker appends all selected photos in one batch and parses sequentially', async (t) => {
+  const photos = [
+    { uri: 'file:///cache/p1.png', name: 'p1.png', mimeType: 'image/png', size: 1001 },
+    { uri: 'file:///cache/p2.jpg', name: 'p2.jpg', mimeType: 'image/jpeg', size: 2002 },
+    { uri: 'file:///cache/p3.webp', name: 'p3.webp', mimeType: 'image/webp', size: 3003 },
+  ]
+  let multiCalls = 0
+  const tray = await mountTray(t, undefined, undefined, async () => {
+    multiCalls += 1
+    return photos
+  })
+  await tray.pick('image/*')
+  assert.equal(multiCalls, 1)
+  assert.deepEqual(sdk.calls, [])
+  assert.equal(tray.changes.length, 1, '多图选择应一次性原子写入草稿列表，避免旧闭包互相覆盖')
+  assert.equal(tray.changes[0].length, 4)
+  assert.equal(tray.changes[0][0], tray.existing)
+  assert.deepEqual(
+    tray.changes[0].slice(1).map((d) => ({ name: d.name, kind: d.kind })),
+    [
+      { name: 'p1.png', kind: 'image' },
+      { name: 'p2.jpg', kind: 'image' },
+      { name: 'p3.webp', kind: 'image' },
+    ],
+  )
+  assert.equal(tray.parsed.length, 3)
+  assert.deepEqual(tray.parsed.map((p) => p.file.name), ['p1.png', 'p2.jpg', 'p3.webp'])
+  assert.deepEqual(tray.errors, [])
+})
+
+test('multi-select system DocumentPicker(image/*) filters non-image intruders and appends all valid images', async (t) => {
+  const imgA = { uri: 'blob:1', name: 'a.jpg', mimeType: 'image/jpeg', size: 512 }
+  const imgB = { uri: 'blob:2', name: 'b.png', mimeType: 'image/png', size: 640 }
+  sdk.reset({ canceled: false, assets: [imgA, doc, imgB] })
+  const tray = await mountTray(t)
+  await tray.pick('image/*')
+  assert.deepEqual(sdk.calls, [{ type: 'image/*', copyToCacheDirectory: true, multiple: true, base64: false }])
+  assert.equal(tray.changes.length, 1)
+  assert.equal(tray.changes[0].length, 3)
+  assert.deepEqual(tray.changes[0].slice(1).map((d) => d.name), ['a.jpg', 'b.png'])
+  assert.equal(tray.parsed.length, 2)
 })

@@ -283,6 +283,22 @@ export const useFocusEffect = () => {}
 export const useNavigation = () => ({ navigate() {}, goBack() {}, setOptions() {} })
 export const router = { push() {}, replace() {}, back() {}, navigate() {} }
 export const PanResponder = { create: (config = {}) => ({ panHandlers: config }) }
+const createGestureChain = () => {
+  const chain = new Proxy({}, { get: () => () => chain })
+  return chain
+}
+export const Gesture = {
+  Pan: createGestureChain,
+  Tap: createGestureChain,
+  Pinch: createGestureChain,
+  LongPress: createGestureChain,
+  Native: createGestureChain,
+  Simultaneous: (..._g) => createGestureChain(),
+  Exclusive: (..._g) => createGestureChain(),
+  Race: (..._g) => createGestureChain(),
+}
+export const GestureDetector = SafeAreaPassthrough
+export const GestureHandlerRootView = SafeAreaPassthrough
 ${[
   'View', 'Text', 'Pressable', 'TextInput', 'ScrollView', 'Image', 'Modal', 'KeyboardAvoidingView',
   'ActivityIndicator', 'SafeAreaView', 'FlatList', 'SectionList', 'VirtualizedList', 'RefreshControl',

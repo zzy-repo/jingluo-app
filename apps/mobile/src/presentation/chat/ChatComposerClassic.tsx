@@ -77,6 +77,7 @@ export interface ChatComposerEditingProps {
 
 export interface ChatComposerProps {
   readonly editing?: ChatComposerEditingProps | undefined
+  readonly autoFocusEditing?: boolean | undefined
   readonly availableChatHeight?: number | undefined
   readonly onComposerHeightChange?: ((height: number) => void) | undefined
   readonly enterKeyMode?: EnterKeyMode | undefined
@@ -231,15 +232,15 @@ export function ClassicChatComposer(props: ChatComposerProps): ReactNode {
 
   const t = useTranslate()
   const attachmentPanel = props.attachmentPanel
-  const attachmentPanelVisible = !editingMode && attachmentPanel !== undefined && attachmentPanel.visible
+  const attachmentPanelVisible = attachmentPanel !== undefined && attachmentPanel.visible
   const closeAttachmentPanel = useCallback(() => {
     attachmentPanel?.onClose()
   }, [attachmentPanel])
   const toggleAttachmentPanel = useCallback(() => {
-    if (editingMode || attachmentPanel === undefined) return
+    if (attachmentPanel === undefined) return
     if (!attachmentPanel.visible) dismissKeyboard()
     attachmentPanel.onToggle()
-  }, [attachmentPanel, editingMode])
+  }, [attachmentPanel])
 
   const voiceStatus: VoiceInputStatus = props.voiceStatus ?? (props.voiceRecording === true ? 'recording' : 'idle')
   const voiceRecordingActive = !editingMode && voiceStatus === 'recording'
@@ -286,59 +287,72 @@ export function ClassicChatComposer(props: ChatComposerProps): ReactNode {
   const focusInput = useCallback(() => {
     inputRef.current?.focus()
   }, [])
+  const attachmentPanelRef = useRef(attachmentPanel)
+  attachmentPanelRef.current = attachmentPanel
   const editingMessageId = editing?.messageId ?? null
+  const shouldAutoFocusEditing = props.autoFocusEditing !== false
   useEffect(() => {
     if (editingMessageId === null) return
-    if (attachmentPanel?.visible === true) attachmentPanel.onClose()
+    if (attachmentPanelRef.current?.visible === true) attachmentPanelRef.current.onClose()
+    if (!shouldAutoFocusEditing) return
     const frame = requestAnimationFrame(() => {
       inputRef.current?.focus()
     })
     return () => cancelAnimationFrame(frame)
-  }, [attachmentPanel, editingMessageId])
+  }, [editingMessageId, shouldAutoFocusEditing])
 
   return (
-    <View testID={TEST_IDS.chat.composer} style={[styles.bar, { paddingTop: tokens.space.sm, paddingBottom: attachmentPanelVisible ? 0 : props.insetsBottom }]}>
+    <View testID={TEST_IDS.chat.composer} style={[styles.bar, { paddingTop: editingMode ? 2 : tokens.space.sm, paddingBottom: attachmentPanelVisible ? 0 : props.insetsBottom }]}>
+      {editing === undefined ? null : (
+        <View
+          testID={TEST_IDS.chat.composerEditHeader}
+          style={[
+            styles.editHeader,
+            {
+              paddingLeft: 14,
+              paddingRight: 6,
+              paddingVertical: 5,
+              borderRadius: 12,
+              backgroundColor: CARD_FILL[tokens.scheme],
+              borderWidth: tokens.control.hairlineFallback,
+              borderColor: tokens.color.borderSoft,
+            },
+          ]}
+        >
+          <View style={styles.editHeaderTitle}>
+            <Text
+              numberOfLines={2}
+              style={{ fontSize: 12.5, lineHeight: 17, fontWeight: '400', color: tokens.color.textSecondary }}
+            >
+              {editing.title}
+            </Text>
+          </View>
+          <Pressable
+            testID={TEST_IDS.chat.composerEditCancel}
+            accessibilityRole="button"
+            accessibilityLabel={editing.cancelLabel}
+            onPress={editing.onCancel}
+            hitSlop={tokens.control.hitSlop}
+            style={({ pressed }) => [
+              styles.editCloseButton,
+              {
+                backgroundColor: pressed ? tokens.color.bgPressed : tokens.color.bgElevated,
+                borderWidth: tokens.control.hairlineFallback,
+                borderColor: tokens.color.borderSoft,
+              },
+            ]}
+          >
+            <Text style={{ fontSize: 12.5, lineHeight: 16, fontWeight: '500', color: tokens.color.text }}>
+              {editing.cancelLabel}
+            </Text>
+          </Pressable>
+        </View>
+      )}
       <View style={[styles.cardShadow, cardShadow]}>
         <Animated.View style={[styles.card, { borderRadius: tokens.radius.card, backgroundColor: cardBackgroundColor, overflow: 'hidden', maxHeight: cardMaxHeight }]}>
-          {editing === undefined ? null : (
-            <View
-              testID={TEST_IDS.chat.composerEditHeader}
-              style={[
-                styles.editHeader,
-                {
-                  paddingLeft: tokens.space.lg,
-                  paddingRight: tokens.space.sm,
-                  paddingVertical: tokens.space.xs,
-                  borderBottomWidth: tokens.control.hairlineFallback,
-                  borderBottomColor: tokens.color.borderSoft,
-                },
-              ]}
-            >
-              <View style={styles.editHeaderTitle}>
-                <AppText variant="caption" tone="secondary">
-                  {editing.title}
-                </AppText>
-              </View>
-              <Pressable
-                testID={TEST_IDS.chat.composerEditCancel}
-                accessibilityRole="button"
-                accessibilityLabel={editing.cancelLabel}
-                onPress={editing.onCancel}
-                hitSlop={tokens.control.hitSlop}
-                style={({ pressed }) => [
-                  styles.editCloseButton,
-                  {
-                    backgroundColor: pressed ? tokens.color.bgPressed : tokens.color.interactiveHover,
-                  },
-                ]}
-              >
-                <IconCloseOutline16 size={14} color={tokens.color.textSecondary} />
-              </Pressable>
-            </View>
-          )}
-          {!editingMode && props.attachmentTray !== undefined ? (
+          {props.attachmentTray !== undefined ? (
             <View style={{ flexDirection: 'row', alignItems: 'flex-end', gap: tokens.space.gap, paddingTop: props.attachmentTray.drafts.length === 0 ? 0 : tokens.space.md, paddingRight: tokens.space.md, paddingBottom: 0, paddingLeft: tokens.space.md }}>
-              <AttachmentTray {...props.attachmentTray} hideAttachButton />
+              <AttachmentTray key={editing === undefined ? 'compose' : `edit:${editing.messageId}`} {...props.attachmentTray} hideAttachButton />
             </View>
           ) : null}
           <Pressable onPress={focusInput} style={styles.textareaWrapper}>
@@ -423,46 +437,42 @@ export function ClassicChatComposer(props: ChatComposerProps): ReactNode {
               )}
             </View>
             <View style={[styles.right, { gap: isCompactToolbar ? 0 : 2 }]}>
-              {editingMode ? null : (
-                <>
-                  {props.modelPicker}
-                  {props.voiceEnabled === true ? (
-                    <VoiceButton
-                      testID={VOICE_BUTTON_ID}
-                      status={voiceStatus}
-                      seconds={props.voiceSeconds ?? 0}
-                      disabled={props.voiceUnavailableHint !== undefined}
-                      accessibilityLabel={voiceButtonLabel}
-                      accessibilityHint={props.voiceUnavailableHint}
-                      timerLabel={props.voiceTimerLabel}
-                      onPress={() => props.onVoiceToggle?.()}
-                      onDisabledPress={() => { if (props.voiceUnavailableHint !== undefined) props.onNotice?.(props.voiceUnavailableHint) }}
-                    />
-                  ) : null}
-                  {attachmentPanel === undefined ? (
-                    props.attachmentTray?.pickerRef !== undefined || props.attachUnavailableHint !== undefined ? (
-                      <CircleIconButton
-                        testID={testId('chat', 'composerAttach')}
-                        icon={<IconPaperclipOutline16 size={16} color={tokens.color.text} />}
-                        accessibilityLabel={props.attachLabel ?? '附件'}
-                        accessibilityHint={props.attachUnavailableHint}
-                        muted={props.attachUnavailableHint !== undefined}
-                        onPress={() => {
-                          const pickFile = props.attachmentTray?.pickerRef?.current
-                          if (pickFile != null) pickFile()
-                          else if (props.attachUnavailableHint !== undefined) props.onNotice?.(props.attachUnavailableHint)
-                        }}
-                      />
-                    ) : null
-                  ) : (
-                    <CircleIconButton
-                      testID={CHAT_TOOL_IDS.chatToolAttachmentPanel}
-                      icon={attachmentPanelVisible ? <IconCloseOutline16 size={16} color={tokens.color.text} /> : <IconPlusOutline16 size={16} color={tokens.color.text} />}
-                      accessibilityLabel={attachmentPanelVisible ? t('chat.attachment.panel.close') : t('chat.attachment.panel.open')}
-                      onPress={toggleAttachmentPanel}
-                    />
-                  )}
-                </>
+              {props.modelPicker}
+              {props.voiceEnabled === true ? (
+                <VoiceButton
+                  testID={VOICE_BUTTON_ID}
+                  status={voiceStatus}
+                  seconds={props.voiceSeconds ?? 0}
+                  disabled={props.voiceUnavailableHint !== undefined}
+                  accessibilityLabel={voiceButtonLabel}
+                  accessibilityHint={props.voiceUnavailableHint}
+                  timerLabel={props.voiceTimerLabel}
+                  onPress={() => props.onVoiceToggle?.()}
+                  onDisabledPress={() => { if (props.voiceUnavailableHint !== undefined) props.onNotice?.(props.voiceUnavailableHint) }}
+                />
+              ) : null}
+              {attachmentPanel === undefined ? (
+                props.attachmentTray?.pickerRef !== undefined || props.attachUnavailableHint !== undefined ? (
+                  <CircleIconButton
+                    testID={testId('chat', 'composerAttach')}
+                    icon={<IconPaperclipOutline16 size={16} color={tokens.color.text} />}
+                    accessibilityLabel={props.attachLabel ?? '附件'}
+                    accessibilityHint={props.attachUnavailableHint}
+                    muted={props.attachUnavailableHint !== undefined}
+                    onPress={() => {
+                      const pickFile = props.attachmentTray?.pickerRef?.current
+                      if (pickFile != null) pickFile()
+                      else if (props.attachUnavailableHint !== undefined) props.onNotice?.(props.attachUnavailableHint)
+                    }}
+                  />
+                ) : null
+              ) : (
+                <CircleIconButton
+                  testID={CHAT_TOOL_IDS.chatToolAttachmentPanel}
+                  icon={attachmentPanelVisible ? <IconCloseOutline16 size={16} color={tokens.color.text} /> : <IconPlusOutline16 size={16} color={tokens.color.text} />}
+                  accessibilityLabel={attachmentPanelVisible ? t('chat.attachment.panel.close') : t('chat.attachment.panel.open')}
+                  onPress={toggleAttachmentPanel}
+                />
               )}
               {props.streaming ? (
                 <Pressable
@@ -494,7 +504,7 @@ export function ClassicChatComposer(props: ChatComposerProps): ReactNode {
               )}
             </View>
           </View>
-          {!editingMode && attachmentPanel !== undefined ? (
+          {attachmentPanel !== undefined ? (
             <AttachmentPanel
               visible={attachmentPanelVisible}
               onPickFromLibrary={attachmentPanel.onPickFromLibrary}
@@ -502,6 +512,7 @@ export function ClassicChatComposer(props: ChatComposerProps): ReactNode {
               onClose={closeAttachmentPanel}
               busy={attachmentPanel.busy}
               notice={attachmentPanel.notice}
+              suppressBottomInset={editingMode}
             />
           ) : null}
         </Animated.View>
@@ -564,9 +575,9 @@ const styles = StyleSheet.create({
   bar: { gap: 6, width: '100%' },
   cardShadow: { width: '100%' },
   card: { width: '100%', flexDirection: 'column' },
-  editHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', minHeight: 40 },
-  editHeaderTitle: { flexShrink: 1 },
-  editCloseButton: { width: 28, height: 28, borderRadius: 14, alignItems: 'center', justifyContent: 'center', flexShrink: 0 },
+  editHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8, minHeight: 37, width: '100%' },
+  editHeaderTitle: { flex: 1, minWidth: 0 },
+  editCloseButton: { height: 27, paddingHorizontal: 12, borderRadius: 9, alignItems: 'center', justifyContent: 'center', flexShrink: 0 },
   textareaWrapper: { width: '100%' },
   mirror: { opacity: 0 },
   inputOverlay: { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0, height: '100%' },

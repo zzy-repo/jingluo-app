@@ -180,3 +180,52 @@ test('buildSanitizedFeedbackPreview 不被 chatAssemblyUnavailable 掩盖真实�
     false,
   )
 })
+
+test('file-objects-migration 内部错误码不再折成 unknown，且未装配认证不再伪装服务端不识别', async () => {
+  const { classifyAuthError } = await loadTsModule('apps/mobile/src/presentation/accounts/authErrors.ts')
+  const { FileObjectsMigrationError } = await loadTsModule(
+    'packages/infrastructure/src/storage/sqlite/migrateFileObjects.ts',
+  )
+
+  const migErr = new FileObjectsMigrationError('protection-unavailable', 'checkpoint failed')
+  const taggedMig = tagBootStageError(migErr, 'file-objects-migration-failed', 'file-objects-migration')
+  assert.equal(taggedMig.code, 'protection-unavailable')
+  assert.equal(errorSubStageOf(taggedMig), 'file-objects-migration')
+
+  const wireErr = Object.assign(new Error('wire-assembly: assembly-unavailable: test'), {
+    name: 'WireAssemblyError',
+    reason: 'assembly-unavailable',
+  })
+  const taggedWire = tagBootStageError(wireErr, 'file-objects-migration-failed', 'file-objects-migration')
+  assert.equal(taggedWire.code, 'assembly-unavailable')
+
+  const fpErr = Object.assign(new Error('disk full'), {
+    name: 'FilePortError',
+    kind: 'unavailable',
+  })
+  const taggedFp = tagBootStageError(fpErr, 'file-objects-migration-failed', 'file-objects-migration')
+  assert.equal(taggedFp.code, 'file-port-unavailable')
+
+  const diagnostics = createStartupFeedbackDiagnostics(() => Date.UTC(2026, 11, 12, 14, 7))
+  for (const code of ['protection-unavailable', 'assembly-unavailable', 'file-port-unavailable']) {
+    await diagnostics.record({
+      outcome: 'blocked',
+      retry: false,
+      isolated: false,
+      stage: 'assemble',
+      subStage: 'file-objects-migration',
+      failureCode: code,
+      buildVersion: '2.0.3',
+      buildNumber: '55',
+    })
+  }
+  const recordedCodes = diagnostics.entries().map((entry) => entry.failureCode)
+  assert.deepEqual(recordedCodes, ['protection-unavailable', 'assembly-unavailable', 'file-port-unavailable'])
+
+  const settingsSource = readFileSync(
+    new URL('../../apps/mobile/src/presentation/settings/SettingsScreen.tsx', import.meta.url),
+    'utf8',
+  )
+  assert.equal(/\{\s*kind:\s*'badResponse',\s*message:\s*'unsupported'\s*\}/.test(settingsSource), false)
+  assert.equal(classifyAuthError({ kind: 'badResponse', i18nKey: 'auth.error.unsupported' }), 'unsupported')
+})

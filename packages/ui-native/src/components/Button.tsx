@@ -2,7 +2,7 @@ import { useUiTheme } from '../theme/useTokens.js'
 import { ClassicButton } from './ButtonClassic.js'
 /**
  * 按钮：默认主题走 `ClassicButton`（逐属性对齐 `main` 基准），
- * 液态玻璃主题走 `LiquidGlassButton`（扁平化纯中性白/炭黑毛玻璃胶囊，零凸面高光、零投影与零浅蓝底色偏）。
+ * 液态玻璃主题走 `LiquidGlassButton`（扁平化纯中性白/炭黑毛玻璃胶囊 + 360° 边缘折射亮边，零半高凸面高光、零投影与零刻意蓝色块）。
  */
 import { useState } from 'react'
 import { Pressable, StyleSheet, Text, type StyleProp, type ViewStyle } from 'react-native'
@@ -15,7 +15,13 @@ import Animated, {
 
 import type { Tokens } from '../theme/tokens.js'
 import { useTokens } from '../theme/useTokens.js'
-import { useGlassControlSheen } from './GlassSurface.js'
+import {
+  liquidGlassInsetRimShadow,
+  liquidGlassRimBorderColor,
+  useGlassControlSheen,
+  type GlassControlSheenTone,
+  type LiquidGlassRimTone,
+} from './GlassSurface.js'
 
 const AnimatedPressable = Animated.createAnimatedComponent(Pressable)
 
@@ -45,59 +51,65 @@ interface LiquidVariantStyle {
   readonly background: string
   readonly hoverBackground: string
   readonly borderColor: string
+  readonly rimTone: LiquidGlassRimTone | null
+  readonly sheenTone: GlassControlSheenTone | null
   readonly text: string
   readonly weight: '400' | '500' | '600'
-  readonly focusRing: string
 }
 
-const liquidVariantStyle = (tokens: Tokens, variant: ButtonVariant): LiquidVariantStyle => {
+const liquidVariantStyle = (tokens: Tokens, variant: ButtonVariant, focused: boolean): LiquidVariantStyle => {
   const isDark = tokens.scheme === 'dark'
   switch (variant) {
     case 'secondary':
       return {
-        background: isDark ? 'rgba(255, 255, 255, 0.085)' : 'rgba(0, 0, 0, 0.048)',
-        hoverBackground: isDark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(0, 0, 0, 0.085)',
-        borderColor: isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(0, 0, 0, 0.04)',
+        background: isDark ? 'rgba(255, 255, 255, 0.075)' : 'rgba(0, 0, 0, 0.045)',
+        hoverBackground: isDark ? 'rgba(255, 255, 255, 0.13)' : 'rgba(0, 0, 0, 0.082)',
+        borderColor: liquidGlassRimBorderColor(isDark, 'control', focused),
+        rimTone: 'control',
+        sheenTone: 'clear',
         text: tokens.color.text,
         weight: '500',
-        focusRing: tokens.color.accent,
       }
     case 'ghost':
       return {
         background: 'transparent',
         hoverBackground: isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(0, 0, 0, 0.05)',
         borderColor: 'transparent',
-        text: tokens.color.brandText,
+        rimTone: null,
+        sheenTone: null,
+        text: tokens.color.text,
         weight: '500',
-        focusRing: tokens.color.accent,
       }
     case 'danger':
       return {
-        background: tokens.color.danger,
-        hoverBackground: tokens.color.errorSecondary,
-        borderColor: 'transparent',
-        text: tokens.palette.bluish00,
-        weight: '500',
-        focusRing: tokens.color.accent,
+        background: isDark ? 'rgba(242, 90, 90, 0.24)' : 'rgba(229, 57, 53, 0.14)',
+        hoverBackground: isDark ? 'rgba(242, 90, 90, 0.34)' : 'rgba(229, 57, 53, 0.22)',
+        borderColor: liquidGlassRimBorderColor(isDark, 'danger', focused),
+        rimTone: 'danger',
+        sheenTone: 'danger',
+        text: isDark ? '#ffd8d8' : tokens.color.danger,
+        weight: '600',
       }
     case 'dangerOutlined':
       return {
         background: isDark ? 'rgba(242, 90, 90, 0.12)' : 'rgba(229, 57, 53, 0.07)',
         hoverBackground: tokens.color.hoverDanger,
-        borderColor: isDark ? 'rgba(242, 90, 90, 0.28)' : 'rgba(229, 57, 53, 0.22)',
+        borderColor: liquidGlassRimBorderColor(isDark, 'danger', focused),
+        rimTone: 'danger',
+        sheenTone: 'danger',
         text: tokens.color.danger,
         weight: '500',
-        focusRing: tokens.color.danger,
       }
     case 'primary':
     default:
       return {
-        background: tokens.color.accent,
-        hoverBackground: tokens.color.primaryHover,
-        borderColor: 'transparent',
-        text: tokens.color.onAccent,
-        weight: '500',
-        focusRing: tokens.color.accent,
+        background: isDark ? 'rgba(255, 255, 255, 0.155)' : 'rgba(0, 0, 0, 0.086)',
+        hoverBackground: isDark ? 'rgba(255, 255, 255, 0.22)' : 'rgba(0, 0, 0, 0.132)',
+        borderColor: liquidGlassRimBorderColor(isDark, 'active', focused),
+        rimTone: 'active',
+        sheenTone: 'tinted',
+        text: tokens.color.text,
+        weight: '600',
       }
   }
 }
@@ -109,18 +121,19 @@ export function Button(props: ButtonProps) {
 
 function LiquidGlassButton(props: ButtonProps) {
   const tokens = useTokens()
+  const isDark = tokens.scheme === 'dark'
   const reducedMotion = useReducedMotion() === true
   const variant = props.variant ?? 'primary'
   const size = props.size ?? 'l'
-  const look = liquidVariantStyle(tokens, variant)
-  const sheen = useGlassControlSheen(tokens.scheme === 'dark', 'clear')
+  const [pressed, setPressed] = useState(false)
+  const [hovered, setHovered] = useState(false)
+  const [focused, setFocused] = useState(false)
+  const look = liquidVariantStyle(tokens, variant, focused)
+  const sheen = useGlassControlSheen(isDark, look.sheenTone ?? 'clear')
   const inactive = props.disabled === true || props.busy === true
   const height = tokens.control.height[size]
   const touchPadY = Math.max(0, (tokens.control.minTouchTarget - height) / 2)
   const text = props.busy === true ? (props.busyLabel ?? props.label) : props.label
-  const [pressed, setPressed] = useState(false)
-  const [hovered, setHovered] = useState(false)
-  const [focused, setFocused] = useState(false)
   const scale = useSharedValue(1)
   const pressAnimatedStyle = useAnimatedStyle(() => {
     'worklet'
@@ -130,6 +143,13 @@ function LiquidGlassButton(props: ButtonProps) {
   }, [scale])
   const textType = look.weight === '400' ? tokens.type.ui : tokens.type.uiStrong
   const active = pressed && !inactive
+
+  const boxShadow =
+    look.rimTone !== null
+      ? liquidGlassInsetRimShadow(isDark, look.rimTone, focused)
+      : focused
+        ? liquidGlassInsetRimShadow(isDark, 'control', true)
+        : undefined
 
   return (
     <AnimatedPressable
@@ -163,21 +183,22 @@ function LiquidGlassButton(props: ButtonProps) {
         {
           height,
           minWidth: MIN_WIDTH[size],
-          paddingHorizontal: tokens.space.tight + 2,
+          paddingHorizontal: tokens.space.tight + 4,
           paddingVertical: 0,
           gap: SIZE_GAP[size],
           borderRadius: tokens.radius.pill,
+          borderWidth: look.rimTone === null ? 0 : StyleSheet.hairlineWidth,
           borderColor: look.borderColor,
           backgroundColor: active || hovered ? look.hoverBackground : look.background,
           opacity: inactive ? DISABLED_OPACITY : 1,
-          boxShadow: focused ? `0 0 0 2px ${look.focusRing}` : undefined,
+          boxShadow,
         },
         props.fullWidth === true ? styles.fullWidth : null,
         props.style,
         pressAnimatedStyle,
       ]}
     >
-      {sheen}
+      {look.sheenTone === null ? null : sheen}
       <Text
         style={[textType, { color: look.text, fontWeight: look.weight, userSelect: 'none' }]}
         numberOfLines={1}
@@ -195,7 +216,6 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    borderWidth: StyleSheet.hairlineWidth,
   },
   fullWidth: {
     alignSelf: 'stretch',

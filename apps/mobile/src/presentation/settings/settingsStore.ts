@@ -18,7 +18,7 @@
  * 落盘：`apps/mobile/src/shell/adapters/settingsDeps.ts` 早就把 F13 的键值端口接到了真实介质
  * （`createSqlSettingsStore` → SQLite 的 `settings` 表；`createStorageSettingsStore` → 键值介质），
  * 装配后从容器 `ports.features.settings.store` 拿得到。所以这里接上「写入落盘 + 冷启动读回」：
- *   · 主题在原生宿主走 SQLite；Web 的 SQLite 是内存实现，继续走内核 localStorage；
+ *   · 主题、阅读字号/字重/行高及常规偏好在原生宿主走 SQLite；Web 的 SQLite 是内存实现，继续走内核 localStorage；
  *   · `attachSettingsPersistence` 按宿主提供的模式订阅写入并读回一次，读不到保持缺省；
  *   · `resetSettingsToDefault()` —— 恢复默认时**删键**而不是把缺省值写回（F10 的口径：
  *     写回缺省等于「用户显式选了缺省」，键集合只会越滚越大）。
@@ -27,6 +27,7 @@
  */
 import { create } from 'zustand'
 
+import { setReadingSelection } from '@jingluo/ui-native/theme/readingPreference'
 import { setThemePreference as applyThemeToUiKit } from '@jingluo/ui-native/theme/themePreference'
 import { setUiTheme as applyUiThemeToUiKit } from '@jingluo/ui-native/theme/uiThemePreference'
 
@@ -34,7 +35,14 @@ import {
   setThemePreference as persistThemePreference,
   setUiTheme as persistUiTheme,
   useSettings as useKernelSettings,
+  type EnterKeyMode,
+  type Locale,
+  type ReadingFontSize,
+  type ReadingFontWeight,
+  type ReadingLineHeight,
+  type ThinkingDisplay,
 } from '../../../../../src/services/settings.js'
+type TtsVoice = ReturnType<typeof useKernelSettings.getState>['ttsVoice']
 
 import type { CompactionModelSource } from '@jingluo/contracts/context'
 
@@ -53,11 +61,27 @@ import { createSettingsState, reduceSettings } from './settingsViewModel.js'
  * 键名。`SettingKey` 在 F13 里就是 `string`（`src/features/settings/domain/settingRecord.ts`），
  * 所以这里不需要往内核里加类型；键名带 `settings.` 前缀，与其它模块的键不撞。
  *
- * 原生宿主的持久行，也是旧库 `chat-demo:theme-preference` 的迁移落点。
- * Web 上此键只用于兼容改造期的设置（读一次、迁到 localStorage 后清理）。
+ * 原生宿主的持久行，也是旧库 `chat-demo:*` 的迁移落点（读回时优先读 `settings.preference.*`，
+ * 未命中时只读回退旧库 `chat-demo:*` 存档行）。
+ * Web 上主题键只用于兼容改造期的设置（读一次、迁到 localStorage 后清理）。
  */
 export const SETTINGS_THEME_KEY = 'settings.preference.theme'
 export const SETTINGS_UI_THEME_KEY = 'settings.preference.uiTheme'
+export const SETTINGS_READING_FONT_SIZE_KEY = 'settings.preference.readingFontSize'
+export const SETTINGS_READING_FONT_WEIGHT_KEY = 'settings.preference.readingFontWeight'
+export const SETTINGS_READING_LINE_HEIGHT_KEY = 'settings.preference.readingLineHeight'
+export const SETTINGS_LOCALE_KEY = 'settings.preference.locale'
+export const SETTINGS_TTS_VOICE_KEY = 'settings.preference.ttsVoice'
+export const SETTINGS_THINKING_DISPLAY_KEY = 'settings.preference.thinkingDisplay'
+export const SETTINGS_ENTER_KEY_MODE_KEY = 'settings.preference.enterKeyMode'
+
+const LEGACY_READING_FONT_SIZE_KEY = 'chat-demo:reading-font-size'
+const LEGACY_READING_FONT_WEIGHT_KEY = 'chat-demo:reading-font-weight'
+const LEGACY_READING_LINE_HEIGHT_KEY = 'chat-demo:reading-line-height'
+const LEGACY_LOCALE_KEY = 'chat-demo:locale'
+const LEGACY_TTS_VOICE_KEY = 'chat-demo:tts-voice'
+const LEGACY_THINKING_DISPLAY_KEY = 'chat-demo:thinking-display'
+const LEGACY_ENTER_KEY_MODE_KEY = 'chat-demo:enter-key-mode'
 
 /**
  * 落盘端口的**结构**形状，与 `src/features/settings/ports` 的 `SettingsStorePort`
@@ -89,6 +113,10 @@ export const useSettingsStore = create<SettingsStoreShape>((set) => ({
 /**
  * 偏好变化立即同步给 UI Kit 和内核 store。内核的 localStorage 写入仅对 Web 持久；
  * 原生宿主没有浏览器存储，所以由下面的端口订阅写入 SQLite。
+ *
+ * 阅读字号/字重/行高必须在此处（冷启动由 `rootLayoutWiring` 直接加载）桥接到 UI Kit `readingPreference`，
+ * 不能只放在 `SettingsScreen` 懒加载的 `usePreferenceSettings.ts` 中，否则冷启动进入聊天页而未点开设置页时，
+ * `useTokens()` 拿不到已恢复的字号档位。
  */
 const syncTheme = (theme: ThemePreference): void => {
   applyThemeToUiKit(theme)
@@ -100,14 +128,36 @@ const syncUiTheme = (uiTheme: UiTheme): void => {
   persistUiTheme(uiTheme)
 }
 
+const syncReadingToUiKit = (state: {
+  readonly readingFontSize: ReadingFontSize
+  readonly readingFontWeight: ReadingFontWeight
+  readonly readingLineHeight: ReadingLineHeight
+}): void => {
+  setReadingSelection({
+    size: state.readingFontSize,
+    weight: state.readingFontWeight,
+    line: state.readingLineHeight,
+  })
+}
+
 syncTheme(useSettingsStore.getState().state.theme)
 syncUiTheme(useSettingsStore.getState().state.uiTheme)
+syncReadingToUiKit(useKernelSettings.getState())
 useSettingsStore.subscribe((next, prev) => {
   if (next.state.theme !== prev.state.theme) {
     syncTheme(next.state.theme)
   }
   if (next.state.uiTheme !== prev.state.uiTheme) {
     syncUiTheme(next.state.uiTheme)
+  }
+})
+useKernelSettings.subscribe((next, prev) => {
+  if (
+    next.readingFontSize !== prev.readingFontSize ||
+    next.readingFontWeight !== prev.readingFontWeight ||
+    next.readingLineHeight !== prev.readingLineHeight
+  ) {
+    syncReadingToUiKit(next)
   }
 })
 
@@ -232,6 +282,33 @@ const isThemePreference = (raw: string): raw is ThemePreference =>
 const isUiThemePreference = (raw: string): raw is UiTheme =>
   raw === 'classic' || raw === 'liquid-glass'
 
+const READING_FONT_SIZE_VALUES: readonly ReadingFontSize[] = [
+  'xsmall',
+  'small',
+  'standard',
+  'large',
+  'xlarge',
+  'xxlarge',
+]
+const isReadingFontSize = (raw: string): raw is ReadingFontSize =>
+  (READING_FONT_SIZE_VALUES as readonly string[]).includes(raw)
+
+const isReadingFontWeight = (raw: string): raw is ReadingFontWeight =>
+  raw === 'regular' || raw === 'medium' || raw === 'bold'
+
+const isReadingLineHeight = (raw: string): raw is ReadingLineHeight =>
+  raw === 'compact' || raw === 'standard' || raw === 'relaxed'
+
+const isLocalePreference = (raw: string): raw is Locale => raw === 'zh-CN' || raw === 'en-US'
+
+const isTtsVoicePreference = (raw: string): raw is TtsVoice => raw === 'stella' || raw === 'tide'
+
+const isThinkingDisplayPreference = (raw: string): raw is ThinkingDisplay =>
+  raw === 'collapsed' || raw === 'expanded' || raw === 'hidden'
+
+const isEnterKeyModePreference = (raw: string): raw is EnterKeyMode =>
+  raw === 'enter-send' || raw === 'modifier-send' || raw === 'button-only'
+
 /** 已经订阅的端口：容器每次启动是同一个对象，换端口（独立挂载 / 测试）时重订一次。 */
 let boundPort: SettingsPreferencePort | null = null
 /** 正在进行或已完成的按端口回放 Promise（同步占位防并发重入，INV-10）。 */
@@ -240,6 +317,13 @@ let unsubscribePersistence: (() => void) | null = null
 /** 单调修改版本号：读盘回放期间用户新修改过的字段不被迟到的旧磁盘快照覆盖（INV-10）。 */
 let themeRevision = 0
 let uiThemeRevision = 0
+let readingFontSizeRevision = 0
+let readingFontWeightRevision = 0
+let readingLineHeightRevision = 0
+let localeRevision = 0
+let ttsVoiceRevision = 0
+let thinkingDisplayRevision = 0
+let enterKeyModeRevision = 0
 let compactionEnabledRevision = 0
 let compactionCustomModelRevision = 0
 let compactionModelSourceRevision = 0
@@ -272,6 +356,9 @@ const enqueuePersistence = (run: () => Promise<void>): Promise<void> => {
   return task
 }
 
+/** 等待当前在途的设置落盘事务全部完成（供退后台 / 杀进程前在 WAL 检查点之前冲刷）。 */
+export const flushSettingsPersistence = (): Promise<void> => inflightPersistence ?? Promise.resolve()
+
 const writeQuietly = (port: SettingsPreferencePort, key: string, raw: string): void => {
   void enqueuePersistence(() => port.write(key, raw))
 }
@@ -299,6 +386,53 @@ const subscribePersistence = (port: SettingsPreferencePort, themePersistence: Th
       }
     }
   })
+  const offKernelPreferences = useKernelSettings.subscribe((next, prev) => {
+    if (suppressPersistence || boundPort !== port) {
+      return
+    }
+    if (next.readingFontSize !== prev.readingFontSize) {
+      readingFontSizeRevision += 1
+      if (themePersistence === 'native-store') {
+        writeQuietly(port, SETTINGS_READING_FONT_SIZE_KEY, next.readingFontSize)
+      }
+    }
+    if (next.readingFontWeight !== prev.readingFontWeight) {
+      readingFontWeightRevision += 1
+      if (themePersistence === 'native-store') {
+        writeQuietly(port, SETTINGS_READING_FONT_WEIGHT_KEY, next.readingFontWeight)
+      }
+    }
+    if (next.readingLineHeight !== prev.readingLineHeight) {
+      readingLineHeightRevision += 1
+      if (themePersistence === 'native-store') {
+        writeQuietly(port, SETTINGS_READING_LINE_HEIGHT_KEY, next.readingLineHeight)
+      }
+    }
+    if (next.locale !== prev.locale) {
+      localeRevision += 1
+      if (themePersistence === 'native-store') {
+        writeQuietly(port, SETTINGS_LOCALE_KEY, next.locale)
+      }
+    }
+    if (next.ttsVoice !== prev.ttsVoice) {
+      ttsVoiceRevision += 1
+      if (themePersistence === 'native-store') {
+        writeQuietly(port, SETTINGS_TTS_VOICE_KEY, next.ttsVoice)
+      }
+    }
+    if (next.thinkingDisplay !== prev.thinkingDisplay) {
+      thinkingDisplayRevision += 1
+      if (themePersistence === 'native-store') {
+        writeQuietly(port, SETTINGS_THINKING_DISPLAY_KEY, next.thinkingDisplay)
+      }
+    }
+    if (next.enterKeyMode !== prev.enterKeyMode) {
+      enterKeyModeRevision += 1
+      if (themePersistence === 'native-store') {
+        writeQuietly(port, SETTINGS_ENTER_KEY_MODE_KEY, next.enterKeyMode)
+      }
+    }
+  })
   // 压缩设置走同一个端口、同一面「别回写」的旗子：写 `true`/`false` 而不是 JSON，
   // 读回来只认这两档（别的值一律当「没设过」，不猜）
   const offCompaction = useCompactionSettingsStore.subscribe((next, prev) => {
@@ -320,8 +454,21 @@ const subscribePersistence = (port: SettingsPreferencePort, themePersistence: Th
   })
   return () => {
     offSettings()
+    offKernelPreferences()
     offCompaction()
   }
+}
+
+const readNativeWithLegacyFallback = async (
+  port: SettingsPreferencePort,
+  canonicalKey: string,
+  legacyKey: string,
+): Promise<string | null> => {
+  const canonical = await port.read(canonicalKey)
+  if (canonical !== null) {
+    return canonical
+  }
+  return port.read(legacyKey)
 }
 
 /**
@@ -339,6 +486,13 @@ const hydrateOnce = (port: SettingsPreferencePort, themePersistence: ThemePersis
   const execute = async (): Promise<void> => {
     const startThemeRev = themeRevision
     const startUiThemeRev = uiThemeRevision
+    const startFontSizeRev = readingFontSizeRevision
+    const startFontWeightRev = readingFontWeightRevision
+    const startLineHeightRev = readingLineHeightRevision
+    const startLocaleRev = localeRevision
+    const startTtsVoiceRev = ttsVoiceRevision
+    const startThinkingDisplayRev = thinkingDisplayRevision
+    const startEnterKeyModeRev = enterKeyModeRevision
     const startEnabledRev = compactionEnabledRevision
     const startCustomRev = compactionCustomModelRevision
     const startSourceRev = compactionModelSourceRevision
@@ -348,14 +502,46 @@ const hydrateOnce = (port: SettingsPreferencePort, themePersistence: ThemePersis
     let compactionEnabledRaw: string | null
     let compactionCustomModelRaw: string | null
     let compactionModelSourceRaw: string | null
+    let readingFontSizeRaw: string | null = null
+    let readingFontWeightRaw: string | null = null
+    let readingLineHeightRaw: string | null = null
+    let localeRaw: string | null = null
+    let ttsVoiceRaw: string | null = null
+    let thinkingDisplayRaw: string | null = null
+    let enterKeyModeRaw: string | null = null
     try {
-      ;[themeRaw, uiThemeRaw, compactionEnabledRaw, compactionCustomModelRaw, compactionModelSourceRaw] = await Promise.all([
+      const baseReads = Promise.all([
         port.read(SETTINGS_THEME_KEY),
         port.read(SETTINGS_UI_THEME_KEY),
         port.read(COMPACTION_SETTINGS_ENABLED_KEY),
         port.read(COMPACTION_SETTINGS_CUSTOM_MODEL_KEY),
         port.read(COMPACTION_SETTINGS_MODEL_SOURCE_KEY),
       ])
+      const nativePrefReads =
+        themePersistence === 'native-store'
+          ? Promise.all([
+              readNativeWithLegacyFallback(port, SETTINGS_READING_FONT_SIZE_KEY, LEGACY_READING_FONT_SIZE_KEY),
+              readNativeWithLegacyFallback(port, SETTINGS_READING_FONT_WEIGHT_KEY, LEGACY_READING_FONT_WEIGHT_KEY),
+              readNativeWithLegacyFallback(port, SETTINGS_READING_LINE_HEIGHT_KEY, LEGACY_READING_LINE_HEIGHT_KEY),
+              readNativeWithLegacyFallback(port, SETTINGS_LOCALE_KEY, LEGACY_LOCALE_KEY),
+              readNativeWithLegacyFallback(port, SETTINGS_TTS_VOICE_KEY, LEGACY_TTS_VOICE_KEY),
+              readNativeWithLegacyFallback(port, SETTINGS_THINKING_DISPLAY_KEY, LEGACY_THINKING_DISPLAY_KEY),
+              readNativeWithLegacyFallback(port, SETTINGS_ENTER_KEY_MODE_KEY, LEGACY_ENTER_KEY_MODE_KEY),
+            ])
+          : Promise.resolve(null)
+      const [baseResult, nativePrefResult] = await Promise.all([baseReads, nativePrefReads])
+      ;[themeRaw, uiThemeRaw, compactionEnabledRaw, compactionCustomModelRaw, compactionModelSourceRaw] = baseResult
+      if (nativePrefResult !== null) {
+        ;[
+          readingFontSizeRaw,
+          readingFontWeightRaw,
+          readingLineHeightRaw,
+          localeRaw,
+          ttsVoiceRaw,
+          thinkingDisplayRaw,
+          enterKeyModeRaw,
+        ] = nativePrefResult
+      }
     } catch (error: unknown) {
       lastPersistenceError = describeError(error)
       if (run !== null && hydratePromises.get(port) === run) {
@@ -395,6 +581,45 @@ const hydrateOnce = (port: SettingsPreferencePort, themePersistence: ThemePersis
           }
         } else if (themePersistence !== 'native-store') {
           eraseWebUiTheme = true
+        }
+      }
+      if (themePersistence === 'native-store') {
+        const kernelPatch: Partial<ReturnType<typeof useKernelSettings.getState>> = {
+          ...(readingFontSizeRaw !== null &&
+          isReadingFontSize(readingFontSizeRaw) &&
+          readingFontSizeRevision === startFontSizeRev
+            ? { readingFontSize: readingFontSizeRaw }
+            : {}),
+          ...(readingFontWeightRaw !== null &&
+          isReadingFontWeight(readingFontWeightRaw) &&
+          readingFontWeightRevision === startFontWeightRev
+            ? { readingFontWeight: readingFontWeightRaw }
+            : {}),
+          ...(readingLineHeightRaw !== null &&
+          isReadingLineHeight(readingLineHeightRaw) &&
+          readingLineHeightRevision === startLineHeightRev
+            ? { readingLineHeight: readingLineHeightRaw }
+            : {}),
+          ...(localeRaw !== null && isLocalePreference(localeRaw) && localeRevision === startLocaleRev
+            ? { locale: localeRaw }
+            : {}),
+          ...(ttsVoiceRaw !== null && isTtsVoicePreference(ttsVoiceRaw) && ttsVoiceRevision === startTtsVoiceRev
+            ? { ttsVoice: ttsVoiceRaw }
+            : {}),
+          ...(thinkingDisplayRaw !== null &&
+          isThinkingDisplayPreference(thinkingDisplayRaw) &&
+          thinkingDisplayRevision === startThinkingDisplayRev
+            ? { thinkingDisplay: thinkingDisplayRaw }
+            : {}),
+          ...(enterKeyModeRaw !== null &&
+          isEnterKeyModePreference(enterKeyModeRaw) &&
+          enterKeyModeRevision === startEnterKeyModeRev
+            ? { enterKeyMode: enterKeyModeRaw }
+            : {}),
+        }
+        if (Object.keys(kernelPatch).length > 0) {
+          useKernelSettings.setState(kernelPatch)
+          syncReadingToUiKit(useKernelSettings.getState())
         }
       }
       const compaction = decodeCompactionSettings({
@@ -460,10 +685,24 @@ export const resetSettingsToDefault = async (): Promise<void> => {
   suppressPersistence = true
   try {
     themeRevision += 1
+    uiThemeRevision += 1
+    readingFontSizeRevision += 1
+    readingFontWeightRevision += 1
+    readingLineHeightRevision += 1
+    ttsVoiceRevision += 1
+    thinkingDisplayRevision += 1
     compactionEnabledRevision += 1
     compactionCustomModelRevision += 1
     compactionModelSourceRevision += 1
     dispatchSettings({ type: 'reset' })
+    useKernelSettings.setState({
+      readingFontSize: 'standard',
+      readingFontWeight: 'regular',
+      readingLineHeight: 'standard',
+      ttsVoice: 'stella',
+      thinkingDisplay: 'collapsed',
+    })
+    syncReadingToUiKit(useKernelSettings.getState())
     // 压缩设置一起回缺省；回缺省 = 删键，不是把缺省值写回去
     useCompactionSettingsStore.setState({ state: createCompactionSettings() })
   } finally {
@@ -477,6 +716,14 @@ export const resetSettingsToDefault = async (): Promise<void> => {
     const results = await Promise.allSettled([
       eraseAll(SETTINGS_THEME_KEY),
       eraseAll(SETTINGS_UI_THEME_KEY),
+      eraseAll(SETTINGS_READING_FONT_SIZE_KEY),
+      eraseAll(SETTINGS_READING_FONT_WEIGHT_KEY),
+      eraseAll(SETTINGS_READING_LINE_HEIGHT_KEY),
+      eraseAll(SETTINGS_TTS_VOICE_KEY),
+      eraseAll(SETTINGS_THINKING_DISPLAY_KEY),
+      eraseAll(LEGACY_READING_FONT_SIZE_KEY),
+      eraseAll(LEGACY_READING_FONT_WEIGHT_KEY),
+      eraseAll(LEGACY_READING_LINE_HEIGHT_KEY),
       eraseAll(COMPACTION_SETTINGS_ENABLED_KEY),
       eraseAll(COMPACTION_SETTINGS_CUSTOM_MODEL_KEY),
       eraseAll(COMPACTION_SETTINGS_MODEL_SOURCE_KEY),

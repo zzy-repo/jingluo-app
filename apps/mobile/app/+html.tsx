@@ -1,6 +1,8 @@
 import { ScrollViewStyleReset } from 'expo-router/html'
 import type { ReactNode } from 'react'
 
+const WEB_MANIFEST_PUBLIC_URL = '/manifest.json'
+
 const MOBILE_WEB_FOUNDATION_CSS = `
 :root {
   --jl-safe-top: env(safe-area-inset-top, 0px);
@@ -45,6 +47,18 @@ html, body {
   input, textarea, select {
     font-size: max(16px, 1em) !important;
   }
+}
+
+/* 置顶会话拖拽手柄：阻止手机浏览器垂直滚动手势派发 pointercancel 中断拖拽 */
+[data-pin-drag-handle="1"] {
+  touch-action: none;
+  cursor: grab;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+[data-pin-drag-handle="1"]:active {
+  cursor: grabbing;
 }
 
 /* 320px - 360px 窄屏手机防横向溢出兜底 */

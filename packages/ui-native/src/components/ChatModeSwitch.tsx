@@ -20,7 +20,7 @@ import Animated, {
 import { shadowStyle } from '../theme/elevation.js'
 import { pickTokens } from '../theme/tokens.js'
 import { useTokens } from '../theme/useTokens.js'
-import { GlassSurface } from './GlassSurface.js'
+import { GlassSurface, liquidGlassRimStyle } from './GlassSurface.js'
 
 const metrics = pickTokens('light')
 
@@ -324,7 +324,7 @@ function LiquidGlassChatModeSwitch(props: ChatModeSwitchProps) {
     }
   })
 
-  const selectedLabelColor = isDark ? '#eaf2ff' : tokens.color.switchSelectedLabel
+  const selectedLabelColor = isDark ? '#ffffff' : tokens.color.text
 
   return (
     <View
@@ -337,8 +337,8 @@ function LiquidGlassChatModeSwitch(props: ChatModeSwitchProps) {
         {
           width: trackWidth,
           backgroundColor: isDark ? 'rgba(255, 255, 255, 0.065)' : 'rgba(0, 0, 0, 0.045)',
-          borderColor: isDark ? 'rgba(255, 255, 255, 0.06)' : 'rgba(0, 0, 0, 0.03)',
           borderRadius: tokens.radius.pill,
+          ...liquidGlassRimStyle(isDark, 'card'),
         },
       ]}
     >
@@ -368,9 +368,9 @@ function LiquidGlassChatModeSwitch(props: ChatModeSwitchProps) {
           material="clear"
           interactive
           radius={tokens.radius.pill}
-          tintColor={isDark ? 'rgba(255, 255, 255, 0.13)' : 'rgba(255, 255, 255, 0.95)'}
-          fallbackBackgroundColor={isDark ? 'rgba(255, 255, 255, 0.13)' : '#ffffff'}
-          borderColor={isDark ? 'rgba(255, 255, 255, 0.10)' : 'rgba(0, 0, 0, 0.035)'}
+          tintColor={isDark ? 'rgba(255, 255, 255, 0.145)' : 'rgba(255, 255, 255, 0.96)'}
+          fallbackBackgroundColor={isDark ? 'rgba(255, 255, 255, 0.145)' : '#ffffff'}
+          borderColor={isDark ? 'rgba(255, 255, 255, 0.22)' : 'rgba(0, 0, 0, 0.10)'}
           style={StyleSheet.absoluteFill}
         />
       </Animated.View>
@@ -390,7 +390,7 @@ function LiquidGlassChatModeSwitch(props: ChatModeSwitchProps) {
               styles.option,
               {
                 borderRadius: tokens.radius.pill,
-                backgroundColor: selected && !measured ? tokens.color.switchSelectedFill : 'transparent',
+                backgroundColor: selected && !measured ? (isDark ? 'rgba(255, 255, 255, 0.145)' : '#ffffff') : 'transparent',
                 opacity: pressed ? 0.88 : 1,
                 transform: [{ scale: pressed ? tokens.motion.pressScale : 1 }],
               },

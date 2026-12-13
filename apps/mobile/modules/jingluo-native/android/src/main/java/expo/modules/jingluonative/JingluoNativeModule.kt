@@ -16,6 +16,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
 import androidx.browser.customtabs.CustomTabsIntent
@@ -50,6 +51,7 @@ class JingluoNativeModule : Module() {
         const val VARIANT_KEY = "com.jingluo.native-module.ARTIFACT_VARIANT"
         const val PHOTO_PICKER_REQUEST_CODE = 51731
         const val FOLDER_PICKER_REQUEST_CODE = 51732
+        const val PHOTO_PICKER_MULTI_REQUEST_CODE = 51733
         const val MAX_PICKED_IMAGE_BYTES = 20L * 1024 * 1024
         val HEIC_BRANDS = setOf("heic", "heix", "hevc", "hevx", "heim", "heis", "hevm", "hevs", "mif1", "msf1")
         val IMAGE_MIME_BY_EXT = mapOf(
@@ -118,6 +120,40 @@ class JingluoNativeModule : Module() {
             }
         }
 
+        AsyncFunction("photoPickMultiple") { maxItems: Int, promise: Promise ->
+            val requestedMax = maxItems.coerceIn(2, 20)
+            launchPicker(promise, photoPickerPromise, "PHOTO_PICKER_BUSY", "照片选择器正在使用中", PHOTO_PICKER_MULTI_REQUEST_CODE,
+                onNullActivity = { promise.reject("PHOTO_PICKER_UNAVAILABLE", "当前没有可用的 Activity", null) },
+                onMissing = { _, err -> promise.reject("PHOTO_PICKER_UNAVAILABLE", "系统没有可用的图片选择器", err) },
+                onError = { _, err -> promise.reject("PHOTO_PICKER_UNAVAILABLE", "无法打开系统图片选择器", err) }) {
+                val systemMax = if (Build.VERSION.SDK_INT >= 33) {
+                    runCatching { MediaStore.getPickImagesMaxLimit() }.getOrDefault(requestedMax)
+                } else {
+                    requestedMax
+                }
+                val effectiveMax = minOf(requestedMax, systemMax)
+                try {
+                    if (effectiveMax < 2) throw ActivityNotFoundException("PICK_IMAGES_MAX < 2")
+                    it.startActivityForResult(Intent("android.provider.action.PICK_IMAGES").apply {
+                        type = "image/*"
+                        putExtra("android.provider.extra.PICK_IMAGES_MAX", effectiveMax)
+                    }, PHOTO_PICKER_MULTI_REQUEST_CODE)
+                } catch (_: ActivityNotFoundException) {
+                    it.startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "image/*"
+                        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                    }, PHOTO_PICKER_MULTI_REQUEST_CODE)
+                } catch (_: IllegalArgumentException) {
+                    it.startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "image/*"
+                        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                    }, PHOTO_PICKER_MULTI_REQUEST_CODE)
+                }
+            }
+        }
+
         AsyncFunction("attachmentFolderAccess") { request: Boolean, promise: Promise ->
             val activity = appContext.currentActivity
             if (activity == null) { promise.resolve("unavailable"); return@AsyncFunction }
@@ -153,6 +189,43 @@ class JingluoNativeModule : Module() {
                     if (payload.resultCode == Activity.RESULT_OK && uri != null) AttachmentFolderAccess.remember(activity, uri)
                     promise.resolve(if (AttachmentFolderAccess.current(activity) == null) "denied" else "granted")
                 } catch (error: Exception) { promise.reject("ATTACHMENT_FOLDER_FAILED", "无法保存文件夹授权", error) }
+                return@OnActivityResult
+            }
+            if (payload.requestCode == PHOTO_PICKER_MULTI_REQUEST_CODE) {
+                val promise = photoPickerPromise.getAndSet(null) ?: return@OnActivityResult
+                if (payload.resultCode == Activity.RESULT_CANCELED) { promise.resolve(null); return@OnActivityResult }
+                val result = payload.data
+                val uris = LinkedHashSet<Uri>()
+                result?.clipData?.let { clip ->
+                    for (index in 0 until clip.itemCount) {
+                        clip.getItemAt(index)?.uri?.let { uris.add(it) }
+                    }
+                }
+                result?.data?.let { uris.add(it) }
+                if (payload.resultCode != Activity.RESULT_OK || uris.isEmpty()) {
+                    promise.reject("PHOTO_PICKER_INVALID_RESULT", "图片选择器未返回有效图片", null); return@OnActivityResult
+                }
+                val context = appContext.reactContext?.applicationContext ?: run {
+                    promise.reject("PHOTO_PICKER_UNAVAILABLE", "当前没有可用的应用上下文", null); return@OnActivityResult
+                }
+                appContext.backgroundCoroutineScope.launch {
+                    val copiedItems = ArrayList<Map<String, Any>>(uris.size)
+                    try {
+                        for (itemUri in uris) {
+                            copiedItems.add(copyPickedPhotoToCache(context, itemUri))
+                        }
+                        promise.resolve(copiedItems)
+                    } catch (error: Exception) {
+                        for (item in copiedItems) {
+                            val fileUri = item["uri"] as? String ?: continue
+                            runCatching { Uri.parse(fileUri).path?.let { File(it).delete() } }
+                        }
+                        when (error) {
+                            is PickedImageTooLargeException -> promise.reject("PHOTO_PICKER_TOO_LARGE", "所选图片超过 20 MiB", null)
+                            else -> promise.reject("PHOTO_PICKER_READ_FAILED", "无法读取所选图片", error)
+                        }
+                    }
+                }
                 return@OnActivityResult
             }
             if (payload.requestCode != PHOTO_PICKER_REQUEST_CODE) return@OnActivityResult

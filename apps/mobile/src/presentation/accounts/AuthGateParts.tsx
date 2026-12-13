@@ -34,8 +34,10 @@ import {
   IconEyeOutline16,
   IconToastError16,
   TEST_IDS,
+  liquidGlassRimStyle,
   pickTokens,
   elevationStyle,
+  useGlassControlSheen,
   useTokens,
 } from '@jingluo/ui-native'
 import { useSettingsSheetScrollBinding } from '@jingluo/ui-native/settings'
@@ -79,12 +81,12 @@ function LiquidGlassAuthGateCard(props: { readonly children: ReactNode; readonly
       style={[
         styles.card,
         {
-          backgroundColor: isDark ? 'rgba(255, 255, 255, 0.055)' : '#ffffff',
-          borderWidth: 0,
+          backgroundColor: isDark ? 'rgba(255, 255, 255, 0.055)' : 'rgba(255, 255, 255, 0.94)',
           paddingHorizontal: GATE.cardPaddingH,
           paddingTop: GATE.cardPaddingTop,
           paddingBottom: GATE.cardPaddingBottom,
         },
+        liquidGlassRimStyle(isDark, 'card'),
         isDark
           ? null
           : elevationStyle({
@@ -166,9 +168,9 @@ function LiquidGlassAuthPage(props: AuthPageProps): ReactNode {
               gap: tokens.space.snug,
               width: '100%',
               maxWidth: presentation.contentMaxWidth,
-              backgroundColor: isDark ? 'rgba(255, 255, 255, 0.055)' : '#ffffff',
-              borderWidth: 0,
+              backgroundColor: isDark ? 'rgba(255, 255, 255, 0.055)' : 'rgba(255, 255, 255, 0.94)',
               borderRadius: 26,
+              ...liquidGlassRimStyle(isDark, 'card'),
               paddingHorizontal: presentation.cardPadding,
               paddingTop: metrics.space.half,
               paddingBottom: metrics.space.roomy,
@@ -269,12 +271,13 @@ const LiquidGlassAuthGateInput = forwardRef<AuthInputRef, AuthGateInputProps>(fu
     accessibilityState: { disabled: props.editable === false },
   }
 
-  const idleFill = isDark ? 'rgba(255, 255, 255, 0.065)' : 'rgba(0, 0, 0, 0.042)'
-  const focusedFill = isDark ? 'rgba(255, 255, 255, 0.095)' : '#ffffff'
-  const idleBorder = isDark ? 'rgba(255, 255, 255, 0.10)' : 'rgba(0, 0, 0, 0.055)'
-  const borderColor =
-    props.invalid === true ? tokens.color.danger : focused ? tokens.color.accent : idleBorder
-  const borderWidth = props.invalid === true || focused ? 1.5 : 1
+  const idleFill = isDark ? 'rgba(255, 255, 255, 0.062)' : 'rgba(0, 0, 0, 0.042)'
+  const focusedFill = isDark ? 'rgba(255, 255, 255, 0.098)' : '#ffffff'
+  const rimStyle = liquidGlassRimStyle(isDark, props.invalid === true ? 'danger' : 'field', {
+    focused,
+    borderWidth: props.invalid === true || focused ? 1 : StyleSheet.hairlineWidth,
+    borderColor: props.invalid === true ? tokens.color.danger : undefined,
+  })
   const padLeft = isField ? 14 : GATE.inputPaddingH
   const padRight = hasTrailing ? 6 : (isField ? 14 : (props.paddingRight ?? GATE.inputPaddingH))
 
@@ -287,10 +290,9 @@ const LiquidGlassAuthGateInput = forwardRef<AuthInputRef, AuthGateInputProps>(fu
           borderRadius: GATE.inputRadius,
           paddingLeft: padLeft,
           paddingRight: padRight,
-          borderWidth,
-          borderColor,
           backgroundColor: focused ? focusedFill : idleFill,
         },
+        rimStyle,
         props.fillWidth === true ? styles.inputFill : null,
         props.containerStyle,
       ]}
@@ -454,6 +456,7 @@ function LiquidGlassAuthGateSendCodeButton(props: {
 }): ReactNode {
   const tokens = useTokens()
   const isDark = tokens.scheme === 'dark'
+  const sheen = useGlassControlSheen(isDark, 'clear')
   return (
     <Pressable
       testID={props.testID}
@@ -464,18 +467,21 @@ function LiquidGlassAuthGateSendCodeButton(props: {
       style={({ pressed }) => [
         styles.codeButton,
         {
-          backgroundColor: isDark ? 'rgba(255, 255, 255, 0.085)' : 'rgba(255, 255, 255, 0.92)',
-          borderWidth: StyleSheet.hairlineWidth,
-          borderColor: isDark ? 'rgba(255, 255, 255, 0.12)' : 'rgba(0, 0, 0, 0.06)',
-          opacity: pressed && !props.disabled ? 0.82 : 1,
+          overflow: 'hidden',
+          backgroundColor: pressed && !props.disabled
+            ? (isDark ? 'rgba(255, 255, 255, 0.15)' : 'rgba(0, 0, 0, 0.095)')
+            : (isDark ? 'rgba(255, 255, 255, 0.09)' : 'rgba(255, 255, 255, 0.92)'),
+          opacity: props.disabled ? 0.55 : 1,
         },
+        liquidGlassRimStyle(isDark, 'control'),
       ]}
     >
+      {sheen}
       <Text
         numberOfLines={1}
         style={[
           styles.codeButtonText,
-          { color: props.disabled ? tokens.color.labelCaption : tokens.color.accent },
+          { color: props.disabled ? tokens.color.labelCaption : tokens.color.text },
         ]}
       >
         {props.label}
@@ -514,6 +520,7 @@ function LiquidGlassAuthGateSubmit(props: {
 }): ReactNode {
   const tokens = useTokens()
   const isDark = tokens.scheme === 'dark'
+  const sheen = useGlassControlSheen(isDark, 'tinted')
   return (
     <Pressable
       testID={props.testID}
@@ -524,15 +531,18 @@ function LiquidGlassAuthGateSubmit(props: {
       style={({ pressed }) => [
         styles.submit,
         {
-          backgroundColor: isDark ? 'rgba(86, 134, 254, 0.92)' : 'rgba(57, 100, 254, 0.92)',
-          borderWidth: StyleSheet.hairlineWidth,
-          borderColor: isDark ? 'rgba(255, 255, 255, 0.16)' : 'rgba(255, 255, 255, 0.24)',
-          opacity: props.disabled ? 0.46 : pressed ? 0.92 : 1,
+          overflow: 'hidden',
+          backgroundColor: pressed && !props.disabled
+            ? (isDark ? 'rgba(255, 255, 255, 0.22)' : 'rgba(0, 0, 0, 0.132)')
+            : (isDark ? 'rgba(255, 255, 255, 0.16)' : 'rgba(0, 0, 0, 0.088)'),
+          opacity: props.disabled ? 0.46 : 1,
           transform: [{ scale: pressed && !props.disabled ? 0.985 : 1 }],
         },
+        liquidGlassRimStyle(isDark, 'active'),
       ]}
     >
-      <Text numberOfLines={1} style={[styles.submitText, { color: tokens.color.onAccent }]}>
+      {sheen}
+      <Text numberOfLines={1} style={[styles.submitText, { color: tokens.color.text }]}>
         {props.label}
       </Text>
     </Pressable>
@@ -558,7 +568,7 @@ function LiquidGlassAuthGateLink(props: {
     tone === 'brand'
       ? disabled
         ? tokens.color.labelCaption
-        : tokens.color.brandText
+        : tokens.color.text
       : tone === 'dim'
         ? tokens.color.labelCaption
         : tokens.color.textSecondary
@@ -648,7 +658,7 @@ function LiquidGlassAuthGateNotice(props: {
           onPress={handleCopy}
           style={[styles.diagnosticCopyBtn, { borderColor: tokens.color.border }]}
         >
-          <Text style={[tokens.type.caption, { color: tokens.color.brandText }]}>
+          <Text style={[tokens.type.caption, { color: tokens.color.text }]}>
             {copied ? (props.copiedLabel ?? 'Copied') : (props.copyLabel ?? 'Copy')}
           </Text>
         </Pressable>

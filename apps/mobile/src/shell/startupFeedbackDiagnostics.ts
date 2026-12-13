@@ -23,6 +23,11 @@ const CODES = [
   'native-bridge-verify-failed', 'file-objects-migration-failed', 'pending-import-settle-failed',
   'isolated-merge-failed', 'startup-data-unreadable', 'legacy-slot-unverified',
   'port-assembly-failed', 'environment-assembly-failed',
+  'legacy-bytes-unreadable', 'digest-conflict', 'staging-unverified', 'publish-unverified',
+  'commit-raced', 'reconcile-mismatch', 'protection-unavailable', 'protection-unverified',
+  'clear-not-approved', 'clear-precondition-failed',
+  'schema-not-applied', 'assembly-unavailable', 'restore-not-committed',
+  'file-port-unavailable', 'file-port-corrupt', 'file-port-not-found', 'file-port-invalid-path',
   'first-run-marker-write-failed', 'backup-recovery-unverified',
   'startup-session-list-unreadable', 'startup-session-unreadable', 'startup-migrated-sessions-missing',
 ] as const

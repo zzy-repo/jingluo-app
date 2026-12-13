@@ -1,7 +1,7 @@
 import * as ReactNamespace from 'react'
 import { useUiTheme } from '@jingluo/ui-native'
 import { ClassicChatDrawer } from './ChatDrawerClassic.js'
-import type { ReactNode } from 'react'
+import type { ComponentRef, ReactNode } from 'react'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Animated,
@@ -39,9 +39,9 @@ import {
 import type { SessionGroup } from '../../../../../src/features/sessions/index.js'
 import type { SessionSummary } from '../../../../../src/services/chat/index.js'
 import { DrawerGlassViewport } from '../../shell/adapters/glassSurfaceAdapter.js'
-import { drawerPlaceholderKey, sessionRowTitle } from './chatDrawerViewModel.js'
+import { PINNED_GROUP_KEY, drawerPlaceholderKey, sessionRowTitle } from './chatDrawerViewModel.js'
 import { translateUntrusted } from './chatI18n.js'
-import { listKeyboardDismissMode, supportsNativeDrawerSwipe, usesWebChatRenderer } from './chatPlatformAdapter.js'
+import { dismissKeyboard, listKeyboardDismissMode, supportsNativeDrawerSwipe, usesWebChatRenderer } from './chatPlatformAdapter.js'
 import { useWorkbenchI18n } from './chatScreenLabels.js'
 import {
   captureDrawerScrollAnchor,
@@ -51,12 +51,21 @@ import {
 } from './drawerScrollAnchor.js'
 import { EXPORT_UNWIRED_HINT, useChatDrawerExport } from './useChatDrawerExport.js'
 import type { useChatDrawerTransition } from './useChatDrawerTransition.js'
+import {
+  PinnedAwareCellRenderer,
+  PinnedDraggingScope,
+  usePinnedDrawerDragController,
+  usePinnedRowDragBindings,
+  type PinnedDrawerDragController,
+} from './usePinnedSessionDrag.js'
 
 const SELECTION_DELETE_ID = testId('chat', 'siderSelectionDelete')
 const SELECTION_EXPORT_ID = testId('chat', 'siderSelectionExport')
 const DRAWER_ID = testId('chat', 'siderDrawer')
 export const DRAWER_MASK_ID = testId('chat', 'siderMask')
 const RENAME_INPUT_ID = testId('chat', 'siderRenameInput')
+const RENAME_CONFIRM_ID = testId('chat', 'siderRenameConfirm')
+const RENAME_MODAL_BLUR_GUARD_MS = 450
 const DRAWER_SEARCH_ID = testId('chat', 'siderSearch')
 const DRAWER_SEARCH_CLEAR_ID = testId('chat', 'siderSearchClear')
 const DRAWER_RETRY_ID = testId('chat', 'siderRetry')
@@ -71,13 +80,15 @@ const DrawerSessionRow = memo(function DrawerSessionRow(props: {
   readonly title: string
   readonly originalTitle: string
   readonly pinned: boolean
+  readonly pinnedIndex: number
+  readonly pinnedDrag: PinnedDrawerDragController
   readonly active: boolean
   readonly selecting: boolean
   readonly selected: boolean
   readonly renaming: boolean
   readonly renameDraft: string
   readonly onRenameDraftChange: (draft: string) => void
-  readonly onCommitRename: () => void
+  readonly onCommitRename: (overrideDraft?: string) => void
   readonly onCancelRename: () => void
   readonly onSwitchSession: (id: string) => void
   readonly onPrefetchSession?: ((id: string) => void) | undefined
@@ -92,11 +103,44 @@ const DrawerSessionRow = memo(function DrawerSessionRow(props: {
   const activeTextColor = isDark ? '#f8fafc' : '#111827'
   const rowTextColor = isDark ? '#e6ebf5' : '#181c24'
   const fade = useRef(new Animated.Value(1)).current
+  const renameInputRef = useRef<ComponentRef<typeof TextInput>>(null)
   const skipBlurCommitRef = useRef(false)
+  const renameOpenedAtRef = useRef(0)
+  const transientBlurCountRef = useRef(0)
+  const userEditedSinceOpenRef = useRef(false)
+  const latestDraftRef = useRef(props.renameDraft)
+  latestDraftRef.current = props.renameDraft
   const { fadeMs, themeFadeFromOpacity, easeIosBezier } = tokens.motion
 
+  const drag = usePinnedRowDragBindings({
+    sessionId: props.session.id,
+    pinnedIndex: props.pinnedIndex,
+    controller: props.pinnedDrag,
+  })
+
   useEffect(() => {
-    if (!props.renaming) skipBlurCommitRef.current = false
+    if (!props.renaming) {
+      skipBlurCommitRef.current = false
+      transientBlurCountRef.current = 0
+      userEditedSinceOpenRef.current = false
+      return
+    }
+    renameOpenedAtRef.current = Date.now()
+    transientBlurCountRef.current = 0
+    userEditedSinceOpenRef.current = false
+    // Menu 透明 RNModal 在部分 Android ROM 上销毁 Dialog 窗口归还焦点耗时可达 120~350ms，阶梯补焦且已聚焦时不重复触发。
+    const ensureFocused = () => {
+      const input = renameInputRef.current as (ComponentRef<typeof TextInput> & { isFocused?: () => boolean }) | null
+      if (input !== null && input.isFocused?.() !== true) {
+        input.focus()
+      }
+    }
+    const focusTimerFast = setTimeout(ensureFocused, 48)
+    const focusTimerLate = setTimeout(ensureFocused, 180)
+    return () => {
+      clearTimeout(focusTimerFast)
+      clearTimeout(focusTimerLate)
+    }
   }, [props.renaming])
 
   useEffect(() => {
@@ -115,51 +159,134 @@ const DrawerSessionRow = memo(function DrawerSessionRow(props: {
     return () => animation.stop()
   }, [props.active, fade, fadeMs, themeFadeFromOpacity, easeIosBezier])
 
-  const submitOrCancelRename = () => {
-    const trimmed = props.renameDraft.trim()
+  // 严禁在 if (props.renaming) / if (props.selecting) 提前返回之后调用 Hook（修复点击重命名/多选崩溃）。
+  const menuOptions = useMemo(
+    () => [
+      {
+        key: 'pin',
+        label: props.pinned
+          ? translateUntrusted('sessionItemMenuUnpinOption')
+          : translateUntrusted('sessionItemMenuPinOption'),
+        icon: <IconPinOutline16 size={16} color={tokens.color.textSecondary} />,
+        onSelect: () => props.onTogglePin(props.session),
+      },
+      {
+        key: 'rename',
+        label: translateUntrusted('sessionItemMenuRenameOption'),
+        icon: <IconEditOutline16 size={16} color={tokens.color.textSecondary} />,
+        onSelect: () => props.onRename(props.session),
+      },
+      {
+        key: 'delete',
+        label: translateUntrusted('delete'),
+        icon: <IconTrashOutline16 size={16} color={tokens.color.danger} />,
+        danger: true,
+        onSelect: () => props.onDeleteSingle(props.session.id),
+      },
+    ],
+    [
+      props.pinned,
+      props.session,
+      props.onTogglePin,
+      props.onRename,
+      props.onDeleteSingle,
+      tokens.color.textSecondary,
+      tokens.color.danger,
+    ],
+  )
+
+  const submitOrCancelRename = (overrideDraft?: string) => {
+    const candidate = typeof overrideDraft === 'string' ? overrideDraft : latestDraftRef.current
+    const trimmed = candidate.trim()
     if (trimmed === '' || trimmed === props.originalTitle) {
       props.onCancelRename()
       return
     }
-    props.onCommitRename()
+    props.onCommitRename(trimmed)
   }
 
   if (props.renaming) {
     return (
-      <TextInput
-        testID={RENAME_INPUT_ID}
-        accessibilityLabel={translateUntrusted('sessionItemMenuRenameOption')}
+      <View
         style={[
-          styles.renameInput,
+          styles.renameRow,
           {
-            borderColor: tokens.color.accent,
-            backgroundColor: tokens.color.inputBg,
-            color: tokens.color.text,
+            borderColor: isDark ? 'rgba(255, 255, 255, 0.28)' : 'rgba(0, 0, 0, 0.20)',
+            backgroundColor: isDark ? 'rgba(255, 255, 255, 0.09)' : 'rgba(255, 255, 255, 0.94)',
           },
         ]}
-        value={props.renameDraft}
-        onChangeText={props.onRenameDraftChange}
-        autoFocus
-        selectTextOnFocus
-        returnKeyType="done"
-        onSubmitEditing={() => {
-          skipBlurCommitRef.current = true
-          submitOrCancelRename()
-        }}
-        onKeyPress={(event) => {
-          if (event.nativeEvent.key === 'Escape') {
+      >
+        <TextInput
+          ref={renameInputRef}
+          testID={RENAME_INPUT_ID}
+          accessibilityLabel={translateUntrusted('sessionItemMenuRenameOption')}
+          placeholder={props.title}
+          placeholderTextColor={tokens.color.textMuted}
+          style={[styles.renameInput, { color: tokens.color.text }]}
+          value={props.renameDraft}
+          onChangeText={(next) => {
+            userEditedSinceOpenRef.current = true
+            latestDraftRef.current = next
+            props.onRenameDraftChange(next)
+          }}
+          autoFocus
+          selectTextOnFocus
+          returnKeyType="done"
+          onSubmitEditing={(event) => {
             skipBlurCommitRef.current = true
-            props.onCancelRename()
-          }
-        }}
-        onBlur={() => {
-          if (skipBlurCommitRef.current) {
-            skipBlurCommitRef.current = false
-            return
-          }
-          submitOrCancelRename()
-        }}
-      />
+            const submittedText = typeof event?.nativeEvent?.text === 'string' ? event.nativeEvent.text : undefined
+            submitOrCancelRename(submittedText)
+          }}
+          onKeyPress={(event) => {
+            if (event.nativeEvent.key === 'Escape') {
+              skipBlurCommitRef.current = true
+              props.onCancelRename()
+            }
+          }}
+          onBlur={() => {
+            if (skipBlurCommitRef.current) {
+              skipBlurCommitRef.current = false
+              return
+            }
+            if (
+              !userEditedSinceOpenRef.current &&
+              transientBlurCountRef.current < 2 &&
+              latestDraftRef.current === props.originalTitle &&
+              Date.now() - renameOpenedAtRef.current < RENAME_MODAL_BLUR_GUARD_MS
+            ) {
+              transientBlurCountRef.current += 1
+              setTimeout(() => {
+                renameInputRef.current?.focus()
+              }, 32)
+              return
+            }
+            submitOrCancelRename()
+          }}
+        />
+        <Pressable
+          testID={RENAME_CONFIRM_ID}
+          accessibilityRole="button"
+          accessibilityLabel={translateUntrusted('confirm')}
+          hitSlop={8}
+          onPressIn={() => {
+            skipBlurCommitRef.current = true
+          }}
+          onPress={() => {
+            skipBlurCommitRef.current = true
+            dismissKeyboard()
+            submitOrCancelRename()
+          }}
+          style={({ pressed }) => [
+            styles.renameConfirmButton,
+            {
+              backgroundColor: pressed ? tokens.color.interactiveHover : 'transparent',
+              opacity: pressed ? 0.72 : 1,
+            },
+          ]}
+        >
+          <IconCheckOutline16 size={16} color={tokens.color.accent} />
+        </Pressable>
+      </View>
     )
   }
 
@@ -173,7 +300,7 @@ const DrawerSessionRow = memo(function DrawerSessionRow(props: {
         style={({ pressed }) => [
           styles.sessionRow,
           props.selected
-            ? { backgroundColor: isDark ? 'rgba(86, 134, 254, 0.16)' : 'rgba(57, 100, 254, 0.075)' }
+            ? { backgroundColor: isDark ? 'rgba(255, 255, 255, 0.11)' : 'rgba(0, 0, 0, 0.055)' }
             : null,
           { opacity: pressed ? 0.72 : 1 },
         ]}
@@ -182,11 +309,11 @@ const DrawerSessionRow = memo(function DrawerSessionRow(props: {
           style={[
             styles.sessionCheck,
             props.selected
-              ? { backgroundColor: tokens.color.accent, borderColor: tokens.color.accent }
-              : { borderColor: tokens.color.borderSoft },
+              ? { backgroundColor: tokens.color.text, borderColor: tokens.color.text }
+              : { borderColor: isDark ? 'rgba(255, 255, 255, 0.22)' : 'rgba(0, 0, 0, 0.18)' },
           ]}
         >
-          {props.selected ? <IconCheckOutline16 size={16} color={tokens.palette.bluish00} /> : null}
+          {props.selected ? <IconCheckOutline16 size={16} color={tokens.color.bg} /> : null}
         </View>
         <Text style={[styles.sessionTitle, styles.sessionTitleAfterCheck, { color: rowTextColor }]} numberOfLines={1}>
           {props.title}
@@ -195,102 +322,99 @@ const DrawerSessionRow = memo(function DrawerSessionRow(props: {
     )
   }
 
-  return (
-    <Animated.View style={{ opacity: fade }}>
-      <View
+  const mainButton = (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={props.pinned ? `${props.title}（${pinnedLabel}）` : props.title}
+      accessibilityState={{ selected: props.active }}
+      onPressIn={() => props.onPrefetchSession?.(props.session.id)}
+      onPress={() => {
+        if (drag.consumeSuppressedPress()) return
+        props.onSwitchSession(props.session.id)
+      }}
+      style={({ pressed }) => [
+        styles.sessionRowMain,
+        { opacity: pressed && !drag.isDragging ? 0.72 : 1 },
+      ]}
+    >
+      <Text
         style={[
-          styles.sessionRowSplit,
-          props.active
-            ? {
-                backgroundColor: isDark ? 'rgba(255, 255, 255, 0.085)' : 'rgba(15, 23, 42, 0.045)',
-              }
-            : null,
+          styles.sessionTitle,
+          {
+            color: props.active ? activeTextColor : rowTextColor,
+            fontWeight: props.active ? '500' : '400',
+          },
         ]}
+        numberOfLines={1}
       >
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={props.pinned ? `${props.title}（${pinnedLabel}）` : props.title}
-          accessibilityState={{ selected: props.active }}
-          onPressIn={() => props.onPrefetchSession?.(props.session.id)}
-          onPress={() => props.onSwitchSession(props.session.id)}
-          style={({ pressed }) => [styles.sessionRowMain, { opacity: pressed ? 0.72 : 1 }]}
+        {props.title}
+      </Text>
+    </Pressable>
+  )
+
+  const pinBadge = props.pinned ? (
+    <View
+      {...drag.webPinHandleProps}
+      collapsable={false}
+      style={styles.sessionPin}
+    >
+      <IconPinOutline16
+        size={15}
+        color={drag.isDragging ? tokens.color.text : tokens.color.textSecondary}
+      />
+    </View>
+  ) : null
+
+  return (
+    <Reanimated.View style={drag.rowAnimatedStyle}>
+      <Animated.View style={{ opacity: fade }}>
+        <View
+          style={[
+            styles.sessionRowSplit,
+            props.active
+              ? {
+                  backgroundColor: isDark ? 'rgba(255, 255, 255, 0.085)' : 'rgba(15, 23, 42, 0.045)',
+                }
+              : null,
+            drag.isDragging
+              ? (isDark ? styles.sessionRowDraggingDark : styles.sessionRowDraggingLight)
+              : null,
+          ]}
         >
-          <Text
-            style={[
-              styles.sessionTitle,
-              {
-                color: props.active ? activeTextColor : rowTextColor,
-                fontWeight: props.active ? '500' : '400',
-              },
-            ]}
-            numberOfLines={1}
-          >
-            {props.title}
-          </Text>
-          {props.pinned ? (
-            <View style={styles.sessionPin}>
-              <IconPinOutline16 size={15} color={tokens.color.textSecondary} />
-            </View>
-          ) : null}
-        </Pressable>
-        <View style={styles.sessionAction}>
-          <Menu
-            options={useMemo(
-              () => [
-                {
-                  key: 'pin',
-                  label: props.pinned
-                    ? translateUntrusted('sessionItemMenuUnpinOption')
-                    : translateUntrusted('sessionItemMenuPinOption'),
-                  icon: <IconPinOutline16 size={16} color={tokens.color.textSecondary} />,
-                  onSelect: () => props.onTogglePin(props.session),
-                },
-                {
-                  key: 'rename',
-                  label: translateUntrusted('sessionItemMenuRenameOption'),
-                  icon: <IconEditOutline16 size={16} color={tokens.color.textSecondary} />,
-                  onSelect: () => props.onRename(props.session),
-                },
-                {
-                  key: 'delete',
-                  label: translateUntrusted('delete'),
-                  icon: <IconTrashOutline16 size={16} color={tokens.color.danger} />,
-                  danger: true,
-                  onSelect: () => props.onDeleteSingle(props.session.id),
-                },
-              ],
-              [
-                props.pinned,
-                props.session,
-                props.onTogglePin,
-                props.onRename,
-                props.onDeleteSingle,
-                tokens.color.textSecondary,
-                tokens.color.danger,
-              ],
-            )}
-          >
-            {({ open, toggle }) => (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={translateUntrusted('more')}
-                onPress={toggle}
-                hitSlop={8}
-                style={({ pressed }) => [
-                  styles.sessionActionButton,
-                  {
-                    backgroundColor: pressed || open ? tokens.color.interactiveHover : 'transparent',
-                    opacity: pressed || open || props.active ? 0.88 : 0.34,
-                  },
-                ]}
-              >
-                <IconEllipsisOutline16 size={15} color={tokens.color.textSecondary} />
-              </Pressable>
-            )}
-          </Menu>
+          {drag.canDrag && drag.nativeSwipeSupported ? (
+            <GestureDetector gesture={drag.rowLongPressPan}>{mainButton}</GestureDetector>
+          ) : (
+            mainButton
+          )}
+          {pinBadge !== null && drag.canDrag && drag.nativeSwipeSupported ? (
+            <GestureDetector gesture={drag.pinHandlePan}>{pinBadge}</GestureDetector>
+          ) : (
+            pinBadge
+          )}
+          <View style={styles.sessionAction}>
+            <Menu options={menuOptions}>
+              {({ open, toggle }) => (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={translateUntrusted('more')}
+                  onPress={toggle}
+                  hitSlop={8}
+                  style={({ pressed }) => [
+                    styles.sessionActionButton,
+                    {
+                      backgroundColor: pressed || open ? tokens.color.interactiveHover : 'transparent',
+                      opacity: pressed || open || props.active ? 0.88 : 0.34,
+                    },
+                  ]}
+                >
+                  <IconEllipsisOutline16 size={15} color={tokens.color.textSecondary} />
+                </Pressable>
+              )}
+            </Menu>
+          </View>
         </View>
-      </View>
-    </Animated.View>
+      </Animated.View>
+    </Reanimated.View>
   )
 })
 
@@ -337,7 +461,7 @@ export interface ChatDrawerProps {
   readonly renamingSessionId: string | null
   readonly renameDraft: string
   readonly onRenameDraftChange: (draft: string) => void
-  readonly onCommitRename: () => void
+  readonly onCommitRename: (overrideDraft?: string) => void
   readonly onCancelRename: () => void
   readonly unreadAnnouncements: number
   readonly sessionBusy: boolean
@@ -351,6 +475,7 @@ export interface ChatDrawerProps {
   readonly onSwitchSession: (id: string) => void
   readonly onPrefetchSession?: (id: string) => void
   readonly onTogglePin: (summary: SessionSummary) => void
+  readonly onReorderPinned?: ((orderedPinnedIds: readonly string[]) => void) | undefined
   readonly onRename: (summary: SessionSummary) => void
   readonly onDelete: (ids: readonly string[]) => void
 }
@@ -366,7 +491,23 @@ function LiquidGlassChatDrawer(props: ChatDrawerProps): ReactNode {
   const exporter = useChatDrawerExport()
   const [searchFocused, setSearchFocused] = useState(false)
   const newChatLabel = translateUntrusted('newChat')
-  const { onDelete } = props
+  const { onDelete, onCommitRename, onSwitchSession, renamingSessionId } = props
+  const flushActiveRename = useCallback(() => {
+    if (renamingSessionId !== null) {
+      dismissKeyboard()
+      onCommitRename()
+    }
+  }, [onCommitRename, renamingSessionId])
+  const handleSwitchSession = useCallback(
+    (id: string) => {
+      if (renamingSessionId !== null) {
+        dismissKeyboard()
+        onCommitRename()
+      }
+      onSwitchSession(id)
+    },
+    [onCommitRename, onSwitchSession, renamingSessionId],
+  )
   const handleDeleteSingleSession = useCallback(
     (id: string) => {
       onDelete([id])
@@ -380,16 +521,17 @@ function LiquidGlassChatDrawer(props: ChatDrawerProps): ReactNode {
 
   const deferredVisibleGroups = useDeferredOrImmediate(props.visibleGroups)
   const deferredQuery = useDeferredOrImmediate(props.query)
+  const effectiveVisibleGroups = props.query.trim() === '' ? props.visibleGroups : deferredVisibleGroups
   const sections = useMemo(
     () =>
-      deferredVisibleGroups.map((group, index) => ({
+      effectiveVisibleGroups.map((group, index) => ({
         key: group.key,
         label: group.label,
         data: group.sessions,
         first: index === 0,
-        last: index === deferredVisibleGroups.length - 1,
+        last: index === effectiveVisibleGroups.length - 1,
       })),
-    [deferredVisibleGroups],
+    [effectiveVisibleGroups],
   )
 
   const { fontScale } = useWindowDimensions()
@@ -433,6 +575,22 @@ function LiquidGlassChatDrawer(props: ChatDrawerProps): ReactNode {
   }, [inlineHistoryBarHeight, listTopPadding, sectionHeaderHeight, sections, showInlineHistoryBar])
 
   const filter = deferredQuery.trim()
+  const pinnedSessions = useMemo(
+    () => (sections[0]?.key === PINNED_GROUP_KEY ? sections[0].data : []),
+    [sections],
+  )
+  const pinnedDrag = usePinnedDrawerDragController({
+    pinnedSessions,
+    enabled:
+      props.open &&
+      !props.selecting &&
+      props.renamingSessionId === null &&
+      !props.sessionBusy &&
+      props.query.trim() === '',
+    rowHeight: sessionRowHeight,
+    onReorderPinned: props.onReorderPinned,
+  })
+
   const historyAnchor = useRef<DrawerScrollAnchor | undefined>(undefined)
   const searchAnchor = useRef<{ filter: string; anchor: DrawerScrollAnchor | undefined } | undefined>(undefined)
   const list = useRef<SectionList<SessionSummary>>(null)
@@ -484,9 +642,25 @@ function LiquidGlassChatDrawer(props: ChatDrawerProps): ReactNode {
     scrollView.scrollTo({ ...mount.offset, animated: false })
   }
   const placeholderKey = drawerPlaceholderKey({ loadFailed: props.loadFailed, loaded: props.sessionsLoaded })
-  const dragEnabled = !props.persistent && props.open && props.renamingSessionId === null && !props.sessionBusy
+  const dragEnabled =
+    !props.persistent &&
+    props.open &&
+    props.renamingSessionId === null &&
+    !props.sessionBusy &&
+    !pinnedDrag.isDragging
   const { makeClosePan } = props
   const closePan = useMemo(() => makeClosePan?.(-1, dragEnabled), [makeClosePan, dragEnabled])
+  const listExtraData = useMemo(
+    () => ({
+      activeSessionId: props.activeSessionId,
+      selecting: props.selecting,
+      selectedSet: props.selectedSet,
+      renamingSessionId: props.renamingSessionId,
+      renameDraft: props.renameDraft,
+      pinnedDrag,
+    }),
+    [pinnedDrag, props.activeSessionId, props.renameDraft, props.renamingSessionId, props.selectedSet, props.selecting],
+  )
   if (!props.mounted) return null
 
   const drawerCanvasBg = isDark ? '#141414' : '#f8f8f8'
@@ -511,12 +685,12 @@ function LiquidGlassChatDrawer(props: ChatDrawerProps): ReactNode {
           styles.listHeaderAction,
           {
             backgroundColor: pressed
-              ? (isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(57, 100, 254, 0.08)')
+              ? (isDark ? 'rgba(255, 255, 255, 0.09)' : 'rgba(0, 0, 0, 0.05)')
               : 'transparent',
           },
         ]}
       >
-        <Text style={[styles.listHeaderActionText, { color: tokens.color.brandText }]}>
+        <Text style={[styles.listHeaderActionText, { color: tokens.color.textSecondary }]}>
           {translateUntrusted('historySelectModeEnter')}
         </Text>
       </Pressable>
@@ -533,7 +707,7 @@ function LiquidGlassChatDrawer(props: ChatDrawerProps): ReactNode {
       style={[styles.topOverlayWrap, { paddingTop: props.topInset + 10 }]}
     >
       <View style={styles.top}>
-        <Text style={[styles.appName, { color: tokens.color.accent }]} numberOfLines={1}>
+        <Text style={[styles.appName, { color: tokens.color.text }]} numberOfLines={1}>
           {i18n.appTitle}
         </Text>
         <View style={styles.topRightControls}>
@@ -541,7 +715,7 @@ function LiquidGlassChatDrawer(props: ChatDrawerProps): ReactNode {
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={newChatLabel}
-              onPress={props.onStartNewChat}
+              onPress={() => { flushActiveRename(); props.onStartNewChat() }}
               style={({ pressed }) => [
                 styles.newChatTouch,
                 { transform: [{ scale: pressed ? tokens.motion.pressScale : 1 }] },
@@ -575,7 +749,7 @@ function LiquidGlassChatDrawer(props: ChatDrawerProps): ReactNode {
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={translateUntrusted('collapseSiderbarButton')}
-                onPress={props.onClose}
+                onPress={() => { flushActiveRename(); props.onClose() }}
                 hitSlop={6}
                 style={({ pressed }) => ({
                   borderRadius: 17,
@@ -674,7 +848,7 @@ function LiquidGlassChatDrawer(props: ChatDrawerProps): ReactNode {
                 onPress={props.onSelectAll}
                 style={({ pressed }) => [styles.listHeaderAction, pressed && { opacity: 0.6 }]}
               >
-                <Text style={[styles.listHeaderActionText, { color: tokens.color.brandText }]}>
+                <Text style={[styles.listHeaderActionText, { color: tokens.color.text }]}>
                   {translateUntrusted('historySelectAll')}
                 </Text>
               </Pressable>
@@ -684,7 +858,7 @@ function LiquidGlassChatDrawer(props: ChatDrawerProps): ReactNode {
                 onPress={props.onExitSelection}
                 style={({ pressed }) => [styles.listHeaderAction, pressed && { opacity: 0.6 }]}
               >
-                <Text style={[styles.listHeaderActionText, { color: tokens.color.brandText }]}>
+                <Text style={[styles.listHeaderActionText, { color: tokens.color.textSecondary }]}>
                   {translateUntrusted('cancel')}
                 </Text>
               </Pressable>
@@ -760,7 +934,7 @@ function LiquidGlassChatDrawer(props: ChatDrawerProps): ReactNode {
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={i18n.nav.settings}
-          onPress={props.onOpenSettings}
+          onPress={() => { flushActiveRename(); props.onOpenSettings() }}
           style={({ pressed }) => ({
             borderRadius: 22,
             transform: [{ scale: pressed ? 0.975 : 1 }],
@@ -840,114 +1014,143 @@ function LiquidGlassChatDrawer(props: ChatDrawerProps): ReactNode {
           topOverlay={topOverlay}
           bottomOverlay={bottomOverlay}
           renderList={() => (
-            <DrawerHistoryDragRegion pan={closePan}>
-              <SectionList
-                ref={list}
-                key={hasRows ? 'rows' : 'empty'}
-                style={styles.sessionList}
-                contentContainerStyle={{
-                  paddingTop: listTopPadding,
-                  paddingBottom: listBottomPadding,
-                }}
-                sections={sections}
-                getItemLayout={(_, index) => cellLayouts[index]!}
-                initialNumToRender={12}
-                maxToRenderPerBatch={10}
-                windowSize={7}
-                stickySectionHeadersEnabled={false}
-                showsVerticalScrollIndicator={false}
-                keyExtractor={(session) => session.id}
-                keyboardShouldPersistTaps="handled"
-                keyboardDismissMode={listKeyboardDismissMode()}
-                contentOffset={listMount.current?.offset}
-                onContentSizeChange={restoreWebOffset}
-                scrollEventThrottle={32}
-                onScroll={(event) => {
-                  if (!props.open || !hasRows) return
-                  const anchor = captureDrawerScrollAnchor(
-                    scrollRows,
-                    event.nativeEvent.contentOffset.y,
-                    effectiveTopInset,
-                  )
-                  if (filter === '') {
-                    historyAnchor.current = anchor
-                    if (props.historyScope && anchor) historyAnchors.set(props.historyScope, anchor)
-                  } else searchAnchor.current = { filter, anchor }
-                }}
-                ListEmptyComponent={
-                  <View>
-                    {showInlineHistoryBar ? renderInlineHistoryHeader() : null}
-                    {props.query.trim() !== '' ? (
-                      <Text style={[styles.searchEmpty, { color: mutedSectionColor }]}>
-                        {translateUntrusted('sessionSearchEmpty')}
-                      </Text>
-                    ) : (
-                      placeholderKey === 'sessionListLoadFailed' && props.onRetryLoad !== undefined ? (
-                        <View style={{ alignItems: 'flex-start', paddingHorizontal: 10, paddingTop: 12, paddingBottom: 12, gap: 10 }}>
-                          <Text style={{ fontSize: 14, lineHeight: 22, color: mutedSectionColor }}>
-                            {translateUntrusted(placeholderKey)}
-                          </Text>
-                          <Button
-                            testID={DRAWER_RETRY_ID}
-                            label={translateUntrusted('retry')}
-                            variant="secondary"
-                            size="s"
-                            onPress={props.onRetryLoad}
-                          />
-                        </View>
-                      ) : (
-                        <Text style={[styles.drawerEmpty, { color: mutedSectionColor }]}>
-                          {placeholderKey === null ? null : translateUntrusted(placeholderKey)}
+            <PinnedDraggingScope value={pinnedDrag.draggingSessionId}>
+              <DrawerHistoryDragRegion pan={closePan}>
+                <SectionList
+                  ref={list}
+                  key={hasRows ? 'rows' : 'empty'}
+                  style={styles.sessionList}
+                  contentContainerStyle={{
+                    paddingTop: listTopPadding,
+                    paddingBottom: listBottomPadding,
+                  }}
+                  sections={sections}
+                  extraData={listExtraData}
+                  scrollEnabled={!pinnedDrag.isDragging}
+                  CellRendererComponent={PinnedAwareCellRenderer}
+                  getItemLayout={(_, index) => cellLayouts[index]!}
+                  initialNumToRender={12}
+                  maxToRenderPerBatch={10}
+                  windowSize={7}
+                  stickySectionHeadersEnabled={false}
+                  showsVerticalScrollIndicator={false}
+                  keyExtractor={(session) => session.id}
+                  keyboardShouldPersistTaps="handled"
+                  keyboardDismissMode={listKeyboardDismissMode()}
+                  contentOffset={listMount.current?.offset}
+                  onContentSizeChange={restoreWebOffset}
+                  scrollEventThrottle={32}
+                  onScroll={(event) => {
+                    if (!props.open || !hasRows) return
+                    const anchor = captureDrawerScrollAnchor(
+                      scrollRows,
+                      event.nativeEvent.contentOffset.y,
+                      effectiveTopInset,
+                    )
+                    if (filter === '') {
+                      historyAnchor.current = anchor
+                      if (props.historyScope && anchor) historyAnchors.set(props.historyScope, anchor)
+                    } else searchAnchor.current = { filter, anchor }
+                  }}
+                  ListEmptyComponent={
+                    <View>
+                      {showInlineHistoryBar ? renderInlineHistoryHeader() : null}
+                      {props.query.trim() !== '' ? (
+                        <Text style={[styles.searchEmpty, { color: mutedSectionColor }]}>
+                          {translateUntrusted('sessionSearchEmpty')}
                         </Text>
-                      )
-                    )}
-                  </View>
-                }
-                renderSectionHeader={({ section }) => (
-                  <View
-                    style={{
-                      height:
-                        sectionHeaderHeight +
-                        (section.first && showInlineHistoryBar ? inlineHistoryBarHeight : 0),
-                      justifyContent: 'flex-end',
-                    }}
-                  >
-                    {section.first && showInlineHistoryBar ? renderInlineHistoryHeader() : null}
-                    <View style={{ height: sectionHeaderHeight, justifyContent: 'center' }}>
-                      <Text style={[styles.sectionHeader, { color: mutedSectionColor }]} numberOfLines={1}>
-                        {section.label}
-                      </Text>
+                      ) : (
+                        placeholderKey === 'sessionListLoadFailed' && props.onRetryLoad !== undefined ? (
+                          <View style={{ alignItems: 'flex-start', paddingHorizontal: 10, paddingTop: 12, paddingBottom: 12, gap: 10 }}>
+                            <Text style={{ fontSize: 14, lineHeight: 22, color: mutedSectionColor }}>
+                              {translateUntrusted(placeholderKey)}
+                            </Text>
+                            <Button
+                              testID={DRAWER_RETRY_ID}
+                              label={translateUntrusted('retry')}
+                              variant="secondary"
+                              size="s"
+                              onPress={props.onRetryLoad}
+                            />
+                          </View>
+                        ) : (
+                          <Text style={[styles.drawerEmpty, { color: mutedSectionColor }]}>
+                            {placeholderKey === null ? null : translateUntrusted(placeholderKey)}
+                          </Text>
+                        )
+                      )}
                     </View>
-                  </View>
-                )}
-                renderSectionFooter={({ section }) => (section.last ? null : <View style={styles.sectionRows} />)}
-                renderItem={({ item: session }) => {
-                  const isRenaming = props.renamingSessionId === session.id
-                  return (
-                    <DrawerSessionRow
-                      session={session}
-                      title={sessionRowTitle(session.title, translateUntrusted('untitledChat'))}
-                      originalTitle={session.title}
-                      pinned={typeof session.pinnedAt === 'number'}
-                      active={session.id === props.activeSessionId}
-                      selecting={props.selecting}
-                      selected={props.selectedSet.has(session.id)}
-                      renaming={isRenaming}
-                      renameDraft={isRenaming ? props.renameDraft : ''}
-                      onRenameDraftChange={props.onRenameDraftChange}
-                      onCommitRename={props.onCommitRename}
-                      onCancelRename={props.onCancelRename}
-                      onSwitchSession={props.onSwitchSession}
-                      onPrefetchSession={props.onPrefetchSession}
-                      onToggleSelected={props.onToggleSelected}
-                      onTogglePin={props.onTogglePin}
-                      onRename={props.onRename}
-                      onDeleteSingle={handleDeleteSingleSession}
-                    />
-                  )
-                }}
-              />
-            </DrawerHistoryDragRegion>
+                  }
+                  renderSectionHeader={({ section }) => (
+                    <View
+                      style={{
+                        height:
+                          sectionHeaderHeight +
+                          (section.first && showInlineHistoryBar ? inlineHistoryBarHeight : 0),
+                        justifyContent: 'flex-end',
+                      }}
+                    >
+                      {section.first && showInlineHistoryBar ? renderInlineHistoryHeader() : null}
+                      <Pressable
+                        disabled={props.renamingSessionId === null}
+                        onPress={flushActiveRename}
+                        style={{ height: sectionHeaderHeight, justifyContent: 'center' }}
+                      >
+                        <Text style={[styles.sectionHeader, { color: mutedSectionColor }]} numberOfLines={1}>
+                          {section.label}
+                        </Text>
+                      </Pressable>
+                    </View>
+                  )}
+                  renderSectionFooter={({ section }) =>
+                    section.last ? null : (
+                      <Pressable
+                        disabled={props.renamingSessionId === null}
+                        onPress={flushActiveRename}
+                        style={styles.sectionRows}
+                      />
+                    )
+                  }
+                  ListFooterComponent={
+                    props.renamingSessionId !== null ? (
+                      <Pressable
+                        accessibilityRole="none"
+                        onPress={flushActiveRename}
+                        style={styles.renameBlankDismissZone}
+                      />
+                    ) : undefined
+                  }
+                  renderItem={({ item: session }) => {
+                    const isRenaming = props.renamingSessionId === session.id
+                    const pinnedIdx = pinnedDrag.pinnedIndexById.get(session.id) ?? -1
+                    return (
+                      <DrawerSessionRow
+                        session={session}
+                        title={sessionRowTitle(session.title, translateUntrusted('untitledChat'))}
+                        originalTitle={session.title}
+                        pinned={typeof session.pinnedAt === 'number'}
+                        pinnedIndex={pinnedIdx}
+                        pinnedDrag={pinnedDrag}
+                        active={session.id === props.activeSessionId}
+                        selecting={props.selecting}
+                        selected={props.selectedSet.has(session.id)}
+                        renaming={isRenaming}
+                        renameDraft={isRenaming ? props.renameDraft : ''}
+                        onRenameDraftChange={props.onRenameDraftChange}
+                        onCommitRename={props.onCommitRename}
+                        onCancelRename={props.onCancelRename}
+                        onSwitchSession={handleSwitchSession}
+                        onPrefetchSession={props.onPrefetchSession}
+                        onToggleSelected={props.onToggleSelected}
+                        onTogglePin={props.onTogglePin}
+                        onRename={props.onRename}
+                        onDeleteSingle={handleDeleteSingleSession}
+                      />
+                    )
+                  }}
+                />
+              </DrawerHistoryDragRegion>
+            </PinnedDraggingScope>
           )}
         />
       </Reanimated.View>
@@ -1135,14 +1338,36 @@ const styles = StyleSheet.create({
     fontSize: 14,
     lineHeight: 22,
   },
-  renameInput: {
+  renameRow: {
     width: '100%',
     height: sessionRowHeight,
-    paddingHorizontal: 12,
-    paddingVertical: 0,
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingLeft: 12,
+    paddingRight: 4,
     borderRadius: 14,
     borderWidth: 1,
+  },
+  renameInput: {
+    flex: 1,
+    minWidth: 0,
+    height: '100%',
+    paddingHorizontal: 0,
+    paddingVertical: 0,
     fontSize: 15.5,
+  },
+  renameConfirmButton: {
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+    marginLeft: 4,
+  },
+  renameBlankDismissZone: {
+    minHeight: 120,
+    width: '100%',
   },
   sessionList: {
     flex: 1,
@@ -1173,6 +1398,26 @@ const styles = StyleSheet.create({
     borderRadius: 14,
     paddingRight: 4,
   },
+  sessionRowDraggingDark: {
+    backgroundColor: 'rgba(40, 40, 40, 0.96)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255, 255, 255, 0.14)',
+    shadowColor: '#000000',
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.36,
+    shadowRadius: 14,
+    elevation: 6,
+  },
+  sessionRowDraggingLight: {
+    backgroundColor: 'rgba(255, 255, 255, 0.98)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(15, 23, 42, 0.08)',
+    shadowColor: '#0f172a',
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.1,
+    shadowRadius: 14,
+    elevation: 6,
+  },
   sessionRowMain: {
     flex: 1,
     minWidth: 0,
@@ -1189,10 +1434,13 @@ const styles = StyleSheet.create({
     lineHeight: 22,
   },
   sessionPin: {
+    alignSelf: 'stretch',
     flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'center',
     flexShrink: 0,
-    marginLeft: 4,
+    paddingLeft: 6,
+    paddingRight: 2,
   },
   sessionAction: {
     flexDirection: 'row',

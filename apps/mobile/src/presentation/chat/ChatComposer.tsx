@@ -25,6 +25,9 @@ import {
   DragMask,
   GlassSurface,
   Spectrum,
+  liquidGlassInsetRimShadow,
+  liquidGlassRimBorderColor,
+  liquidGlassRimStyle,
   TEST_IDS,
   VoiceButton,
   calculateComposerMaxHeight,
@@ -75,6 +78,7 @@ export type ChatComposerAttachmentPanelProps = Omit<AttachmentPanelProps, 'visib
 
 export interface ChatComposerProps {
   readonly editing?: ChatComposerEditingProps | undefined
+  readonly autoFocusEditing?: boolean | undefined
   readonly availableChatHeight?: number | undefined
   readonly onComposerHeightChange?: ((height: number) => void) | undefined
   readonly enterKeyMode?: EnterKeyMode | undefined
@@ -154,10 +158,10 @@ function ToggleChip(props: {
       : withSpring(props.selected ? 1 : 0, tokens.motion.springLiquid)
   }, [charge, props.selected, reducedMotion, tokens.motion.springLiquid])
 
-  const idleFill = isDark ? 'rgba(255, 255, 255, 0.075)' : 'rgba(0, 0, 0, 0.045)'
-  const activeFill = isDark ? 'rgba(86, 134, 254, 0.18)' : 'rgba(57, 100, 254, 0.10)'
-  const idleBorder = isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(0, 0, 0, 0.04)'
-  const activeBorder = isDark ? 'rgba(130, 170, 255, 0.26)' : 'rgba(57, 100, 254, 0.18)'
+  const idleFill = isDark ? 'rgba(255, 255, 255, 0.072)' : 'rgba(0, 0, 0, 0.045)'
+  const activeFill = isDark ? 'rgba(255, 255, 255, 0.168)' : 'rgba(0, 0, 0, 0.092)'
+  const idleBorder = liquidGlassRimBorderColor(isDark, 'control')
+  const activeBorder = liquidGlassRimBorderColor(isDark, 'active')
 
   const chipAnimatedStyle = useAnimatedStyle(() => {
     'worklet'
@@ -171,10 +175,12 @@ function ToggleChip(props: {
     }
   }, [activeBorder, activeFill, charge, idleBorder, idleFill, pressScale])
 
-  const selectedLabelColor = isDark ? '#9ec2ff' : tokens.color.brandText
+  const selectedLabelColor = tokens.color.text
   const compact = props.compact === true
   const chipSheen = useGlassControlSheen(isDark, props.selected ? 'tinted' : 'clear')
-  const domChipShadow = null
+  const chipRimShadow = {
+    boxShadow: liquidGlassInsetRimShadow(isDark, props.selected ? 'active' : 'control'),
+  }
 
   return (
     <Pressable
@@ -204,7 +210,7 @@ function ToggleChip(props: {
             paddingVertical: compact ? 6 : 7,
             gap: compact ? 4 : 5.5,
           },
-          domChipShadow,
+          chipRimShadow,
           chipAnimatedStyle,
         ]}
       >
@@ -224,6 +230,7 @@ function ToggleChip(props: {
               lineHeight: compact ? 17 : 18,
               includeFontPadding: false,
               flexShrink: 1,
+              fontWeight: props.selected ? '600' : '500',
               color: props.selected ? selectedLabelColor : tokens.color.text,
             },
           ]}
@@ -285,13 +292,12 @@ function CircleIconButton(props: {
               width: size,
               height: size,
               borderRadius: radius,
-              borderWidth: StyleSheet.hairlineWidth,
-              borderColor: isDark ? 'rgba(255, 255, 255, 0.09)' : 'rgba(0, 0, 0, 0.045)',
               backgroundColor: isActive || pressed
-                ? (isDark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(0, 0, 0, 0.085)')
-                : (isDark ? 'rgba(255, 255, 255, 0.075)' : 'rgba(0, 0, 0, 0.045)'),
+                ? (isDark ? 'rgba(255, 255, 255, 0.165)' : 'rgba(0, 0, 0, 0.092)')
+                : (isDark ? 'rgba(255, 255, 255, 0.072)' : 'rgba(0, 0, 0, 0.045)'),
               opacity: props.muted === true ? 0.4 : 1,
             },
+            liquidGlassRimStyle(isDark, isActive ? 'active' : 'control'),
             animatedStyle,
           ]}
         >
@@ -327,15 +333,18 @@ function SendGlassOrb(props: {
     }
   }, [scale])
 
-  // 舱内嵌高饱和宝石蓝晶体球：采用 surfaceScope="nested" 阻断底层黑字二次穿透，保持纯粹通透的蓝宝石光泽
-  const orbBodyTint = tokens.color.accent
+  const isDark = tokens.scheme === 'dark'
+  // 舱内嵌统一中性液态玻璃发送球：满幅扁平玻璃底 + 360° 边缘折射亮边，禁用态自然降透，激活态高对比亮白/珍珠玻璃
+  const orbBodyTint = isDisabled
+    ? (isDark ? 'rgba(255, 255, 255, 0.072)' : 'rgba(0, 0, 0, 0.045)')
+    : (isDark ? 'rgba(255, 255, 255, 0.175)' : 'rgba(0, 0, 0, 0.095)')
 
   return (
     <Reanimated.View
       style={[
         styles.sendOrbWrap,
         { width: orbSize, height: orbSize, borderRadius: orbRadius },
-        { opacity: isDisabled ? 0.36 : 1 },
+        { opacity: isDisabled ? 0.48 : 1 },
         orbAnimatedStyle,
       ]}
     >
@@ -360,14 +369,14 @@ function SendGlassOrb(props: {
         {({ pressed }) => (
           <GlassSurface
             variant="control"
-            material="tinted"
+            material={isDisabled ? 'clear' : 'tinted'}
             surfaceScope="nested"
             interactive
             pressed={pressed && !isDisabled}
             radius={orbRadius}
             tintColor={orbBodyTint}
             fallbackBackgroundColor={orbBodyTint}
-            bordered={false}
+            bordered
             style={[styles.sendButton, { width: orbSize, height: orbSize, borderRadius: orbRadius }]}
           >
             <View pointerEvents="none" style={styles.sendOrbGlyph}>
@@ -442,7 +451,7 @@ function LiquidGlassChatComposer(props: ChatComposerProps): ReactNode {
       : withTiming(focused ? 1 : 0, { duration: tokens.motion.fadeMs })
   }, [focusSv, focused, reducedMotion, tokens.motion.fadeMs])
 
-  const focusTint = isDark ? 'rgba(86, 134, 254, 0.05)' : 'rgba(57, 100, 254, 0.03)'
+  const focusTint = isDark ? 'rgba(255, 255, 255, 0.025)' : 'rgba(0, 0, 0, 0.015)'
   const cardAnimatedStyle = useAnimatedStyle(() => {
     'worklet'
     return {
@@ -458,31 +467,104 @@ function LiquidGlassChatComposer(props: ChatComposerProps): ReactNode {
   const inputRef = useRef<ComponentRef<typeof TextInput>>(null)
   const enterKeyMode = props.enterKeyMode ?? (isWeb ? 'enter-send' : 'button-only')
   const nativeSubmit = !isWeb && enterKeyMode === 'enter-send'
-  const keyboardActions = useRef({ ...props, enterKeyMode })
+  const keyboardActions = useRef({ ...props, onSubmit: handleSubmit, enterKeyMode })
   useEffect(() => {
-    keyboardActions.current = { ...props, enterKeyMode }
-  }, [enterKeyMode, props])
+    keyboardActions.current = { ...props, onSubmit: handleSubmit, enterKeyMode }
+  }, [enterKeyMode, handleSubmit, props])
   useEffect(() => bindWebComposerKeyboard(inputRef.current, () => keyboardActions.current), [])
   const focusInput = useCallback(() => {
     inputRef.current?.focus()
   }, [])
+  const attachmentPanelRef = useRef(attachmentPanel)
+  attachmentPanelRef.current = attachmentPanel
   const editingMessageId = editing?.messageId ?? null
+  const shouldAutoFocusEditing = props.autoFocusEditing !== false
   useEffect(() => {
     if (editingMessageId === null) return
-    if (attachmentPanel?.visible === true) attachmentPanel.onClose()
+    if (attachmentPanelRef.current?.visible === true) attachmentPanelRef.current.onClose()
+    if (!shouldAutoFocusEditing) return
     const frame = requestAnimationFrame(() => {
       inputRef.current?.focus()
     })
     return () => cancelAnimationFrame(frame)
-  }, [attachmentPanel, editingMessageId])
+  }, [editingMessageId, shouldAutoFocusEditing])
 
   const capsuleRadius = tokens.glass.radius.card
-  const selectedChipIconColor = isDark ? '#e6f0ff' : tokens.color.brandText
+  const selectedChipIconColor = tokens.color.text
   const chipFontSize = windowWidth < 372 ? 12.5 : windowWidth < 408 ? 13 : 14
   const chipIconSize = isCompactToolbar ? 14 : 15
 
+  const editBannerRadius = 14
+  const editBannerShadow = isDark ? null : shadowStyle(tokens.shadow.glassCapsule)
+
   return (
-    <View testID={TEST_IDS.chat.composer} style={[styles.bar, { paddingTop: tokens.space.xs, paddingBottom: attachmentPanelVisible ? 0 : props.insetsBottom }]}>
+    <View testID={TEST_IDS.chat.composer} style={[styles.bar, { gap: editingMode ? 8 : 6, paddingTop: editingMode ? 2 : tokens.space.xs, paddingBottom: attachmentPanelVisible ? 0 : props.insetsBottom }]}>
+      {editing === undefined ? null : (
+        <View style={[{ width: '100%', borderRadius: editBannerRadius }, editBannerShadow]}>
+          <View
+            testID={TEST_IDS.chat.composerEditHeader}
+            style={{
+              position: 'relative',
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+              minHeight: 38,
+              paddingLeft: 14,
+              paddingRight: 6,
+              paddingVertical: 5,
+              borderRadius: editBannerRadius,
+              overflow: 'hidden',
+            }}
+          >
+            <GlassSurface
+              variant="capsule"
+              material="regular"
+              radius={editBannerRadius}
+              style={StyleSheet.absoluteFill}
+              pointerEvents="none"
+            />
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <Text
+                numberOfLines={2}
+                style={{
+                  fontSize: 12.5,
+                  lineHeight: 17,
+                  fontWeight: '400',
+                  color: tokens.color.textSecondary,
+                }}
+              >
+                {editing.title}
+              </Text>
+            </View>
+            <Pressable
+              testID={TEST_IDS.chat.composerEditCancel}
+              accessibilityRole="button"
+              accessibilityLabel={editing.cancelLabel}
+              onPress={editing.onCancel}
+              hitSlop={tokens.control.hitSlop}
+              style={({ pressed }) => [
+                {
+                  height: 27,
+                  paddingHorizontal: 12,
+                  borderRadius: 9,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  flexShrink: 0,
+                  backgroundColor: pressed
+                    ? (isDark ? 'rgba(255, 255, 255, 0.18)' : 'rgba(0, 0, 0, 0.08)')
+                    : (isDark ? 'rgba(255, 255, 255, 0.10)' : 'rgba(255, 255, 255, 0.94)'),
+                },
+                liquidGlassRimStyle(isDark, 'control'),
+              ]}
+            >
+              <Text style={{ fontSize: 12.5, lineHeight: 16, fontWeight: '500', color: tokens.color.text }}>
+                {editing.cancelLabel}
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      )}
       <View style={[styles.cardShadow, cardShadow]}>
         <Reanimated.View style={[styles.card, { borderRadius: capsuleRadius, overflow: 'hidden', maxHeight: cardMaxHeight }, cardAnimatedStyle]}>
           <GlassSurface
@@ -493,49 +575,9 @@ function LiquidGlassChatComposer(props: ChatComposerProps): ReactNode {
             style={StyleSheet.absoluteFill}
             pointerEvents="none"
           />
-          {editing === undefined ? null : (
-            <View
-              testID={TEST_IDS.chat.composerEditHeader}
-              style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                minHeight: 40,
-                paddingLeft: tokens.space.lg,
-                paddingRight: tokens.space.sm,
-                paddingVertical: tokens.space.xs,
-                borderBottomWidth: StyleSheet.hairlineWidth,
-                borderBottomColor: isDark ? 'rgba(216, 230, 255, 0.14)' : 'rgba(15, 23, 42, 0.08)',
-              }}
-            >
-              <View style={{ flexShrink: 1 }}>
-                <AppText variant="caption" tone="secondary">
-                  {editing.title}
-                </AppText>
-              </View>
-              <Pressable
-                testID={TEST_IDS.chat.composerEditCancel}
-                accessibilityRole="button"
-                accessibilityLabel={editing.cancelLabel}
-                onPress={editing.onCancel}
-                hitSlop={tokens.control.hitSlop}
-                style={({ pressed }) => ({
-                  width: 28,
-                  height: 28,
-                  borderRadius: 14,
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  flexShrink: 0,
-                  backgroundColor: pressed ? tokens.color.bgPressed : tokens.color.interactiveHover,
-                })}
-              >
-                <IconCloseOutline16 size={14} color={tokens.color.textSecondary} />
-              </Pressable>
-            </View>
-          )}
-          {!editingMode && props.attachmentTray !== undefined ? (
+          {props.attachmentTray !== undefined ? (
             <View style={{ flexDirection: 'row', alignItems: 'flex-end', gap: tokens.space.gap, paddingTop: props.attachmentTray.drafts.length === 0 ? 0 : tokens.space.md, paddingRight: tokens.space.md, paddingBottom: 0, paddingLeft: tokens.space.md }}>
-              <AttachmentTray {...props.attachmentTray} hideAttachButton />
+              <AttachmentTray key={editing === undefined ? 'compose' : `edit:${editing.messageId}`} {...props.attachmentTray} hideAttachButton />
             </View>
           ) : null}
           <Pressable onPress={focusInput} style={styles.textareaWrapper}>
@@ -566,8 +608,8 @@ function LiquidGlassChatComposer(props: ChatComposerProps): ReactNode {
               onSubmitEditing={nativeSubmit ? handleSubmit : undefined}
               placeholder={props.placeholder}
               placeholderTextColor={tokens.color.labelCaption}
-              cursorColor={tokens.color.brandText}
-              selectionColor={tokens.color.brandText}
+              cursorColor={tokens.color.text}
+              selectionColor={isDark ? 'rgba(255, 255, 255, 0.24)' : 'rgba(0, 0, 0, 0.16)'}
               multiline
               onContentSizeChange={composerVisual.onContentSizeChange}
               scrollEnabled={isWeb ? undefined : true}
@@ -622,8 +664,6 @@ function LiquidGlassChatComposer(props: ChatComposerProps): ReactNode {
               )}
             </View>
             <View style={[styles.right, { gap: isCompactToolbar ? 3 : 6 }]}>
-              {editingMode ? null : (
-                <>
               {props.modelPicker}
               {props.voiceEnabled === true ? (
                 <VoiceButton
@@ -659,12 +699,10 @@ function LiquidGlassChatComposer(props: ChatComposerProps): ReactNode {
                   testID={CHAT_TOOL_IDS.chatToolAttachmentPanel}
                   compact={isCompactToolbar}
                   active={attachmentPanelVisible}
-                  icon={attachmentPanelVisible ? <IconCloseOutline16 size={16} color={tokens.color.brandText} /> : <IconPlusOutline16 size={16} color={tokens.color.text} />}
+                  icon={attachmentPanelVisible ? <IconCloseOutline16 size={16} color={tokens.color.text} /> : <IconPlusOutline16 size={16} color={tokens.color.text} />}
                   accessibilityLabel={attachmentPanelVisible ? t('chat.attachment.panel.close') : t('chat.attachment.panel.open')}
                   onPress={toggleAttachmentPanel}
                 />
-              )}
-                </>
               )}
               {props.streaming ? (
                 <SendGlassOrb
@@ -673,7 +711,7 @@ function LiquidGlassChatComposer(props: ChatComposerProps): ReactNode {
                   compact={isCompactToolbar}
                   onPress={props.onStop}
                 >
-                  <IconStopFill16 size={16} color={tokens.color.onAccent} />
+                  <IconStopFill16 size={16} color={tokens.color.text} />
                 </SendGlassOrb>
               ) : (
                 <SendGlassOrb
@@ -684,12 +722,12 @@ function LiquidGlassChatComposer(props: ChatComposerProps): ReactNode {
                   pressable={sendPressable}
                   onPress={handleSubmit}
                 >
-                  <IconSendOutline16 size={16} color={tokens.color.onAccent} />
+                  <IconSendOutline16 size={16} color={tokens.color.text} />
                 </SendGlassOrb>
               )}
             </View>
           </View>
-          {!editingMode && attachmentPanel !== undefined ? (
+          {attachmentPanel !== undefined ? (
             <AttachmentPanel
               visible={attachmentPanelVisible}
               onPickFromLibrary={attachmentPanel.onPickFromLibrary}
@@ -697,6 +735,7 @@ function LiquidGlassChatComposer(props: ChatComposerProps): ReactNode {
               onClose={closeAttachmentPanel}
               busy={attachmentPanel.busy}
               notice={attachmentPanel.notice}
+              suppressBottomInset={editingMode}
             />
           ) : null}
         </Reanimated.View>
@@ -714,9 +753,8 @@ function LiquidGlassChatComposer(props: ChatComposerProps): ReactNode {
                 style={[
                   styles.floatingPill,
                   {
-                    backgroundColor: isDark ? 'rgba(24, 27, 35, 0.84)' : 'rgba(255, 255, 255, 0.88)',
-                    borderColor: isDark ? 'rgba(216, 230, 255, 0.16)' : 'rgba(15, 23, 42, 0.08)',
-                    borderWidth: StyleSheet.hairlineWidth,
+                    backgroundColor: isDark ? 'rgba(34, 34, 36, 0.88)' : 'rgba(255, 255, 255, 0.90)',
+                    ...liquidGlassRimStyle(isDark, 'control'),
                     borderRadius: tokens.radius.panel,
                     paddingHorizontal: tokens.space.sm,
                     paddingVertical: tokens.space.xs,
@@ -733,9 +771,8 @@ function LiquidGlassChatComposer(props: ChatComposerProps): ReactNode {
                 style={[
                   styles.floatingPill,
                   {
-                    backgroundColor: isDark ? 'rgba(24, 27, 35, 0.84)' : 'rgba(255, 255, 255, 0.88)',
-                    borderColor: isDark ? 'rgba(216, 230, 255, 0.16)' : 'rgba(15, 23, 42, 0.08)',
-                    borderWidth: StyleSheet.hairlineWidth,
+                    backgroundColor: isDark ? 'rgba(34, 34, 36, 0.88)' : 'rgba(255, 255, 255, 0.90)',
+                    ...liquidGlassRimStyle(isDark, 'control'),
                     borderRadius: tokens.radius.panel,
                     paddingHorizontal: tokens.space.sm,
                     paddingVertical: tokens.space.xs,

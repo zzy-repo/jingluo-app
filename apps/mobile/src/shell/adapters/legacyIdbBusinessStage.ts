@@ -6,6 +6,10 @@ import { reconcileAndPublishLegacyOriginals } from './legacyIdbOriginalPublish.j
 const MAX_METADATA_BYTES = 32 * 1024 * 1024
 const MAX_ASSET_BYTES = 8 * 1024 * 1024
 
+type StatCapableFiles = { stat(path: string): Promise<{ byteLength: number } | null> }
+const hasDurableStat = (files: unknown): files is StatCapableFiles =>
+  typeof files === 'object' && files !== null && typeof (files as Partial<StatCapableFiles>).stat === 'function'
+
 /** Explicit compatibility lane only; use fresh, isolated business staging per attempt. */
 export async function prepareSealedLegacyUnits(transport: Parameters<typeof stageLegacyOriginalPaths>[0] & { staging: bridge.StagingPort },
   checksum: bridge.TargetApplyDeps['checksum'],
@@ -31,10 +35,13 @@ async function projectSealedLegacyUnits(
   let activeStore = ''
   let budget = MAX_METADATA_BYTES
   const encoder = new TextEncoder()
+  const unitPrefix = `legacy-unit/${attempt}/`
+  const prefetchedUnits = staging.readMetaPrefix !== undefined ? await staging.readMetaPrefix(unitPrefix) : undefined
   for (let ordinal = 1; ordinal <= seal.units; ordinal += 1) {
     signal?.throwIfAborted()
     if (binaryOrdinals.has(ordinal)) continue
-    const unit = await staging.readMeta(`legacy-unit/${attempt}/${ordinal}`)
+    const metaKey = `${unitPrefix}${ordinal}`
+    const unit = prefetchedUnits !== undefined ? prefetchedUnits.get(metaKey) : await staging.readMeta(metaKey)
     if (!unit || (budget -= encoder.encode(unit).byteLength) < 0) throw new Error('Missing or oversized legacy metadata')
     const { kind, value } = JSON.parse(unit)
     if (kind === 'database') {
@@ -64,13 +71,18 @@ async function projectSealedLegacyUnits(
   }
   if (!declared || rows.size !== declared.size) throw new Error('Incomplete legacy stores')
   const attachmentPaths = new Map<string, string>()
+  const verifiedInitialDigests = new Map<string, { readonly byteLength: number; readonly sha256: string }>()
   const hashFile = files.hashFile?.bind(files)
   if (!hashFile) throw new Error('Missing legacy file hashing')
   for (const entry of originals) await legacyStageStep('business-binary', async () => {
     const row = rows.get(entry.store)?.get(entry.key)
     if (!row || Object.hasOwn(row, entry.field)) throw new Error('Unmapped legacy binary')
-    if (entry.store === 'files' && entry.field === 'blob') attachmentPaths.set(entry.key, entry.logicalPath)
-    else {
+    if (entry.store === 'files' && entry.field === 'blob') {
+      attachmentPaths.set(entry.key, entry.logicalPath)
+      // `stageLegacyOriginalPaths` 刚在落盘关闭后执行过一次真实的 `files.hashFile(logicalPath)` 核验；
+      // 紧随其后的首轮快照导出可在核实文件仍在且字节长度一致后直接消费一次该实测摘要（对账阶段仍走真磁盘重读）。
+      verifiedInitialDigests.set(entry.key, { byteLength: entry.byteLength, sha256: entry.sha256 })
+    } else {
       // Existing app_assets schema stores a BLOB. Refuse an unsupported kind or size rather than dropping it.
       const isAsset = entry.store === 'appAssets' && entry.field === 'blob'
       const isVector = entry.store === 'sessionMemory' && entry.field === 'vector'
@@ -89,7 +101,22 @@ async function projectSealedLegacyUnits(
     hashOriginal: async (id) => {
       signal?.throwIfAborted()
       const path = attachmentPaths.get(id)
-      return path ? hashFile(path) : undefined
+      if (!path) return undefined
+      const initial = verifiedInitialDigests.get(id)
+      if (initial !== undefined) {
+        verifiedInitialDigests.delete(id)
+        if (hasDurableStat(files)) {
+          const stat = await files.stat(path)
+          if (stat !== null && stat.byteLength === initial.byteLength) {
+            return initial
+          }
+        } else if (typeof files.exists === 'function') {
+          if (await files.exists(path)) {
+            return initial
+          }
+        }
+      }
+      return hashFile(path)
     },
     close: async () => undefined,
   }

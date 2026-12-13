@@ -20,7 +20,9 @@ import type { Capability } from '@jingluo/contracts/capability'
 import type { ContextEnhancementMode } from '@jingluo/contracts/contextMode'
 import type { ReactNode } from 'react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Image, Modal, PanResponder, Pressable, ScrollView, StyleSheet, Text as RNText, TextInput, View } from 'react-native'
+import { Image, Modal, Pressable, ScrollView, StyleSheet, Text as RNText, TextInput, View } from 'react-native'
+import { Gesture, GestureDetector } from 'react-native-gesture-handler'
+import Animated, { runOnJS, useAnimatedStyle, useReducedMotion, useSharedValue, withSpring } from 'react-native-reanimated'
 import type { ComponentRef } from 'react'
 
 import type { TextTone, Tokens } from '@jingluo/ui-native'
@@ -50,8 +52,11 @@ import {
   itemTestId,
   GlassSurface,
   elevationStyle,
+  isDomHost,
   testId,
   pickTokens,
+  liquidGlassInsetRimShadow,
+  liquidGlassRimStyle,
   useGlassControlSheen,
   useGlassModalBackdropEffect,
   useTokens,
@@ -577,7 +582,6 @@ export const SettingsRow = (props: {
         </View>
         {hasDetail ? (
           <RNText
-            selectable
             style={[styles.rowDetail, props.detailIndent === false ? null : { paddingLeft: ICON_GAP }, { color: tokens.color.textMuted }]}
           >
             {props.detail}
@@ -616,6 +620,7 @@ export const SettingsRow = (props: {
     <Pressable
       testID={props.testID}
       accessibilityRole="button"
+      unstable_pressDelay={55}
       {...(props.accessibilityLabel === undefined ? {} : { accessibilityLabel: props.accessibilityLabel })}
       onPress={props.onPress}
       style={({ pressed }) => [
@@ -636,7 +641,6 @@ const SectionNote = (props: { readonly children: string; readonly inset?: boolea
   const tokens = useTokens()
   return (
     <RNText
-      selectable
       style={[styles.note, props.inset === false ? null : { paddingLeft: ICON_SIZE + ICON_GAP }, { color: tokens.color.groupTitle }]}
     >
       {props.children}
@@ -1098,7 +1102,7 @@ export function SettingsAuthPage(_props: SettingsScreenProps): ReactNode {
   const submitAuth = useCallback(
     async (payload: AccountAuthSubmitPayload) => {
       if (authDeps === null) {
-        throw { kind: 'badResponse', message: 'unsupported' }
+        throw { kind: 'badResponse', i18nKey: 'auth.error.unsupported' }
       }
       const outcome =
         payload.mode === 'register'
@@ -1109,7 +1113,7 @@ export function SettingsAuthPage(_props: SettingsScreenProps): ReactNode {
             )
           : await authDeps.session.signIn({ email: payload.email, password: payload.password })
       if (!outcome.result.ok) {
-        throw 'error' in outcome.result ? outcome.result.error : { kind: 'badResponse', message: 'unsupported' }
+        throw 'error' in outcome.result ? outcome.result.error : { kind: 'badResponse', i18nKey: 'auth.error.unsupported' }
       }
       /**
        * 注册成功但没建会话（`{ autoSignIn: false }` 已由 `accountSession` 保证不写会话）：
@@ -1132,11 +1136,11 @@ export function SettingsAuthPage(_props: SettingsScreenProps): ReactNode {
   const sendAuthCode = useCallback(
     async (email: string) => {
       if (authDeps === null || authDeps.extras === null) {
-        throw { kind: 'badResponse', message: 'unsupported' }
+        throw { kind: 'badResponse', i18nKey: 'auth.error.unsupported' }
       }
       const outcome = await authDeps.extras.sendVerifyCode(email, 'register')
       if (!outcome.ok) {
-        throw 'error' in outcome ? outcome.error : { kind: 'badResponse', message: 'unsupported' }
+        throw 'error' in outcome ? outcome.error : { kind: 'badResponse', i18nKey: 'auth.error.unsupported' }
       }
     },
     [authDeps]
@@ -1374,14 +1378,29 @@ const READING_LINE_OPTIONS: readonly { readonly value: ReadingLineHeight; readon
  * 预览用的是 `tokens.type.*`（`useTokens()` 已经把阅读设置算进去了，见 `withReading`），
  * 所以拖滑块、换字重、换行高，气泡上的字当场变 —— 与旧版 `.sizePreview { font: var(--dsw-font-markdown-base) }` 同一件事。
  */
+/** 液态玻璃宽透镜滑块几何（复刻 liquidglass.onemorethink.dev/docs/slider RangeSlider + physics.ts PRESS omega=16, zeta=0.6） */
+const LENS_THUMB_W = 54
+const LENS_THUMB_H = 34
+const REST_THUMB_W = 34
+const REST_THUMB_H = 22
+const REST_SCALE_X = REST_THUMB_W / LENS_THUMB_W
+const REST_SCALE_Y = REST_THUMB_H / LENS_THUMB_H
+const LENS_PRESS_SPRING = { stiffness: 256, damping: 19.2, mass: 1 } as const
+const THUMB_SNAP_SPRING = { stiffness: 360, damping: 26, mass: 0.8 } as const
+
+const clampUnit = (v: number): number => (v < 0 ? 0 : v > 1 ? 1 : v)
+
 const ReadingSizePanel = (props: {
   readonly t: (key: string) => string
   readonly value: ReadingFontSize
   readonly onChange: (value: ReadingFontSize) => void
 }): ReactNode => {
   const tokens = useTokens()
+  const isDark = tokens.scheme === 'dark'
+  const isLiquidGlass = useUiTheme() === 'liquid-glass'
+  const domHost = isDomHost()
+  const reducedMotion = useReducedMotion() === true
   const { t } = props
-  // 解构出来单依赖：父组件每次渲染都新建 `props` 字面量，挂整个 `props` 会让下面的 PanResponder 每帧重建
   const value = props.value
   const onChange = props.onChange
   const steps = READING_SIZE_OPTIONS.length - 1
@@ -1389,120 +1408,246 @@ const ReadingSizePanel = (props: {
     0,
     READING_SIZE_OPTIONS.findIndex((option) => option.value === value),
   )
-  const thumbSheen = useGlassControlSheen(tokens.scheme === 'dark', 'clear')
   const isDefault = value === 'standard'
-  const [trackWidth, setTrackWidth] = useState(0)
-  /**
-   * 拖动中间态：触点的**连续**横坐标（px，相对轨道自身）。`null` = 没在拖。
-   *
-   * 拖动中只改这个本地 state，于是只有本组件按手指位置逐帧重画缩略图；
-   * 真实字号（`props.value` → `prefs.setReadingFontSize`）留到松手才提交一次，
-   * 整个应用不会跟着重渲染、可见消息也不会逐帧重排。
-   */
-  const [dragX, setDragX] = useState<number | null>(null)
   const valueText = READING_SIZE_OPTIONS[index] === undefined ? '' : t(READING_SIZE_OPTIONS[index].labelKey)
 
-  /** 轨道宽度 / 拖动位置 / 已提交字号 / 回调放进 ref：PanResponder 只创建一次，回调里读到的始终是最新值 */
-  /**
-   * 轨道的原生节点：拖动跟手要拿它的**窗口坐标**（`measureInWindow`），
-   * 所以这里要的是宿主实例类型 `ReactNativeElement`，不是组件类型 `View`。
-   */
   const trackRef = useRef<ComponentRef<typeof View> | null>(null)
-  /** 轨道在窗口里的左边缘：触点用 `gestureState.moveX` 换算成轨道内坐标（不能用 locationX） */
-  const trackScreenXRef = useRef(0)
-  const trackWidthRef = useRef(0)
-  const dragXRef = useRef<number | null>(null)
+  const isDraggingRef = useRef(false)
   const valueRef = useRef(value)
   const onChangeRef = useRef(onChange)
+  const reducedMotionRef = useRef(reducedMotion)
+
   useEffect(() => {
     valueRef.current = value
     onChangeRef.current = onChange
-  }, [onChange, value])
+    reducedMotionRef.current = reducedMotion
+  }, [onChange, reducedMotion, value])
 
-  /**
-   * 把触点换算成档位并提交：六档等距，四舍五入取最近的一档
-   * （旧版 `<input type=range min=0 max=5 step=1>`）。**只在松手/被打断时调一次**。
-   */
-  const commitSlotAt = useCallback(
-    (x: number) => {
-      const width = trackWidthRef.current
-      if (width <= 0) {
-        return
-      }
-      const ratio = Math.min(Math.max(x, 0), width) / width
-      const next = READING_SIZE_OPTIONS[Math.round(ratio * steps)]
+  // 原生 UI 线程驱动：全程零 React setState / 零 Yoga 宽高重排 / 零 JS 捕获桥接
+  const trackWidthSV = useSharedValue(0)
+  const thumbRatioSV = useSharedValue(index / steps)
+  const pressSV = useSharedValue(0)
+  const stretchSV = useSharedValue(0)
+  const draggingSV = useSharedValue(0)
+  const grabOffsetSV = useSharedValue(0)
+  const reducedMotionSV = useSharedValue(reducedMotion ? 1 : 0)
+
+  useEffect(() => {
+    reducedMotionSV.value = reducedMotion ? 1 : 0
+  }, [reducedMotion, reducedMotionSV])
+
+  useEffect(() => {
+    if (!isDraggingRef.current) {
+      const targetRatio = index / steps
+      thumbRatioSV.value = reducedMotion ? targetRatio : withSpring(targetRatio, THUMB_SNAP_SPRING)
+    }
+  }, [index, reducedMotion, steps, thumbRatioSV])
+
+  const notifyDragStart = useCallback(() => {
+    isDraggingRef.current = true
+  }, [])
+
+  const previewSlotWhileDragging = useCallback(
+    (ratio: number) => {
+      const clamped = clampUnit(ratio)
+      const snappedIndex = Math.round(clamped * steps)
+      const next = READING_SIZE_OPTIONS[snappedIndex]
       if (next !== undefined && next.value !== valueRef.current) {
+        valueRef.current = next.value
         onChangeRef.current(next.value)
       }
     },
     [steps],
   )
 
-  /** 收尾：按最终位置提交一次真实字号，再退出拖动态（缩略图吸附回提交出来的那一档） */
-  const finishDrag = useCallback(() => {
-    const x = dragXRef.current
-    dragXRef.current = null
-    setDragX(null)
-    if (x !== null) {
-      commitSlotAt(x)
-    }
-  }, [commitSlotAt])
-
-  /**
-   * 拖动/点击都用 PanResponder。**不能**只挂 `onStartShouldSetResponder`：那样第一次按下的 grant 之后
-   * 没有 release/terminate 的收尾，第二次点击不会再触发 grant —— 表现就是「只能选一次档」。
-   * 触点在轨道内的横坐标由 `nativeEvent.locationX` 给出（相对轨道自身，不用再加偏移）。
-   *
-   * 分工：grant / move 只更新本地连续位置（跟手），release / terminate 才提交真实档位。
-   */
-  const panResponder = useMemo(
-    () =>
-      PanResponder.create({
-        // 点击让给下面那六块命中区（各自 onPress 一档）；只有真的横向拖动时才由轨道接管。
-        onStartShouldSetPanResponderCapture: () => false,
-        /**
-         * **必须挂在捕获阶段**。原来挂的是冒泡阶段的 `onMoveShouldSetPanResponder`，而触点一落下
-         * 就被子命中区那块 `Pressable` 领走了 responder —— 冒泡阶段根本轮不到轨道被问，
-         * 表现就是「拖不动，只有点击能换档」。捕获阶段由外向内先问轨道：横向位移过阈值就接管，
-         * 点击（dx≈0）仍然落回命中区。
-         */
-        onMoveShouldSetPanResponderCapture: (_event, gesture) => Math.abs(gesture.dx) > 3,
-        /**
-         * 触点横坐标一律 `gestureState.moveX`（窗口坐标）减去轨道左边缘换算。
-         * **不能用 `nativeEvent.locationX`**：那是相对「实际被摸到的那个节点」的坐标，
-         * 摸在子命中区上时它只是段内偏移（0~trackWidth/6），换算出来整个错位。
-         */
-        onPanResponderGrant: (_event, gesture) => {
-          const x = gesture.moveX - trackScreenXRef.current
-          dragXRef.current = x
-          setDragX(x)
-        },
-        // 拖动中：只改本地连续位置，逐帧跟手；**不调 `onChange`**（全应用不重渲染）
-        onPanResponderMove: (_event, gesture) => {
-          const x = gesture.moveX - trackScreenXRef.current
-          dragXRef.current = x
-          setDragX(x)
-        },
-        onPanResponderRelease: () => {
-          finishDrag()
-        },
-        // 手势被打断（上层抢走响应等）也要收尾，否则中间态卡住、缩略图停在半路
-        onPanResponderTerminate: () => {
-          finishDrag()
-        },
-        onPanResponderTerminationRequest: () => true,
-      }),
-    [finishDrag],
+  const commitSlotAtRatio = useCallback(
+    (ratio: number) => {
+      isDraggingRef.current = false
+      const clamped = clampUnit(ratio)
+      const snappedIndex = Math.round(clamped * steps)
+      const snappedRatio = snappedIndex / steps
+      thumbRatioSV.value = reducedMotionRef.current
+        ? snappedRatio
+        : withSpring(snappedRatio, THUMB_SNAP_SPRING)
+      const next = READING_SIZE_OPTIONS[snappedIndex]
+      if (next !== undefined && next.value !== valueRef.current) {
+        valueRef.current = next.value
+        onChangeRef.current(next.value)
+      }
+    },
+    [steps, thumbRatioSV],
   )
 
-  /**
-   * 缩略图位置：拖动中用触点的**连续比例**（逐帧跟手），非拖动时由真实档位反推（吸附到六档）。
-   * 松手那一下两者基本重合 —— 最终提交的正是终点位置对应的那一档。
-   */
-  const isLiquidGlass = useUiTheme() === 'liquid-glass'
-  const thumbRatio =
-    dragX === null || trackWidth <= 0 ? index / steps : Math.min(Math.max(dragX, 0), trackWidth) / trackWidth
-  const thumbOffset = trackWidth <= 0 ? 0 : thumbRatio * trackWidth
+  const restHalfWidth = isLiquidGlass ? REST_THUMB_W / 2 : SIZE_THUMB / 2
+
+  const sliderGesture = useMemo(() => {
+    const pan = Gesture.Pan()
+      .minPointers(1)
+      .maxPointers(1)
+      .activeOffsetX([-3, 3])
+      .failOffsetY([-10, 10])
+      .onBegin((e) => {
+        'worklet'
+        const w = trackWidthSV.value
+        if (w <= 0) return
+        const span = Math.max(1, w - 2 * restHalfWidth)
+        const cx = restHalfWidth + thumbRatioSV.value * span
+        if (Math.abs(e.x - cx) <= 28) {
+          grabOffsetSV.value = e.x - cx
+          pressSV.value = reducedMotionSV.value ? 1 : withSpring(1, LENS_PRESS_SPRING)
+        } else {
+          grabOffsetSV.value = 0
+        }
+      })
+      .onStart((e) => {
+        'worklet'
+        draggingSV.value = 1
+        pressSV.value = reducedMotionSV.value ? 1 : withSpring(1, LENS_PRESS_SPRING)
+        runOnJS(notifyDragStart)()
+        const w = trackWidthSV.value
+        if (w <= 0) return
+        const span = Math.max(1, w - 2 * restHalfWidth)
+        const next = Math.min(1, Math.max(0, (e.x - grabOffsetSV.value - restHalfWidth) / span))
+        thumbRatioSV.value = next
+        runOnJS(previewSlotWhileDragging)(next)
+      })
+      .onUpdate((e) => {
+        'worklet'
+        const w = trackWidthSV.value
+        if (w <= 0) return
+        const span = Math.max(1, w - 2 * restHalfWidth)
+        const next = Math.min(1, Math.max(0, (e.x - grabOffsetSV.value - restHalfWidth) / span))
+        thumbRatioSV.value = next
+        if (!reducedMotionSV.value) {
+          stretchSV.value = Math.min(0.075, Math.abs(e.velocityX) * 0.000045)
+        }
+        runOnJS(previewSlotWhileDragging)(next)
+      })
+      .onFinalize(() => {
+        'worklet'
+        const wasDragging = draggingSV.value === 1
+        draggingSV.value = 0
+        grabOffsetSV.value = 0
+        const immediate = reducedMotionSV.value === 1
+        pressSV.value = immediate ? 0 : withSpring(0, LENS_PRESS_SPRING)
+        stretchSV.value = immediate ? 0 : withSpring(0, LENS_PRESS_SPRING)
+        if (wasDragging) {
+          runOnJS(commitSlotAtRatio)(thumbRatioSV.value)
+        }
+      })
+
+    const tap = Gesture.Tap()
+      .maxDuration(350)
+      .maxDistance(10)
+      .onEnd((e, success) => {
+        'worklet'
+        const immediate = reducedMotionSV.value === 1
+        pressSV.value = immediate ? 0 : withSpring(0, LENS_PRESS_SPRING)
+        stretchSV.value = immediate ? 0 : withSpring(0, LENS_PRESS_SPRING)
+        if (!success) return
+        const w = trackWidthSV.value
+        if (w <= 0) return
+        const span = Math.max(1, w - 2 * restHalfWidth)
+        const target = Math.min(1, Math.max(0, (e.x - restHalfWidth) / span))
+        runOnJS(commitSlotAtRatio)(target)
+      })
+
+    return Gesture.Exclusive(pan, tap)
+  }, [
+    commitSlotAtRatio,
+    draggingSV,
+    grabOffsetSV,
+    notifyDragStart,
+    pressSV,
+    previewSlotWhileDragging,
+    reducedMotionSV,
+    restHalfWidth,
+    stretchSV,
+    thumbRatioSV,
+    trackWidthSV,
+  ])
+
+  const trackAnimStyle = useAnimatedStyle(() => {
+    'worklet'
+    return {
+      transform: [{ scaleY: 1 + 0.14 * pressSV.value }],
+    }
+  }, [pressSV])
+
+  const fillAnimStyle = useAnimatedStyle(() => {
+    'worklet'
+    const w = trackWidthSV.value
+    const r = thumbRatioSV.value
+    if (w <= 0 || r <= 0.001) {
+      return { opacity: 0, transform: [{ translateX: -9999 }] }
+    }
+    const pc = pressSV.value < 0 ? 0 : pressSV.value > 1 ? 1 : pressSV.value
+    const lensHx = REST_THUMB_W / 2 + (LENS_THUMB_W / 2 - REST_THUMB_W / 2) * pc
+    const inset = lensHx * (1 - 0.44 * pc)
+    const cx = inset + r * Math.max(0, w - 2 * inset)
+    const fillEnd = Math.min(w, Math.max(11, cx + r * r * (w - cx) * pc))
+    return {
+      opacity: 1,
+      transform: [{ translateX: fillEnd - w }],
+    }
+  }, [pressSV, thumbRatioSV, trackWidthSV])
+
+  const liquidThumbAnimStyle = useAnimatedStyle(() => {
+    'worklet'
+    const w = trackWidthSV.value
+    const r = thumbRatioSV.value
+    const p = pressSV.value
+    const pc = p < 0 ? 0 : p > 1 ? 1 : p
+    const s = stretchSV.value
+    const lensHx = REST_THUMB_W / 2 + (LENS_THUMB_W / 2 - REST_THUMB_W / 2) * pc
+    const inset = lensHx * (1 - 0.44 * pc)
+    const cx = w <= 0 ? 0 : inset + r * Math.max(0, w - 2 * inset)
+    const baseScaleX = REST_SCALE_X + (1 - REST_SCALE_X) * p
+    const baseScaleY = REST_SCALE_Y + (1 - REST_SCALE_Y) * p
+    const scaleX = baseScaleX * (1 + s)
+    const scaleY = baseScaleY * (1 - s * 0.45)
+    return {
+      opacity: w <= 0 ? 0 : 1,
+      transform: [
+        { translateX: cx - LENS_THUMB_W / 2 },
+        { scaleX },
+        { scaleY },
+      ],
+    }
+  }, [pressSV, stretchSV, thumbRatioSV, trackWidthSV])
+
+  const frostPillAnimStyle = useAnimatedStyle(() => {
+    'worklet'
+    // restFrost = 1 -> 按住时褪去白霜，化为清透折射液态玻璃透镜，直接透出底层轨道与刻度
+    return {
+      opacity: Math.max(0, 1 - 0.98 * pressSV.value),
+    }
+  }, [pressSV])
+
+  const lensOpticsAnimStyle = useAnimatedStyle(() => {
+    'worklet'
+    return {
+      opacity: Math.min(1, Math.max(0, pressSV.value)),
+    }
+  }, [pressSV])
+
+  const classicThumbAnimStyle = useAnimatedStyle(() => {
+    'worklet'
+    const w = trackWidthSV.value
+    const half = SIZE_THUMB / 2
+    const cx = w <= 0 ? 0 : half + thumbRatioSV.value * Math.max(0, w - SIZE_THUMB)
+    return {
+      opacity: w <= 0 ? 0 : 1,
+      transform: [{ translateX: cx - half }],
+    }
+  }, [thumbRatioSV, trackWidthSV])
+
+  const webLensBackdrop = domHost && isLiquidGlass
+    ? ({
+        backdropFilter: 'blur(2px) saturate(140%) contrast(106%)',
+        WebkitBackdropFilter: 'blur(2px) saturate(140%) contrast(106%)',
+      } as const)
+    : null
 
   return (
     <View testID={testId('settings', 'readingFontSize')} style={styles.sizePanel}>
@@ -1520,8 +1665,8 @@ const ReadingSizePanel = (props: {
           }}
           style={styles.sizeReset}
         >
-          <IconRefreshOutline16 size={14} color={isDefault ? tokens.color.textMuted : tokens.color.brandText} />
-          <RNText style={[styles.sizeResetText, { color: isDefault ? tokens.color.groupTitle : tokens.color.brandText }]}>
+          <IconRefreshOutline16 size={14} color={isDefault ? tokens.color.textMuted : (isLiquidGlass ? tokens.color.text : tokens.color.brandText)} />
+          <RNText style={[styles.sizeResetText, { color: isDefault ? tokens.color.groupTitle : (isLiquidGlass ? tokens.color.text : tokens.color.brandText) }]}>
             {t('settingDialogReadingReset')}
           </RNText>
         </Pressable>
@@ -1533,14 +1678,16 @@ const ReadingSizePanel = (props: {
             styles.sizePreviewBubble,
             styles.sizePreviewMine,
             isLiquidGlass
-              ? {
-                  backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.10)' : 'rgba(0, 0, 0, 0.055)',
-                }
+              ? [
+                  {
+                    backgroundColor: isDark ? 'rgba(255, 255, 255, 0.115)' : 'rgba(0, 0, 0, 0.058)',
+                  },
+                  liquidGlassRimStyle(isDark, 'control'),
+                ]
               : { backgroundColor: tokens.color.accent },
           ]}
         >
           <RNText
-            selectable
             style={[
               tokens.type.body,
               { color: isLiquidGlass ? tokens.color.text : tokens.color.onAccent },
@@ -1553,13 +1700,16 @@ const ReadingSizePanel = (props: {
           style={[
             styles.sizePreviewBubble,
             isLiquidGlass
-              ? {
-                  backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.045)' : 'rgba(0, 0, 0, 0.032)',
-                }
+              ? [
+                  {
+                    backgroundColor: isDark ? 'rgba(255, 255, 255, 0.052)' : 'rgba(255, 255, 255, 0.90)',
+                  },
+                  liquidGlassRimStyle(isDark, 'card'),
+                ]
               : { backgroundColor: tokens.color.interactiveHover },
           ]}
         >
-          <RNText selectable style={[tokens.type.body, { color: tokens.color.text }]}>
+          <RNText style={[tokens.type.body, { color: tokens.color.text }]}>
             {t('settingDialogReadingSampleReply')}
           </RNText>
         </View>
@@ -1569,119 +1719,181 @@ const ReadingSizePanel = (props: {
         <RNText style={[styles.sizeControlEnd, { color: tokens.color.textSecondary }]}>
           {t('settingDialogReadingSizeSmall')}
         </RNText>
-        <View
-          testID={testId('settings', 'readingFontSizeSlider')}
-          accessibilityRole="adjustable"
-          accessibilityLabel={t('settingDialogReadingFontSize')}
-          accessibilityValue={{ min: 0, max: steps, now: index, text: valueText }}
-          aria-valuemin={0}
-          aria-valuemax={steps}
-          aria-valuenow={index}
-          aria-valuetext={valueText}
-          onAccessibilityAction={(event) => {
-            const action = event.nativeEvent.actionName
-            if (action === 'increment' && index < steps) {
-              onChange(READING_SIZE_OPTIONS[index + 1].value)
-            }
-            if (action === 'decrement' && index > 0) {
-              onChange(READING_SIZE_OPTIONS[index - 1].value)
-            }
-          }}
-          accessibilityActions={[{ name: 'increment' }, { name: 'decrement' }]}
-          ref={trackRef}
-          onLayout={() => {
-            /**
-             * 同时记宽度**和**窗口左边缘：拖动跟手靠 `moveX - screenX` 换算，
-             * 只记宽度不够 —— 轨道自己的左右 margin、外层缩进都会让换算偏掉。
-             */
-            trackRef.current?.measureInWindow((x, _y, width) => {
-              trackScreenXRef.current = x
-              trackWidthRef.current = width
-              setTrackWidth(width)
-            })
-          }}
-          {...panResponder.panHandlers}
-          style={styles.sizeTrack}
-        >
+        <GestureDetector gesture={sliderGesture}>
           <View
-            pointerEvents="none"
-            style={[
-              styles.sizeTicks,
-              {
-                backgroundColor: isLiquidGlass
-                  ? (tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.12)' : 'rgba(0, 0, 0, 0.08)')
-                  : tokens.color.interactiveHover,
-              },
-            ]}
+            collapsable={false}
+            testID={testId('settings', 'readingFontSizeSlider')}
+            accessibilityRole="adjustable"
+            accessibilityLabel={t('settingDialogReadingFontSize')}
+            accessibilityValue={{ min: 0, max: steps, now: index, text: valueText }}
+            aria-valuemin={0}
+            aria-valuemax={steps}
+            aria-valuenow={index}
+            aria-valuetext={valueText}
+            onAccessibilityAction={(event) => {
+              const action = event.nativeEvent.actionName
+              if (action === 'increment' && index < steps) {
+                onChange(READING_SIZE_OPTIONS[index + 1].value)
+              }
+              if (action === 'decrement' && index > 0) {
+                onChange(READING_SIZE_OPTIONS[index - 1].value)
+              }
+            }}
+            accessibilityActions={[{ name: 'increment' }, { name: 'decrement' }]}
+            ref={trackRef}
+            onLayout={(event) => {
+              const layoutW = event.nativeEvent.layout.width
+              if (layoutW > 0) {
+                trackWidthSV.value = layoutW
+              }
+            }}
+            style={styles.sizeTrack}
           >
-            {isLiquidGlass && trackWidth > 0 ? (
-              <View
+            {/* 六档无障碍/测试命中槽置于底层（pointerEvents="none" 避免截断原生 GestureDetector 触控链路） */}
+            <View pointerEvents="none" style={styles.sizeHitRow}>
+              {READING_SIZE_OPTIONS.map((option) => (
+                <Pressable
+                  key={option.value}
+                  testID={testId('settings', `readingFontSizeStep${option.value}`)}
+                  accessibilityRole="button"
+                  accessibilityLabel={t(option.labelKey)}
+                  accessibilityState={{ selected: option.value === value }}
+                  onPress={() => {
+                    onChange(option.value)
+                  }}
+                  style={styles.sizeHit}
+                />
+              ))}
+            </View>
+            <Animated.View
+              pointerEvents="none"
+              style={[
+                styles.sizeTicks,
+                {
+                  height: isLiquidGlass ? 11 : 10,
+                  overflow: 'hidden',
+                  backgroundColor: isLiquidGlass
+                    ? (isDark ? 'rgba(255, 255, 255, 0.13)' : 'rgba(0, 0, 0, 0.08)')
+                    : tokens.color.interactiveHover,
+                },
+                isLiquidGlass ? trackAnimStyle : null,
+              ]}
+            >
+              {isLiquidGlass ? (
+                <Animated.View
+                  pointerEvents="none"
+                  style={[
+                    {
+                      position: 'absolute',
+                      left: 0,
+                      right: 0,
+                      top: 0,
+                      bottom: 0,
+                      borderRadius: 999,
+                      backgroundColor: isDark ? 'rgba(255, 255, 255, 0.74)' : 'rgba(24, 24, 27, 0.62)',
+                    },
+                    fillAnimStyle,
+                  ]}
+                />
+              ) : null}
+              {READING_SIZE_OPTIONS.map((option) => (
+                <View
+                  key={option.value}
+                  style={[
+                    styles.sizeTick,
+                    {
+                      backgroundColor: isLiquidGlass
+                        ? (isDark ? 'rgba(255, 255, 255, 0.34)' : 'rgba(0, 0, 0, 0.24)')
+                        : tokens.color.textMuted,
+                    },
+                  ]}
+                />
+              ))}
+            </Animated.View>
+            {isLiquidGlass ? (
+              <Animated.View
                 pointerEvents="none"
-                style={{
-                  position: 'absolute',
-                  left: 0,
-                  top: 0,
-                  bottom: 0,
-                  width: Math.max(6, thumbOffset),
-                  borderRadius: 999,
-                  backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.52)' : 'rgba(0, 0, 0, 0.42)',
-                }}
-              />
-            ) : null}
-            {READING_SIZE_OPTIONS.map((option) => (
-              <View key={option.value} style={[styles.sizeTick, { backgroundColor: tokens.color.textMuted }]} />
-            ))}
-          </View>
-          <View
-            pointerEvents="none"
-            style={[
-              styles.sizeThumb,
-              isLiquidGlass
-                ? {
-                    width: dragX !== null ? 40 : SIZE_THUMB,
-                    height: dragX !== null ? 28 : SIZE_THUMB,
-                    borderRadius: dragX !== null ? 14 : SIZE_THUMB / 2,
+                style={[
+                  {
+                    position: 'absolute',
+                    left: 0,
+                    top: (44 - LENS_THUMB_H) / 2,
+                    width: LENS_THUMB_W,
+                    height: LENS_THUMB_H,
+                    borderRadius: LENS_THUMB_H / 2,
                     overflow: 'hidden',
-                    borderWidth: 1,
-                    backgroundColor: tokens.scheme === 'dark' ? '#e5e5e7' : '#ffffff',
-                    borderColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.24)' : 'rgba(0, 0, 0, 0.10)',
-                  }
-                : null,
-              trackWidth <= 0 ? null : { left: thumbOffset - (isLiquidGlass && dragX !== null ? 20 : SIZE_THUMB / 2) },
-            ]}
-          >
-            {isLiquidGlass ? thumbSheen : null}
-          </View>
-          {/* 六块命中区：点第几段就是第几档（`aria`/无障碍仍由外层那一个 slider 承担） */}
-          <View style={styles.sizeHitRow}>
-            {READING_SIZE_OPTIONS.map((option) => (
-              <Pressable
-                key={option.value}
-                testID={testId('settings', `readingFontSizeStep${option.value}`)}
-                accessibilityRole="button"
-                accessibilityLabel={t(option.labelKey)}
-                accessibilityState={{ selected: option.value === value }}
-                onPress={() => {
-                  onChange(option.value)
-                }}
-                style={styles.sizeHit}
+                    backgroundColor: isDark ? 'rgba(255, 255, 255, 0.045)' : 'rgba(255, 255, 255, 0.16)',
+                    borderWidth: 1.2,
+                    borderColor: isDark ? 'rgba(255, 255, 255, 0.48)' : 'rgba(0, 0, 0, 0.10)',
+                    boxShadow: domHost
+                      ? (isDark
+                          ? `0 6px 18px rgba(0, 0, 0, 0.40), ${liquidGlassInsetRimShadow(true, 'active')}`
+                          : `0 5px 14px rgba(0, 0, 0, 0.14), ${liquidGlassInsetRimShadow(false, 'active')}`)
+                      : liquidGlassInsetRimShadow(isDark, 'active'),
+                  },
+                  webLensBackdrop,
+                  liquidThumbAnimStyle,
+                ]}
+              >
+                {/* 按住展开时显现的透镜边缘高光弧与底部焦散反光（中心清透无遮挡，真实透出底层轨道与刻度点） */}
+                <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill, lensOpticsAnimStyle]}>
+                  <View
+                    style={{
+                      position: 'absolute',
+                      top: 2,
+                      left: 8,
+                      right: 8,
+                      height: 5,
+                      borderRadius: 999,
+                      backgroundColor: isDark ? 'rgba(255, 255, 255, 0.28)' : 'rgba(255, 255, 255, 0.78)',
+                    }}
+                  />
+                  <View
+                    style={{
+                      position: 'absolute',
+                      bottom: 2,
+                      left: 10,
+                      right: 10,
+                      height: 3,
+                      borderRadius: 999,
+                      backgroundColor: isDark ? 'rgba(255, 255, 255, 0.16)' : 'rgba(255, 255, 255, 0.56)',
+                    }}
+                  />
+                </Animated.View>
+                {/* 常态平坦珍珠白胶囊（restFrost = 1）：静止为纯净珍珠白胶囊，按住时平滑消融为清透折射玻璃 */}
+                <Animated.View
+                  pointerEvents="none"
+                  style={[
+                    StyleSheet.absoluteFill,
+                    {
+                      borderRadius: LENS_THUMB_H / 2,
+                      backgroundColor: isDark ? '#F4F5F7' : '#FFFFFF',
+                    },
+                    frostPillAnimStyle,
+                  ]}
+                />
+              </Animated.View>
+            ) : (
+              <Animated.View
+                pointerEvents="none"
+                style={[styles.sizeThumb, { left: 0 }, classicThumbAnimStyle]}
               />
-            ))}
+            )}
           </View>
-        </View>
+        </GestureDetector>
         <RNText style={[styles.sizeControlEndBig, { color: tokens.color.textSecondary }]}>
           {t('settingDialogReadingSizeLarge')}
         </RNText>
       </View>
 
-      <RNText selectable style={[styles.sizeHint, { color: tokens.color.groupTitle }]}>
+      <RNText style={[styles.sizeHint, { color: tokens.color.groupTitle }]}>
         {t('settingDialogReadingGroupLabel')}
       </RNText>
     </View>
   )
 }
 
-/** 滑块圆钮直径（旧版 `::-webkit-slider-thumb` 30×30） */
+/** 经典主题滑块圆钮直径（旧版 `::-webkit-slider-thumb` 30×30） */
 const SIZE_THUMB = 30
 
 /**
@@ -1818,7 +2030,6 @@ const ChatBackgroundField = ({ t }: { readonly t: (key: string) => string }): Re
 export function SettingsAppearancePage(props: SettingsScreenProps): ReactNode {
   const tokens = useTokens()
   const isLiquidGlass = useUiTheme() === 'liquid-glass'
-  const clearCardSheen = useGlassControlSheen(tokens.scheme === 'dark', 'clear')
   const selectedCardSheen = useGlassControlSheen(tokens.scheme === 'dark', 'tinted')
   const { t } = props
   const prefs = usePreferenceSettings()
@@ -1840,11 +2051,9 @@ export function SettingsAppearancePage(props: SettingsScreenProps): ReactNode {
           overflow: 'hidden' as const,
           borderRadius: 18,
           backgroundColor: selected
-            ? (tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.12)' : 'rgba(0, 0, 0, 0.068)')
-            : (tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.035)' : 'rgba(0, 0, 0, 0.028)'),
-          borderColor: selected
-            ? (tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.22)' : 'rgba(0, 0, 0, 0.16)')
-            : (tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.05)' : 'rgba(0, 0, 0, 0.04)'),
+            ? (tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.15)' : 'rgba(0, 0, 0, 0.082)')
+            : (tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.055)' : 'rgba(0, 0, 0, 0.035)'),
+          ...liquidGlassRimStyle(tokens.scheme === 'dark', selected ? 'active' : 'control'),
         }
       : {
           backgroundColor: selected ? tokens.color.selectorFill : tokens.color.bgElevated,
@@ -1868,6 +2077,7 @@ export function SettingsAppearancePage(props: SettingsScreenProps): ReactNode {
               key={option.uiTheme}
               testID={testId('settings', option.testIdSuffix)}
               accessibilityRole="radio"
+              unstable_pressDelay={55}
               accessibilityState={{ checked: selected }}
               aria-checked={selected}
               onPress={() => prefs.setUiTheme(option.uiTheme)}
@@ -1880,7 +2090,7 @@ export function SettingsAppearancePage(props: SettingsScreenProps): ReactNode {
                 },
               ]}
             >
-              {isLiquidGlass ? (selected ? selectedCardSheen : clearCardSheen) : null}
+              {isLiquidGlass && selected ? selectedCardSheen : null}
               <View
                 pointerEvents="none"
                 style={{
@@ -1935,6 +2145,7 @@ export function SettingsAppearancePage(props: SettingsScreenProps): ReactNode {
               key={option.pref}
               testID={testId('settings', option.testIdSuffix)}
               accessibilityRole="radio"
+              unstable_pressDelay={55}
               accessibilityState={{ checked: selected }}
               aria-checked={selected}
               onPress={() => props.onSelectTheme(option.pref)}
@@ -1948,7 +2159,7 @@ export function SettingsAppearancePage(props: SettingsScreenProps): ReactNode {
                 },
               ]}
             >
-              {isLiquidGlass ? (selected ? selectedCardSheen : clearCardSheen) : null}
+              {isLiquidGlass && selected ? selectedCardSheen : null}
               <Icon
                 size={20}
                 color={tokens.color.text}
@@ -2465,7 +2676,7 @@ export function SettingsDataPage(props: SettingsScreenProps): ReactNode {
                 {percent === null ? null : (
                   <View accessibilityRole="progressbar" accessibilityValue={{ min: 0, max: 100, now: percent }}
                     style={{ height: 6, borderRadius: 3, backgroundColor: tokens.color.selectorFill }}>
-                    <View style={{ width: `${percent}%`, height: 6, borderRadius: 3, backgroundColor: tokens.color.accent }} />
+                    <View style={{ width: `${percent}%`, height: 6, borderRadius: 3, backgroundColor: isLiquidGlass ? tokens.color.text : tokens.color.accent }} />
                   </View>
                 )}
               </View>
@@ -2529,15 +2740,25 @@ export function SettingsDataPage(props: SettingsScreenProps): ReactNode {
         <View style={styles.importLead}>
           <View style={styles.importHeading}>
             <View
-              style={[styles.importBadge, { backgroundColor: tokens.color.selectorFill }]}
+              style={[
+                styles.importBadge,
+                isLiquidGlass
+                  ? [
+                      {
+                        backgroundColor: isDark ? 'rgba(255, 255, 255, 0.075)' : 'rgba(0, 0, 0, 0.045)',
+                      },
+                      liquidGlassRimStyle(isDark, 'control'),
+                    ]
+                  : { backgroundColor: tokens.color.selectorFill },
+              ]}
               accessibilityElementsHidden
               importantForAccessibility="no-hide-descendants"
             >
-              <IconDataOutline16 color={tokens.color.brandText} />
+              <IconDataOutline16 color={isLiquidGlass ? tokens.color.text : tokens.color.brandText} />
             </View>
             <View style={styles.importIntro}>
               <AppText variant="bodyStrong" accessibilityRole="header">{t('historyImport')}</AppText>
-              <AppText variant="caption" tone="secondary" selectable>{t('historyImportDescription')}</AppText>
+              <AppText variant="caption" tone="secondary">{t('historyImportDescription')}</AppText>
             </View>
           </View>
           <Button
@@ -2553,7 +2774,7 @@ export function SettingsDataPage(props: SettingsScreenProps): ReactNode {
             onPress={data.importFromFile}
           />
           {!isNativeRuntime() && (
-            <AppText variant="caption" tone="secondary" selectable>{t('historyImportUrlWebHint')}</AppText>
+            <AppText variant="caption" tone="secondary">{t('historyImportUrlWebHint')}</AppText>
           )}
         </View>
 
@@ -2573,7 +2794,7 @@ export function SettingsDataPage(props: SettingsScreenProps): ReactNode {
             {/* 从链接导入：统一入口自动识别导出包 ZIP 直链与 chat.deepseek.com/share/… 官方分享链接 */}
             <View style={styles.block}>
               <RNText style={[styles.blockTitle, { color: tokens.color.text }]}>{t('historyImportFromUrl')}</RNText>
-              <RNText selectable style={[styles.note, { color: tokens.color.groupTitle }]}>
+              <RNText style={[styles.note, { color: tokens.color.groupTitle }]}>
                 {t('historyImportUrlDescription')}
               </RNText>
               <TextInput
@@ -2600,13 +2821,14 @@ export function SettingsDataPage(props: SettingsScreenProps): ReactNode {
                 style={[
                   styles.linkInput,
                   isLiquidGlass
-                    ? {
-                        color: tokens.color.text,
-                        borderRadius: 14,
-                        borderWidth: StyleSheet.hairlineWidth,
-                        borderColor: tokens.scheme === 'dark' ? 'rgba(216, 230, 255, 0.18)' : 'rgba(15, 23, 42, 0.11)',
-                        backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.065)' : 'rgba(255, 255, 255, 0.78)',
-                      }
+                    ? [
+                        {
+                          color: tokens.color.text,
+                          borderRadius: 16,
+                          backgroundColor: isDark ? 'rgba(255, 255, 255, 0.062)' : 'rgba(0, 0, 0, 0.042)',
+                        },
+                        liquidGlassRimStyle(isDark, 'field'),
+                      ]
                     : { color: tokens.color.text, borderColor: tokens.color.border },
                 ]}
               />
@@ -2653,7 +2875,7 @@ export function SettingsDataPage(props: SettingsScreenProps): ReactNode {
         */}
         <View style={styles.block}>
           <RNText style={[styles.blockTitle, { color: tokens.color.text }]}>{t('exportAllLabel')}</RNText>
-          <RNText selectable style={[styles.note, { color: tokens.color.groupTitle }]}>
+          <RNText style={[styles.note, { color: tokens.color.groupTitle }]}>
             {data.sessionCount === 0 ? t('historyExportEmptyNoSessions') : t('historyExportDescription')}
           </RNText>
           <View style={styles.actionsRow}>
@@ -2950,7 +3172,7 @@ const styles = StyleSheet.create({
   themeOption: {
     flexGrow: 1,
     flexShrink: 1,
-    flexBasis: 140,
+    flexBasis: 112,
     height: THEME_OPTION_HEIGHT,
     borderWidth: 1,
     borderRadius: THEME_OPTION_RADIUS,
@@ -3157,7 +3379,7 @@ const styles = StyleSheet.create({
     backgroundColor: '#ffffff',
     borderWidth: 1,
     borderColor: 'rgba(0, 0, 0, 0.12)',
-    boxShadow: '0 2px 7px rgba(0, 0, 0, 0.18)',
+    ...elevationStyle({ color: '#000000', offsetHeight: 2, radius: 4, opacity: 0.16, elevation: 2 }),
   },
   sizeHint: { marginTop: 10, fontSize: 12, lineHeight: 18 },
 })

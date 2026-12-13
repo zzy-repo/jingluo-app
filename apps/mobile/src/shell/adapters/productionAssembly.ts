@@ -38,6 +38,7 @@ import type { FeaturePorts } from '../featurePorts.js'
 import { registerNativeSha256StreamFactory, sha256Hex } from '@jingluo/infrastructure/crypto/sha256'
 import { createNativeLegacyBackupImport } from './legacyBackupImportNative.js'
 import { createWebLegacyBackupImport } from './legacyBackupImportWeb.js'
+import { createWebSqliteSessionBackgroundImageBackend } from './webStoragePorts.js'
 // W17-Lane1：旧 IndexedDB（chat-demo v15）→ 主库的桥接迁移（导出 → staging → 对账 → 提交 → 搬运）
 import { boot as migrationBoot, bridge as legacyBridge } from '@jingluo/infrastructure/migration'
 import { readVerifiedNativeBridgeCommit } from './nativeMigrationReceipt.js'
@@ -113,6 +114,10 @@ import {
 } from './responsesImages.js'
 import { isOutboundImage } from './responsesOutbound.js'
 import { createDefaultChatBackgroundPort, type DefaultBackgroundMedia } from './defaultChatBackground.js'
+import {
+  createSqliteSessionBackgroundImageBackend,
+  setSessionBackgroundImageBackend,
+} from './sessionBackground.js'
 import {
   createMobileTombstoneStore,
   createScopedTombstoneReadPort,
@@ -3478,14 +3483,11 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
    */
   const migrationProtection: MigrationProtectionPort = {
     create: () => withBackupRepository(async () => {
-      await dataProtectionWiring.guard(async () => undefined)
-      const points = await dataProtectionCatalog.list()
-      const point = points[0]
-      if (point === undefined) {
-        throw new WireAssemblyError('assembly-unavailable', '保护点创建后目录里读不到它（不许伪造 checkpointId）')
-      }
-      onWireEvent('migration:protection', { checkpointId: point.id })
-      return { checkpointId: point.id }
+      // 与 snapshot.capture 保持同一顺序：先完成墓碑读初始化，再采集迁移前保护点，并直接返回新建的 checkpointId。
+      await tombstoneReadPort.listDeletedSessionIds().catch(() => undefined)
+      const { checkpointId } = await dataProtectionWiring.captureMigrationCheckpoint()
+      onWireEvent('migration:protection', { checkpointId })
+      return { checkpointId }
     }),
     /** 独立校验：读回目录，要求「在、逐对象对账通过（valid）、且是 committed」。 */
     verify: async (checkpointId: string) => {
@@ -4473,6 +4475,25 @@ export const assembleFullMobileEnvironment = async (
       (await import('./defaultChatBackgroundNative.js')).nativeDefaultBackgroundMedia.compressPicked(uri, size),
     preparePreview: async (bytes, mime) =>
       (await import('./defaultChatBackgroundNative.js')).nativeDefaultBackgroundMedia.preparePreview(bytes, mime),
+  }
+  if (
+    input.platform === 'web' &&
+    typeof window !== 'undefined' &&
+    typeof URL !== 'undefined' &&
+    typeof URL.createObjectURL === 'function'
+  ) {
+    setSessionBackgroundImageBackend(
+      createWebSqliteSessionBackgroundImageBackend(driver, nowMs),
+    )
+  } else if (input.platform === 'web') {
+    setSessionBackgroundImageBackend(undefined)
+  } else {
+    setSessionBackgroundImageBackend(
+      createSqliteSessionBackgroundImageBackend(driver, nowMs, {
+        preparePreview: async (bytes, mime) =>
+          (await import('./defaultChatBackgroundNative.js')).nativeSessionBackgroundPreviewMedia.preparePreview(bytes, mime),
+      }),
+    )
   }
   await restoreOfflineTelemetry().catch(() => 0)
   // 迁移和导入结清之后注册调度器。首次 tick 可能执行备份和归档验证，让它在后台完成。

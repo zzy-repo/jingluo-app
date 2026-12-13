@@ -16,7 +16,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Animated, Easing, Modal, PanResponder, Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
 
-import { Button, useGlassModalBackdropEffect, useTokens, useUiTheme } from '@jingluo/ui-native'
+import { Button, liquidGlassRimStyle, useGlassModalBackdropEffect, useTokens, useUiTheme } from '@jingluo/ui-native'
 import {
   getBaseUrl,
   normalizeBaseUrl,
@@ -246,7 +246,7 @@ export const SourceSheet = ({ visible, onClose, onConfigured, onNeedLogin, t, au
                     {t(SOURCE_LABEL[key])}
                   </Text>
                   {pick === key ? (
-                    <Text style={[styles.rowCheck, { color: tokens.color.accent }]}>
+                    <Text style={[styles.rowCheck, { color: isLiquidGlass ? tokens.color.text : tokens.color.accent }]}>
                       {t('confirm')}
                     </Text>
                   ) : null}
@@ -262,7 +262,7 @@ export const SourceSheet = ({ visible, onClose, onConfigured, onNeedLogin, t, au
                   <Text style={[styles.fieldLabel, { color: tokens.color.textSecondary }]}>
                     {t('settingsBaseUrlLabel')}
                   </Text>
-                  <View style={[styles.fieldBox, isLiquidGlass ? { backgroundColor: tokens.scheme === 'dark' ? 'rgba(25, 28, 36, 0.88)' : 'rgba(248, 250, 255, 0.90)', borderWidth: StyleSheet.hairlineWidth, borderColor: tokens.scheme === 'dark' ? 'rgba(216, 230, 255, 0.18)' : 'rgba(15, 23, 42, 0.09)' } : { borderColor: tokens.color.border, backgroundColor: tokens.color.bgElevated }]}>
+                  <View style={[styles.fieldBox, isLiquidGlass ? [{ backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.065)' : 'rgba(0, 0, 0, 0.042)', borderRadius: 14 }, liquidGlassRimStyle(tokens.scheme === 'dark', 'field')] : { borderColor: tokens.color.border, backgroundColor: tokens.color.bgElevated }]}>
                     <TextInput
                       style={[styles.fieldInput, { color: tokens.color.text }]}
                       inputMode="url"
@@ -282,7 +282,7 @@ export const SourceSheet = ({ visible, onClose, onConfigured, onNeedLogin, t, au
                   <Text style={[styles.fieldLabel, { color: tokens.color.textSecondary }]}>
                     {t('settingsModelLabel')}
                   </Text>
-                  <View style={[styles.fieldBox, isLiquidGlass ? { backgroundColor: tokens.scheme === 'dark' ? 'rgba(25, 28, 36, 0.88)' : 'rgba(248, 250, 255, 0.90)', borderWidth: StyleSheet.hairlineWidth, borderColor: tokens.scheme === 'dark' ? 'rgba(216, 230, 255, 0.18)' : 'rgba(15, 23, 42, 0.09)' } : { borderColor: tokens.color.border, backgroundColor: tokens.color.bgElevated }]}>
+                  <View style={[styles.fieldBox, isLiquidGlass ? [{ backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.065)' : 'rgba(0, 0, 0, 0.042)', borderRadius: 14 }, liquidGlassRimStyle(tokens.scheme === 'dark', 'field')] : { borderColor: tokens.color.border, backgroundColor: tokens.color.bgElevated }]}>
                     <TextInput
                       style={[styles.fieldInput, { color: tokens.color.text }]}
                       autoComplete="off"
@@ -299,7 +299,7 @@ export const SourceSheet = ({ visible, onClose, onConfigured, onNeedLogin, t, au
               <Text style={[styles.fieldLabel, { color: tokens.color.textSecondary }]}>
                 {t('settingsApiKeyLabel')}
               </Text>
-              <View style={[styles.fieldBox, isLiquidGlass ? { backgroundColor: tokens.scheme === 'dark' ? 'rgba(25, 28, 36, 0.88)' : 'rgba(248, 250, 255, 0.90)', borderWidth: StyleSheet.hairlineWidth, borderColor: tokens.scheme === 'dark' ? 'rgba(216, 230, 255, 0.18)' : 'rgba(15, 23, 42, 0.09)' } : { borderColor: tokens.color.border, backgroundColor: tokens.color.bgElevated }]}>
+              <View style={[styles.fieldBox, isLiquidGlass ? [{ backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.065)' : 'rgba(0, 0, 0, 0.042)', borderRadius: 14 }, liquidGlassRimStyle(tokens.scheme === 'dark', 'field')] : { borderColor: tokens.color.border, backgroundColor: tokens.color.bgElevated }]}>
                 <TextInput
                   style={[styles.fieldInput, { color: tokens.color.text }]}
                   secureTextEntry
@@ -367,16 +367,16 @@ const makeStyles = (tokens: Tokens, isLiquidGlass: boolean) =>
   StyleSheet.create({
     mask: {
       flex: 1,
-      backgroundColor: isLiquidGlass ? (tokens.scheme === 'dark' ? 'rgba(6, 9, 16, 0.48)' : 'rgba(15, 23, 42, 0.24)') : 'rgba(0,0,0,0.45)',
+      backgroundColor: isLiquidGlass ? (tokens.scheme === 'dark' ? 'rgba(0, 0, 0, 0.48)' : 'rgba(0, 0, 0, 0.18)') : 'rgba(0,0,0,0.45)',
       justifyContent: 'flex-end',
     },
     sheet: isLiquidGlass
       ? {
-          backgroundColor: tokens.scheme === 'dark' ? 'rgba(20, 23, 30, 0.90)' : 'rgba(246, 249, 255, 0.92)',
-          borderTopLeftRadius: 26,
-          borderTopRightRadius: 26,
+          backgroundColor: tokens.scheme === 'dark' ? 'rgba(30, 30, 30, 0.92)' : 'rgba(248, 248, 248, 0.92)',
+          borderTopLeftRadius: 32,
+          borderTopRightRadius: 32,
           borderTopWidth: StyleSheet.hairlineWidth,
-          borderColor: tokens.scheme === 'dark' ? 'rgba(220, 234, 255, 0.22)' : 'rgba(255, 255, 255, 0.92)',
+          borderColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.14)' : 'rgba(0, 0, 0, 0.07)',
           paddingHorizontal: 16,
           paddingTop: 10,
           paddingBottom: 32,
@@ -393,7 +393,7 @@ const makeStyles = (tokens: Tokens, isLiquidGlass: boolean) =>
       width: 38,
       height: 4,
       borderRadius: 2,
-      backgroundColor: tokens.scheme === 'dark' ? 'rgba(226, 236, 255, 0.28)' : 'rgba(15, 23, 42, 0.16)',
+      backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.14)' : 'rgba(0, 0, 0, 0.10)',
       alignSelf: 'center',
       marginBottom: 16,
     },
@@ -404,10 +404,9 @@ const makeStyles = (tokens: Tokens, isLiquidGlass: boolean) =>
     },
     rows: isLiquidGlass
       ? {
-          borderRadius: 16,
-          borderWidth: StyleSheet.hairlineWidth,
-          borderColor: tokens.scheme === 'dark' ? 'rgba(216, 230, 255, 0.14)' : 'rgba(15, 23, 42, 0.08)',
-          backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.055)' : 'rgba(255, 255, 255, 0.74)',
+          borderRadius: 20,
+          backgroundColor: tokens.scheme === 'dark' ? 'rgba(255, 255, 255, 0.055)' : 'rgba(255, 255, 255, 0.94)',
+          ...liquidGlassRimStyle(tokens.scheme === 'dark', 'card'),
           paddingHorizontal: 10,
           overflow: 'hidden',
           marginBottom: 16,

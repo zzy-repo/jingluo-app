@@ -21,6 +21,10 @@ import kotlin.math.abs
  *  - Pushes `hasActiveObservers` state directly onto [LiquidGlassTargetView] whenever observer count
  *    crosses `0 <-> >0`, so targets with zero active lenses (all of Classic `默认` mode, `chat-route-root`,
  *    `main-route-root`, and closed drawers) detach `OnScrollChangedListener` and perform 0 per-frame work.
+ *  - Suspends background target snapshot invalidations whenever an enclosing route root (`chat-route-root`,
+ *    `main-route-root`, or `android.R.id.content`) is occluded under an active modal backdrop `RenderEffect`
+ *    blur, preventing overlay `ScrollView`s (e.g. `/settings`, `/models`, `/wallet`, `/login`) from triggering
+ *    60px full-screen background blur recompositions on every scroll frame.
  *  - Pixel-quantized `RenderEffect` updates (`0.35px` step threshold) eliminate redundant JNI
  *    `RenderEffect.createBlurEffect` allocations during 120Hz `ValueAnimator` transitions.
  */
@@ -108,6 +112,34 @@ internal object LiquidGlassRegistry {
         if (set.isEmpty()) return
         for (observer in set) {
             observer.onTargetInvalidated()
+        }
+    }
+
+    /**
+     * Returns true when [targetView] sits inside a background subtree currently covered by an active
+     * modal backdrop blur (`android.R.id.content` or an ancestor route container like `chat-route-root`).
+     * O(depth) pointer walk (~6–10 hops), zero allocations.
+     */
+    fun isTargetUnderBlurredAncestor(targetView: View): Boolean {
+        if (lastAppliedRootBlurPx > 0.5f) return true
+        if (targetAppliedBlurPxMap.isEmpty()) return false
+        var p = targetView.parent
+        while (p is View) {
+            if (p is LiquidGlassTargetView) {
+                val ancestorBlurPx = targetAppliedBlurPxMap[p.currentTargetId()] ?: 0f
+                if (ancestorBlurPx > 0.5f) return true
+            }
+            p = p.parent
+        }
+        return false
+    }
+
+    private fun refreshAllActiveTargetsAfterUnblur() {
+        for ((id, ref) in targets) {
+            val view = ref.get() ?: continue
+            if (hasObservers(id) && !isTargetUnderBlurredAncestor(view)) {
+                view.resumeAfterAncestorUnblur()
+            }
         }
     }
 
@@ -206,6 +238,9 @@ internal object LiquidGlassRegistry {
             val prevPx = targetAppliedBlurPxMap.remove(targetId) ?: 0f
             if (force || prevPx > 0f) {
                 view?.setRenderEffect(null)
+                if (prevPx > 0f) {
+                    refreshAllActiveTargetsAfterUnblur()
+                }
             }
         } else {
             targetBlurDpMap[targetId] = dp
@@ -223,9 +258,13 @@ internal object LiquidGlassRegistry {
         currentBackdropBlurDp = dp
         if (dp <= 0.4f) {
             currentBackdropBlurDp = 0f
-            if (force || lastAppliedRootBlurPx > 0f) {
+            val wasBlurred = lastAppliedRootBlurPx > 0f
+            if (force || wasBlurred) {
                 lastAppliedRootBlurPx = 0f
                 root.setRenderEffect(null)
+                if (wasBlurred) {
+                    refreshAllActiveTargetsAfterUnblur()
+                }
             }
         } else {
             val px = (dp * density).coerceIn(1f, 84f)

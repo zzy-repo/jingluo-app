@@ -5,11 +5,18 @@ import type { SessionGroup } from '../../../../../src/features/sessions/index.js
 import type { SessionSummary } from '../../../../../src/services/chat/index.js'
 
 import type { ChatDrawerPorts } from './chatDrawerPorts.js'
-import { getCachedSummaries, setCachedSummaries, subscribeCachedSummaries } from './chatSessionCache.js'
+import {
+  getCachedSummaries,
+  patchCachedSessionMeta,
+  setCachedSummaries,
+  subscribeCachedSummaries,
+} from './chatSessionCache.js'
 import {
   buildDrawerGroups,
   filterSessionGroups,
+  maxPinnedTimestamp,
   nextPinnedAt,
+  planPinnedSessionReorder,
   toggleSelectedId,
 } from './chatDrawerViewModel.js'
 import { useWorkbenchI18n } from './chatScreenLabels.js'
@@ -60,11 +67,50 @@ export interface ChatDrawerSessionsApi {
   readonly selectAll: () => void
   readonly openRename: (summary: SessionSummary) => void
   readonly cancelRename: () => void
-  readonly commitRename: () => Promise<void>
+  readonly commitRename: (overrideDraft?: string) => Promise<void>
   readonly openDelete: (ids: readonly string[]) => void
   readonly cancelDelete: () => void
   readonly confirmDelete: () => Promise<void>
   readonly togglePinned: (summary: SessionSummary) => void
+  readonly reorderPinned: (orderedPinnedIds: readonly string[]) => void
+}
+
+const applySummaryPinUpdate = (
+  summary: SessionSummary,
+  pinnedAt: number | undefined,
+): SessionSummary => {
+  if (pinnedAt !== undefined) {
+    return summary.pinnedAt === pinnedAt ? summary : { ...summary, pinnedAt }
+  }
+  if (!('pinnedAt' in summary)) {
+    return summary
+  }
+  const copy = { ...summary }
+  delete (copy as { pinnedAt?: number }).pinnedAt
+  return copy
+}
+
+const persistSinglePinValue = async (
+  ports: ChatDrawerPorts,
+  sessionId: string,
+  pinnedAt: number | undefined,
+): Promise<boolean> => {
+  if (ports.pinSession !== undefined) {
+    await ports.pinSession(sessionId, pinnedAt)
+    return true
+  }
+  const opened = await ports.openSession(sessionId)
+  if (opened === null) {
+    return false
+  }
+  const next = { ...opened }
+  if (pinnedAt === undefined) {
+    delete next.pinnedAt
+  } else {
+    next.pinnedAt = pinnedAt
+  }
+  await ports.saveSession(next)
+  return true
 }
 
 export const useChatDrawerSessions = (input: UseChatDrawerSessionsInput): ChatDrawerSessionsApi => {
@@ -74,6 +120,8 @@ export const useChatDrawerSessions = (input: UseChatDrawerSessionsInput): ChatDr
   const initialCached = getCachedSummaries(summaryScope)
 
   const [sessions, setSessions] = useState<readonly SessionSummary[] | null>(() => initialCached)
+  const sessionsRef = useRef<readonly SessionSummary[] | null>(initialCached)
+  sessionsRef.current = sessions
   const [loadFailed, setLoadFailed] = useState(false)
   const hasSessionSnapshot = useRef(initialCached !== null)
 
@@ -82,10 +130,20 @@ export const useChatDrawerSessions = (input: UseChatDrawerSessionsInput): ChatDr
 
   const [query, setQuery] = useState('')
   const [renaming, setRenaming] = useState<SessionSummary | null>(null)
-  const [renameDraft, setRenameDraft] = useState('')
+  const renamingRef = useRef<SessionSummary | null>(null)
+  const [renameDraft, setRenameDraftState] = useState('')
+  const renameDraftRef = useRef('')
   const [deletingIds, setDeletingIds] = useState<readonly string[] | null>(null)
   const [busy, setBusy] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
+
+  const pinMutationQueueRef = useRef<Promise<void>>(Promise.resolve())
+  const mutationRevRef = useRef(0)
+
+  const setRenameDraft = useCallback((draft: string): void => {
+    renameDraftRef.current = draft
+    setRenameDraftState(draft)
+  }, [])
 
   const prefetchSession = useCallback(
     (id: string): void => {
@@ -100,9 +158,14 @@ export const useChatDrawerSessions = (input: UseChatDrawerSessionsInput): ChatDr
       if (!hasSessionSnapshot.current) setLoadFailed(true)
       return
     }
+    const revAtStart = mutationRevRef.current
     try {
       const summaries = await ports.listSummaries()
+      if (revAtStart !== mutationRevRef.current) {
+        return
+      }
       hasSessionSnapshot.current = true
+      sessionsRef.current = summaries
       setCachedSummaries(summaryScope, summaries)
       setSessions(summaries)
       setLoadFailed(false)
@@ -110,7 +173,7 @@ export const useChatDrawerSessions = (input: UseChatDrawerSessionsInput): ChatDr
         const warmupIds = [...summaries]
           .sort(
             (a, b) =>
-              (typeof b.pinnedAt === 'number' ? 1 : 0) - (typeof a.pinnedAt === 'number' ? 1 : 0) ||
+              (b.pinnedAt ?? 0) - (a.pinnedAt ?? 0) ||
               b.updatedAt - a.updatedAt,
           )
           .map((item) => item.id)
@@ -125,6 +188,7 @@ export const useChatDrawerSessions = (input: UseChatDrawerSessionsInput): ChatDr
   useEffect(() => {
     return subscribeCachedSummaries(summaryScope, (nextSummaries) => {
       hasSessionSnapshot.current = true
+      sessionsRef.current = nextSummaries
       setSessions(nextSummaries)
       setLoadFailed(false)
     })
@@ -137,7 +201,11 @@ export const useChatDrawerSessions = (input: UseChatDrawerSessionsInput): ChatDr
     const cached = getCachedSummaries(summaryScope)
     if (cached !== null) {
       hasSessionSnapshot.current = true
-      setSessions((prev) => prev ?? cached)
+      setSessions((prev) => {
+        const resolved = prev ?? cached
+        sessionsRef.current = resolved
+        return resolved
+      })
       setLoadFailed(false)
     } else if (ports !== null && !drawerOpen && (recoveredFromNull || ports.prefetchSessions !== undefined)) {
       // 冷启动即后台静默预热历史列表与前 8 条会话；若在抽屉关闭时从无端口状态重装恢复，自动补拉一次列表。
@@ -146,7 +214,85 @@ export const useChatDrawerSessions = (input: UseChatDrawerSessionsInput): ChatDr
     }
   }, [drawerOpen, ports, reload, summaryScope])
 
-  // 每次打开抽屉重读一次；完全关闭抽屉后自动清理搜索词、多选与行内重命名态（U11）。
+  const cancelRename = useCallback((): void => {
+    renamingRef.current = null
+    renameDraftRef.current = ''
+    setRenameDraftState('')
+    setRenaming(null)
+  }, [])
+
+  const commitRename = useCallback(
+    async (overrideDraft?: string): Promise<void> => {
+      const target = renamingRef.current
+      if (target === null) {
+        return
+      }
+      const rawDraft = typeof overrideDraft === 'string' ? overrideDraft : renameDraftRef.current
+      const next = rawDraft.trim()
+      // 原子摘除当前编辑目标，杜绝 onSubmitEditing / 确认按钮 / onBlur / 抽屉收起同帧重入双发
+      renamingRef.current = null
+      renameDraftRef.current = ''
+      setRenameDraftState('')
+      setRenaming(null)
+
+      if (next === '' || next === target.title) {
+        return
+      }
+      if (ports === null) {
+        setActionError(i18n.drawer.renameFailed)
+        return
+      }
+
+      const rev = ++mutationRevRef.current
+      const previousList = sessionsRef.current
+      if (previousList !== null) {
+        const optimisticList = previousList.map((item) =>
+          item.id === target.id ? { ...item, title: next } : item,
+        )
+        sessionsRef.current = optimisticList
+        setSessions(optimisticList)
+        setCachedSummaries(summaryScope, optimisticList)
+      }
+      patchCachedSessionMeta(summaryScope, target.id, { title: next })
+
+      try {
+        const ok = await ports.renameSession(target.id, next)
+        if (!ok) {
+          patchCachedSessionMeta(summaryScope, target.id, { title: target.title })
+          setActionError(i18n.drawer.renameFailed)
+          if (rev === mutationRevRef.current) {
+            await reload()
+          }
+          return
+        }
+        if (rev === mutationRevRef.current) {
+          await reload()
+        }
+      } catch {
+        patchCachedSessionMeta(summaryScope, target.id, { title: target.title })
+        setActionError(i18n.drawer.renameFailed)
+        if (rev === mutationRevRef.current) {
+          await reload()
+        }
+      }
+    },
+    [i18n.drawer.renameFailed, ports, reload, summaryScope],
+  )
+
+  const openRename = useCallback(
+    (summary: SessionSummary): void => {
+      if (renamingRef.current !== null && renamingRef.current.id !== summary.id) {
+        void commitRename()
+      }
+      renamingRef.current = summary
+      renameDraftRef.current = summary.title
+      setRenameDraftState(summary.title)
+      setRenaming(summary)
+    },
+    [commitRename],
+  )
+
+  // 每次打开抽屉重读一次；关闭抽屉时若存在未提交的有效重命名草稿先自动提交落库（防点遮罩/切会话丢字），再清理搜索词与多选态（U11）。
   const wasDrawerOpen = useRef(false)
   useEffect(() => {
     if (drawerOpen) {
@@ -156,12 +302,14 @@ export const useChatDrawerSessions = (input: UseChatDrawerSessionsInput): ChatDr
     }
     if (!wasDrawerOpen.current) return
     wasDrawerOpen.current = false
+    if (renamingRef.current !== null) {
+      void commitRename()
+    }
     setQuery('')
     setSelecting(false)
     setSelectedIds([])
-    setRenaming(null)
     setDeletingIds(null)
-  }, [drawerOpen, reload])
+  }, [commitRename, drawerOpen, reload])
 
   const groups = useMemo(
     () =>
@@ -179,46 +327,32 @@ export const useChatDrawerSessions = (input: UseChatDrawerSessionsInput): ChatDr
     [sessions]
   )
 
-  const exitSelection = (): void => {
+  const enterSelection = useCallback((): void => {
+    if (renamingRef.current !== null) {
+      void commitRename()
+    }
+    setSelecting(true)
+  }, [commitRename])
+
+  const exitSelection = useCallback((): void => {
     setSelecting(false)
     setSelectedIds([])
-  }
+  }, [])
 
-  const openRename = (summary: SessionSummary): void => {
-    setRenameDraft(summary.title)
-    setRenaming(summary)
-  }
-  const commitRename = async (): Promise<void> => {
-    const target = renaming
-    if (ports === null || target === null || busy) {
-      return
-    }
-    const next = renameDraft.trim()
-    if (next === '' || next === target.title) {
-      setRenaming(null)
-      return
-    }
-    setBusy(true)
-    try {
-      const ok = await ports.renameSession(target.id, next)
-      if (!ok) {
-        setActionError(i18n.drawer.renameFailed)
-        return
-      }
-      setRenaming(null)
-      await reload()
-    } catch {
-      setActionError(i18n.drawer.renameFailed)
-    } finally {
-      setBusy(false)
-    }
-  }
+  const toggleSelected = useCallback((id: string): void => {
+    setSelectedIds((current) => toggleSelectedId(current, id))
+  }, [])
 
-  const openDelete = (ids: readonly string[]): void => {
+  const openDelete = useCallback((ids: readonly string[]): void => {
     if (ids.length > 0) {
       setDeletingIds(ids)
     }
-  }
+  }, [])
+
+  const cancelDelete = useCallback((): void => {
+    setDeletingIds(null)
+  }, [])
+
   const confirmDelete = async (): Promise<void> => {
     const ids = deletingIds
     if (ports === null || ids === null || ids.length === 0 || busy) {
@@ -245,46 +379,92 @@ export const useChatDrawerSessions = (input: UseChatDrawerSessionsInput): ChatDr
     }
   }
 
-  const togglePinned = (summary: SessionSummary): void => {
-    if (ports === null) {
-      setActionError(translateUntrusted('sessionPinFailed'))
-      return
-    }
-    const pinnedAt = nextPinnedAt(summary.pinnedAt, Date.now())
-    if (ports.pinSession !== undefined) {
-      // 优先走仓储原子 UPDATE sessions（O(1) 且不重写消息，杜绝与后台流式落盘竞态）
-      void ports
-        .pinSession(summary.id, pinnedAt)
+  const enqueuePinPersistence = useCallback(
+    (
+      activePorts: ChatDrawerPorts,
+      updates: readonly { readonly id: string; readonly pinnedAt: number | undefined }[],
+    ): void => {
+      const rev = ++mutationRevRef.current
+      pinMutationQueueRef.current = pinMutationQueueRef.current
+        .catch(() => undefined)
         .then(async () => {
-          await reload()
+          let allOk = true
+          for (const item of updates) {
+            try {
+              const ok = await persistSinglePinValue(activePorts, item.id, item.pinnedAt)
+              if (!ok) allOk = false
+            } catch {
+              allOk = false
+            }
+          }
+          if (!allOk) {
+            setActionError(translateUntrusted('sessionPinFailed'))
+            if (rev === mutationRevRef.current) {
+              await reload()
+            }
+            return
+          }
+          if (rev === mutationRevRef.current) {
+            await reload()
+          }
         })
-        .catch(() => {
-          setActionError(translateUntrusted('sessionPinFailed'))
-        })
-      return
-    }
-    void ports
-      .openSession(summary.id)
-      .then(async (opened) => {
-        if (opened === null) {
-          // 会话已经不在了（在别处删掉 / 分支被清）：置顶没有发生，别装作发生
-          setActionError(translateUntrusted('sessionPinFailed'))
-          return
-        }
-        const next = { ...opened }
-        const fallbackPinnedAt = nextPinnedAt(next.pinnedAt, Date.now())
-        if (fallbackPinnedAt === undefined) {
-          delete next.pinnedAt
-        } else {
-          next.pinnedAt = fallbackPinnedAt
-        }
-        await ports.saveSession(next)
-        await reload()
-      })
-      .catch(() => {
+    },
+    [reload],
+  )
+
+  const togglePinned = useCallback(
+    (summary: SessionSummary): void => {
+      if (ports === null) {
         setActionError(translateUntrusted('sessionPinFailed'))
-      })
-  }
+        return
+      }
+      const currentList = sessionsRef.current
+      const pinnedAt = nextPinnedAt(summary.pinnedAt, Date.now(), maxPinnedTimestamp(currentList))
+      if (currentList !== null) {
+        const nextList = currentList.map((item) =>
+          item.id === summary.id ? applySummaryPinUpdate(item, pinnedAt) : item,
+        )
+        sessionsRef.current = nextList
+        setSessions(nextList)
+        setCachedSummaries(summaryScope, nextList)
+      }
+      patchCachedSessionMeta(summaryScope, summary.id, { hasPinnedAt: true, pinnedAt })
+      enqueuePinPersistence(ports, [{ id: summary.id, pinnedAt }])
+    },
+    [enqueuePinPersistence, ports, summaryScope],
+  )
+
+  const reorderPinned = useCallback(
+    (orderedPinnedIds: readonly string[]): void => {
+      if (ports === null) {
+        setActionError(translateUntrusted('sessionPinFailed'))
+        return
+      }
+      const currentList = sessionsRef.current
+      if (currentList === null) {
+        return
+      }
+      const plan = planPinnedSessionReorder(currentList, orderedPinnedIds, Date.now())
+      if (!plan.changed) {
+        return
+      }
+      sessionsRef.current = plan.nextSummaries
+      setSessions(plan.nextSummaries)
+      setCachedSummaries(summaryScope, plan.nextSummaries)
+      for (const update of plan.updates) {
+        patchCachedSessionMeta(summaryScope, update.id, {
+          hasPinnedAt: true,
+          pinnedAt: update.pinnedAt,
+        })
+      }
+      enqueuePinPersistence(ports, plan.updates)
+    },
+    [enqueuePinPersistence, ports, summaryScope],
+  )
+
+  const clearActionError = useCallback((): void => {
+    setActionError(null)
+  }, [])
 
   return {
     sessions,
@@ -305,18 +485,19 @@ export const useChatDrawerSessions = (input: UseChatDrawerSessionsInput): ChatDr
     deletingIds,
     busy,
     actionError,
-    clearActionError: () => setActionError(null),
-    enterSelection: () => setSelecting(true),
+    clearActionError,
+    enterSelection,
     exitSelection,
-    toggleSelected: (id: string) => setSelectedIds((current) => toggleSelectedId(current, id)),
+    toggleSelected,
     // 只收集当前筛选结果的 ID，按分组显示顺序选中。
     selectAll: () => setSelectedIds(visibleGroups.flatMap((group) => group.sessions.map((session) => session.id))),
     openRename,
-    cancelRename: () => setRenaming(null),
+    cancelRename,
     commitRename,
     openDelete,
-    cancelDelete: () => setDeletingIds(null),
+    cancelDelete,
     confirmDelete,
     togglePinned,
+    reorderPinned,
   }
 }

@@ -31,7 +31,7 @@
  *
  * 本文件不读时钟、不读随机数、不碰数据库：所有输入都由调用方读好传进来，摘要算法由端口给。
  */
-import { canonicalBytes } from '../canonical.js'
+import { utf8 } from '../canonical.js'
 import type { LegacyRow } from './types.js'
 
 /** 摘要端口（字节 sha256），与 `ports.ts` 的 `ByteChecksum` 同形。 */
@@ -118,9 +118,78 @@ export const stableValueOf = (value: unknown): unknown => {
   return text === undefined ? null : JSON.parse(text)
 }
 
+const isJsonOmitted = (value: unknown): boolean =>
+  value === undefined || typeof value === 'function' || typeof value === 'symbol'
+
+const resolveToJson = (value: unknown, key: string): unknown => {
+  if (value !== null && typeof value === 'object' && typeof (value as { toJSON?: unknown }).toJSON === 'function') {
+    return (value as { toJSON: (k: string) => unknown }).toJSON(key)
+  }
+  return value
+}
+
+const serializeStableCanonical = (raw: unknown, key: string, ancestors: Set<object>): string | undefined => {
+  const value = resolveToJson(raw, key)
+  if (isJsonOmitted(value)) {
+    return undefined
+  }
+  if (value === null) {
+    return 'null'
+  }
+  switch (typeof value) {
+    case 'boolean':
+      return value ? 'true' : 'false'
+    case 'number':
+      return Number.isFinite(value) ? JSON.stringify(value) : 'null'
+    case 'string':
+      return JSON.stringify(value)
+    case 'bigint':
+      throw new TypeError('Do not know how to serialize a BigInt')
+    case 'object': {
+      if (ancestors.has(value)) {
+        throw new TypeError('Converting circular structure to JSON')
+      }
+      ancestors.add(value)
+      try {
+        if (Array.isArray(value)) {
+          const items: string[] = []
+          for (let index = 0; index < value.length; index += 1) {
+            const serialized = serializeStableCanonical(value[index], String(index), ancestors)
+            items.push(serialized ?? 'null')
+          }
+          return `[${items.join(',')}]`
+        }
+        const record = value as Record<string, unknown>
+        const keys = Object.keys(record).sort()
+        const parts: string[] = []
+        for (const prop of keys) {
+          const serialized = serializeStableCanonical(record[prop], prop, ancestors)
+          if (serialized !== undefined) {
+            parts.push(`${JSON.stringify(prop)}:${serialized}`)
+          }
+        }
+        return `{${parts.join(',')}}`
+      } finally {
+        ancestors.delete(value)
+      }
+    }
+    default:
+      return undefined
+  }
+}
+
+/**
+ * 单遍直接产出与 `canonicalJson(stableValueOf(value))` 逐字节恒等的规范化 JSON 字符串。
+ *
+ * 省去 `JSON.stringify → JSON.parse → canonicalJson` 的中间对象树分配与三次递归遍历，
+ * 在几千条长消息的合并判重与读回校验中显著降低 JS CPU 与 GC 停顿。
+ */
+export const canonicalStableJson = (value: unknown): string =>
+  serializeStableCanonical(value, '', new Set<object>()) ?? 'null'
+
 /** 内容摘要：规范化 JSON 的字节 sha256。同一份内容 → 同一个摘要。 */
 export const contentDigestOf = (checksum: MergeChecksum, value: unknown): Promise<string> =>
-  checksum.sha256(canonicalBytes(stableValueOf(value)))
+  checksum.sha256(utf8(canonicalStableJson(value)))
 
 const REFERENCE_TOKEN = '<ref>'
 

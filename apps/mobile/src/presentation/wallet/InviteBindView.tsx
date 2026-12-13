@@ -12,7 +12,7 @@
 import type { ReactNode } from 'react'
 import { StyleSheet, Text as RNText, TextInput, View } from 'react-native'
 
-import { Button, pickTokens, useTokens, useUiTheme } from '@jingluo/ui-native'
+import { Button, liquidGlassRimStyle, pickTokens, useTokens, useUiTheme } from '@jingluo/ui-native'
 
 import type { InviteBindMode, InviteBindState } from './inviteBindModel.js'
 
@@ -48,11 +48,12 @@ export function InviteBindView(props: InviteBindViewProps): ReactNode {
         style={[
           styles.guide,
           isLiquidGlass
-            ? {
-                backgroundColor: isDark ? 'rgba(255, 255, 255, 0.05)' : 'rgba(255, 255, 255, 0.62)',
-                borderWidth: StyleSheet.hairlineWidth,
-                borderColor: isDark ? 'rgba(216, 230, 255, 0.14)' : 'rgba(15, 23, 42, 0.07)',
-              }
+            ? [
+                {
+                  backgroundColor: isDark ? 'rgba(255, 255, 255, 0.055)' : 'rgba(0, 0, 0, 0.035)',
+                },
+                liquidGlassRimStyle(isDark, 'control'),
+              ]
             : { backgroundColor: tokens.color.bgLayer3 },
         ]}
       >
@@ -84,13 +85,14 @@ export function InviteBindView(props: InviteBindViewProps): ReactNode {
           style={[
             styles.input,
             isLiquidGlass
-              ? {
-                  borderWidth: StyleSheet.hairlineWidth,
-                  borderRadius: 12,
-                  borderColor: isDark ? 'rgba(216, 230, 255, 0.18)' : 'rgba(15, 23, 42, 0.10)',
-                  backgroundColor: isDark ? 'rgba(255, 255, 255, 0.065)' : 'rgba(255, 255, 255, 0.78)',
-                  color: tokens.color.text,
-                }
+              ? [
+                  {
+                    borderRadius: 14,
+                    backgroundColor: isDark ? 'rgba(255, 255, 255, 0.062)' : 'rgba(0, 0, 0, 0.042)',
+                    color: tokens.color.text,
+                  },
+                  liquidGlassRimStyle(isDark, 'field'),
+                ]
               : { borderColor: tokens.color.border, backgroundColor: tokens.color.bg, color: tokens.color.text },
           ]}
         />

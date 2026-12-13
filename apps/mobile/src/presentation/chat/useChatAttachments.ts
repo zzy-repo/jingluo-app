@@ -23,19 +23,22 @@ export interface UseChatAttachmentsInput {
   readonly rich: RichChatHandlers | null
   readonly ports: ChatDrawerPorts | null
   readonly submit: () => void
+  readonly submitEdit?: () => void
   readonly pickImage?: NonNullable<AttachmentTrayProps['pickImage']>
+  readonly pickImages?: NonNullable<AttachmentTrayProps['pickImages']>
   readonly onNotice?: (message: string) => void
   readonly onImageUnsupported?: () => void
 }
 
 export interface ChatAttachmentsApi {
   readonly tray: AttachmentTrayProps | null
+  readonly editTray: AttachmentTrayProps | null
 }
 
 const NO_ATTACHMENTS: readonly RichAttachmentItem[] = []
 
 export const useChatAttachments = (input: UseChatAttachmentsInput): ChatAttachmentsApi => {
-  const { rich, ports, submit, pickImage, onNotice, onImageUnsupported } = input
+  const { rich, ports, submit, submitEdit, pickImage, pickImages, onNotice, onImageUnsupported } = input
   const [attachChannel, setAttachChannel] = useState('third-party')
   const attachmentSdkEnabled = useSyncExternalStore(
     subscribeAttachmentSdkToggle,
@@ -48,11 +51,17 @@ export const useChatAttachments = (input: UseChatAttachmentsInput): ChatAttachme
     [attachmentSdkEnabled],
   )
   const pickerRef = useRef<NonNullable<AttachmentTrayProps['pickerRef']>['current']>(null)
+  const editPickerRef = useRef<NonNullable<AttachmentTrayProps['pickerRef']>['current']>(null)
 
   const subscribe = useCallback((listener: () => void) => rich?.subscribeAttachments(listener) ?? (() => {}), [rich])
   const getSnapshot = useCallback(() => rich?.getAttachments() ?? NO_ATTACHMENTS, [rich])
   const items = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
   const drafts = useMemo(() => items.map(toDraftAttachment), [items])
+
+  const subscribeEdit = useCallback((listener: () => void) => rich?.subscribeEditAttachments?.(listener) ?? (() => {}), [rich])
+  const getEditSnapshot = useCallback(() => rich?.getEditAttachments?.() ?? NO_ATTACHMENTS, [rich])
+  const editItems = useSyncExternalStore(subscribeEdit, getEditSnapshot, getEditSnapshot)
+  const editDrafts = useMemo(() => editItems.map(toDraftAttachment), [editItems])
 
   const patchAttachment = (attachmentId: string, patch: Partial<RichAttachmentItem>): void => {
     if (rich === null) return
@@ -66,12 +75,32 @@ export const useChatAttachments = (input: UseChatAttachmentsInput): ChatAttachme
     rich.setAttachments(rich.getAttachments().filter((item) => item.attachmentId !== attachmentId))
   }
 
-  const parseImage = async (picked: PickedDocument, attachmentId: string): Promise<{ readonly text: string }> => {
+  const patchEditAttachment = (attachmentId: string, patch: Partial<RichAttachmentItem>): void => {
+    if (rich === null || rich.setEditAttachments === undefined || rich.getEditAttachments === undefined) return
+    rich.setEditAttachments(
+      rich.getEditAttachments().map((item) => (item.attachmentId === attachmentId ? { ...item, ...patch } : item)),
+    )
+  }
+
+  const removeEditAttachment = (attachmentId: string): void => {
+    if (rich === null || rich.setEditAttachments === undefined || rich.getEditAttachments === undefined) return
+    rich.setEditAttachments(rich.getEditAttachments().filter((item) => item.attachmentId !== attachmentId))
+  }
+
+  const parseImageForBucket = async (
+    picked: PickedDocument,
+    attachmentId: string,
+    bucket: {
+      readonly readItems: () => readonly RichAttachmentItem[]
+      readonly patch: (id: string, next: Partial<RichAttachmentItem>) => void
+      readonly remove: (id: string) => void
+    },
+  ): Promise<{ readonly text: string }> => {
     const capable = await ports?.readResponsesImageCapability?.().catch(() => false)
     let sizeLimit = MAX_RESPONSES_IMAGE_BYTES
     try {
       const prepared = await readPickedResponsesImage(picked, capable === true)
-      const draftImageBytes = (rich?.getAttachments() ?? []).reduce(
+      const draftImageBytes = bucket.readItems().reduce(
         (sum, item) => sum + (item.imageBytes?.byteLength ?? 0),
         0,
       )
@@ -80,7 +109,7 @@ export const useChatAttachments = (input: UseChatAttachmentsInput): ChatAttachme
         throw new PickedImageError('too-large')
       }
       const { sha256 } = prepared
-      patchAttachment(attachmentId, {
+      bucket.patch(attachmentId, {
         status: 'parsed',
         sha256,
         imageBytes: prepared.bytes,
@@ -97,11 +126,11 @@ export const useChatAttachments = (input: UseChatAttachmentsInput): ChatAttachme
     } catch (error) {
       const reason = error instanceof PickedImageError ? error.reason : 'corrupt'
       if (reason === 'no-capability') {
-        removeAttachment(attachmentId)
+        bucket.remove(attachmentId)
         if (onImageUnsupported !== undefined) onImageUnsupported()
         else onNotice?.(RESPONSES_IMAGE_UNSUPPORTED)
       } else {
-        patchAttachment(attachmentId, { status: 'failed', errorCode: reason === 'heif' ? 'unsupported-format' : reason })
+        bucket.patch(attachmentId, { status: 'failed', errorCode: reason === 'heif' ? 'unsupported-format' : reason })
         if (reason === 'too-large') { onNotice?.(translateUntrusted('uploadMaxMBSize', { size: sizeLimit / 1024 ** 2 })) }
         else if (reason === 'heif') { onNotice?.('暂不支持 HEIC/HEIF 图片，请转换为 JPEG、PNG 或 WebP 后重新选择。') }
       }
@@ -139,114 +168,147 @@ export const useChatAttachments = (input: UseChatAttachmentsInput): ChatAttachme
     }, [ports, rich, onNotice]),
   )
 
+  const buildTray = (bucket: {
+    readonly activeDrafts: readonly DraftAttachment[]
+    readonly activePickerRef: NonNullable<AttachmentTrayProps['pickerRef']>
+    readonly readItems: () => readonly RichAttachmentItem[]
+    readonly writeItems: (next: readonly RichAttachmentItem[]) => void
+    readonly patch: (id: string, next: Partial<RichAttachmentItem>) => void
+    readonly remove: (id: string) => void
+    readonly sendAction: () => void
+  }): AttachmentTrayProps => ({
+    providerKind: attachChannel,
+    drafts: bucket.activeDrafts,
+    pickerRef: bucket.activePickerRef,
+    ...(pickImage === undefined ? {} : { pickImage }),
+    ...(pickImages === undefined ? {} : { pickImages }),
+    onPickError: (reason) => onNotice?.(reason === 'too-large'
+      ? translateUntrusted('uploadMaxMBSize', { size: MAX_RESPONSES_IMAGE_BYTES / 1024 ** 2 })
+      : translateUntrusted('uploadFileStatusFailed')),
+    onDraftsChange: (next) => {
+      const shownIds = new Set(bucket.activeDrafts.map((draft) => draft.attachmentId))
+      const nextIds = new Set(next.map((draft) => draft.attachmentId))
+      const current = bucket.readItems().filter((item) => !shownIds.has(item.attachmentId) || nextIds.has(item.attachmentId))
+      const currentIds = new Set(current.map((item) => item.attachmentId))
+      const added = next.filter((draft) => !shownIds.has(draft.attachmentId) && !currentIds.has(draft.attachmentId))
+      bucket.writeItems([
+        ...current,
+        ...added.map((draft): RichAttachmentItem => ({
+          attachmentId: draft.attachmentId,
+          name: draft.name,
+          kind: draft.kind,
+          status: 'parsing',
+          ...(draft.readable === undefined ? {} : { readable: draft.readable }),
+        })),
+      ])
+    },
+    parseDocument: async (picked, attachmentId) => {
+      if (isImagePickedFile(picked)) return parseImageForBucket(picked, attachmentId, bucket)
+      try {
+        const parsed = await parsePickedFile(picked)
+        if (parsed.text.trim().length === 0) {
+          bucket.patch(attachmentId, { status: 'failed', errorCode: 'unreadable' })
+          onNotice?.(translateUntrusted('chat.attachment.error.emptyText'))
+          throw new Error('empty-text')
+        }
+        const existingDocs = bucket.readItems()
+          .filter(
+            (item) =>
+              item.attachmentId !== attachmentId &&
+              (item.kind ?? 'document') === 'document' &&
+              item.status === 'parsed' &&
+              typeof item.text === 'string',
+          )
+          .map((item) => ({
+            attachmentId: item.attachmentId,
+            name: item.name,
+            status: 'parsed' as const,
+            text: item.text,
+            ...(item.sha256 === undefined ? {} : { sha256: item.sha256 }),
+          }))
+        const plan = buildContextPlan({
+          attachments: [
+            ...existingDocs,
+            { attachmentId, name: picked.name, status: 'parsed', text: parsed.text, sha256: parsed.sha256 },
+          ],
+          budget: { availableTokens: DEFAULT_ATTACHMENT_TOKEN_BUDGET },
+        })
+        const droppedCurrent = plan.dropped.find(
+          (item) => item.attachmentId === attachmentId && item.reason === 'budget-exhausted',
+        )
+        if (droppedCurrent !== undefined) {
+          bucket.patch(attachmentId, { status: 'failed', errorCode: 'too-large' })
+          onNotice?.(translateUntrusted('chat.attachment.error.budgetExhausted'))
+          throw new Error('budget-exhausted')
+        }
+        bucket.patch(attachmentId, {
+          status: 'parsed',
+          text: parsed.text,
+          sha256: parsed.sha256,
+          ...(parsed.parserVersion === undefined ? {} : { parserVersion: parsed.parserVersion }),
+          file: {
+            id: `att:${parsed.sha256}`,
+            serverId: '',
+            name: picked.name,
+            size: picked.size,
+            isImage: false,
+            mimeType: picked.mimeType,
+            ...(parsed.parserVersion === undefined ? {} : { parserVersion: parsed.parserVersion }),
+          },
+        })
+        const injectedCurrent = plan.injected.find((item) => item.attachmentId === attachmentId)
+        if (injectedCurrent !== undefined && injectedCurrent.kind === 'truncated') {
+          const shownChars = injectedCurrent.text.endsWith(TRUNCATION_MARKER)
+            ? injectedCurrent.text.length - TRUNCATION_MARKER.length
+            : injectedCurrent.text.length
+          onNotice?.(
+            translateUntrusted('chat.attachment.truncatedToast', {
+              shown: shownChars,
+              total: parsed.text.length,
+            }),
+          )
+          return { text: parsed.text, truncatedChars: shownChars, totalChars: parsed.text.length }
+        }
+        return { text: parsed.text }
+      } catch (error) {
+        if (!(error instanceof Error && (error.message === 'empty-text' || error.message === 'budget-exhausted'))) {
+          bucket.patch(attachmentId, { status: 'failed' })
+        }
+        throw error
+      }
+    },
+    onSend: () => bucket.sendAction(),
+  })
+
   const tray = useMemo<AttachmentTrayProps | null>(() => {
     if (rich === null) return null
-    return {
-      providerKind: attachChannel,
-      drafts,
-      pickerRef,
-      ...(pickImage === undefined ? {} : { pickImage }),
-      onPickError: (reason) => onNotice?.(reason === 'too-large'
-        ? translateUntrusted('uploadMaxMBSize', { size: MAX_RESPONSES_IMAGE_BYTES / 1024 ** 2 })
-        : translateUntrusted('uploadFileStatusFailed')),
-      onDraftsChange: (next) => {
-        const shownIds = new Set(drafts.map((draft) => draft.attachmentId))
-        const nextIds = new Set(next.map((draft) => draft.attachmentId))
-        const current = rich.getAttachments().filter((item) => !shownIds.has(item.attachmentId) || nextIds.has(item.attachmentId))
-        const currentIds = new Set(current.map((item) => item.attachmentId))
-        const added = next.filter((draft) => !shownIds.has(draft.attachmentId) && !currentIds.has(draft.attachmentId))
-        rich.setAttachments([
-          ...current,
-          ...added.map((draft): RichAttachmentItem => ({
-            attachmentId: draft.attachmentId,
-            name: draft.name,
-            kind: draft.kind,
-            status: 'parsing',
-            ...(draft.readable === undefined ? {} : { readable: draft.readable }),
-          })),
-        ])
-      },
-      parseDocument: async (picked, attachmentId) => {
-        if (isImagePickedFile(picked)) return parseImage(picked, attachmentId)
-        try {
-          const parsed = await parsePickedFile(picked)
-          if (parsed.text.trim().length === 0) {
-            patchAttachment(attachmentId, { status: 'failed', errorCode: 'unreadable' })
-            onNotice?.(translateUntrusted('chat.attachment.error.emptyText'))
-            throw new Error('empty-text')
-          }
-          const existingDocs = (rich?.getAttachments() ?? [])
-            .filter(
-              (item) =>
-                item.attachmentId !== attachmentId &&
-                (item.kind ?? 'document') === 'document' &&
-                item.status === 'parsed' &&
-                typeof item.text === 'string',
-            )
-            .map((item) => ({
-              attachmentId: item.attachmentId,
-              name: item.name,
-              status: 'parsed' as const,
-              text: item.text,
-              ...(item.sha256 === undefined ? {} : { sha256: item.sha256 }),
-            }))
-          const plan = buildContextPlan({
-            attachments: [
-              ...existingDocs,
-              { attachmentId, name: picked.name, status: 'parsed', text: parsed.text, sha256: parsed.sha256 },
-            ],
-            budget: { availableTokens: DEFAULT_ATTACHMENT_TOKEN_BUDGET },
-          })
-          const droppedCurrent = plan.dropped.find(
-            (item) => item.attachmentId === attachmentId && item.reason === 'budget-exhausted',
-          )
-          if (droppedCurrent !== undefined) {
-            patchAttachment(attachmentId, { status: 'failed', errorCode: 'too-large' })
-            onNotice?.(translateUntrusted('chat.attachment.error.budgetExhausted'))
-            throw new Error('budget-exhausted')
-          }
-          patchAttachment(attachmentId, {
-            status: 'parsed',
-            text: parsed.text,
-            sha256: parsed.sha256,
-            ...(parsed.parserVersion === undefined ? {} : { parserVersion: parsed.parserVersion }),
-            file: {
-              id: `att:${parsed.sha256}`,
-              serverId: '',
-              name: picked.name,
-              size: picked.size,
-              isImage: false,
-              mimeType: picked.mimeType,
-              ...(parsed.parserVersion === undefined ? {} : { parserVersion: parsed.parserVersion }),
-            },
-          })
-          const injectedCurrent = plan.injected.find((item) => item.attachmentId === attachmentId)
-          if (injectedCurrent !== undefined && injectedCurrent.kind === 'truncated') {
-            const shownChars = injectedCurrent.text.endsWith(TRUNCATION_MARKER)
-              ? injectedCurrent.text.length - TRUNCATION_MARKER.length
-              : injectedCurrent.text.length
-            onNotice?.(
-              translateUntrusted('chat.attachment.truncatedToast', {
-                shown: shownChars,
-                total: parsed.text.length,
-              }),
-            )
-            return { text: parsed.text, truncatedChars: shownChars, totalChars: parsed.text.length }
-          }
-          return { text: parsed.text }
-        } catch (error) {
-          if (!(error instanceof Error && (error.message === 'empty-text' || error.message === 'budget-exhausted'))) {
-            patchAttachment(attachmentId, { status: 'failed' })
-          }
-          throw error
-        }
-      },
-      onSend: () => submit(),
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- patchAttachment/parseImage read current props
-  }, [rich, attachChannel, drafts, pickerRef, pickImage, parsePickedFile, submit, ports, onNotice, onImageUnsupported])
+    return buildTray({
+      activeDrafts: drafts,
+      activePickerRef: pickerRef,
+      readItems: () => rich.getAttachments(),
+      writeItems: (next) => rich.setAttachments(next),
+      patch: patchAttachment,
+      remove: removeAttachment,
+      sendAction: submit,
+    })
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- buildTray reads current props
+  }, [rich, attachChannel, drafts, pickerRef, pickImage, pickImages, parsePickedFile, submit, ports, onNotice, onImageUnsupported])
 
-  return { tray }
+  const editTray = useMemo<AttachmentTrayProps | null>(() => {
+    if (rich === null || rich.getEditAttachments === undefined || rich.setEditAttachments === undefined) return null
+    return buildTray({
+      activeDrafts: editDrafts,
+      activePickerRef: editPickerRef,
+      readItems: () => rich.getEditAttachments!(),
+      writeItems: (next) => rich.setEditAttachments!(next),
+      patch: patchEditAttachment,
+      remove: removeEditAttachment,
+      sendAction: submitEdit ?? submit,
+    })
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- buildTray reads current props
+  }, [rich, attachChannel, editDrafts, editPickerRef, pickImage, pickImages, parsePickedFile, submit, submitEdit, ports, onNotice, onImageUnsupported])
+
+  return { tray, editTray }
 }
 
 const toDraftAttachment = (item: RichAttachmentItem): DraftAttachment => ({

@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react'
 import { Pressable, StyleSheet, Text, View } from 'react-native'
 
-import { useTokens, useUiTheme } from '@jingluo/ui-native'
+import { liquidGlassRimStyle, useTokens, useUiTheme } from '@jingluo/ui-native'
 import { COMPACTION_IDS, compactionSectionId } from '@jingluo/ui-native/testIDs'
 import type { CompactionBarActionId, CompactionBarView } from './compactionVisibleState.js'
 
@@ -21,8 +21,8 @@ export function CompactionBar(props: CompactionBarProps): ReactNode {
   }
   const labelColor = isLiquidGlass ? tokens.color.text : LABEL
   const subColor = isLiquidGlass ? tokens.color.textSecondary : SUB
-  const accentColor = isLiquidGlass ? tokens.color.brandText : ACCENT
-  const borderColor = isLiquidGlass ? (isDark ? 'rgba(216, 230, 255, 0.16)' : 'rgba(15, 23, 42, 0.09)') : BORDER
+  const accentColor = isLiquidGlass ? tokens.color.text : ACCENT
+  const borderColor = isLiquidGlass ? (isDark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(0, 0, 0, 0.09)') : BORDER
   return (
     <View
       testID={COMPACTION_IDS.bar}
@@ -31,8 +31,8 @@ export function CompactionBar(props: CompactionBarProps): ReactNode {
         isLiquidGlass
           ? {
               borderRadius: 16,
-              borderColor,
-              backgroundColor: isDark ? 'rgba(255, 255, 255, 0.055)' : 'rgba(255, 255, 255, 0.72)',
+              backgroundColor: isDark ? 'rgba(255, 255, 255, 0.055)' : 'rgba(255, 255, 255, 0.88)',
+              ...liquidGlassRimStyle(isDark, 'card'),
             }
           : null,
       ]}

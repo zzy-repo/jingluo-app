@@ -368,3 +368,7 @@ declare module '*/platformProjectionCache.js' {
   import type { ReactNode } from 'react'
   export function projectCachedPlatformNode(node: unknown, rowPrimitives: object): ReactNode
 }
+
+declare module '*/trimTrailingMargin.mjs' {
+  export function stripTrailingMarginBottom<T>(node: T): T
+}

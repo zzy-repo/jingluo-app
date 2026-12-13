@@ -51,8 +51,7 @@
  * 可观测性走回调（{@link ReadBackVerificationTuning.onMetrics}）：已校验对象数 / 复用量 / 并发度 / 耗时。
  * 仓库 lint 禁止 `console`，所以**不打印**；要不要显示、显示到哪儿由宿主决定。
  */
-import { canonicalJson } from '../canonical.js'
-import { contentDigestOf, stableValueOf, type MergeChecksum } from './merge.js'
+import { canonicalStableJson, contentDigestOf, type MergeChecksum } from './merge.js'
 import type { TargetReadBackPort } from './nativePorts.js'
 import type { LegacyRow } from './types.js'
 import {
@@ -142,7 +141,10 @@ const withoutMessages = (value: unknown): Record<string, unknown> => {
 }
 
 const sameValue = (left: unknown, right: unknown): boolean =>
-  canonicalJson(stableValueOf(left)) === canonicalJson(stableValueOf(right))
+  canonicalStableJson(left) === canonicalStableJson(right)
+
+const isOptionalString = (value: unknown): value is string | null | undefined =>
+  value === undefined || value === null || typeof value === 'string'
 
 const messagesOf = (value: unknown): readonly unknown[] => {
   if (!isRecord(value)) {
@@ -314,6 +316,20 @@ export const verifyTargetReadBack = async (deps: ReadBackDeps): Promise<ReadBack
       const actualMessage = actualMessages[index]
       const expectedBranch = branchOf(expectedMessage)
       const actualBranch = branchOf(actualMessage)
+      if (
+        isOptionalString(expectedBranch.parentId) &&
+        isOptionalString(actualBranch.parentId) &&
+        isOptionalString(expectedBranch.selectedChildId) &&
+        isOptionalString(actualBranch.selectedChildId)
+      ) {
+        if (
+          expectedBranch.parentId !== actualBranch.parentId ||
+          expectedBranch.selectedChildId !== actualBranch.selectedChildId
+        ) {
+          branchFails.push(`${id}#${index}（parentId / selectedChildId）`)
+        }
+        return
+      }
       if (!sameValue(expectedBranch, actualBranch)) {
         branchFails.push(`${id}#${index}（parentId / selectedChildId）`)
       }

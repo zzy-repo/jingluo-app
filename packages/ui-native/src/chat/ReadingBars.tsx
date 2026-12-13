@@ -237,7 +237,7 @@ function LoadingBar(props: { readonly index: number }): ReactElement {
  *   · `playing` → `--dsw-alias-brand-primary`（`:311-313`）→ `color.accent`。
  */
 const barColor = (tokens: ReturnType<typeof useTokens>, tone: 'loading' | 'playing'): string =>
-  tone === 'playing' ? tokens.color.accent : tokens.scheme === 'dark' ? tokens.palette.neutral550 : tokens.palette.neutral300
+  tone === 'playing' ? (tokens.uiTheme === 'liquid-glass' ? tokens.color.text : tokens.color.accent) : tokens.scheme === 'dark' ? tokens.palette.neutral550 : tokens.palette.neutral300
 
 /**
  * 系统「减弱动态效果」开关（对应旧版 `ReadingBars.tsx:101-113` `usePrefersReducedMotion`）。

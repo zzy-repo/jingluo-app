@@ -79,9 +79,9 @@ export type NativeBridgeRuntimeOptions = {
   readonly settingsTarget?: NativeSettingsWritePort
   /** Display-only stage events; observer failures cannot affect migration. */
   readonly onTargetPhase?: (phase: 'applying' | 'readback') => void
-  /** 会话级细粒度写入/读回进度通知（抛错不影响迁移）。 */
+  /** 准备迁移/写入/读回阶段的细粒度进度通知（抛错不影响迁移）。 */
   readonly onTargetProgress?: (progress: {
-    readonly phase: 'applying' | 'readback'
+    readonly phase: 'migrating' | 'applying' | 'readback'
     readonly processedItems: number
     readonly totalItems: number
   }) => void
@@ -219,7 +219,7 @@ export const createNativeBridgeRuntime = async (options: NativeBridgeRuntimeOpti
   const reportTargetPhase = (phase: Parameters<NonNullable<NativeBridgeRuntimeOptions['onTargetPhase']>>[0]): void => {
     try { options.onTargetPhase?.(phase) } catch { /* Display feedback must not interrupt migration. */ }
   }
-  const reportTargetProgress = (phase: 'applying' | 'readback', processedItems: number, totalItems: number): void => {
+  const reportTargetProgress = (phase: 'migrating' | 'applying' | 'readback', processedItems: number, totalItems: number): void => {
     try { options.onTargetProgress?.({ phase, processedItems, totalItems }) } catch { /* Display feedback must not interrupt migration. */ }
   }
 
@@ -455,10 +455,18 @@ export const createNativeBridgeRuntime = async (options: NativeBridgeRuntimeOpti
         }
       }
 
-      // ③ 正常预检。
+      // ③ 正常预检（保留快照与一次性缓存供同一把锁内紧随其后的 ④ 直接复用，消除双倍全库导出与重哈希）。
       let plan: BridgePlan
       try {
-        plan = await planBridgeMigration(deps)
+        plan = await planBridgeMigration(deps, {
+          retainForImmediateRun: true,
+          ...(options.onTargetProgress === undefined
+            ? {}
+            : {
+                // 导出阶段预留后续 staging + 8 项对账的步数下界（至少 10 步），保证进度条在 60%→66% 单调推进不倒退。
+                onStoreExported: (done, totalStores) => reportTargetProgress('migrating', done, totalStores + 10),
+              }),
+        })
       } catch (error) {
         return { status: 'refused', code: codeOfError(error), message: messageOfError(error) } as const
       }
@@ -475,9 +483,14 @@ export const createNativeBridgeRuntime = async (options: NativeBridgeRuntimeOpti
         } as const
       }
 
-      // ④ 跑一遍：staging → 对账 → 提交 → (合并 + 搬运 + 读回校验)。
+      // ④ 跑一遍：复用预检快照 → staging → 对账 → 提交 → (合并 + 搬运 + 读回校验)。
       try {
-        const result = await runBridgeMigration(deps)
+        const result = await runBridgeMigration(deps, {
+          ...(plan.snapshot === undefined ? {} : { preflightSnapshot: plan.snapshot }),
+          ...(options.onTargetProgress === undefined
+            ? {}
+            : { onMigratingProgress: (done, total) => reportTargetProgress('migrating', done, total) }),
+        })
         if (result.action === 'noop') {
           const settings = await mapSettings()
           return {

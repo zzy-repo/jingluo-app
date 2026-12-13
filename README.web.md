@@ -7,10 +7,10 @@
 1. **零丢数据存储底座（`wa-sqlite` + `OPFS` + `CAS`）**
    - `packages/infrastructure/src/storage/sqlite/waSqliteDriver.ts` + `waSqliteWorkerRuntime.ts`：在 Dedicated Worker 中运行真实 SQLite 3（首选 `OPFSCoopSyncVFS` 页级同步刷盘，受限环境自动降级 `IDBBatchAtomicVFS`），无需配置 `COOP`/`COEP` 隔离头；通过 `Web Locks` + `BroadcastChannel` 实现多标签页主从路由与关闭主标签页自动无缝接管。
    - `packages/infrastructure/src/filesystem/opfs.ts`：实现完整 `DurableFilePort`（`256KiB` 有界内存流式 `hashFile` / `copyStream` + 临时文件原子交换 + 回读摘要核验），激活 `@jingluo/infrastructure/filesystem/content-store` 内容寻址原件仓，将大附件物理剥离出 SQLite 主库。
-   - `apps/mobile/src/shell/adapters/webStoragePorts.ts`：启动自动调用 `navigator.storage.persist()` 请求持久化配额豁免，避免浏览器自动驱逐站点数据。
+   - `apps/mobile/src/shell/adapters/webStoragePorts.ts`：启动自动调用 `navigator.storage.persist()` 请求持久化配额豁免，避免浏览器自动驱逐站点数据；会话自定义背景图统一归口 `WaSqliteDriver` `app_assets` 表并以 `Blob` URL 托管预览回收。
 
 2. **四条会话无损继承路径**
-   - **同源旧版 Capacitor / Web IndexedDB（`chat-demo` v12–v15）原地自动升级**：首启探测并自动桥接迁入 `wa-sqlite`，保留完整分支消息树与图片原件。
+   - **同源旧版 Capacitor / Web IndexedDB（`chat-demo` v12–v15）原地自动升级**：首启探测并自动桥接迁入 `wa-sqlite`（享 8.2x 批处理预编译加速），保留完整分支消息树、背景素材与图片原件。
    - **预览版整库快照（`jingluo-main.db.snapshot.json`）自动升级**：单笔排他事务导入全部历史表并通过 `PRAGMA foreign_key_check` 与行数对账，紧接着将 `file_objects.bytes` 自动剥离至 OPFS 原件仓。
    - **旧版 App 备份三件套手动导入（`legacyBackupImportWeb.ts`）**：在「设置 → 导入旧版鲸落备份」直接支持选取 `.manifest.json` + `.zip` + `.attachments.zip`，按 `4MiB` 滚动分块有界读取并合并入库。
    - **标准 `deepseek_data-*.zip`（v3）与分享链接导入**：支持合并或覆盖模式导入，以及 `.jlenc` 加密归档透明解封。
@@ -20,7 +20,7 @@
    - 在 iOS Safari、Android Chrome 及微信/抖音内置浏览器中优先支持 Web Share API Level 2（`navigator.share({ files })`）调起系统原生保存/分享面板，桌面端回退标准 `<a download>`。
 
 4. **全业务功能对齐与多手机屏幕适配**
-   - **PDF 与 Office 文档附件解析**：`webPdfAttachmentHost.ts` 动态按需加载 `pdfjs-dist` 并按基线几何聚类还原中文/英文阅读行序，配合纯 TS `docx`/`doc`/`txt` 解析器覆盖主流文档。
+   - **PDF 与 Office 文档附件解析**：`webPdfAttachmentHost.ts` 动态按需加载 `pdfjs-dist` 并按基线几何聚类还原中文/英文阅读行序，配合纯 TS `docx`/`doc`/`txt` 解析器覆盖主流文档，原地编辑历史消息同样支持多图与文档附件上传。
    - **上下文压缩、图片理解、语音输入与支付回跳对账**：同源反代全覆盖 `/api/v1/`、`/v1/`（无缓冲 SSE 流式）与 `/compact-api/`；内置 `webVoiceRecorderPort.ts` 实时频谱录音与 `webPayReturnPort.ts` 支付返回自动查单。
    - **多机型视口与安全区（`+html.tsx` + `webViewportPort.ts` + `screenInsets.ts`）**：支持 `100dvh` + `window.visualViewport` 软键盘高度实时跟随、Fail-Open 防整页橡皮筋滚动锁死、iOS 输入框 `16px` 防自动缩放、全面屏/灵动岛 `env(safe-area-inset-*)` 像素安全区，以及窄屏（小于 `960px`）左边缘右滑打开会话抽屉与桌面端（大于等于 `960px`）常驻双栏切换。
 
@@ -49,15 +49,10 @@ pnpm run preview:web
 - **Docker + Caddy 自动 HTTPS 部署**：修改 `deploy/web/Caddyfile` 中的域名后，在 `deploy/web/` 目录运行 `docker compose up -d --build`。
 - **Nginx 部署**：将 `dist-web/` 部署到站点目录，参考 `deploy/web/nginx.conf` 配置 `/api/v1/`、`/v1/`（保持 `proxy_buffering off;`）与 `/compact-api/` 同源转发。
 
-## 最新上游同步（PR #350–#364 已集成）
+## 最新上游同步（PR #350–#379 已集成）
 
-- **Liquid Glass 3.0 / Classic 双主题实时切换**：完整同步双主题 UI 架构，Web 端通过原生 CSS `backdrop-filter` / `-webkit-backdrop-filter` 与渐隐边缘遮罩（`mask-image`）呈现液态玻璃折射质感，同时零原生 Android 视图依赖。
-- **官方与第三方全协议流式网关**：同步 DeepSeek 官方渠道（`/anthropic/v1/messages` 流式 SSE）、第三方 OpenAI（`/v1/responses` 首包前无损自动回退 `/v1/chat/completions` 并持久化端点偏好）及第三方 Anthropic（`/v1/messages` 流式与 Web CORS 头自适应重试）多协议支持。
-- **流式切后台即时刷盘与超大会话提速**：Web 装配接入 `AppState` 可见性桥接，手机锁屏或切换标签页时立即触发 `flushCheckpoints()` 刷入 `wa-sqlite`；同步 9,500+ 消息超大会话投影缓存与分块结构共享优化。
-- **OPFS 磁盘流式归档防 OOM 与瞬态锁自愈**：`deliverArchiveZipStream` 在 Web 端优先直写 OPFS `.export-tmp/` 生成磁盘映射 `File` 再触发下载或系统分享（JS 堆内存 O(1)）；`WaSqliteDriver` 对齐 `SQLITE_BUSY` 指数退避重试与启动暂态锁自动恢复。
-- **卡密商城新标签页直跳与回跳查单协同（PR #359）**：同步 `config/endpoints.json` 的 `pay.cardShopUrl`（`wzyp.cn` 店铺直跳），Web 端优先通过 `window.open(..., '_blank', 'noopener,noreferrer')` 打开收银台并在切回标签页时自动触发查单核验。
-- **自适应登录/弹层布局、短会话防滚动卡死与消息气泡液态玻璃化（PR #360）**：同步登录与设置弹层在窄屏/桌面视口下的自适应布局、短会话列表滚动解锁及消息气泡 Liquid Glass 光学材质。
-- **历史消息树断链自愈与多行提示词滑动修复（PR #361）**：同步旧库导出器、SQLite 会话仓储与消息树投影的断链自愈（自动修复缺失 `selectedChildId`、悬空 `parentId`、`null` 根节点与过期 `__activeHistoryTipV1`），保障 Web 升级与三件套导入会话 100% 恢复完整对话链；同时修复聊天设置弹层多行自定义提示词手势冲突与 HTTP `304` 协商缓存诊断识别。
-- **启动装配 `subStage` 诊断与问题反馈闭环（PR #362）**：Web 启动链（`sqlite-open`、`legacy-gate`、`feature-ports`）全面接入 `runBootStage` 诊断标签，若发生浏览器存储受阻或迁移异常，`FeedbackSheet` 可直接导出真实脱敏启动故障码与阶段历史。
-- **快速首帧流式检查点与后台 WAL 被动刷盘（PR #363）**：同步 160 字符快速首帧流式落盘阈值，Web 端在 `visibilitychange(hidden)` 与 `pagehide` 时串联执行 `flushBackgroundPersistenceFromEnvironment` 与 `wa-sqlite` `PRAGMA wal_checkpoint(PASSIVE)`。
-- **历史导入全阶段细粒度百分比进度（PR #364）**：打通 Web 浏览器本地与直链导入的 `download` → `unzip` → `validate` → `write` 全链路单调百分比进度（含单超大对话逐消息写入进度与帧让出防卡顿）。
+- **Liquid Glass v2 统一边缘折射与响应式 Bento 背景面板（PR #350–#360、#374–#377）**：完整同步 Liquid Glass v2 扁平边缘折射控件与中性单色调色板、全机型宽度自适应 Bento 聊天背景选择网格、120fps 设置页滚动与滑块交互，Web 端通过原生 CSS `backdrop-filter` 与渐隐边缘遮罩呈现液态玻璃光学质感。
+- **原地消息编辑多图/文件上传与 SQLite 会话自定义背景（PR #374）**：支持在原地编辑历史消息时直接追加多张图片与文档附件；Web 端会话自定义背景图统一归口 `WaSqliteDriver` 的 `app_assets` 表持久化（与旧版 `chat-demo` 桥接迁入的 `appAssets` 无缝接轨，并自动纳入全量备份保护点）。
+- **侧边栏置顶会话拖拽重排与重命名交互硬化（PR #368、#373、#379）**：支持侧边栏置顶会话上下拖拽重排（Web 端兼容桌面鼠标与手机触屏 `touch-action: none` 防滚动中断），修复会话重命名 Hooks 与中文 IME 提交边界，支持收起抽屉/切换会话/点击内联勾选自动提交重命名及 O(1) `loadSessionMeta` 校验。
+- **阅读字号 SQLite 持久化与切后台全链路即时刷盘（PR #363、#370）**：阅读字号与偏好设置同步持久化至 SQLite；Web 端在 `visibilitychange(hidden)` 与 `pagehide` 时串联刷写流式回复增量、偏好设置队列及 `wa-sqlite` `PRAGMA wal_checkpoint(PASSIVE)`。
+- **8.2x 旧版桥接迁移加速、保护点容错与启动就绪校验（PR #361–#367、#371、#378）**：同步 8.2x 旧库桥接迁移加速、历史消息树断链自愈、`file-objects-migration` 启动保护点对历史缺损附件的容错解锁、历史导入全阶段细粒度进度以及主库启动会话可读性预检。

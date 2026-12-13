@@ -22,6 +22,8 @@
  *   3. journal 的 succeeded 必须**晚于** `committed_at`（先写见证，再写「我成功了」）。
  * 反过来任何一条，进程在两步之间被杀都会留下「说成功但其实没有」的记录。
  */
+import { clearPreparedCanonicalTexts } from './bytes.js'
+import { releaseSourceContentCache } from './contentCache.js'
 import { BridgeFailedError, BridgeRefusedError, messageOf } from './errors.js'
 import { exportLegacySnapshot } from './exporter.js'
 import {
@@ -41,6 +43,8 @@ import { reconcileStaged } from './reconcile.js'
 import { commitStaging, estimateStagingBytes, stageSnapshot, type StagingSpaceEstimate } from './staging.js'
 import type { TargetApplyResult } from './targetApply.js'
 import {
+  RECONCILE_CHECKS,
+  STAGING_BATCH_ROWS,
   STAGING_META_KEYS,
   type BridgeFailure,
   type BridgeFailureCode,
@@ -132,7 +136,34 @@ const reconcileFailureMessage = (report: ReconcileReport): string => {
  * 为什么不在这里抛错：预检的三种结局（能迁 / 已完成 / 拒绝）都是调用方要显示给用户的
  * 正常结论；只有 `runBridgeMigration` 才用异常表达「没做成」。
  */
-export const planBridgeMigration = async (deps: BridgeDeps): Promise<BridgePlan> => {
+export type PlanBridgeOptions = {
+  /**
+   * 仅供同一互斥锁内紧接着调用 `runBridgeMigration(deps, { preflightSnapshot })` 的编排入口开启：
+   * 当预检结论为 `migrate` / `resume` 时保留源侧摘要缓存与一次性规范化 JSON 旁存，免去二次全库导出。
+   * 预检结论为 `noop` / `refuse` 时仍会立即释放全部缓存。默认 `false`。
+   */
+  readonly retainForImmediateRun?: boolean
+  /** 可选显示观测回调：导出每张旧表后推进进度。 */
+  readonly onStoreExported?: (completedStores: number, totalStores: number) => void
+}
+
+export type RunBridgeOptions = {
+  /** 同一互斥锁内 `planBridgeMigration` 刚产出的快照；传入后不再跑第二遍 `exportLegacySnapshot`。 */
+  readonly preflightSnapshot?: SourceSnapshot
+  /** 可选显示观测回调：准备迁移阶段（导出 / staging 落表 / 8 项对账）的细粒度进度。 */
+  readonly onMigratingProgress?: (processedItems: number, totalItems: number) => void
+}
+
+const releaseSnapshotCaches = (deps: BridgeDeps, snapshot?: SourceSnapshot): void => {
+  if (snapshot !== undefined) {
+    for (const store of snapshot.stores) {
+      clearPreparedCanonicalTexts(store.records)
+    }
+  }
+  releaseSourceContentCache(deps.source, 'plan-cleanup')
+}
+
+export const planBridgeMigration = async (deps: BridgeDeps, options: PlanBridgeOptions = {}): Promise<BridgePlan> => {
   const read = await readBridgeJournal(deps.journalStore)
   if (read.kind === 'corrupt') {
     return {
@@ -162,9 +193,13 @@ export const planBridgeMigration = async (deps: BridgeDeps): Promise<BridgePlan>
     }
   }
 
+  const retainForImmediateRun = options.retainForImmediateRun === true
   let snapshot: SourceSnapshot
   try {
-    snapshot = await exportLegacySnapshot(deps)
+    snapshot = await exportLegacySnapshot(deps, {
+      retainCanonicalTexts: retainForImmediateRun,
+      ...(options.onStoreExported === undefined ? {} : { onStoreExported: options.onStoreExported }),
+    })
   } catch (error) {
     const code = error instanceof BridgeRefusedError ? error.code : 'legacy-unavailable'
     return {
@@ -179,6 +214,7 @@ export const planBridgeMigration = async (deps: BridgeDeps): Promise<BridgePlan>
   }
 
   if (snapshot.corruptAttachments.length > 0) {
+    releaseSnapshotCaches(deps, snapshot)
     return {
       action: 'refuse',
       ok: false,
@@ -208,14 +244,23 @@ export const planBridgeMigration = async (deps: BridgeDeps): Promise<BridgePlan>
   }
 
   if (replay.action === 'done') {
+    releaseSnapshotCaches(deps, snapshot)
     return { ...base, action: 'noop', ok: true, reason: replay.reason, reasons: ['already-committed'] }
   }
   if (replay.action === 'stale') {
+    releaseSnapshotCaches(deps, snapshot)
     return { ...base, action: 'refuse', ok: false, reason: replay.reason, reasons: ['source-changed'], failureCode: 'source-changed' }
   }
 
-  const freeBytes = await deps.disk.freeBytes()
+  let freeBytes: number
+  try {
+    freeBytes = await deps.disk.freeBytes()
+  } catch (error) {
+    releaseSnapshotCaches(deps, snapshot)
+    throw error
+  }
   if (freeBytes < estimate.requiredBytes) {
+    releaseSnapshotCaches(deps, snapshot)
     return {
       ...base,
       action: 'refuse',
@@ -227,6 +272,9 @@ export const planBridgeMigration = async (deps: BridgeDeps): Promise<BridgePlan>
     }
   }
 
+  if (!retainForImmediateRun) {
+    releaseSnapshotCaches(deps, snapshot)
+  }
   return {
     ...base,
     action: replay.action === 'resume' ? 'resume' : 'migrate',
@@ -243,21 +291,24 @@ export const planBridgeMigration = async (deps: BridgeDeps): Promise<BridgePlan>
  * 「已完成」时返回 `noop` 且一个字节都不写；「拒绝」时抛 `BridgeRefusedError`（旧数据原样留着）；
  * 真正开始之后的失败抛 `BridgeFailedError`（已记 journal，可重试）。
  */
-export const runBridgeMigration = async (deps: BridgeDeps): Promise<BridgeRunResult> => {
+export const runBridgeMigration = async (deps: BridgeDeps, options: RunBridgeOptions = {}): Promise<BridgeRunResult> => {
   const read = await readBridgeJournal(deps.journalStore)
   if (read.kind === 'corrupt') {
+    releaseSnapshotCaches(deps, options.preflightSnapshot)
     throw new BridgeRefusedError('journal-corrupt', `journal 无法解析：${read.detail}（保留现场，不覆盖损坏文件）`)
   }
   let journal = read.kind === 'ok' ? read.journal : emptyBridgeJournal()
 
   const target = deps.target
   if (target === undefined) {
+    releaseSnapshotCaches(deps, options.preflightSnapshot)
     // 见 `planBridgeMigration` 的同名检查：没有搬运端就不许开始（否则「成功」是假的）。
     throw new BridgeRefusedError('apply-failed', '主库搬运端（TargetApplier）未接线：拒绝开始一次搬不进主库的迁移')
   }
 
-  const snapshot = await exportLegacySnapshot(deps)
+  const snapshot = options.preflightSnapshot ?? await exportLegacySnapshot(deps, { retainCanonicalTexts: true })
   if (snapshot.corruptAttachments.length > 0) {
+    releaseSnapshotCaches(deps, snapshot)
     const first = snapshot.corruptAttachments[0]
     throw new BridgeRefusedError(
       'attachment-corrupt',
@@ -267,6 +318,7 @@ export const runBridgeMigration = async (deps: BridgeDeps): Promise<BridgeRunRes
 
   const replay = bridgeReplayAction(journal, snapshot.sourceFingerprint)
   if (replay.action === 'done') {
+    releaseSnapshotCaches(deps, snapshot)
     const last = lastBridgeAttempt(journal)
     const at = deps.clock.now()
     return {
@@ -282,6 +334,7 @@ export const runBridgeMigration = async (deps: BridgeDeps): Promise<BridgeRunRes
     }
   }
   if (replay.action === 'stale') {
+    releaseSnapshotCaches(deps, snapshot)
     throw new BridgeRefusedError('source-changed', replay.reason)
   }
 
@@ -318,13 +371,50 @@ export const runBridgeMigration = async (deps: BridgeDeps): Promise<BridgeRunRes
     await writeBridgeJournal(deps.journalStore, journal)
   }
 
+  const exportSteps = Math.max(1, snapshot.stores.length)
+  const estimatedStagingBatches = Math.max(
+    1,
+    snapshot.stores.reduce((sum, s) => sum + Math.ceil(s.records.length / STAGING_BATCH_ROWS), 0) +
+      Math.ceil(snapshot.attachments.length / STAGING_BATCH_ROWS) +
+      ((snapshot.binaries?.length ?? 0) > 0 ? Math.ceil((snapshot.binaries?.length ?? 0) / STAGING_BATCH_ROWS) : 0) +
+      2,
+  )
+  const reconcileSteps = RECONCILE_CHECKS.length
+  let stageBatchesObserved = 0
+  const reportMigrating = (completedStageBatches: number, totalStageBatches: number, completedChecks: number): void => {
+    if (options.onMigratingProgress === undefined) return
+    const total = exportSteps + totalStageBatches + reconcileSteps
+    const done = Math.min(total, exportSteps + completedStageBatches + completedChecks)
+    try { options.onMigratingProgress(done, total) } catch { /* observer */ }
+  }
+
   try {
+    reportMigrating(0, estimatedStagingBatches, 0)
     await advance('staging', 'staging')
     const staged = await stageSnapshot(deps, snapshot, {
       verifySource: deps.source.hashOriginal !== undefined ? 'cached' : 'rehash',
+      ...(options.onMigratingProgress === undefined
+        ? {}
+        : {
+            onBatchStaged: (completed, total) => {
+              stageBatchesObserved = total
+              reportMigrating(completed, total, 0)
+            },
+          }),
     })
+    const finalStageBatches = Math.max(staged.batches, stageBatchesObserved, 1)
     await advance('verifying', 'verifying')
-    const report = await reconcileStaged(deps, snapshot)
+    const report = await reconcileStaged(
+      deps,
+      snapshot,
+      options.onMigratingProgress === undefined
+        ? {}
+        : {
+            onCheckCompleted: (completedChecks) => {
+              reportMigrating(finalStageBatches, finalStageBatches, completedChecks)
+            },
+          },
+    )
     if (!report.ok) {
       throw new Error(reconcileFailureMessage(report))
     }
@@ -372,6 +462,7 @@ export const runBridgeMigration = async (deps: BridgeDeps): Promise<BridgeRunRes
       endedAt: at,
     }
   } catch (error) {
+    releaseSnapshotCaches(deps, snapshot)
     const code = error instanceof BridgeRefusedError ? error.code : failureCodeFor(step)
     const failure: BridgeFailure = { code, message: messageOf(error), at: deps.clock.now() }
     try {

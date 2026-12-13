@@ -1,7 +1,7 @@
 import type { ReactElement } from 'react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { ScrollView, StyleSheet, View } from 'react-native'
-import { AppText, Button, Input, SETTINGS_FEEDBACK_IDS, useTokens, useUiTheme } from '@jingluo/ui-native'
+import { AppText, Button, Input, liquidGlassRimStyle, SETTINGS_FEEDBACK_IDS, useTokens, useUiTheme } from '@jingluo/ui-native'
 import { redact } from '../../shell/logging.js'
 import { recentBugDiagnostics } from '../../shell/recentBugDiagnostics.js'
 import {
@@ -192,13 +192,15 @@ export function FeedbackReportPanel(props: FeedbackReportPanelProps): ReactEleme
             style={[
               styles.previewBox,
               isLiquidGlass
-                ? {
-                    borderColor: isDark ? 'rgba(216, 230, 255, 0.16)' : 'rgba(15, 23, 42, 0.09)',
-                    backgroundColor: isDark ? 'rgba(255, 255, 255, 0.055)' : 'rgba(255, 255, 255, 0.72)',
-                    borderRadius: 14,
-                    padding: tokens.space.sm,
-                    gap: tokens.space.xs,
-                  }
+                ? [
+                    {
+                      backgroundColor: isDark ? 'rgba(255, 255, 255, 0.055)' : 'rgba(255, 255, 255, 0.90)',
+                      borderRadius: 16,
+                      padding: tokens.space.sm,
+                      gap: tokens.space.xs,
+                    },
+                    liquidGlassRimStyle(isDark, 'card'),
+                  ]
                 : {
                     borderColor: tokens.color.border,
                     backgroundColor: tokens.color.bgSunken,

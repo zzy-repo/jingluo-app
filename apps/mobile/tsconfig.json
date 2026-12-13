@@ -19,6 +19,7 @@
       // 且 ./settings 的入口是 SettingsDialogShell.tsx —— 通配拼出的是目录 `src/settings`，那里没有 index.ts。
       "@jingluo/ui-native/settings": ["../../packages/ui-native/src/settings/SettingsDialogShell.tsx"],
       "@jingluo/ui-native/update": ["../../packages/ui-native/src/update/index.ts"],
+      "@jingluo/ui-native/theme/readingPreference": ["../../packages/ui-native/src/theme/readingPreference.ts"],
       "@jingluo/ui-native/theme/themePreference": ["../../packages/ui-native/src/theme/themePreference.ts"],
       "@jingluo/ui-native/theme/uiThemePreference": ["../../packages/ui-native/src/theme/uiThemePreference.ts"],
       // Phase 6：design-tokens 建包。它的源码直接放在**包根**（没有 src/ 层），

@@ -68,7 +68,7 @@ export const en = {
   scrollToBottom: 'Back to bottom',
   scrollToBottomHasNew: 'Back to bottom (new content)',
   editMessage: 'Edit message',
-  editInput: 'Edit input',
+  editInput: 'Editing this message (sending will regenerate from here)',
   regenerate: 'Regenerate',
   continueGenerating: 'Continue',
   waitingForNetwork: 'Waiting for a network connection',

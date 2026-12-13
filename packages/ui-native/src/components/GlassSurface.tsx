@@ -1,9 +1,8 @@
 /**
- * 液态玻璃 3.0 材质容器抽象（Tier 3 AGSL 光滑弯月面透镜折射 → Tier 2 高透提饱和模糊 → Tier 1/Nested 单轮廓连续光泽叠层）：
+ * 液态玻璃 3.1 材质容器与单轮廓边缘折射原语（Tier 3 AGSL 光滑弯月面透镜折射 → Tier 2 高透提饱和模糊 → Tier 1/Nested 单轮廓边缘折射 + 连续光泽叠层）：
  *   - `@jingluo/ui-native` 保持零原生依赖，不引用模糊实现包、不比较平台身份字面量；
  *   - 当实时透镜（`liveBackdrop`）激活时一律关闭外层 RN 描边，将边框所有权唯一收口至实时层，彻底根除双层/错位边框环；
- *   - 同窗口局部浮层（如底部模型选择器）可通过 `GlassPopoverScope` + `GlassPopoverHost` 原地挂载在同一 Activity 窗口顶层，直享 Tier 3 AGSL 实时折射；
- *   - 独立系统窗口弹层（`surfaceScope="modal-window"`，配合外层 `elevation: 0` 与底层 18dp 硬件背景模糊）采用半透明冰霜晶体层 + 环境极光光泽；
+ *   - 嵌套控件、按钮、输入框与分组卡片统一通过 `liquidGlassRimStyle` 施加单外轮廓发丝封边 + Blink/Android `InsetBoxShadowDrawable` 原生内向弯月面折射亮边，100% 跟随组件自身 `borderRadius`，零双圈错位、零盒外裁切；
  *   - 紧凑胶囊与圆球控件一律采用 100% 满幅连续渐变光泽（`StyleSheet.absoluteFill` 严格跟随外轮廓裁剪），零半高内嵌胶囊与零错位横线。
  */
 import { createContext, Fragment, memo, useContext, useEffect, useMemo, useRef, useSyncExternalStore, type ReactNode } from 'react'
@@ -16,6 +15,127 @@ import { useTokens, useUiTheme } from '../theme/useTokens.js'
 
 export type GlassSurfaceScope = 'same-window' | 'modal-window' | 'nested'
 export type GlassControlSheenTone = 'clear' | 'tinted' | 'danger'
+export type LiquidGlassRimTone = 'control' | 'active' | 'card' | 'field' | 'danger'
+
+export interface LiquidGlassRimOptions {
+  readonly focused?: boolean
+  readonly borderWidth?: number
+  readonly borderColor?: string
+}
+
+/**
+ * 计算单轮廓内向边缘高光阴影串（对齐 liquidglass.onemorethink.dev 锐利发丝高光规范 + Android GPU 零软件模糊快路径）：
+ *   - 严格采用 `0`（0px）模糊半径的单层内向迎光亮边：在 React Native Android `InsetBoxShadowDrawable` 中
+ *     `convertedBlurRadius === 0f` 时 `shadowPaint.maskFilter` 保持 `null`，100% 走 Skia GPU 硬件双圆角路径，
+ *     彻底根除 `BlurMaskFilter` 触发的 CPU 软件掩码光栅化与 120Hz 滚动掉帧；
+ *   - 严格贴合宿主自身 `borderRadius`，零内缩偏移与零盒外溢出。
+ */
+export function liquidGlassInsetRimShadow(
+  dark: boolean,
+  tone: LiquidGlassRimTone = 'control',
+  focused = false,
+): string {
+  const focusRing = focused
+    ? (dark ? ', inset 0 0 0 1.4px rgba(255, 255, 255, 0.36)' : ', inset 0 0 0 1.4px rgba(0, 0, 0, 0.22)')
+    : ''
+  switch (tone) {
+    case 'active':
+      return (
+        (dark
+          ? 'inset 0 0.85px 0 rgba(255, 255, 255, 0.34)'
+          : 'inset 0 0.85px 0 rgba(255, 255, 255, 0.96)') +
+        focusRing
+      )
+    case 'card':
+      return (
+        (dark
+          ? 'inset 0 0.6px 0 rgba(255, 255, 255, 0.12)'
+          : 'inset 0 0.6px 0 rgba(255, 255, 255, 0.86)') +
+        focusRing
+      )
+    case 'field':
+      if (focused) {
+        return dark
+          ? 'inset 0 0 0 1.4px rgba(255, 255, 255, 0.34)'
+          : 'inset 0 0 0 1.4px rgba(0, 0, 0, 0.20)'
+      }
+      return dark
+        ? 'inset 0 0.65px 0 rgba(255, 255, 255, 0.15)'
+        : 'inset 0 0.65px 0 rgba(255, 255, 255, 0.88)'
+    case 'danger':
+      return (
+        (dark
+          ? 'inset 0 0.75px 0 rgba(255, 196, 196, 0.24)'
+          : 'inset 0 0.75px 0 rgba(255, 255, 255, 0.88)') +
+        (focused ? ', inset 0 0 0 1.4px rgba(242, 90, 90, 0.42)' : '')
+      )
+    case 'control':
+    default:
+      return (
+        (dark
+          ? 'inset 0 0.75px 0 rgba(255, 255, 255, 0.24)'
+          : 'inset 0 0.75px 0 rgba(255, 255, 255, 0.92)') +
+        focusRing
+      )
+  }
+}
+
+export function liquidGlassRimBorderColor(
+  dark: boolean,
+  tone: LiquidGlassRimTone = 'control',
+  focused = false,
+): string {
+  if (tone === 'danger') {
+    return dark ? 'rgba(242, 90, 90, 0.34)' : 'rgba(229, 57, 53, 0.24)'
+  }
+  if (focused) {
+    return dark ? 'rgba(255, 255, 255, 0.34)' : 'rgba(0, 0, 0, 0.22)'
+  }
+  switch (tone) {
+    case 'active':
+      return dark ? 'rgba(255, 255, 255, 0.24)' : 'rgba(0, 0, 0, 0.15)'
+    case 'card':
+      return dark ? 'rgba(255, 255, 255, 0.095)' : 'rgba(0, 0, 0, 0.055)'
+    case 'field':
+      return dark ? 'rgba(255, 255, 255, 0.13)' : 'rgba(0, 0, 0, 0.09)'
+    case 'control':
+    default:
+      return dark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(0, 0, 0, 0.095)'
+  }
+}
+
+const STATIC_RIM_CACHE = new Map<string, ViewStyle>()
+
+/**
+ * 统一扁平化液态玻璃边缘折射描边样式：
+ * 常态命中零分配静态缓存，直接附加在拥有 `borderRadius` 的按钮/芯片/圆球/输入框/卡片自身上。
+ */
+export function liquidGlassRimStyle(
+  dark: boolean,
+  tone: LiquidGlassRimTone = 'control',
+  options?: LiquidGlassRimOptions,
+): ViewStyle {
+  const focused = options?.focused === true
+  if (options?.borderWidth === undefined && options?.borderColor === undefined) {
+    const cacheKey = `${dark ? 'd' : 'l'}|${tone}|${focused ? '1' : '0'}`
+    const cached = STATIC_RIM_CACHE.get(cacheKey)
+    if (cached !== undefined) {
+      return cached
+    }
+    const created: ViewStyle = Object.freeze({
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: liquidGlassRimBorderColor(dark, tone, focused),
+      boxShadow: liquidGlassInsetRimShadow(dark, tone, focused),
+    })
+    STATIC_RIM_CACHE.set(cacheKey, created)
+    return created
+  }
+  return {
+    borderWidth: options.borderWidth ?? StyleSheet.hairlineWidth,
+    borderColor: options.borderColor ?? liquidGlassRimBorderColor(dark, tone, focused),
+    boxShadow: liquidGlassInsetRimShadow(dark, tone, focused),
+  }
+}
 
 export interface GlassControlSheenParams {
   readonly dark: boolean
@@ -51,7 +171,7 @@ export interface GlassHostAdapter {
   readonly renderBackdropLayer?: (params: GlassBackdropRenderParams) => ReactNode | null
   /** 由平台适配器提供 GPU 硬件抖动无色阶断层的环境流光底衬 */
   readonly renderAmbientBackdrop?: (dark: boolean) => ReactNode | null
-  /** 由平台适配器提供 100% 贴合控件单外轮廓的满幅连续垂直玻璃光泽（零内缩圆角错位） */
+  /** 由平台适配器提供 100% 贴合控件单外轮廓的满幅连续玻璃光泽（零内缩圆角错位） */
   readonly renderControlSheen?: (params: GlassControlSheenParams) => ReactNode | null
   /** 独立窗口模态对话框或底部面板打开时请求宿主对底层主视图施加渐进 GPU 背景模糊；返回清理释放函数 */
   readonly acquireModalBackdropBlur?: () => () => void
@@ -239,7 +359,7 @@ export interface GlassSurfaceProps {
    * 光学材质档位：
    *  - `'clear'`：高透低模糊强折射水晶（悬浮顶栏胶囊、分段水滴滑块、回底球）
    *  - `'regular'`：通透冰霜浮层（底部输入主舱、Toast、设置/抽屉面板）
-   *  - `'tinted'`：品牌宝石蓝着色玻璃（选中态功能芯片、主行动发送球）
+   *  - `'tinted'`：高对比中性高光玻璃（选中态功能芯片、主行动发送球）
    */
   readonly material?: GlassMaterial
   /**
@@ -360,13 +480,15 @@ export const GlassSurface = memo(function GlassSurface(props: GlassSurfaceProps)
           ? (props.tintColor ?? palette.tintedChipTint)
           : palette.tier1Bg)
 
+  const rimTone: LiquidGlassRimTone =
+    variant === 'dialog' || variant === 'popup' || variant === 'capsule'
+      ? 'card'
+      : material === 'tinted'
+        ? 'active'
+        : 'control'
+
   const uniformBorderColor =
-    props.borderColor ??
-    (material === 'tinted'
-      ? palette.tintedBorderHighlight
-      : isDark
-        ? 'rgba(255, 255, 255, 0.12)'
-        : 'rgba(0, 0, 0, 0.055)')
+    props.borderColor ?? liquidGlassRimBorderColor(isDark, rimTone)
 
   const topLeftHighlight = material === 'tinted' ? palette.tintedBorderHighlight : palette.borderTopHighlight
   const bottomRightHighlight = material === 'tinted' ? palette.tintedBorderHighlight : palette.borderBottomHighlight
@@ -429,14 +551,12 @@ export const GlassSurface = memo(function GlassSurface(props: GlassSurfaceProps)
   )
 
   // 单一轮廓描边铁律：当 `liveBackdrop !== null` 时，边框由 `liveBackdrop` 在 0px 外边界唯一绘制，
-  // 外层 `root` 一律 `borderWidth: 0`，彻底消灭 padding-box 内缩 1px 引发的双层错位白圈。
+  // 外层 `root` 一律 `borderWidth: 0`，彻底消灭 padding-box 内缩 1px 引发的双层错位白圈；
+  // 当 `liveBackdrop === null`（嵌套控件、弹层或 Tier 1 回退）时，外层 `root` 统一施加单轮廓边缘折射亮边。
   const borderStyle: ViewStyle =
     !bordered || liveBackdrop !== null
       ? NO_BORDER_STYLE
-      : {
-          borderWidth: StyleSheet.hairlineWidth,
-          borderColor: uniformBorderColor,
-        }
+      : liquidGlassRimStyle(isDark, rimTone, { borderColor: uniformBorderColor })
 
   const domFallbackBlur = domHost && liveBackdrop === null && isSheetOrPopup && !reducedMotion ? DOM_FALLBACK_BLUR_STYLE : null
 

@@ -2,6 +2,7 @@ package expo.modules.jingluonative
 
 import android.app.Activity
 import android.content.Context
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -60,9 +61,12 @@ object LegacyIdbWebViewReader {
         "(function(){try{var e=document.getElementById('status');return e===null||e===undefined?'':String(e.textContent);}catch(err){return '';}})()"
     private const val PROBE_INTERVAL_MS = 700L
     private const val LOAD_ERROR_GRACE_MS = 500L
-    private const val ACTIVITY_ATTACH_WAIT_MS = 1500L
+    private const val ACTIVITY_ATTACH_WAIT_MS = 5000L
     private const val ACTIVITY_ATTACH_POLL_MS = 50L
     private const val MIRROR_RETRY_MIN_REMAINING_MS = 2500L
+    // Non-zero alpha prevents HyperOS / ColorOS / OriginOS RenderThread from marking the 1x1 container invisible and throttling Chromium timers/IDB.
+    private const val MIN_VISIBLE_ALPHA = 0.01f
+    private const val STAGED_HARD_MAX_MS = 30 * 60_000L
 
     private val stageLock = Any()
     private val leaseHandler = Handler(Looper.getMainLooper())
@@ -173,6 +177,7 @@ object LegacyIdbWebViewReader {
         private val finished = AtomicBoolean(false)
         private val waitEnteredAt = SystemClock.elapsedRealtime()
         @Volatile private var startedAt = waitEnteredAt
+        @Volatile private var effectiveTimeoutMs = timeoutMs
         private var view: WebView? = null
         private var container: ViewGroup? = null
         private var keepScreenOnActivity: Activity? = null
@@ -212,7 +217,15 @@ object LegacyIdbWebViewReader {
         }
 
         private fun canAttemptCrossEngineMirror(): Boolean =
-            !mirrorAttempted && (timeoutMs - elapsed() > MIRROR_RETRY_MIN_REMAINING_MS)
+            !mirrorAttempted && (effectiveTimeoutMs - elapsed() > MIRROR_RETRY_MIN_REMAINING_MS)
+
+        private fun renewStagedDeadline() {
+            if (stage == null || finished.get()) return
+            val remainingHard = (STAGED_HARD_MAX_MS - elapsed()).coerceAtLeast(1000L)
+            val nextWindow = minOf(effectiveTimeoutMs, remainingHard)
+            handler.removeCallbacks(deadline)
+            handler.postDelayed(deadline, nextWindow)
+        }
 
         private fun isCrossEngineMissingPayload(payload: String): Boolean {
             if (!canAttemptCrossEngineMirror()) return false
@@ -283,12 +296,17 @@ object LegacyIdbWebViewReader {
 
         private fun launchWebView(hostActivity: Activity?) {
             if (finished.get()) return
-            startedAt = SystemClock.elapsedRealtime()
-            handler.postDelayed(deadline, timeoutMs)
+            val now = SystemClock.elapsedRealtime()
+            val waitedMs = (now - waitEnteredAt).coerceAtLeast(0L)
+            startedAt = now
+            // Deduct Activity wait time on bounded quick-reads so native teardown always finishes before the JS outer timeout releases the busy lock.
+            effectiveTimeoutMs = if (stage != null) timeoutMs else (timeoutMs - waitedMs).coerceAtLeast(1000L)
+            handler.postDelayed(deadline, effectiveTimeoutMs)
             val webView = try { createView(hostActivity) } catch (error: Throwable) {
                 finish(failure(CODE_WEBVIEW_UNAVAILABLE, "创建 WebView 失败：${describe(error)}")); return
             }
             view = webView
+            runCatching { webView.dispatchWindowVisibilityChanged(View.VISIBLE) }
             runCatching { webView.onResume() }
             runCatching { webView.resumeTimers() }
             try { webView.loadDataWithBaseURL(origin, html, "text/html", "UTF-8", null) }
@@ -309,6 +327,9 @@ object LegacyIdbWebViewReader {
             webView.isVerticalScrollBarEnabled = false; webView.isHorizontalScrollBarEnabled = false
             webView.isFocusable = false; webView.isFocusableInTouchMode = false; webView.isClickable = false
             webView.setBackgroundColor(0)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                runCatching { webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false) }
+            }
             webView.addJavascriptInterface(Bridge { onBridgeMessage(it) }, BRIDGE_NAME)
             webView.webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView, url: String?) {
@@ -351,7 +372,7 @@ object LegacyIdbWebViewReader {
                     }
                 }
                 val frame = FrameLayout(current).apply {
-                    alpha = 0f; visibility = View.VISIBLE; isClickable = false; isFocusable = false
+                    alpha = MIN_VISIBLE_ALPHA; visibility = View.VISIBLE; isClickable = false; isFocusable = false
                     keepScreenOn = true
                     importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
                     addView(webView, FrameLayout.LayoutParams(1, 1))
@@ -451,6 +472,7 @@ object LegacyIdbWebViewReader {
                 }
                 stage.append(index, payload.toByteArray(Charsets.UTF_8), maxBatchBytes)
                 stagedCount++; bytes += size; activeSpoolBytes = bytes
+                renewStagedDeadline()
                 return if (!streaming && stagedCount == expectedTotal) sealed(stage, expectedTotal, false) else true to null
             } catch (_: Exception) { return false to failure(CODE_PROTOCOL, "旧库暂存批次不完整或写入失败") }
         }

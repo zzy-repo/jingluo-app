@@ -19,8 +19,10 @@ export class ChatBackgroundError extends Error {
   }
 }
 
-type RasterMime = 'image/jpeg' | 'image/png'
+export type RasterMime = 'image/jpeg' | 'image/png'
 const matches = (bytes: Uint8Array, offset: number, values: readonly number[]) =>
+  offset >= 0 &&
+  offset + values.length <= bytes.length &&
   values.every((value, index) => bytes[offset + index] === value)
 
 export const backgroundMime = (bytes: Uint8Array): RasterMime => {
@@ -29,6 +31,30 @@ export const backgroundMime = (bytes: Uint8Array): RasterMime => {
   }
   if (bytes.length >= 8 && matches(bytes, 0, [255, 216, 255]) && matches(bytes, bytes.length - 2, [255, 217])) {
     return 'image/jpeg'
+  }
+  throw new ChatBackgroundError('invalid-image')
+}
+
+/**
+ * 原生选图解码前的魔数校验：允许标准 JPEG 及带尾部 XMP / Motion Photo 数据的相机实拍 JPEG、
+ * PNG、WebP、HEIF/HEIC/AVIF、GIF、BMP（交由 `ImageManipulator` 统一缩放并重编码为干净 JPEG），
+ * 同时拒绝任意非光栅图片字节。
+ */
+export const assertSupportedPickedImageBytes = (bytes: Uint8Array): void => {
+  const isPng =
+    bytes.length >= 33 && matches(bytes, 0, [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82])
+  const isJpeg = bytes.length >= 8 && matches(bytes, 0, [255, 216, 255])
+  const isWebp =
+    bytes.length >= 16 && matches(bytes, 0, [82, 73, 70, 70]) && matches(bytes, 8, [87, 69, 66, 80])
+  const isGif =
+    bytes.length >= 14 &&
+    matches(bytes, 0, [71, 73, 70, 56]) &&
+    (bytes[4] === 55 || bytes[4] === 57) &&
+    bytes[5] === 97
+  const isBmp = bytes.length >= 26 && matches(bytes, 0, [66, 77])
+  const isHeifFamily = bytes.length >= 16 && matches(bytes, 4, [102, 116, 121, 112])
+  if (isPng || isJpeg || isWebp || isGif || isBmp || isHeifFamily) {
+    return
   }
   throw new ChatBackgroundError('invalid-image')
 }

@@ -8,6 +8,7 @@ import type { RichCopyPayload } from './RichMessageBody.js'
 import { openExternalUrl } from './chatPlatformAdapter.js'
 import { compileMessageBlocks } from './whalefall/compileMessageBlocks.js'
 import { projectCachedPlatformNode } from './whalefall/platformProjectionCache.js'
+import { stripTrailingMarginBottom } from './whalefall/trimTrailingMargin.mjs'
 import { ControlledHtml } from './whalefall/controlled-html/ControlledHtml.js'
 import { computeContainBox } from './whalefall/fitLayoutMath.mjs'
 import { FullscreenZoomModal } from './whalefall/FullscreenZoomModal.js'
@@ -39,6 +40,7 @@ interface SurfaceSliceGroupProps {
   readonly widthReady: boolean
   readonly themeMode: 'light' | 'dark'
   readonly visible: boolean
+  readonly trimTrailingMargin: boolean
   readonly onCopy: (payload: RichCopyPayload) => void
   readonly onDownloadCode: (payload: { readonly fileName: string; readonly text: string }) => void
 }
@@ -68,6 +70,7 @@ const SurfaceSliceGroup = memo(function SurfaceSliceGroup({
   widthReady,
   themeMode,
   visible,
+  trimTrailingMargin,
   onCopy,
   onDownloadCode,
 }: SurfaceSliceGroupProps): ReactNode {
@@ -92,15 +95,21 @@ const SurfaceSliceGroup = memo(function SurfaceSliceGroup({
   } | null>(null)
   const latestBlocksRef = useRef(blocks)
   latestBlocksRef.current = blocks
+  const bodyFontWeight = tokens.type.body.fontWeight
+  const bodyFontKey = `${tokens.type.body.fontSize}|${tokens.type.body.lineHeight}|${String(bodyFontWeight ?? '')}`
+  const isRenderingRef = useRef(false)
+  isRenderingRef.current = true
   const latestEnvRef = useRef({
     themeMode,
     widthPx: contentWidth,
     fontScale: 1,
+    bodyFontWeight,
   })
   latestEnvRef.current = {
     themeMode,
     widthPx: contentWidth,
     fontScale: 1,
+    bodyFontWeight,
   }
 
   const copyTextHandler = useCallback(
@@ -221,7 +230,9 @@ const SurfaceSliceGroup = memo(function SurfaceSliceGroup({
     const { handle, source } = activeBundle
     sourceRef.current = source
     const unsubscribe = handle.subscribe(() => {
-      setRenderVersion(handle.getRenderVersion())
+      if (!isRenderingRef.current) {
+        setRenderVersion(handle.getRenderVersion())
+      }
     })
     if (recreated) {
       setRenderVersion((version) => version + 1)
@@ -241,15 +252,43 @@ const SurfaceSliceGroup = memo(function SurfaceSliceGroup({
     }
   }, [documentId, createSurfaceBundle])
 
-  useLayoutEffect(() => {
-    const activeBundle = bundleRef.current
-    if (activeBundle === null || activeBundle.documentId !== documentId) return
-    const { handle, source } = activeBundle
-    handle.setViewportWidth(contentWidth)
-    handle.updateProps({
-      documentKey: source.key,
+  const appliedSurfaceOptionsRef = useRef<{
+    handle: unknown
+    contentWidth: number
+    surfaceTheme: unknown
+    fontSize: number
+    lineHeight: number
+  }>({
+    handle: null,
+    contentWidth: -1,
+    surfaceTheme: null,
+    fontSize: -1,
+    lineHeight: -1,
+  })
+
+  const syncSurfaceOptionsNow = () => {
+    const active = bundleRef.current
+    if (active === null || active.documentId !== documentId) return
+    const applied = appliedSurfaceOptionsRef.current
+    if (
+      applied.handle === active.handle &&
+      applied.contentWidth === contentWidth &&
+      applied.surfaceTheme === surfaceTheme &&
+      applied.fontSize === tokens.type.body.fontSize &&
+      applied.lineHeight === tokens.type.body.lineHeight
+    ) {
+      return
+    }
+    applied.handle = active.handle
+    applied.contentWidth = contentWidth
+    applied.surfaceTheme = surfaceTheme
+    applied.fontSize = tokens.type.body.fontSize
+    applied.lineHeight = tokens.type.body.lineHeight
+    active.handle.setViewportWidth(contentWidth)
+    active.handle.updateProps({
+      documentKey: active.source.key,
       epoch: 'epoch-1',
-      source,
+      source: active.source,
       options: {
         theme: surfaceTheme,
         fontSize: tokens.type.body.fontSize,
@@ -263,7 +302,15 @@ const SurfaceSliceGroup = memo(function SurfaceSliceGroup({
       },
       onEvent: () => {},
     })
-  }, [documentId, contentWidth, surfaceTheme, tokens.type.body.fontSize, tokens.type.body.lineHeight])
+  }
+
+  // 在读取 renderSliceItem / 写入 rowCache 之前同步推送最新主题与字号，杜绝首帧把旧配色写入新主题缓存槽导致黑白字死锁
+  syncSurfaceOptionsNow()
+
+  useLayoutEffect(() => {
+    isRenderingRef.current = false
+    syncSurfaceOptionsNow()
+  })
 
   const committedSourceRef = useRef<ReturnType<typeof createMessageDocumentSource> | null>(null)
   useEffect(() => {
@@ -320,6 +367,7 @@ const SurfaceSliceGroup = memo(function SurfaceSliceGroup({
       graphicsRuntime
         ? {
             ...primitives,
+            __themeKey: `${themeMode}|${bodyFontKey}`,
             renderChatGraphic: (candidate: Record<string, any>) =>
               React.createElement(ChatGraphic, {
                 key: candidate.nodeId,
@@ -342,8 +390,8 @@ const SurfaceSliceGroup = memo(function SurfaceSliceGroup({
                 onDownloadCode,
               }),
           }
-        : primitives,
-    [primitives, graphicsRuntime, visible, widthReady, copyTextHandler, onDownloadCode],
+        : { ...primitives, __themeKey: `${themeMode}|${bodyFontKey}` },
+    [primitives, graphicsRuntime, visible, widthReady, copyTextHandler, onDownloadCode, themeMode, bodyFontKey],
   )
 
   const projectionOptions = useMemo(
@@ -356,6 +404,7 @@ const SurfaceSliceGroup = memo(function SurfaceSliceGroup({
     rowPrimitives: unknown
     contentWidth: number
     surfaceTheme: unknown
+    bodyFontKey: string
     visible: boolean
     entries: Map<string, { block: Record<string, unknown>; sliceCount: number; rows: readonly ReactNode[] }>
   }>({
@@ -363,11 +412,15 @@ const SurfaceSliceGroup = memo(function SurfaceSliceGroup({
     rowPrimitives: null,
     contentWidth: -1,
     surfaceTheme: null,
+    bodyFontKey: '',
     visible: false,
     entries: new Map(),
   })
 
-  if (handle === null || rawHandle === null) return null
+  if (handle === null || rawHandle === null) {
+    isRenderingRef.current = false
+    return null
+  }
 
   const rowCache = blockRowsCacheRef.current
   if (
@@ -375,12 +428,14 @@ const SurfaceSliceGroup = memo(function SurfaceSliceGroup({
     rowCache.rowPrimitives !== rowPrimitives ||
     rowCache.contentWidth !== contentWidth ||
     rowCache.surfaceTheme !== surfaceTheme ||
+    rowCache.bodyFontKey !== bodyFontKey ||
     rowCache.visible !== visible
   ) {
     rowCache.handle = handle
     rowCache.rowPrimitives = rowPrimitives
     rowCache.contentWidth = contentWidth
     rowCache.surfaceTheme = surfaceTheme
+    rowCache.bodyFontKey = bodyFontKey
     rowCache.visible = visible
     rowCache.entries.clear()
   }
@@ -408,10 +463,12 @@ const SurfaceSliceGroup = memo(function SurfaceSliceGroup({
   const renderedRows: ReactNode[] = []
   for (let b = 0; b < blockIds.length; b += 1) {
     const blockId = blockIds[b]!
+    const isTrimmedTailBlock = trimTrailingMargin && b === blockIds.length - 1
     const inputBlock = inputBlockById.get(blockId)
     const blockSlices = slicesByBlockId.get(blockId)
     const sliceCount = blockSlices?.length ?? 0
-    const cachedBlockRows = inputBlock !== undefined ? rowCache.entries.get(blockId) : undefined
+    const cachedBlockRows =
+      !isTrimmedTailBlock && inputBlock !== undefined ? rowCache.entries.get(blockId) : undefined
     if (
       cachedBlockRows !== undefined &&
       cachedBlockRows.block === inputBlock &&
@@ -430,8 +487,10 @@ const SurfaceSliceGroup = memo(function SurfaceSliceGroup({
         const sliceItem = blockSlices[s]!
         const sliceNode = rawHandle.renderSliceItem(sliceItem.sliceId, projectionOptions)
         if (sliceNode !== null && sliceNode !== undefined) {
+          const targetNode =
+            isTrimmedTailBlock && s === sliceCount - 1 ? stripTrailingMarginBottom(sliceNode) : sliceNode
           blockRows.push(
-            <View key={sliceItem.sliceId}>{projectCachedPlatformNode(sliceNode, rowPrimitives)}</View>,
+            <View key={sliceItem.sliceId}>{projectCachedPlatformNode(targetNode, rowPrimitives)}</View>,
           )
         }
       }
@@ -441,12 +500,13 @@ const SurfaceSliceGroup = memo(function SurfaceSliceGroup({
           ? rawHandle.renderBlockItem(blockId, projectionOptions)
           : handle.getBlockNode(blockId)
       if (viewNode !== null && viewNode !== undefined) {
+        const targetNode = isTrimmedTailBlock ? stripTrailingMarginBottom(viewNode) : viewNode
         blockRows.push(
-          <View key={blockId}>{projectCachedPlatformNode(viewNode, rowPrimitives)}</View>,
+          <View key={blockId}>{projectCachedPlatformNode(targetNode, rowPrimitives)}</View>,
         )
       }
     }
-    if (inputBlock !== undefined && blockRows.length > 0) {
+    if (!isTrimmedTailBlock && inputBlock !== undefined && blockRows.length > 0) {
       rowCache.entries.set(blockId, { block: inputBlock, sliceCount, rows: blockRows })
     }
     for (let r = 0; r < blockRows.length; r += 1) {
@@ -454,6 +514,7 @@ const SurfaceSliceGroup = memo(function SurfaceSliceGroup({
     }
   }
 
+  isRenderingRef.current = false
   return <View style={styles.surfaceGroup}>{renderedRows}</View>
 })
 
@@ -632,6 +693,7 @@ export const WhaleFallRichBody = memo(function WhaleFallRichBody({
             widthReady={measuredWidth > 0 || (typeof initialContentWidth === 'number' && initialContentWidth > 0)}
             themeMode={themeMode}
             visible={visible}
+            trimTrailingMargin={sectionIndex === compiled.sections.length - 1}
             onCopy={onCopy}
             onDownloadCode={onDownloadCode}
           />

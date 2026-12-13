@@ -1,4 +1,4 @@
-import { planEdit } from '../../../services/chat/pure/chatPlans.js'
+import { planEdit, type SendFile } from '../../../services/chat/pure/chatPlans.js'
 import type { Session } from '../../../services/contracts/chat.js'
 import { chatFail, type ChatResult } from '../domain/result.js'
 import { loadSessionOrFail } from './loadSession.js'
@@ -19,6 +19,7 @@ export const editRound = (
     session?: Session
     messageId: string
     content: string
+    files?: readonly SendFile[]
     streamRoundId?: string
     billingRoundId?: string
     attempt?: number
@@ -41,7 +42,7 @@ export const editRound = (
     if (cancel.cancelled) {
       return chatFail('chat-round-stopped', '修改提问在准备阶段已被停止', input.sessionId)
     }
-    const plan = planEdit(baseSession, input.messageId, input.content, ports.plan)
+    const plan = planEdit(baseSession, input.messageId, input.content, ports.plan, input.files)
     if (!plan) {
       return chatFail(
         'chat-round-not-allowed',

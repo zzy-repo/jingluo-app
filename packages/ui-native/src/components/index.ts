@@ -4,6 +4,9 @@ export {
   GlassPopoverScope,
   GlassProvider,
   GlassSurface,
+  liquidGlassInsetRimShadow,
+  liquidGlassRimBorderColor,
+  liquidGlassRimStyle,
   useGlassHost,
   useGlassAmbientBackdrop,
   useGlassControlSheen,
@@ -19,6 +22,8 @@ export {
   type GlassSurfaceProps,
   type GlassSurfaceScope,
   type GlassViewportInsets,
+  type LiquidGlassRimOptions,
+  type LiquidGlassRimTone,
 } from './GlassSurface.js'
 export { Button, type ButtonProps, type ButtonVariant } from './Button.js'
 // 纯图标按钮：三档 28/36/44，对齐旧版 IconButton.module.css:52-65。
@@ -48,7 +53,7 @@ export {
 } from './ChatModeSwitch.js'
 // WP-F：base 组的三个浮层 + 图片预览（旧版 `src/components/base/{Menu,Select,Tooltip,ImagePreview}`）
 export { Menu, type MenuOption, type MenuProps } from './Menu.js'
-export { Select, type SelectOption, type SelectProps } from './Select.js'
+export { computeSelectPlacement, Select, type SelectOption, type SelectProps } from './Select.js'
 export { Tooltip, type TooltipPlacement, type TooltipProps } from './Tooltip.js'
 export { ImagePreview, type ImagePreviewProps } from './ImagePreview.js'
 // 软键盘占高（Android edge-to-edge 下贴底浮层顶到键盘上沿用）

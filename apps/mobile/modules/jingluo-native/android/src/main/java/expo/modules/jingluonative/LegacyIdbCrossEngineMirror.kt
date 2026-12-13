@@ -47,17 +47,19 @@ internal object LegacyIdbCrossEngineMirror {
         }
     }
 
-    fun originTokenOf(origin: String): String? = try {
-        val uri = URI(origin)
-        val scheme = uri.scheme?.lowercase(Locale.US) ?: return null
-        val host = uri.host?.lowercase(Locale.US) ?: return null
-        if (scheme != "https" && scheme != "http") return null
-        val defaultPort = if (scheme == "https") 443 else 80
-        val rawPort = uri.port
-        val encodedPort = if (rawPort <= 0 || rawPort == defaultPort) 0 else rawPort
-        "${scheme}_${host}_${encodedPort}"
-    } catch (_: Exception) {
-        null
+    fun originTokenOf(origin: String): String? {
+        return try {
+            val uri = URI(origin)
+            val scheme = uri.scheme?.lowercase(Locale.US) ?: return null
+            val host = uri.host?.lowercase(Locale.US) ?: return null
+            if (scheme != "https" && scheme != "http") return null
+            val defaultPort = if (scheme == "https") 443 else 80
+            val rawPort = uri.port
+            val encodedPort = if (rawPort <= 0 || rawPort == defaultPort) 0 else rawPort
+            "${scheme}_${host}_${encodedPort}"
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun isStrictlyInsideSandbox(target: File, canonicalDataPrefix: String): Boolean = try {
