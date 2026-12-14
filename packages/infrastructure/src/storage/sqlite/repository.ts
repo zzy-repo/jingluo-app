@@ -26,6 +26,7 @@ import type {
   SessionRepositoryWithFiles,
   StoredFile,
 } from '../sessionRepository.js'
+import { queryRowsByInClause, runMultiRowInsert } from './batchStatements.js'
 import { isSqliteError, runInTransaction } from './driver.js'
 import { createIndexedHistorySearch } from './historySearch.js'
 import type { SqlParams, SqlRow, SqlValue, SqliteDriverPort, SqliteTransactionScope } from './driver.js'
@@ -81,8 +82,10 @@ export type SqliteSessionRepository<
   loadStartupSessionSample(requestedId?: string): Promise<TSummary[]>
   loadSessionMeta(sessionId: string): Promise<{ readonly title: string; readonly pinnedAt?: number } | undefined>
   loadInterruptedReplySessionIds(): Promise<readonly string[]>
+  loadSessionsBatch(ids: readonly string[]): Promise<Map<string, TSession>>
   saveRoundChanges(session: TSession, replyId: string, previous?: TSession, guard?: () => boolean): Promise<void>
   saveSession(session: TSession, files?: readonly StoredFile[] | (() => boolean), guard?: () => boolean): Promise<void>
+  saveSessionsBatch(sessions: readonly TSession[]): Promise<void>
   updateSelectedChild(sessionId: string, parentId: string | null, childId: string, activeTipId: string | null): Promise<void>
   readonly searchHistory: ReturnType<typeof createIndexedHistorySearch>
 }
@@ -246,6 +249,7 @@ export const publishFileObject = async (
   binding: ContentStoreBinding | undefined,
   label: string,
   options?: Parameters<ContentAddressedStorePort['putObject']>[2],
+  knownSha256?: string,
 ): Promise<PublishedFileObject> => {
   if (binding === undefined) {
     const digest = hasher ?? sha256Hex
@@ -266,7 +270,7 @@ export const publishFileObject = async (
       `${label} 落盘长度 ${receipt.byteLength} 与源 ${bytes.byteLength} 不一致：拒绝登记一份已被改过的原件`,
     )
   }
-  if (hasher !== undefined) {
+  if (hasher !== undefined && (knownSha256 === undefined || knownSha256 !== receipt.sha256)) {
     const sha256 = await hasher(bytes)
     if (sha256.length !== 64) {
       throw new StorageIntegrityError(`${label} 的 sha256 长度 ${sha256.length}，期望 64`)
@@ -538,16 +542,18 @@ export const createSqliteSessionRepository = <
   // 只读查询也走端口（真机上 SELECT 同样是连接上的语句）；写操作一律在事务里。
   const readScope: SqliteTransactionScope = driver
 
+  const prepareInScope = (scope: SqliteTransactionScope, sql: string) => scope.prepare(sql)
+
   const all = async (scope: SqliteTransactionScope, sql: string, params: SqlParams = []): Promise<SqlRow[]> => {
-    const statement = await scope.prepare(sql)
+    const statement = await prepareInScope(scope, sql)
     return await statement.all(params)
   }
   const get = async (scope: SqliteTransactionScope, sql: string, params: SqlParams = []): Promise<SqlRow | undefined> => {
-    const statement = await scope.prepare(sql)
+    const statement = await prepareInScope(scope, sql)
     return await statement.get(params)
   }
   const run = async (scope: SqliteTransactionScope, sql: string, params: SqlParams = []): Promise<void> => {
-    const statement = await scope.prepare(sql)
+    const statement = await prepareInScope(scope, sql)
     await statement.run(params)
   }
 
@@ -557,13 +563,37 @@ export const createSqliteSessionRepository = <
     else current.push(part)
   }
 
-  // Stay below SQLite's portable bind-variable limit and use the same SQL on every driver.
+  const isCursorWindowOverflow = (error: unknown): boolean => {
+    const msg = error instanceof Error ? error.message : String(error)
+    return /CursorWindow|SQLiteBlobTooBig|Row too big|too big to fit/i.test(msg)
+  }
+
+  // Stay below SQLite's portable bind-variable limit and Android's 2 MiB CursorWindow ceiling.
   const loadByKeys = async (scope: SqliteTransactionScope, sql: string, keys: readonly string[], order = ''): Promise<SqlRow[]> => {
     const rows: SqlRow[] = []
-    for (let offset = 0; offset < keys.length; offset += 256) {
-      const batch = keys.slice(offset, offset + 256)
-      const batchRows = await all(scope, `${sql} IN (${batch.map(() => '?').join(', ')})${order}`, batch)
-      for (const row of batchRows) rows.push(row)
+    const defaultPage = keys.length > 600 ? 64 : 256
+    for (let offset = 0; offset < keys.length; offset += defaultPage) {
+      const batch = keys.slice(offset, offset + defaultPage)
+      try {
+        const batchRows = await all(scope, `${sql} IN (${batch.map(() => '?').join(', ')})${order}`, batch)
+        for (const row of batchRows) rows.push(row)
+      } catch (error) {
+        if (!isCursorWindowOverflow(error) || batch.length <= 1) throw error
+        const subPage = 16
+        for (let sub = 0; sub < batch.length; sub += subPage) {
+          const subBatch = batch.slice(sub, sub + subPage)
+          try {
+            const subRows = await all(scope, `${sql} IN (${subBatch.map(() => '?').join(', ')})${order}`, subBatch)
+            for (const row of subRows) rows.push(row)
+          } catch (subErr) {
+            if (!isCursorWindowOverflow(subErr) || subBatch.length <= 1) throw subErr
+            for (const singleKey of subBatch) {
+              const singleRows = await all(scope, `${sql} IN (?)${order}`, [singleKey])
+              for (const row of singleRows) rows.push(row)
+            }
+          }
+        }
+      }
     }
     return rows
   }
@@ -645,8 +675,47 @@ export const createSqliteSessionRepository = <
     return messages
   }
 
-  const hydrateSession = async (scope: SqliteTransactionScope, envelope: Record<string, unknown>, sessionId: string): Promise<TSession> => {
-    const rows = await all(scope, 'SELECT id, schema_version, payload FROM messages WHERE session_id = ? ORDER BY ordinal ASC', [sessionId])
+  const fetchSessionMessageRowsPaged = async (scope: SqliteTransactionScope, sessionId: string, pageSize = 64): Promise<SqlRow[]> => {
+    const rows: SqlRow[] = []
+    let minOrdinal = 0
+    for (;;) {
+      let page: SqlRow[]
+      try {
+        page = await all(
+          scope,
+          `SELECT id, ordinal, schema_version, payload FROM messages WHERE session_id = ? AND ordinal >= ? ORDER BY ordinal ASC LIMIT ${pageSize}`,
+          [sessionId, minOrdinal],
+        )
+      } catch (error) {
+        if (!isCursorWindowOverflow(error) || pageSize <= 1) throw error
+        return await fetchSessionMessageRowsPaged(scope, sessionId, Math.max(1, Math.floor(pageSize / 4)))
+      }
+      if (page.length === 0) break
+      for (const item of page) rows.push(item)
+      if (page.length < pageSize) break
+      const lastOrdinal = asInteger(page[page.length - 1]!.ordinal, 'messages.ordinal')
+      minOrdinal = lastOrdinal + 1
+    }
+    return rows
+  }
+
+  const hydrateSession = async (
+    scope: SqliteTransactionScope,
+    envelope: Record<string, unknown>,
+    sessionId: string,
+    knownMessageCount?: number,
+  ): Promise<TSession> => {
+    let rows: SqlRow[]
+    if (knownMessageCount !== undefined && knownMessageCount > 600) {
+      rows = await fetchSessionMessageRowsPaged(scope, sessionId, 64)
+    } else {
+      try {
+        rows = await all(scope, 'SELECT id, schema_version, payload FROM messages WHERE session_id = ? ORDER BY ordinal ASC', [sessionId])
+      } catch (error) {
+        if (!isCursorWindowOverflow(error)) throw error
+        rows = await fetchSessionMessageRowsPaged(scope, sessionId, 32)
+      }
+    }
     const messages = await hydrateMessageRows(scope, sessionId, rows)
     return { ...envelope, messages } as unknown as TSession
   }
@@ -695,6 +764,7 @@ export const createSqliteSessionRepository = <
         const anyMessage = await get(scope, 'SELECT id FROM messages WHERE session_id = ? LIMIT 1', [sessionId])
         if (anyMessage !== undefined) tip = undefined
       }
+      let fallbackBeforeMessageId = beforeMessageId
       if (typeof tip === 'string' || tip === null) {
         let key = tip === null ? null : messageKeyOf(sessionId, tip)
         let child: unknown = null
@@ -703,11 +773,13 @@ export const createSqliteSessionRepository = <
           try { cursor = JSON.parse(beforeMessageId) } catch { return undefined }
           if (!Array.isArray(cursor) || cursor.length !== 2 || cursor[0] !== tip || typeof cursor[1] !== 'string') return undefined
           child = cursor[1]
+          fallbackBeforeMessageId = cursor[1]
           const boundary = await get(scope, 'SELECT parent_key FROM messages WHERE message_key = ?', [messageKeyOf(sessionId, cursor[1])])
           if (boundary === undefined) return undefined
           key = typeof boundary.parent_key === 'string' ? boundary.parent_key : null
         }
         const rows: SqlRow[] = []
+        let fastPathValid = true
         if (key !== null) {
           // 真机 SQLite 走单条 WITH RECURSIVE CTE 一次取回整页（40 次往返 → 1 次）；
           // memoryDriver 不支持递归 CTE，捕获 sql-unsupported 后回落逐跳查询。
@@ -732,28 +804,42 @@ export const createSqliteSessionRepository = <
             if (!isSqliteError(error, 'sql-unsupported')) throw error
           }
           if (cteRows !== null) {
-            if (cteRows.length === 0) return undefined
-            for (const message of cteRows) {
-              if (message.session_id !== sessionId || (message.selected_child_id ?? null) !== child) return undefined
-              rows.push(message)
-              child = message.id
-              key = typeof message.parent_key === 'string' ? message.parent_key : null
+            if (cteRows.length === 0) {
+              fastPathValid = false
+            } else {
+              for (const message of cteRows) {
+                if (message.session_id !== sessionId || (message.selected_child_id ?? null) !== child) {
+                  fastPathValid = false
+                  break
+                }
+                rows.push(message)
+                child = message.id
+                key = typeof message.parent_key === 'string' ? message.parent_key : null
+              }
+              if (fastPathValid && rows.length < limit && key !== null) {
+                fastPathValid = false
+              }
             }
-            if (rows.length < limit && key !== null) return undefined
           } else {
             while (key !== null && rows.length < limit) {
               const message = await get(scope,
                 'SELECT id, session_id, parent_key, selected_child_id, schema_version, payload FROM messages WHERE message_key = ?', [key])
-              if (message === undefined || message.session_id !== sessionId || (message.selected_child_id ?? null) !== child) return undefined
+              if (message === undefined || message.session_id !== sessionId || (message.selected_child_id ?? null) !== child) {
+                fastPathValid = false
+                break
+              }
               rows.push(message)
               child = message.id
               key = typeof message.parent_key === 'string' ? message.parent_key : null
             }
           }
         }
-        const boundary = key === null ? null : JSON.stringify([tip, rows.at(-1)?.id])
-        const messages = await hydrateMessageRows(scope, sessionId, rows.reverse())
-        return { sessionId, title: envelope.title, messages, beforeMessageId: boundary }
+        if (fastPathValid) {
+          const boundary = key === null ? null : JSON.stringify([tip, rows.at(-1)?.id])
+          const messages = await hydrateMessageRows(scope, sessionId, rows.reverse())
+          return { sessionId, title: envelope.title, messages, beforeMessageId: boundary }
+        }
+        // 快路径链中出现历史指针漂移时回落全树投影自愈（带合法 cursor[1] 游标同样继续回落，不阻断上滑翻页）。
       }
       // Older stores or truncated tips fall back to full tree projection, healing missing selected_child_id links along the active path.
       const metadata = await all(scope, 'SELECT id, message_key, parent_key, selected_child_id FROM messages WHERE session_id = ? ORDER BY ordinal ASC', [sessionId])
@@ -786,7 +872,7 @@ export const createSqliteSessionRepository = <
         (envelope.rootMessageId === null && metadata.length > 0 && !sessionId.startsWith('deepseek-share-'))
       ) {
         let id: SqlValue | undefined =
-          typeof envelope.rootMessageId === 'string'
+          typeof envelope.rootMessageId === 'string' && allIds.has(envelope.rootMessageId)
             ? envelope.rootMessageId
             : (metadata.find((item) => item.parent_key === null)?.id ?? metadata[0]?.id)
         while (typeof id === 'string' && id.length > 0) {
@@ -795,7 +881,7 @@ export const createSqliteSessionRepository = <
           byId.delete(id)
           path.push(message)
           let nextId = message.selected_child_id
-          if (typeof nextId === 'string' && nextId.length > 0 && !allIds.has(nextId)) {
+          if (typeof nextId === 'string' && nextId.length > 0 && (!allIds.has(nextId) || !byId.has(nextId))) {
             const healed = resolveFallbackChildId(asText(message.message_key, 'messages.message_key'))
             if (healed !== null) {
               healedSelections.set(id, healed)
@@ -809,7 +895,7 @@ export const createSqliteSessionRepository = <
       } else if (envelope.rootMessageId !== null || metadata.length > 0) {
         return undefined
       }
-      const end = beforeMessageId === undefined ? path.length : path.findIndex((message) => message.id === beforeMessageId)
+      const end = fallbackBeforeMessageId === undefined ? path.length : path.findIndex((message) => message.id === fallbackBeforeMessageId)
       if (end < 0) return undefined
       const start = Math.max(0, end - limit)
       const page = path.slice(start, end)
@@ -826,18 +912,169 @@ export const createSqliteSessionRepository = <
           message.selectedChildId = healed
         }
       }
-      return { sessionId, title: envelope.title, messages, beforeMessageId: start > 0 ? asText(page[0]?.id, 'messages.id') : null }
+      const nextCursor =
+        start > 0
+          ? typeof tip === 'string'
+            ? JSON.stringify([tip, asText(page[0]?.id, 'messages.id')])
+            : asText(page[0]?.id, 'messages.id')
+          : null
+      return { sessionId, title: envelope.title, messages, beforeMessageId: nextCursor }
     })
   }
 
   const loadSession = async (id: string): Promise<TSession | undefined> => {
-    const row = await get(readScope, 'SELECT schema_version, payload FROM sessions WHERE id = ?', [id])
+    const row = await get(readScope, 'SELECT message_count, schema_version, payload FROM sessions WHERE id = ?', [id])
     if (row === undefined) {
       return undefined
     }
     assertSupportedSchemaVersion('sessions', asInteger(row.schema_version, 'sessions.schema_version'))
+    const msgCount = typeof row.message_count === 'number' ? row.message_count : undefined
     const envelope = parseJsonObject(asText(row.payload, 'sessions.payload'), `会话 ${id}`)
-    return await hydrateSession(readScope, withoutHistoryTip(envelope), id)
+    return await hydrateSession(readScope, withoutHistoryTip(envelope), id, msgCount)
+  }
+
+  const loadSessionsBatch = async (ids: readonly string[]): Promise<Map<string, TSession>> => {
+    const uniqueIds: string[] = []
+    const seen = new Set<string>()
+    for (const id of ids) {
+      if (typeof id === 'string' && id.length > 0 && !seen.has(id)) {
+        seen.add(id)
+        uniqueIds.push(id)
+      }
+    }
+    const out = new Map<string, TSession>()
+    if (uniqueIds.length === 0) return out
+    if (uniqueIds.length === 1) {
+      const single = await loadSession(uniqueIds[0] as string)
+      if (single !== undefined) out.set(uniqueIds[0] as string, single)
+      return out
+    }
+    const sessionRows = await queryRowsByInClause(readScope, 'SELECT id, message_count, schema_version, payload FROM sessions WHERE id', uniqueIds)
+    if (sessionRows.length === 0) return out
+    const envelopesById = new Map<string, Record<string, unknown>>()
+    const largeSessionIds = new Set<string>()
+    for (const row of sessionRows) {
+      const id = asText(row.id, 'sessions.id')
+      assertSupportedSchemaVersion('sessions', asInteger(row.schema_version, 'sessions.schema_version'))
+      const msgCount = typeof row.message_count === 'number' ? row.message_count : 0
+      const env = withoutHistoryTip(parseJsonObject(asText(row.payload, 'sessions.payload'), `会话 ${id}`))
+      if (msgCount > 128) {
+        largeSessionIds.add(id)
+        out.set(id, await hydrateSession(readScope, env, id, msgCount))
+      } else {
+        envelopesById.set(id, env)
+      }
+    }
+    const presentIds = uniqueIds.filter((id) => envelopesById.has(id) && !largeSessionIds.has(id))
+    if (presentIds.length === 0) return out
+    const allMessageRows = await queryRowsByInClause(
+      readScope,
+      'SELECT session_id, id, ordinal, schema_version, payload FROM messages WHERE session_id',
+      presentIds,
+    )
+    const msgRowsBySession = new Map<string, SqlRow[]>()
+    for (const row of allMessageRows) {
+      const sid = asText(row.session_id, 'messages.session_id')
+      const list = msgRowsBySession.get(sid)
+      if (list === undefined) msgRowsBySession.set(sid, [row])
+      else list.push(row)
+    }
+    type DecodedMsg = { readonly key: string; readonly message: Record<string, unknown>; readonly splitField: 'blocks' | 'files' | null }
+    const decodedBySession = new Map<string, DecodedMsg[]>()
+    const allBlockKeys: string[] = []
+    const allFileKeysSet = new Set<string>()
+    const sessionIdsWithFileMessages: string[] = []
+    for (const sid of presentIds) {
+      const rowsForSession = msgRowsBySession.get(sid) ?? []
+      rowsForSession.sort((a, b) => asInteger(a.ordinal, 'messages.ordinal') - asInteger(b.ordinal, 'messages.ordinal'))
+      let hasFileMsg = false
+      const decodedList: DecodedMsg[] = rowsForSession.map((row) => {
+        assertSupportedSchemaVersion('messages', asInteger(row.schema_version, 'messages.schema_version'))
+        const mid = asText(row.id, 'messages.id')
+        const message = parseJsonObject(asText(row.payload, 'messages.payload'), `消息 ${mid}`)
+        const splitField = splitFieldOfRole(message.role)
+        const key = messageKeyOf(sid, mid)
+        if (splitField === 'blocks') allBlockKeys.push(key)
+        else if (splitField === 'files') {
+          allFileKeysSet.add(key)
+          hasFileMsg = true
+        }
+        return { key, message, splitField }
+      })
+      if (hasFileMsg) sessionIdsWithFileMessages.push(sid)
+      decodedBySession.set(sid, decodedList)
+    }
+    const blocksByKey = new Map<string, unknown[]>()
+    if (allBlockKeys.length > 0) {
+      const blockRows = await queryRowsByInClause(
+        readScope,
+        'SELECT message_key, payload, schema_version FROM message_blocks WHERE message_key',
+        allBlockKeys,
+        ' ORDER BY ordinal ASC',
+      )
+      for (const row of blockRows) {
+        const key = asText(row.message_key, 'message_blocks.message_key')
+        assertSupportedSchemaVersion('message_blocks', asInteger(row.schema_version, 'message_blocks.schema_version'))
+        addMessagePart(blocksByKey, key, parseJsonObject(asText(row.payload, 'message_blocks.payload'), `消息 ${key} 的块`))
+      }
+    }
+    const filesByKey = new Map<string, unknown[]>()
+    if (sessionIdsWithFileMessages.length > 0) {
+      const rawRefs = await loadByKeys(
+        readScope,
+        'SELECT message_key, attachment_id, ordinal FROM message_attachments WHERE session_id',
+        sessionIdsWithFileMessages,
+      )
+      const filteredRefs = rawRefs.filter((ref) => typeof ref.message_key === 'string' && allFileKeysSet.has(ref.message_key))
+      if (filteredRefs.length > 0) {
+        filteredRefs.sort((a, b) => {
+          const ka = asText(a.message_key, 'message_attachments.message_key')
+          const kb = asText(b.message_key, 'message_attachments.message_key')
+          if (ka !== kb) return ka < kb ? -1 : 1
+          return asInteger(a.ordinal, 'message_attachments.ordinal') - asInteger(b.ordinal, 'message_attachments.ordinal')
+        })
+        const attachedKeys = [...new Set(filteredRefs.map((ref) => asText(ref.message_key, 'message_attachments.message_key')))]
+        const slots = await loadByKeys(readScope, 'SELECT message_key, ordinal, parser_version FROM message_attachment_versions WHERE message_key', attachedKeys)
+        const versions = new Map<string, Map<number, string>>()
+        for (const slot of slots) {
+          const key = asText(slot.message_key, 'message_attachment_versions.message_key')
+          const versionsByOrdinal = versions.get(key) ?? new Map<number, string>()
+          versionsByOrdinal.set(asInteger(slot.ordinal, 'message_attachment_versions.ordinal'), asText(slot.parser_version, 'message_attachment_versions.parser_version'))
+          versions.set(key, versionsByOrdinal)
+        }
+        const attachmentIds = [...new Set(filteredRefs.map((ref) => asText(ref.attachment_id, 'message_attachments.attachment_id')))]
+        const metaRows = await loadByKeys(readScope, 'SELECT id, payload, schema_version FROM attachment_meta WHERE id', attachmentIds)
+        const metaById = new Map(metaRows.map((row) => [asText(row.id, 'attachment_meta.id'), row]))
+        for (const ref of filteredRefs) {
+          const key = asText(ref.message_key, 'message_attachments.message_key')
+          const attachmentId = asText(ref.attachment_id, 'message_attachments.attachment_id')
+          const row = metaById.get(attachmentId)
+          if (row === undefined) {
+            throw new StorageIntegrityError(`消息 ${key} 引用的附件 ${attachmentId} 没有元数据行`)
+          }
+          assertSupportedSchemaVersion('attachment_meta', asInteger(row.schema_version, 'attachment_meta.schema_version'))
+          const file = parseJsonObject(asText(row.payload, 'attachment_meta.payload'), `附件 ${attachmentId}`)
+          if (file.isImage === undefined) {
+            file.isImage = typeof file.mimeType === 'string' && file.mimeType.startsWith('image/')
+          }
+          const version = versions.get(key)?.get(asInteger(ref.ordinal, 'message_attachments.ordinal'))
+          if (version !== undefined) file.parserVersion = version
+          addMessagePart(filesByKey, key, file)
+        }
+      }
+    }
+    for (const sid of presentIds) {
+      const envelope = envelopesById.get(sid)
+      const decodedList = decodedBySession.get(sid) ?? []
+      if (envelope === undefined) continue
+      const messages = decodedList.map(({ key, message, splitField }) => {
+        if (splitField === 'blocks') message.blocks = blocksByKey.get(key) ?? []
+        if (splitField === 'files') message.files = filesByKey.get(key) ?? []
+        return message
+      })
+      out.set(sid, { ...envelope, messages } as unknown as TSession)
+    }
+    return out
   }
 
   // 同进程写入始终保持 messages.role / status 列与 payload 严格一致；仅在仓储实例首次查询时做一次
@@ -1420,7 +1657,9 @@ export const createSqliteSessionRepository = <
         assertSupportedSchemaVersion('sessions', asInteger(stored.schema_version, 'sessions.schema_version'))
         const count = asInteger(stored.message_count, 'sessions.message_count')
         const envelope = parseJsonObject(asText(stored.payload, 'sessions.payload'), `会话 ${sessionId}`)
-        if (baseline !== undefined && (count !== baseline.messages.length || envelope.rootMessageId !== baseline.rootMessageId)) throw new StorageIntegrityError('增量落盘时会话结构已变化')
+        const storedRoot = typeof envelope.rootMessageId === 'string' ? envelope.rootMessageId : null
+        const baselineRoot = typeof baseline?.rootMessageId === 'string' ? baseline.rootMessageId : null
+        if (baseline !== undefined && (count !== baseline.messages.length || storedRoot !== baselineRoot)) throw new StorageIntegrityError('增量落盘时会话结构已变化')
         if (baseline !== undefined) envelope.rootMessageId = raw.rootMessageId
         projectHistoryTip(envelope, messages)
         envelope.updatedAt = Math.max(asInteger(envelope.updatedAt as SqlValue | undefined, 'sessions.updatedAt'), asInteger(raw.updatedAt as SqlValue | undefined, 'sessions.updatedAt'))
@@ -1465,7 +1704,9 @@ export const createSqliteSessionRepository = <
       const count = asInteger(stored.message_count, 'sessions.message_count')
       const envelope = parseJsonObject(asText(stored.payload, 'sessions.payload'), `会话 ${sessionId}`)
       if (baseline !== undefined) {
-        if (count !== baseline.messages.length || envelope.rootMessageId !== baseline.rootMessageId) {
+        const storedRoot = typeof envelope.rootMessageId === 'string' ? envelope.rootMessageId : null
+        const baselineRoot = typeof baseline.rootMessageId === 'string' ? baseline.rootMessageId : null
+        if (count !== baseline.messages.length || storedRoot !== baselineRoot) {
           throw new StorageIntegrityError('增量落盘时会话结构已变化')
         }
         envelope.rootMessageId = raw.rootMessageId
@@ -1509,6 +1750,335 @@ export const createSqliteSessionRepository = <
     })
   }
 
+  const selectExistingColumnValues = async (
+    scope: SqliteTransactionScope,
+    table: string,
+    column: string,
+    keys: readonly string[],
+  ): Promise<Set<string>> => {
+    const found = new Set<string>()
+    if (keys.length === 0) return found
+    if (keys.length === 1) {
+      const row = await get(scope, `SELECT ${column} FROM ${table} WHERE ${column} = ?`, [keys[0] as string])
+      if (row !== undefined && typeof row[column] === 'string') {
+        found.add(row[column] as string)
+      }
+      return found
+    }
+    if (keys.length > 512) {
+      const anyRow = await get(scope, `SELECT ${column} FROM ${table} LIMIT 1`)
+      if (anyRow === undefined) {
+        return found
+      }
+    }
+    const rows = await queryRowsByInClause(scope, `SELECT ${column} FROM ${table} WHERE ${column}`, keys)
+    for (const row of rows) {
+      if (typeof row[column] === 'string') {
+        found.add(row[column] as string)
+      }
+    }
+    return found
+  }
+
+  type PreparedFreshBatch = {
+    readonly sessionIds: string[]
+    readonly sessionRows: SqlValue[][]
+    readonly allMessageKeys: string[]
+    readonly messageRows: SqlValue[][]
+    readonly blockRows: SqlValue[][]
+    readonly attachmentRefRows: SqlValue[][]
+    readonly attachmentVersionRows: SqlValue[][]
+    readonly referencedMeta: Map<string, Record<string, unknown>>
+    readonly messageCounts: number[]
+  }
+
+  const prepareFreshBatchRows = (sessions: readonly TSession[], checkKeySeparator: boolean): PreparedFreshBatch => {
+    const sessionIds: string[] = []
+    const seenSessionIds = new Set<string>()
+    const sessionRows: SqlValue[][] = []
+    const allMessageKeys: string[] = []
+    const seenMessageKeys = new Set<string>()
+    const messageRows: SqlValue[][] = []
+    const blockRows: SqlValue[][] = []
+    const attachmentRefRows: SqlValue[][] = []
+    const attachmentVersionRows: SqlValue[][] = []
+    const referencedMeta = new Map<string, Record<string, unknown>>()
+    const referencedMetaJson = new Map<string, string>()
+    const messageCounts: number[] = []
+
+    for (const session of sessions) {
+      const raw = session as unknown as Record<string, unknown>
+      const sessionId = asText(raw.id as SqlValue | undefined, 'sessions.id')
+      if (sessionId.length === 0) {
+        throw new StorageIntegrityError('会话 id 不能为空')
+      }
+      if (seenSessionIds.has(sessionId)) {
+        throw new StorageIntegrityError('只增导入拒绝写入现有会话或由会话写入原件')
+      }
+      seenSessionIds.add(sessionId)
+      const rawMessages = raw.messages
+      if (!Array.isArray(rawMessages)) {
+        throw new StorageIntegrityError(`会话 ${sessionId} 的 messages 不是数组`)
+      }
+      const messageObjs = rawMessages.map((message, idx) => asObject(message, `会话 ${sessionId} 的第 ${idx} 条消息`))
+      const envelope: Record<string, unknown> = { ...raw }
+      delete envelope.messages
+      projectHistoryTip(envelope, messageObjs)
+
+      const title = asText(envelope.title as SqlValue | undefined, 'sessions.title')
+      const createdAt = asInteger(envelope.createdAt as SqlValue | undefined, 'sessions.createdAt')
+      const updatedAt = asInteger(envelope.updatedAt as SqlValue | undefined, 'sessions.updatedAt')
+      const pinnedCol = pinnedAtColumn(envelope.pinnedAt, 'sessions.pinnedAt')
+      const rootMessageId = typeof envelope.rootMessageId === 'string' ? envelope.rootMessageId : null
+      const branch = branchColumnsOf(envelope.branchOf)
+
+      sessionIds.push(sessionId)
+      messageCounts.push(messageObjs.length)
+      sessionRows.push([
+        sessionId,
+        title,
+        createdAt,
+        updatedAt,
+        pinnedCol,
+        rootMessageId,
+        branch.sessionId,
+        branch.messageId,
+        messageObjs.length,
+        sessionsVersion,
+        jsonText(envelope),
+      ])
+
+      for (let ordinal = 0; ordinal < messageObjs.length; ordinal += 1) {
+        const message = messageObjs[ordinal] as Record<string, unknown>
+        const id = asText(message.id as SqlValue | undefined, `第 ${ordinal} 条消息 id`)
+        const role = message.role
+        if (role !== 'user' && role !== 'assistant') {
+          throw new StorageIntegrityError(`消息 ${id} 的 role=${String(role)}，只支持 user / assistant`)
+        }
+        if (checkKeySeparator && (sessionId.includes(MESSAGE_KEY_SEPARATOR) || id.includes(MESSAGE_KEY_SEPARATOR))) {
+          throw new StorageIntegrityError('导入消息键与本地记录冲突')
+        }
+        const messageKey = messageKeyOf(sessionId, id)
+        if (seenMessageKeys.has(messageKey)) {
+          throw new StorageIntegrityError('导入消息键与本地记录冲突')
+        }
+        seenMessageKeys.add(messageKey)
+        allMessageKeys.push(messageKey)
+
+        const msgCreatedAt = asInteger(message.createdAt as SqlValue | undefined, `消息 ${id} 的 createdAt`)
+        const parentKey = typeof message.parentId === 'string' ? messageKeyOf(sessionId, message.parentId) : null
+        const selectedChildId = typeof message.selectedChildId === 'string' ? message.selectedChildId : null
+
+        let content: string | null = null
+        let status: string | null = null
+        let blocks: unknown[] = []
+        if (role === 'user') {
+          content = asText(message.content as SqlValue | undefined, `消息 ${id} 的 content`)
+        } else {
+          status = asText(message.status as SqlValue | undefined, `消息 ${id} 的 status`)
+          if (!Array.isArray(message.blocks)) {
+            throw new StorageIntegrityError(`助手消息 ${id} 缺少 blocks 数组`)
+          }
+          blocks = message.blocks
+        }
+
+        const splitField = splitFieldOfRole(role)
+        const rest: Record<string, unknown> = {}
+        for (const [key, value] of Object.entries(message)) {
+          if (key !== splitField) rest[key] = value
+        }
+
+        messageRows.push([
+          messageKey,
+          id,
+          sessionId,
+          ordinal,
+          role,
+          parentKey,
+          selectedChildId,
+          msgCreatedAt,
+          content,
+          status,
+          blocks.length,
+          messagesVersion,
+          jsonText(rest),
+        ])
+
+        for (let blockOrdinal = 0; blockOrdinal < blocks.length; blockOrdinal += 1) {
+          const block = asObject(blocks[blockOrdinal], `消息 ${id} 的第 ${blockOrdinal} 个内容块`)
+          const kind = asText(block.type as SqlValue | undefined, `消息 ${id} 第 ${blockOrdinal} 个块的 type`)
+          blockRows.push([messageKey, blockOrdinal, kind, blocksVersion, jsonText(block)])
+        }
+
+        if (role === 'user') {
+          if (!Array.isArray(message.files)) {
+            throw new StorageIntegrityError(`用户消息 ${id} 缺少 files 数组`)
+          }
+          const filesList = message.files
+          for (let fileOrdinal = 0; fileOrdinal < filesList.length; fileOrdinal += 1) {
+            const attachment = asObject(filesList[fileOrdinal], `消息 ${id} 的第 ${fileOrdinal} 个附件`)
+            const attachmentId = asText(attachment.id as SqlValue | undefined, `消息 ${id} 第 ${fileOrdinal} 个附件 id`)
+            const { parserVersion: rawParserVersion, ...metaAttachment } = attachment
+            const fileParserVersion = typeof rawParserVersion === 'string' && rawParserVersion !== '' ? rawParserVersion : undefined
+            const serialized = jsonText(metaAttachment)
+            const prevSerialized = referencedMetaJson.get(attachmentId)
+            if (prevSerialized === undefined) {
+              referencedMeta.set(attachmentId, metaAttachment)
+              referencedMetaJson.set(attachmentId, serialized)
+            } else if (prevSerialized !== serialized) {
+              throw new StorageIntegrityError(`附件 ${attachmentId} 在同一次保存里出现了不一致的元数据`)
+            }
+            attachmentRefRows.push([sessionId, messageKey, fileOrdinal, attachmentId])
+            if (fileParserVersion !== undefined) {
+              attachmentVersionRows.push([messageKey, fileOrdinal, fileParserVersion, attachmentVersionsVersion])
+            }
+          }
+        }
+      }
+    }
+    return {
+      sessionIds,
+      sessionRows,
+      allMessageKeys,
+      messageRows,
+      blockRows,
+      attachmentRefRows,
+      attachmentVersionRows,
+      referencedMeta,
+      messageCounts,
+    }
+  }
+
+  const flushPreparedFreshBatch = async (scope: SqliteTransactionScope, batch: PreparedFreshBatch): Promise<void> => {
+    await runMultiRowInsert(
+      scope,
+      'INSERT INTO sessions (id, title, created_at, updated_at, pinned_at, root_message_id, branch_of_session_id, branch_of_message_id, message_count, schema_version, payload) VALUES',
+      11,
+      batch.sessionRows,
+    )
+    await runMultiRowInsert(
+      scope,
+      'INSERT INTO messages (message_key, id, session_id, ordinal, role, parent_key, selected_child_id, created_at, content, status, blocks_count, schema_version, payload) VALUES',
+      13,
+      batch.messageRows,
+    )
+    await runMultiRowInsert(
+      scope,
+      'INSERT INTO message_blocks (message_key, ordinal, kind, schema_version, payload) VALUES',
+      5,
+      batch.blockRows,
+    )
+    await runMultiRowInsert(
+      scope,
+      'INSERT INTO message_attachments (session_id, message_key, ordinal, attachment_id) VALUES',
+      4,
+      batch.attachmentRefRows,
+    )
+    await runMultiRowInsert(
+      scope,
+      'INSERT INTO message_attachment_versions (message_key, ordinal, parser_version, schema_version) VALUES',
+      4,
+      batch.attachmentVersionRows,
+    )
+  }
+
+  const writeAppendSessionsInScope = async (scope: SqliteTransactionScope, sessions: readonly TSession[]): Promise<void> => {
+    if (sessions.length === 0) return
+    const batch = prepareFreshBatchRows(sessions, true)
+    const existingSessions = await selectExistingColumnValues(scope, 'sessions', 'id', batch.sessionIds)
+    if (existingSessions.size > 0) {
+      throw new StorageIntegrityError('只增导入拒绝写入现有会话或由会话写入原件')
+    }
+    if (batch.allMessageKeys.length > 0) {
+      for (const table of ['messages', 'message_blocks', 'message_attachments', 'message_attachment_versions'] as const) {
+        const hit = await selectExistingColumnValues(scope, table, 'message_key', batch.allMessageKeys)
+        if (hit.size > 0) {
+          throw new StorageIntegrityError('导入消息键与本地记录冲突')
+        }
+      }
+    }
+    if (batch.referencedMeta.size > 0) {
+      const refIds = [...batch.referencedMeta.keys()]
+      const existingMeta = await selectExistingColumnValues(scope, 'attachment_meta', 'id', refIds)
+      if (existingMeta.size < refIds.length) {
+        throw new StorageIntegrityError('导入消息引用了未经登记的附件')
+      }
+    }
+    await flushPreparedFreshBatch(scope, batch)
+    if (options.onSaveProgress !== undefined && sessions.length === 1) {
+      const count = batch.messageCounts[0] ?? 0
+      if (count > 0) {
+        await options.onSaveProgress(count, count)
+      }
+    }
+  }
+
+  const writeOverwriteSessionInScope = async (
+    scope: SqliteTransactionScope,
+    sessionId: string,
+    rawMessages: readonly unknown[],
+    envelope: Record<string, unknown>,
+    files: readonly StoredFile[],
+  ): Promise<void> => {
+    const provided = await readProvidedFiles(files)
+    const publishedFiles = new Map<string, PublishedFileObject>()
+    for (const [attachmentId, payload] of provided.entries()) {
+      publishedFiles.set(
+        attachmentId,
+        await publishFileObject(payload.bytes, hasher, objects, `附件 ${attachmentId} 的原件`),
+      )
+    }
+
+    const existing = await get(scope, 'SELECT schema_version FROM sessions WHERE id = ?', [sessionId])
+    if (existing !== undefined) {
+      assertSupportedSchemaVersion('sessions', asInteger(existing.schema_version, 'sessions.schema_version'))
+    }
+    const previousRefs = await collectReferencedIds(scope, sessionId)
+    const referenced = new Map<string, Record<string, unknown>>()
+
+    await prepareMessageOrdinals(scope, sessionId, rawMessages)
+    await writeSessionsRow(scope, sessionId, envelope, rawMessages.length)
+    for (let ordinal = 0; ordinal < rawMessages.length; ordinal += 1) {
+      const message = asObject(rawMessages[ordinal], `会话 ${sessionId} 的第 ${ordinal} 条消息`)
+      await writeMessage(scope, sessionId, ordinal, message, referenced)
+      if (options.onSaveProgress !== undefined) {
+        await options.onSaveProgress(ordinal + 1, rawMessages.length)
+      }
+    }
+
+    for (const attachmentId of referenced.keys()) {
+      const payload = provided.get(attachmentId)
+      if (payload !== undefined) {
+        const published = publishedFiles.get(attachmentId)
+        if (published === undefined) {
+          throw new StorageIntegrityError(`附件 ${attachmentId} 没有落盘结果（saveSession 内部状态不一致）`)
+        }
+        await writeFileObject(scope, attachmentId, payload, published)
+      }
+    }
+    for (const attachmentId of provided.keys()) {
+      if (referenced.has(attachmentId)) {
+        continue
+      }
+      const meta = await get(scope, 'SELECT id FROM attachment_meta WHERE id = ?', [attachmentId])
+      if (meta === undefined) {
+        throw new StorageIntegrityError(
+          `附件 ${attachmentId} 传了字节但会话里没有引用它，且库里没有元数据行（无法建立 file_objects 外键）`,
+        )
+      }
+      const payload = provided.get(attachmentId)
+      if (payload !== undefined) {
+        const published = publishedFiles.get(attachmentId)
+        if (published === undefined) {
+          throw new StorageIntegrityError(`附件 ${attachmentId} 没有落盘结果（saveSession 内部状态不一致）`)
+        }
+        await writeFileObject(scope, attachmentId, payload, published)
+      }
+    }
+
+    await dropUnreferencedAttachments(scope, previousRefs, new Set(referenced.keys()))
+  }
+
   const saveSession = async (
     session: TSession,
     filesOrGuard: readonly StoredFile[] | (() => boolean) = [],
@@ -1529,82 +2099,129 @@ export const createSqliteSessionRepository = <
     delete envelope.messages
     projectHistoryTip(envelope, rawMessages.map((message) => asObject(message, `会话 ${sessionId} 的消息`)))
 
-    // 事务在这里同步开（`runInTransaction` 在调用瞬间就拿到串行队列的位次），
-    // 这样「谁先发起谁先写」是可复现的（合同 LWW-* 系列就是钉这个顺序）。
     await guardedTransaction(effectiveGuard, async (scope) => {
-      if (options.appendOnly === true && (files.length !== 0 ||
-        await get(scope, 'SELECT id FROM sessions WHERE id = ?', [sessionId]) !== undefined)) {
-        throw new StorageIntegrityError('只增导入拒绝写入现有会话或由会话写入原件')
+      if (options.appendOnly === true) {
+        if (files.length !== 0) {
+          throw new StorageIntegrityError('只增导入拒绝写入现有会话或由会话写入原件')
+        }
+        await writeAppendSessionsInScope(scope, [session])
+        return
       }
-      const provided = await readProvidedFiles(files)
+      await writeOverwriteSessionInScope(scope, sessionId, rawMessages, envelope, files)
+    })
+  }
 
-      // P0-02：原件先落盘（内容寻址仓 + 回读校验），再写引用。
-      // 为什么放在事务**内**而不是事务之前：`runInTransaction` 在调用瞬间取队列位次，
-      // 这个位次就是本仓储 last-write-wins 语义的一部分；把 Blob 读取/落盘挪到事务外会改变
-      // 「谁先发起谁先写」的可复现性。代价是文件 IO 期间持有写事务（真机上会挡住别的写者），
-      // 换来的是**引用与对象不会错位**：事务回滚最多留一个孤儿对象（GC 回收），绝不会留下
-      // 指向不存在文件的行。
-      const publishedFiles = new Map<string, PublishedFileObject>()
-      for (const [attachmentId, payload] of provided.entries()) {
-        publishedFiles.set(
-          attachmentId,
-          await publishFileObject(payload.bytes, hasher, objects, `附件 ${attachmentId} 的原件`),
+  const upsertAttachmentMetaBatchInScope = async (
+    scope: SqliteTransactionScope,
+    referencedMeta: ReadonlyMap<string, Record<string, unknown>>,
+  ): Promise<void> => {
+    if (referencedMeta.size === 0) return
+    const ids = [...referencedMeta.keys()]
+    const existingRows = await loadByKeys(scope, 'SELECT id, payload FROM attachment_meta WHERE id', ids)
+    const existingPayloadById = new Map<string, SqlValue | undefined>(
+      existingRows.map((row) => [asText(row.id, 'attachment_meta.id'), row.payload]),
+    )
+    const insertRows: SqlValue[][] = []
+    for (const [attachmentId, attachment] of referencedMeta.entries()) {
+      const name = typeof attachment.name === 'string' ? attachment.name : ''
+      const size = typeof attachment.size === 'number' && attachment.size >= 0 ? attachment.size : 0
+      const isImage = attachment.isImage === true ? 1 : 0
+      const mimeType = typeof attachment.mimeType === 'string' ? attachment.mimeType : ''
+      const serverId = typeof attachment.serverId === 'string' ? attachment.serverId : null
+      const hasExisting = existingPayloadById.has(attachmentId)
+      const carriedSha256 = hasExisting ? registeredSha256Of(existingPayloadById.get(attachmentId)) : undefined
+      const payload = jsonText(
+        carriedSha256 !== undefined && typeof attachment.sha256 !== 'string'
+          ? { ...attachment, sha256: carriedSha256 }
+          : attachment,
+      )
+      if (!hasExisting) {
+        insertRows.push([attachmentId, name, size, isImage, mimeType, serverId, attachmentsVersion, payload])
+      } else {
+        await run(
+          scope,
+          `UPDATE attachment_meta
+              SET name = ?, size = ?, is_image = ?, mime_type = ?, server_id = ?, schema_version = ?, payload = ?
+            WHERE id = ?`,
+          [name, size, isImage, mimeType, serverId, attachmentsVersion, payload, attachmentId],
         )
       }
+    }
+    if (insertRows.length > 0) {
+      await runMultiRowInsert(
+        scope,
+        'INSERT INTO attachment_meta (id, name, size, is_image, mime_type, server_id, schema_version, payload) VALUES',
+        8,
+        insertRows,
+      )
+    }
+  }
 
-      const existing = await get(scope, 'SELECT schema_version FROM sessions WHERE id = ?', [sessionId])
-      if (existing !== undefined) {
-        // 库里那份是更高版本写的：拒绝覆盖（否则会把新版本数据静默改写成旧语义）。
-        assertSupportedSchemaVersion('sessions', asInteger(existing.schema_version, 'sessions.schema_version'))
+  const saveSessionsBatch = async (sessions: readonly TSession[]): Promise<void> => {
+    if (sessions.length === 0) return
+    await runInTransaction(driver, async (scope) => {
+      if (options.appendOnly === true) {
+        await writeAppendSessionsInScope(scope, sessions)
+        return
       }
-      const previousRefs = await collectReferencedIds(scope, sessionId)
-      const referenced = new Map<string, Record<string, unknown>>()
-
-      await prepareMessageOrdinals(scope, sessionId, rawMessages)
-      await writeSessionsRow(scope, sessionId, envelope, rawMessages.length)
-      for (let ordinal = 0; ordinal < rawMessages.length; ordinal += 1) {
-        const message = asObject(rawMessages[ordinal], `会话 ${sessionId} 的第 ${ordinal} 条消息`)
-        await writeMessage(scope, sessionId, ordinal, message, referenced)
-        if (options.onSaveProgress !== undefined) {
-          await options.onSaveProgress(ordinal + 1, rawMessages.length)
-        }
-      }
-
-      // 元数据在写引用时已经落库（见 writeMessage）；这里只补原件字节。
-      for (const attachmentId of referenced.keys()) {
-        const payload = provided.get(attachmentId)
-        if (payload !== undefined) {
-          const published = publishedFiles.get(attachmentId)
-          if (published === undefined) {
-            throw new StorageIntegrityError(`附件 ${attachmentId} 没有落盘结果（saveSession 内部状态不一致）`)
-          }
-          await writeFileObject(scope, attachmentId, payload, published)
-        }
-      }
-      // 传了字节、但会话里没有引用它的附件：`file_objects` 的外键要求元数据行先存在，
-      // 而没有元数据的原件本身也读不出来（`loadFile` 只认 attachment_id）。
-      // 静默丢字节比报错更危险 —— 直接拒绝，让调用方先写会话再补字节。
-      for (const attachmentId of provided.keys()) {
-        if (referenced.has(attachmentId)) {
-          continue
-        }
-        const meta = await get(scope, 'SELECT id FROM attachment_meta WHERE id = ?', [attachmentId])
-        if (meta === undefined) {
-          throw new StorageIntegrityError(
-            `附件 ${attachmentId} 传了字节但会话里没有引用它，且库里没有元数据行（无法建立 file_objects 外键）`,
-          )
-        }
-        const payload = provided.get(attachmentId)
-        if (payload !== undefined) {
-          const published = publishedFiles.get(attachmentId)
-          if (published === undefined) {
-            throw new StorageIntegrityError(`附件 ${attachmentId} 没有落盘结果（saveSession 内部状态不一致）`)
-          }
-          await writeFileObject(scope, attachmentId, payload, published)
+      const candidateIds: string[] = []
+      const seenInBatch = new Set<string>()
+      const duplicateInBatch = new Set<string>()
+      for (const session of sessions) {
+        const raw = session as unknown as Record<string, unknown>
+        const sid = asText(raw.id as SqlValue | undefined, 'sessions.id')
+        if (sid.length === 0) throw new StorageIntegrityError('会话 id 不能为空')
+        if (seenInBatch.has(sid)) duplicateInBatch.add(sid)
+        else {
+          seenInBatch.add(sid)
+          candidateIds.push(sid)
         }
       }
-
-      await dropUnreferencedAttachments(scope, previousRefs, new Set(referenced.keys()))
+      const existingInSessions = await selectExistingColumnValues(scope, 'sessions', 'id', candidateIds)
+      const existingInMessages = await selectExistingColumnValues(scope, 'messages', 'session_id', candidateIds)
+      const existingInRefs = await selectExistingColumnValues(scope, 'message_attachments', 'session_id', candidateIds)
+      const freshCandidates: TSession[] = []
+      const overwriteCandidates: TSession[] = []
+      for (const session of sessions) {
+        const raw = session as unknown as Record<string, unknown>
+        const sid = raw.id as string
+        const msgs = raw.messages
+        const hasUniqueMsgIds =
+          Array.isArray(msgs) &&
+          new Set(
+            msgs
+              .map((m) => (typeof m === 'object' && m !== null ? (m as Record<string, unknown>).id : undefined))
+              .filter((mid): mid is string => typeof mid === 'string' && mid.length > 0),
+          ).size === msgs.length
+        if (
+          hasUniqueMsgIds &&
+          !duplicateInBatch.has(sid) &&
+          !existingInSessions.has(sid) &&
+          !existingInMessages.has(sid) &&
+          !existingInRefs.has(sid)
+        ) {
+          freshCandidates.push(session)
+        } else {
+          overwriteCandidates.push(session)
+        }
+      }
+      if (freshCandidates.length > 0) {
+        const batch = prepareFreshBatchRows(freshCandidates, false)
+        await upsertAttachmentMetaBatchInScope(scope, batch.referencedMeta)
+        await flushPreparedFreshBatch(scope, batch)
+      }
+      for (const session of overwriteCandidates) {
+        const raw = session as unknown as Record<string, unknown>
+        const sessionId = asText(raw.id as SqlValue | undefined, 'sessions.id')
+        const rawMessages = raw.messages
+        if (!Array.isArray(rawMessages)) {
+          throw new StorageIntegrityError(`会话 ${sessionId} 的 messages 不是数组`)
+        }
+        const envelope: Record<string, unknown> = { ...raw }
+        delete envelope.messages
+        projectHistoryTip(envelope, rawMessages.map((message) => asObject(message, `会话 ${sessionId} 的消息`)))
+        await writeOverwriteSessionInScope(scope, sessionId, rawMessages, envelope, [])
+      }
     })
   }
 
@@ -1838,7 +2455,9 @@ export const createSqliteSessionRepository = <
     searchHistory: createIndexedHistorySearch(driver),
     loadRecentHistoryPage,
     loadSession,
+    loadSessionsBatch,
     saveSession,
+    saveSessionsBatch,
     saveRoundChanges,
     pinSession,
     updateSelectedChild,

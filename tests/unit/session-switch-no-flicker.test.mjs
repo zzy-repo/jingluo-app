@@ -265,11 +265,23 @@ test('anti-flicker & seamless top integration structural gates hold across Workb
     '从侧边栏进入设置后退出必须回到原侧边栏，严禁在 useFocusEffect 中强行关闭侧边栏',
   )
 
-  // 4) Inline ControlledHtml & ChatGraphic WebViews use software layer texture to avoid AwDrawFn 0.5x offscreen capture clipping/flicker
+  // 4) Inline ControlledHtml & ChatGraphic WebViews stay GPU hardware-accelerated (`androidLayerType="none"`)
+  // and shield WebView via `WebViewSnapshotGuard` (`skipDuringSnapshot` + `isOffscreenCapturing()`) + zero-saveLayer
+  // opaque edge-fade fast-path so neither 0.5x RenderNode capture nor software-layer demand-clipping can cause half-white strobing.
   const controlledHtmlSrc = readFileSync(new URL('../../apps/mobile/src/presentation/chat/whalefall/controlled-html/ControlledHtml.tsx', import.meta.url), 'utf8')
   const chatGraphicSrc = readFileSync(new URL('../../apps/mobile/src/presentation/chat/whalefall/math-mermaid/ChatGraphic.tsx', import.meta.url), 'utf8')
-  assert.match(controlledHtmlSrc, /androidLayerType=\{height \* Math\.max\(1, pixelScale\) <= 4096 \? 'software' : 'none'\}/)
-  assert.match(chatGraphicSrc, /androidLayerType=\{heightPx <= 4096 \? 'software' : 'none'\}/)
+  const snapshotGuardSrc = readFileSync(new URL('../../apps/mobile/src/presentation/chat/whalefall/WebViewSnapshotGuard.tsx', import.meta.url), 'utf8')
+  assert.match(controlledHtmlSrc, /androidLayerType="none"/)
+  assert.doesNotMatch(controlledHtmlSrc, /androidLayerType=[\s\S]{0,80}'software'/)
+  assert.match(controlledHtmlSrc, /<WebViewSnapshotGuard\b/)
+  assert.doesNotMatch(controlledHtmlSrc, /const identity = JSON\.stringify\(\[[\s\S]{0,160}screen(?:Height|Width)/)
+  assert.match(chatGraphicSrc, /androidLayerType="none"/)
+  assert.doesNotMatch(chatGraphicSrc, /androidLayerType=[\s\S]{0,80}'software'/)
+  assert.match(chatGraphicSrc, /<WebViewSnapshotGuard\b/)
+  assert.match(snapshotGuardSrc, /skipDuringSnapshot/)
+  assert.match(targetKotlin, /if \(skipDuringSnapshot\)\s*\{\s*if \(LiquidGlassRegistry\.isOffscreenCapturing\(\)\)\s*\{\s*return\s*\}/)
+  assert.match(targetKotlin, /target is WebView/)
+  assert.match(targetKotlin, /Color\.alpha\(edgeFadeSolidColor\) == 255/)
 
   // 5) Settings & subpages share uniform full sheet height, and SettingsDialogShell back/close orbs are symmetrical 34x34 without stuck 46dp orbHalo
   const settingsRouteSrc = readFileSync(new URL('../../apps/mobile/app/(main)/settings.tsx', import.meta.url), 'utf8')
@@ -320,11 +332,15 @@ test('useSessionListResetKey & useInitialBottomReady preserve new chat adoption 
   assert.equal(api.visible, true)
 })
 
-test('dual UI theme defaults to classic (main branch UI) and switches live to liquid-glass + wallpaper-adaptive colorless edge dissolve', async () => {
+test('dual UI theme defaults to liquid-glass and switches live to classic + wallpaper-adaptive colorless edge dissolve', async () => {
   const uiThemeMod = await loadTsModule('packages/ui-native/src/theme/uiThemePreference.ts')
   const tokensMod = await loadTsModule('packages/ui-native/src/theme/tokens.ts')
-  assert.equal(uiThemeMod.DEFAULT_UI_THEME, 'classic')
-  assert.equal(uiThemeMod.getUiTheme(), 'classic')
+  const settingsVmMod = await loadTsModule('apps/mobile/src/presentation/settings/settingsViewModel.ts')
+  const kernelSettingsMod = await loadTsModule('src/services/settings.ts')
+  assert.equal(uiThemeMod.DEFAULT_UI_THEME, 'liquid-glass')
+  assert.equal(uiThemeMod.getUiTheme(), 'liquid-glass')
+  assert.equal(settingsVmMod.createSettingsState().uiTheme, 'liquid-glass')
+  assert.equal(kernelSettingsMod.useSettings.getState().uiTheme, 'liquid-glass')
   assert.equal(tokensMod.pickTokens('light', undefined, 'classic').motion.drawerMs, 240)
   assert.equal(tokensMod.pickTokens('light', undefined, 'liquid-glass').motion.drawerMs, 280)
 
@@ -332,11 +348,11 @@ test('dual UI theme defaults to classic (main branch UI) and switches live to li
   const unsub = uiThemeMod.subscribeUiTheme(() => {
     notifications += 1
   })
-  uiThemeMod.setUiTheme('liquid-glass')
-  assert.equal(uiThemeMod.getUiTheme(), 'liquid-glass')
-  assert.equal(notifications, 1)
   uiThemeMod.setUiTheme('classic')
   assert.equal(uiThemeMod.getUiTheme(), 'classic')
+  assert.equal(notifications, 1)
+  uiThemeMod.setUiTheme('liquid-glass')
+  assert.equal(uiThemeMod.getUiTheme(), 'liquid-glass')
   assert.equal(notifications, 2)
   unsub()
 
@@ -359,4 +375,35 @@ test('dual UI theme defaults to classic (main branch UI) and switches live to li
     'utf8',
   )
   assert.match(targetKt, /PorterDuff\.Mode\.DST_IN/, 'LiquidGlassTargetView 原生支持硬件缓存 DST_IN 渐隐遮罩')
+  assert.doesNotMatch(adapterSrc, /edgeFadeColor=\{props\.backgroundColor\}/, 'ChatGlassViewport 严禁无条件把不透明 backgroundColor 传给 chat-messages 导致自定义壁纸上下出现黑边/白边')
+  assert.match(adapterSrc, /props\.backdrop != null \? 'transparent'/, 'ChatGlassViewport 在存在自定义图片或预设渐变背景时必须强制 edgeFadeColor 为 transparent')
+})
+
+test('ControlledHtml runtime & viewability gates prevent offscreen capture thrashing, keyboard-resize remounts, and tall-card viewability flicker', async () => {
+  const { measureReply, renderDocument } = await import('../../apps/mobile/src/presentation/chat/whalefall/controlled-html/runtime.mjs')
+
+  // 1) measureReply accepts <= 2px subpixel/hairline border tolerance while still blocking real horizontal overflow
+  assert.equal(
+    measureReply(JSON.stringify({ type: 'wf-controlled-measure', token: 7, width: 342, height: 916 }), 7, 340),
+    916,
+  )
+  assert.equal(
+    measureReply(JSON.stringify({ type: 'wf-controlled-measure', token: 7, width: 345, height: 916 }), 7, 340),
+    null,
+  )
+
+  // 2) renderDocument posts both ReactNativeWebView and Web parent iframe height replies + handles wf-update-root
+  const doc = renderDocument('<style>.chat{padding:12px}</style><div class="chat">老婆 我错了还不行吗</div>', 42, false, false, 'light')
+  assert.ok(typeof doc === 'string' && doc.includes('window.parent.postMessage'))
+  assert.ok(doc.includes("d.type==='wf-update-root'"))
+
+  // 3) ChatWorkbench & ChatWorkbenchClassic use viewAreaCoveragePercentThreshold: 0.1 and decouple fallbackVisible from pinnedToBottom
+  const wbGlass = readFileSync(new URL('../../apps/mobile/src/presentation/chat/ChatWorkbench.tsx', import.meta.url), 'utf8')
+  const wbClassic = readFileSync(new URL('../../apps/mobile/src/presentation/chat/ChatWorkbenchClassic.tsx', import.meta.url), 'utf8')
+  for (const [label, src] of [['ChatWorkbench', wbGlass], ['ChatWorkbenchClassic', wbClassic]]) {
+    assert.match(src, /viewAreaCoveragePercentThreshold:\s*0\.1/, `${label} must use viewAreaCoveragePercentThreshold: 0.1 so >8000px tall messages stay viewable`)
+    assert.doesNotMatch(src, /itemVisiblePercentThreshold/, `${label} must not use itemVisiblePercentThreshold which drops tall HTML cards below 1% item height`)
+    assert.doesNotMatch(src, /visibleMessageIds === null[\s\S]{0,120}pinnedToBottom/, `${label} fallbackVisible must not depend on pinnedToBottom`)
+    assert.match(src, /!seen\.has\(messageId\) \? fallbackVisible : ids\.has\(messageId\)/, `${label} ViewabilityStore must preserve fallbackVisible for newly appended rows not yet observed by onViewableItemsChanged`)
+  }
 })

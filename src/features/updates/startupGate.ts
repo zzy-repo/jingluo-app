@@ -55,6 +55,7 @@ export type StartupManifestRow = UpdateRelease & { readonly updateTier?: UpdateT
 export type StartupSnapshot = {
   readonly rows: readonly StartupManifestRow[]
   readonly savedAt: number
+  readonly minRequiredVersionCode?: number
 }
 
 const isTime = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value)
@@ -110,12 +111,23 @@ export const planStartupCheck = (input: {
 // ───────────────────────────────────────── 第 2 条：拉清单（2.5 秒超时，失败即 none）
 
 export type ManifestFetchOutcome =
-  | { readonly ok: true; readonly rows: readonly StartupManifestRow[]; readonly base: string }
+  | {
+      readonly ok: true
+      readonly rows: readonly StartupManifestRow[]
+      readonly base: string
+      readonly minRequiredVersionCode?: number
+    }
   | { readonly ok: false; readonly reason: 'timeout' | 'network' | 'manifest'; readonly detail: string }
 
 export type ManifestFetchDeps = {
   /** 清单端口：生产 = `features/updates` 的 `UpdateManifestPort`（每个工作包自己注入实现） */
-  port: { fetch(signal: AbortSignal): Promise<{ rows: readonly UpdateRelease[]; base: string }> }
+  port: {
+    fetch(signal: AbortSignal): Promise<{
+      rows: readonly UpdateRelease[]
+      base: string
+      minRequiredVersionCode?: number
+    }>
+  }
   timeoutMs?: number
   /** 计时器注入：缺省真 `setTimeout`；单测传假实现，免得每个用例真等 2.5 秒 */
   setTimeoutFn?: (handler: () => void, ms: number) => unknown
@@ -143,7 +155,12 @@ export const fetchManifestWithTimeout = async (deps: ManifestFetchDeps): Promise
   }, timeoutMs)
   try {
     const result = await deps.port.fetch(controller.signal)
-    return { ok: true, rows: result.rows, base: result.base }
+    return {
+      ok: true,
+      rows: result.rows,
+      base: result.base,
+      ...(result.minRequiredVersionCode !== undefined ? { minRequiredVersionCode: result.minRequiredVersionCode } : {}),
+    }
   } catch (error) {
     if (timedOut || controller.signal.aborted) {
       return { ok: false, reason: 'timeout', detail: `清单请求超过 ${timeoutMs}ms` }
@@ -168,14 +185,19 @@ export type GateDecision = {
   readonly tier: GateTier
   /** 机器可读原因（`forced` / `soft` / `snoozed` / `tier-normal` / `fetch-timeout` / …） */
   readonly reason: string
+  /** 服务端下发的面向用户的强更说明（来自 `updatePolicy.reason`）。 */
+  readonly forcedReason?: string
   /** 选中且通过完整性闸门的那条版本；`tier: 'none'` 时可能不带 */
   readonly release?: UpdateRelease
+  /** 服务端要求的最低版本号（当顶层 `minRequiredVersionCode` 触发时附带）。 */
+  readonly requiredVersionCode?: number
   /** `soft` 时建议的 snooze 截止时刻（`now + DEFAULT_SNOOZE_MS`） */
   readonly snoozeUntil?: number
 }
 
 export type DecideGateInput = {
   manifestRows: readonly StartupManifestRow[]
+  minRequiredVersionCode?: number
   versionCode: number
   variant: ArtifactVariant
   channel: UpdateChannel
@@ -189,10 +211,23 @@ export type DecideGateInput = {
   snoozeUntil?: number | null
 }
 
-const tierOf = (release: UpdateRelease): UpdateTier => {
+const tierOf = (release: UpdateRelease, now: number): UpdateTier => {
+  const policy = release.updatePolicy
+  if (policy !== undefined && policy.expiresAt !== undefined) {
+    const expiresAtMs = Date.parse(policy.expiresAt)
+    if (Number.isFinite(expiresAtMs) && now > expiresAtMs) {
+      return 'normal'
+    }
+  }
   const declared = (release as StartupManifestRow).updateTier
+  if (typeof declared === 'string' && TIERS.includes(declared)) {
+    return declared as UpdateTier
+  }
+  if (policy !== undefined && TIERS.includes(policy.mode)) {
+    return policy.mode
+  }
   // 未知档位按 normal 处理（fail-open）：清单里冒出一个不认识的档位值，不该变成「强制更新」。
-  return typeof declared === 'string' && TIERS.includes(declared) ? (declared as UpdateTier) : 'normal'
+  return 'normal'
 }
 
 const snapshotIsStale = (ageMs: number | null): boolean => !isTime(ageMs) || ageMs > SNAPSHOT_FORCED_MAX_AGE_MS
@@ -204,6 +239,8 @@ export const decideGate = (input: DecideGateInput): GateDecision => {
   if (!isPositiveCode(input.versionCode)) {
     return { tier: 'none', reason: 'invalid-version-code' }
   }
+  const minRequired = isPositiveCode(input.minRequiredVersionCode) ? input.minRequiredVersionCode : undefined
+  const belowMinRequired = minRequired !== undefined && minRequired > input.versionCode
   let decision: UpdateDecision
   try {
     decision = evaluateUpdate({
@@ -216,11 +253,51 @@ export const decideGate = (input: DecideGateInput): GateDecision => {
     return { tier: 'none', reason: `policy-error:${String(error).slice(0, 80)}` }
   }
   if (!decision.ok) {
+    if (belowMinRequired) {
+      if (!isAndroidPlatform(input.platform)) {
+        return { tier: 'none', reason: 'forced-platform-not-android' }
+      }
+      if (input.fromSnapshot && snapshotIsStale(input.snapshotAgeMs)) {
+        return { tier: 'none', reason: 'forced-stale-snapshot' }
+      }
+      return { tier: 'forced', reason: 'forced-min-version', requiredVersionCode: minRequired }
+    }
     // up-to-date / no-installable-variant / integrity / policy-error 全部是「没有候选」这一族。
     return { tier: 'none', reason: decision.reason }
   }
   const release = decision.release
-  const tier = tierOf(release)
+  const rowTier = tierOf(release, input.now)
+  const policyMinSupported = release.updatePolicy?.minSupportedVersionCode
+  const policyExemptsCurrent =
+    !belowMinRequired &&
+    rowTier === 'forced' &&
+    isPositiveCode(policyMinSupported) &&
+    input.versionCode >= policyMinSupported
+
+  // Also enforce any skipped intermediate forced release in the same channel/variant above current version.
+  const skippedForced =
+    !belowMinRequired && rowTier !== 'forced'
+      ? input.manifestRows
+          .filter((row) => {
+            if (!isPositiveCode(row.versionCode) || row.versionCode <= input.versionCode) return false
+            if (row.artifactVariant !== input.variant) return false
+            if (input.channel === 'stable' && row.buildType !== 'stable') return false
+            if (row.buildType !== 'stable' && row.buildType !== 'prerelease') return false
+            if (tierOf(row, input.now) !== 'forced') return false
+            const req = isPositiveCode(row.updatePolicy?.minSupportedVersionCode)
+              ? row.updatePolicy!.minSupportedVersionCode!
+              : row.versionCode
+            return req > input.versionCode
+          })
+          .sort((a, b) => b.versionCode - a.versionCode)[0]
+      : undefined
+
+  const tier: UpdateTier =
+    belowMinRequired || skippedForced !== undefined
+      ? 'forced'
+      : policyExemptsCurrent
+        ? 'normal'
+        : rowTier
 
   if (tier === 'normal') {
     return { tier: 'none', reason: 'tier-normal', release }
@@ -243,7 +320,25 @@ export const decideGate = (input: DecideGateInput): GateDecision => {
   if (input.fromSnapshot && snapshotIsStale(input.snapshotAgeMs)) {
     return { tier: 'none', reason: 'forced-stale-snapshot', release }
   }
-  return { tier: 'forced', reason: 'forced', release }
+  const skippedReq =
+    skippedForced !== undefined
+      ? (isPositiveCode(skippedForced.updatePolicy?.minSupportedVersionCode)
+          ? skippedForced.updatePolicy!.minSupportedVersionCode!
+          : skippedForced.versionCode)
+      : undefined
+  const baseRequired = isPositiveCode(policyMinSupported) ? policyMinSupported : skippedReq
+  const effectiveRequired =
+    belowMinRequired && minRequired !== undefined
+      ? Math.max(baseRequired ?? release.versionCode, minRequired)
+      : baseRequired
+  const forcedReason = release.updatePolicy?.reason ?? skippedForced?.updatePolicy?.reason
+  return {
+    tier: 'forced',
+    reason: belowMinRequired && rowTier !== 'forced' && skippedForced === undefined ? 'forced-min-version' : 'forced',
+    ...(forcedReason !== undefined ? { forcedReason } : {}),
+    release,
+    ...(effectiveRequired !== undefined ? { requiredVersionCode: effectiveRequired } : {}),
+  }
 }
 
 // ───────────────────────────────────────── 编排：计划 → 拉取 → 判定
@@ -309,6 +404,9 @@ export const decideStartupGate = (input: StartupGateInput): StartupGateResult =>
       decision: decideGate({
         ...base,
         manifestRows: snapshot.rows,
+        ...(snapshot.minRequiredVersionCode !== undefined
+          ? { minRequiredVersionCode: snapshot.minRequiredVersionCode }
+          : {}),
         fromSnapshot: true,
         snapshotAgeMs: ageMs,
       }),
@@ -326,6 +424,9 @@ export const decideStartupGate = (input: StartupGateInput): StartupGateResult =>
     decision: decideGate({
       ...base,
       manifestRows: outcome.rows,
+      ...(outcome.minRequiredVersionCode !== undefined
+        ? { minRequiredVersionCode: outcome.minRequiredVersionCode }
+      : {}),
       fromSnapshot: false,
       snapshotAgeMs: null,
     }),

@@ -11,10 +11,13 @@ const BUG_CODES = [
   'installSessionCleanupFailed',
   'chatAssemblyUnavailable',
   'chatCheckpointReadFailed',
+  'settingsUiStall',
 ] as const
 
 export const RECENT_BUG_LIMIT = 20
-export const RECENT_DIAGNOSTIC_LOG_LIMIT = 30
+export const RECENT_DIAGNOSTIC_LOG_LIMIT = 12
+const MAX_SANITIZED_EVENT_LIMIT = 30
+const TELEMETRY_SCAN_LIMIT = 60
 const RECENT_WINDOW_MS = 24 * 60 * 60 * 1000
 const MINUTE_MS = 60 * 1000
 
@@ -84,9 +87,20 @@ export const recentBugDiagnostics = {
   startupSnapshot: startupFeedbackDiagnostics.snapshot,
   hasRecent: () => runtime.hasRecent() || startupFeedbackDiagnostics.entries().length > 0,
   recentSanitizedEvents(limit = RECENT_DIAGNOSTIC_LOG_LIMIT): readonly SanitizedDiagnosticEvent[] {
-    const capped = Math.max(1, Math.min(RECENT_DIAGNOSTIC_LOG_LIMIT, Math.floor(limit)))
+    const capped = Math.max(1, Math.min(MAX_SANITIZED_EVENT_LIMIT, Math.floor(limit)))
+    const startupEntries = startupFeedbackDiagnostics.entries()
+    const hasConcreteStartupFailure = startupEntries.some(
+      (entry) =>
+        entry.outcome === 'blocked' &&
+        typeof entry.failureCode === 'string' &&
+        entry.failureCode !== '' &&
+        entry.failureCode !== 'unknown',
+    )
     const merged: { readonly sortAt: number; readonly event: SanitizedDiagnosticEvent }[] = []
     for (const item of runtime.recent(RECENT_BUG_LIMIT)) {
+      if (hasConcreteStartupFailure && item.code === 'chatAssemblyUnavailable') {
+        continue
+      }
       merged.push({
         sortAt: item.time,
         event: {
@@ -94,49 +108,99 @@ export const recentBugDiagnostics = {
           kind: 'bug',
           level: 'error',
           message: item.code,
-          code: item.code,
           utcMinute: item.utcMinute,
         },
       })
     }
-    for (const startup of startupFeedbackDiagnostics.entries()) {
+    for (const startup of startupEntries) {
       const code = startup.failureCode ?? startup.outcome
       const parsedAt = Date.parse(startup.utcMinute)
       const sortAt = Number.isFinite(parsedAt) ? parsedAt : 0
+      const parts: string[] = [startup.stage ? `${startup.stage}:${code}` : code]
+      if (startup.subStage) {
+        parts.push(`sub=${startup.subStage}`)
+      }
+      if (startup.isolated) {
+        parts.push('isolated=true')
+      }
+      if (startup.legacyProbe) {
+        const probe = startup.legacyProbe
+        if (probe.nativeReason) {
+          parts.push(`reason=${probe.nativeReason}`)
+        }
+        if (probe.nativeBridgeCode) {
+          parts.push(`bridge=${probe.nativeBridgeCode}`)
+        }
+        if (probe.targetStatus) {
+          parts.push(`target=${probe.targetStatus}`)
+        }
+        if (probe.backupStatus) {
+          parts.push(`backup=${probe.backupStatus}`)
+        }
+      }
       merged.push({
         sortAt,
         event: {
           source: 'startup',
           kind: 'startup',
           level: startup.outcome === 'blocked' ? 'error' : 'warn',
-          message: redact(startup.stage ? `${startup.stage}:${code}` : code),
-          code: redact(code),
+          message: redact(parts.join(' ')),
           utcMinute: startup.utcMinute,
         },
       })
     }
-    for (const entry of getOfflineTelemetryEntries(capped)) {
+    for (const entry of getOfflineTelemetryEntries(TELEMETRY_SCAN_LIMIT)) {
+      if (entry.level !== 'error' && entry.level !== 'warn') {
+        continue
+      }
+      if (hasConcreteStartupFailure && entry.msg === 'app.boot.outcome') {
+        continue
+      }
       const reqId = typeof entry.meta?.requestId === 'string' ? entry.meta.requestId : undefined
-      const code = typeof entry.meta?.upstreamCode === 'string'
+      const extraTag = typeof entry.meta?.upstreamCode === 'string'
         ? entry.meta.upstreamCode
         : typeof entry.meta?.reason === 'string'
           ? entry.meta.reason
           : undefined
+      const baseMsg = redact(entry.msg)
+      const safeTag = extraTag !== undefined ? redact(extraTag) : undefined
+      const message =
+        safeTag !== undefined && safeTag !== '' && !baseMsg.includes(safeTag)
+          ? `${baseMsg} (${safeTag})`
+          : baseMsg
       merged.push({
         sortAt: entry.t,
         event: {
           source: 'telemetry',
           kind: entry.kind,
           level: entry.level,
-          message: redact(entry.msg),
+          message,
           utcMinute: toUtcMinute(entry.t),
           ...(reqId === undefined ? {} : { requestId: reqId }),
-          ...(code === undefined ? {} : { code }),
         },
       })
     }
     merged.sort((a, b) => a.sortAt - b.sortAt)
-    return merged.slice(Math.max(0, merged.length - capped)).map((item) => item.event)
+    const folded: { event: SanitizedDiagnosticEvent; count: number }[] = []
+    for (const item of merged) {
+      const prev = folded[folded.length - 1]
+      if (
+        prev !== undefined &&
+        prev.event.source === item.event.source &&
+        prev.event.kind === item.event.kind &&
+        prev.event.level === item.event.level &&
+        prev.event.message === item.event.message &&
+        prev.event.utcMinute === item.event.utcMinute &&
+        prev.event.requestId === item.event.requestId
+      ) {
+        prev.count += 1
+      } else {
+        folded.push({ event: item.event, count: 1 })
+      }
+    }
+    return folded
+      .slice(Math.max(0, folded.length - capped))
+      .map(({ event, count }) => (count > 1 ? { ...event, message: `${event.message} (x${count})` } : event))
   },
   text() {
     const text = runtime.text()

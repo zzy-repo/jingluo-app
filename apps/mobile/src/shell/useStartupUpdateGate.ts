@@ -10,11 +10,16 @@
  * 版本号 / 变体 / 平台取法与 `services/appUpdate.ts` 的 `bundledApp()` / `currentVariant()` 同口径，
  * 但**不 import 那个文件**：它顶层登记了 Capacitor 原生桥，RN 里不能加载。
  */
-import { useEffect, useState } from 'react'
-import { Platform } from 'react-native'
+import { useEffect, useRef, useState } from 'react'
+import { AppState, Platform } from 'react-native'
 
 import { createReleaseManifestPort } from './adapters/updates.js'
-import { checkStartupUpdateGate, defaultChannelForVersion, NO_UPDATE_GATE } from './updateGateRuntime.js'
+import {
+  checkStartupUpdateGate,
+  defaultChannelForVersion,
+  NO_UPDATE_GATE,
+  shouldRecheckUpdateGateOnForeground,
+} from './updateGateRuntime.js'
 import type { StartupUpdateCheckResult } from './updateGateRuntime.js'
 
 /** 构建期注入的本机版本（Metro 预注入脚本 / app.config 同源）；缺失时读成 0 → 闸门 none。 */
@@ -46,24 +51,71 @@ const CHECKING: StartupUpdateCheckResult | null = null
  * `gate.forced === false` 恒成立时也不代表「已是最新」：要么查过无需更新（`checked: true`），
  * 要么根本没查成（`checked: false`）。根布局只读这两项，自己不判档位。
  */
+const NON_ANDROID_IDLE_GATE: StartupUpdateCheckResult = Object.freeze({
+  gate: NO_UPDATE_GATE,
+  checked: true,
+})
+
 export const useStartupUpdateGate = (): StartupUpdateCheckResult | null => {
-  const [result, setResult] = useState<StartupUpdateCheckResult | null>(CHECKING)
+  // Web 与 iOS 无需拉取 Android APK 更新清单 releases.json（刷新/商店即最新，且省去一次跨源冷连接请求）
+  const [result, setResult] = useState<StartupUpdateCheckResult | null>(() =>
+    Platform.OS === 'android' ? CHECKING : NON_ANDROID_IDLE_GATE,
+  )
+  const inFlightRef = useRef(false)
+  const lastAttemptAtRef = useRef<number | null>(null)
   useEffect(() => {
+    if (Platform.OS !== 'android') {
+      return
+    }
     let alive = true
-    void runProductionCheck()
-      .then((next) => {
-        if (alive) {
-          setResult(next)
-        }
-      })
-      .catch(() => {
-        // `checkStartupUpdateGate` 自称永不抛；真抛了也如实记成「没查成」，不装成查过了
-        if (alive) {
-          setResult({ gate: NO_UPDATE_GATE, checked: false })
-        }
-      })
+    const runCheck = (): void => {
+      if (inFlightRef.current) {
+        return
+      }
+      inFlightRef.current = true
+      lastAttemptAtRef.current = Date.now()
+      void runProductionCheck()
+        .then((next) => {
+          if (!alive) {
+            return
+          }
+          // Preserve an already active forced state if a foreground re-check fails due to transient offline error.
+          setResult((prev) => (!next.checked && prev?.gate.forced ? prev : next))
+        })
+        .catch(() => {
+          // `checkStartupUpdateGate` 自称永不抛；真抛了也如实记成「没查成」，不装成查过了
+          if (alive) {
+            setResult((prev) => (prev?.gate.forced ? prev : { gate: NO_UPDATE_GATE, checked: false }))
+          }
+        })
+        .finally(() => {
+          inFlightRef.current = false
+        })
+    }
+
+    runCheck()
+
+    let previousState: string = AppState?.currentState ?? 'active'
+    const sub =
+      typeof AppState?.addEventListener === 'function'
+        ? AppState.addEventListener('change', (nextState) => {
+            const shouldCheck = shouldRecheckUpdateGateOnForeground({
+              nextState,
+              previousState,
+              inFlight: inFlightRef.current,
+              lastAttemptAt: lastAttemptAtRef.current,
+              now: Date.now(),
+            })
+            previousState = nextState
+            if (shouldCheck) {
+              runCheck()
+            }
+          })
+        : null
+
     return () => {
       alive = false
+      sub?.remove?.()
     }
   }, [])
   return result

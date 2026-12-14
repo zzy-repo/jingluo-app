@@ -172,18 +172,295 @@ export const reconcileRecordedUsage = (
 
 export type RecordedUsageLookup = (messageId: string) => Promise<RecordedUsage | null> | undefined
 
-export const createRecordedUsageRegistry = () => {
+export type PersistedRecordedUsageRecord = {
+  readonly accountScope: string
+  readonly baseUrl: string
+  readonly model: string
+  readonly clientRequestId?: string
+  readonly requestId?: string
+  readonly replyStatus?: string
+  readonly streamUsage?: StreamUsageSnapshot
+  readonly updatedAt: number
+  readonly receipt?: RecordedUsage
+}
+
+export type PersistedRecordedUsageStore = {
+  readonly hydrate: () => Promise<void>
+  readonly get: (replyId: string) => Promise<PersistedRecordedUsageRecord | null>
+  readonly saveDescriptor: (replyId: string, record: PersistedRecordedUsageRecord) => Promise<void>
+  readonly saveReceipt: (replyId: string, accountScope: string, receipt: RecordedUsage) => Promise<void>
+  readonly remove: (replyId: string) => Promise<void>
+}
+
+const DEFAULT_USAGE_RECEIPTS_KEY = 'jingluo.usage.receipts.v1'
+const DEFAULT_MAX_USAGE_RECEIPTS = 512
+
+const optionalString = (value: unknown): string | undefined =>
+  typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
+
+const nullableStringArray = (value: unknown): readonly (string | null)[] | null => {
+  if (!Array.isArray(value)) return null
+  const items: (string | null)[] = []
+  for (const entry of value) {
+    if (entry === null) {
+      items.push(null)
+    } else if (typeof entry === 'string') {
+      items.push(entry)
+    } else {
+      return null
+    }
+  }
+  return items
+}
+
+const sanitizeReceipt = (value: unknown): RecordedUsage | undefined => {
+  const rec = object(value)
+  if (!rec) return undefined
+  const currency = normalizeUsageCurrency(rec.currency)
+  if (currency === null) return undefined
+  const costs = nullableStringArray(rec.costs)
+  const tokens = nullableStringArray(rec.tokens)
+  const billingTokens = nullableStringArray(rec.billingTokens)
+  const rates = nullableStringArray(rec.rates)
+  if (!costs || !tokens || !billingTokens || !rates) return undefined
+  const tokenCost = rec.tokenCost === null ? null : (typeof rec.tokenCost === 'string' ? rec.tokenCost : null)
+  const totalCost = rec.totalCost === null ? null : (typeof rec.totalCost === 'string' ? rec.totalCost : null)
+  const actualCost = rec.actualCost === null ? null : (typeof rec.actualCost === 'string' ? rec.actualCost : null)
+  if (tokenCost !== rec.tokenCost && rec.tokenCost !== undefined) return undefined
+  if (totalCost !== rec.totalCost && rec.totalCost !== undefined) return undefined
+  if (actualCost !== rec.actualCost && rec.actualCost !== undefined) return undefined
+  const requestId = optionalString(rec.requestId)
+  return {
+    currency,
+    ...(rec.catalogEstimate === true ? { catalogEstimate: true } : {}),
+    ...(rec.mismatch === true ? { mismatch: true } : {}),
+    ...(requestId === undefined ? {} : { requestId }),
+    tokenCost,
+    totalCost,
+    actualCost,
+    costs,
+    tokens,
+    billingTokens,
+    rates,
+  }
+}
+
+const sanitizeStreamUsage = (value: unknown): StreamUsageSnapshot | undefined => {
+  const rec = object(value)
+  if (!rec) return undefined
+  const num = (field: unknown): number | undefined =>
+    typeof field === 'number' && Number.isFinite(field) && field >= 0 ? field : undefined
+  const input_tokens = num(rec.input_tokens)
+  const output_tokens = num(rec.output_tokens)
+  const cache_read_input_tokens = num(rec.cache_read_input_tokens)
+  const cache_creation_input_tokens = num(rec.cache_creation_input_tokens)
+  if (
+    input_tokens === undefined &&
+    output_tokens === undefined &&
+    cache_read_input_tokens === undefined &&
+    cache_creation_input_tokens === undefined
+  ) {
+    return undefined
+  }
+  return {
+    ...(input_tokens === undefined ? {} : { input_tokens }),
+    ...(output_tokens === undefined ? {} : { output_tokens }),
+    ...(cache_read_input_tokens === undefined ? {} : { cache_read_input_tokens }),
+    ...(cache_creation_input_tokens === undefined ? {} : { cache_creation_input_tokens }),
+  }
+}
+
+const sanitizePersistedRecord = (value: unknown): PersistedRecordedUsageRecord | null => {
+  const rec = object(value)
+  if (!rec) return null
+  const accountScope = optionalString(rec.accountScope)
+  const baseUrl = optionalString(rec.baseUrl)
+  const model = optionalString(rec.model)
+  if (accountScope === undefined || baseUrl === undefined || model === undefined) return null
+  const updatedAt = typeof rec.updatedAt === 'number' && Number.isFinite(rec.updatedAt) ? rec.updatedAt : 0
+  const clientRequestId = optionalString(rec.clientRequestId)
+  const requestId = optionalString(rec.requestId)
+  const replyStatus = optionalString(rec.replyStatus)
+  const streamUsage = sanitizeStreamUsage(rec.streamUsage)
+  const receipt = sanitizeReceipt(rec.receipt)
+  return {
+    accountScope,
+    baseUrl,
+    model,
+    ...(clientRequestId === undefined ? {} : { clientRequestId }),
+    ...(requestId === undefined ? {} : { requestId }),
+    ...(replyStatus === undefined ? {} : { replyStatus }),
+    ...(streamUsage === undefined ? {} : { streamUsage }),
+    updatedAt,
+    ...(receipt !== undefined && receipt.catalogEstimate !== true ? { receipt } : {}),
+  }
+}
+
+/** 持久化每条助手回复的账单查询句柄与已结算回执（按 accountScope 隔离，LRU 上限淘汰）。 */
+export const createPersistedRecordedUsageStore = (deps: {
+  readonly read: (key: string) => Promise<string | null>
+  readonly write: (key: string, value: string) => Promise<void>
+  readonly now?: () => number
+  readonly maxEntries?: number
+  readonly storageKey?: string
+}): PersistedRecordedUsageStore => {
+  const storageKey = deps.storageKey ?? DEFAULT_USAGE_RECEIPTS_KEY
+  const maxEntries = Math.max(1, Math.floor(deps.maxEntries ?? DEFAULT_MAX_USAGE_RECEIPTS))
+  const now = deps.now ?? Date.now
+  const records = new Map<string, PersistedRecordedUsageRecord>()
+  let hydratePromise: Promise<void> | null = null
+  let flushChain: Promise<void> = Promise.resolve()
+
+  const hydrate = (): Promise<void> => {
+    if (hydratePromise !== null) return hydratePromise
+    hydratePromise = (async () => {
+      try {
+        const raw = await deps.read(storageKey)
+        if (!raw) return
+        const parsed: unknown = JSON.parse(raw)
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return
+        for (const [replyId, entry] of Object.entries(parsed as Record<string, unknown>)) {
+          if (!replyId || records.has(replyId)) continue
+          const clean = sanitizePersistedRecord(entry)
+          if (clean !== null) records.set(replyId, clean)
+        }
+      } catch {
+        // 账单索引损坏时静默降级，不阻塞聊天读写
+      }
+    })()
+    return hydratePromise
+  }
+
+  const flush = (): Promise<void> => {
+    const next = flushChain.then(async () => {
+      await hydrate()
+      while (records.size > maxEntries) {
+        const oldest = records.keys().next().value
+        if (oldest === undefined) break
+        records.delete(oldest)
+      }
+      await deps.write(storageKey, JSON.stringify(Object.fromEntries(records))).catch(() => undefined)
+    })
+    flushChain = next.catch(() => undefined)
+    return next
+  }
+
+  return {
+    hydrate,
+    async get(replyId) {
+      if (!replyId) return null
+      await hydrate()
+      return records.get(replyId) ?? null
+    },
+    async saveDescriptor(replyId, record) {
+      if (!replyId) return
+      await hydrate()
+      const existing = records.get(replyId)
+      const preservedReceipt =
+        existing?.receipt !== undefined &&
+        existing.receipt.catalogEstimate !== true &&
+        existing.accountScope === record.accountScope &&
+        existing.clientRequestId === record.clientRequestId
+          ? existing.receipt
+          : undefined
+      records.delete(replyId)
+      records.set(replyId, {
+        ...record,
+        ...(record.receipt !== undefined && record.receipt.catalogEstimate !== true
+          ? { receipt: record.receipt }
+          : preservedReceipt === undefined
+            ? {}
+            : { receipt: preservedReceipt }),
+      })
+      await flush()
+    },
+    async saveReceipt(replyId, accountScope, receipt) {
+      if (!replyId || receipt.catalogEstimate === true) return
+      await hydrate()
+      const existing = records.get(replyId)
+      if (!existing || existing.accountScope !== accountScope) return
+      records.delete(replyId)
+      records.set(replyId, {
+        ...existing,
+        updatedAt: now(),
+        receipt,
+      })
+      await flush()
+    },
+    async remove(replyId) {
+      if (!replyId) return
+      await hydrate()
+      if (records.delete(replyId)) {
+        await flush()
+      }
+    },
+  }
+}
+
+export type RecordedUsagePersistenceConfig = {
+  readonly store: PersistedRecordedUsageStore
+  readonly currentAccountScope: () => string
+  readonly currentEpoch?: () => number
+  readonly resolvePersisted: (record: PersistedRecordedUsageRecord) => Promise<RecordedUsage | null>
+}
+
+export const createRecordedUsageRegistry = (options?: {
+  readonly persistence?: RecordedUsagePersistenceConfig
+}) => {
   const entries = new Map<string, { readonly isCurrent: () => boolean; readonly load: () => Promise<RecordedUsage | null>; result?: Promise<RecordedUsage | null> }>()
+  const persistedLookups = new Map<string, Promise<RecordedUsage | null>>()
+  const persistence = options?.persistence
   const read: RecordedUsageLookup = (messageId) => {
     const entry = entries.get(messageId)
-    if (!entry?.isCurrent()) return undefined
-    if (!entry.result) {
-      entry.result = entry.load().then((result) => entry.isCurrent() ? result : null, () => null)
-      void entry.result.then((result) => {
-        if (result === null || result.catalogEstimate) delete entry.result
-      })
+    if (entry?.isCurrent()) {
+      if (!entry.result) {
+        entry.result = entry.load().then((result) => entry.isCurrent() ? result : null, () => null)
+        void entry.result.then((result) => {
+          if (result === null || result.catalogEstimate) delete entry.result
+        })
+      }
+      return entry.result
     }
-    return entry.result
+    if (!persistence) return undefined
+    const activeScope = persistence.currentAccountScope()
+    const activeEpoch = persistence.currentEpoch?.() ?? 0
+    const lookupKey = `${activeScope}\0${activeEpoch}\0${messageId}`
+    const existingLookup = persistedLookups.get(lookupKey)
+    if (existingLookup !== undefined) return existingLookup
+    const isSameScope = (record: PersistedRecordedUsageRecord): boolean =>
+      persistence.currentAccountScope() === activeScope &&
+      (persistence.currentEpoch?.() ?? 0) === activeEpoch &&
+      record.accountScope === activeScope
+    const promise = (async (): Promise<RecordedUsage | null> => {
+      try {
+        const record = await persistence.store.get(messageId)
+        if (!record || !isSameScope(record)) return null
+        if (record.receipt && record.receipt.catalogEstimate !== true) {
+          return record.receipt
+        }
+        const resolved = await persistence.resolvePersisted(record)
+        if (!isSameScope(record)) return null
+        if (resolved !== null && resolved.catalogEstimate !== true) {
+          await persistence.store.saveReceipt(messageId, record.accountScope, resolved)
+        }
+        return resolved
+      } catch {
+        return null
+      }
+    })()
+    persistedLookups.set(lookupKey, promise)
+    if (persistedLookups.size > 256) {
+      const oldest = persistedLookups.keys().next().value
+      if (oldest !== undefined) persistedLookups.delete(oldest)
+    }
+    void promise.then((result) => {
+      if (result === null || result.catalogEstimate) {
+        if (persistedLookups.get(lookupKey) === promise) {
+          persistedLookups.delete(lookupKey)
+        }
+      }
+    })
+    return promise
   }
   const register = (messageId: string, isCurrent: () => boolean, load: () => Promise<RecordedUsage | null>): void => {
     entries.delete(messageId)

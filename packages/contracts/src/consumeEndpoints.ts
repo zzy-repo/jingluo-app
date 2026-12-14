@@ -67,6 +67,8 @@ export const CONSUME_PATHS = {
   feedback: '/api/v1/feedback',
   /** 多模态附件内容寻址上传基址（`PUT /api/v1/attachments/cas/:sha256`）。 */
   attachmentsCas: '/api/v1/attachments/cas',
+  /** 模型价格表公开接口（免鉴权 GET）。 */
+  modelsPricing: '/api/v1/models/pricing',
   /** 收银台拉单（`GET`，响应 `{ ok:true, url }`）。0 自动重试。 */
   payLink: '/api/v1/pay-link',
 } as const

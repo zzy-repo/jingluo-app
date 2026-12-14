@@ -85,6 +85,8 @@ export type StagingPort = {
   readAll(table: string): Promise<readonly LegacyRow[]>
   readOriginal(fileId: string): Promise<Uint8Array | undefined>
   readMeta(key: string): Promise<string | undefined>
+  /** 可选：按显式键集合批量读取 meta（有界窗口分页使用，避免一次性载入整张表）。 */
+  readMetaBatch?(keys: readonly string[]): Promise<ReadonlyMap<string, string>>
   /** 可选：按前缀范围一次读出匹配的 meta 键值映射（走主键 B-Tree 范围扫描，避免几千次单键 SELECT）。 */
   readMetaPrefix?(prefix: string): Promise<ReadonlyMap<string, string>>
   close(): Promise<void>
@@ -122,6 +124,8 @@ export type JournalTextStore = {
 /** 桥接迁移的全部依赖。测试逐个换成「会抛错 / 会冻住」的替身来注入崩溃。 */
 export type BridgeDeps = {
   readonly hashStagedOriginal?: ReconcileDeps['hashStagedOriginal']
+  /** Whether original attachment bytes live in an external pre-sealed store rather than `bridge_stg_originals`. */
+  readonly sealedOriginalsExternal?: boolean
   readonly clock: Clock
   readonly ids: IdSource
   readonly checksum: Checksum
@@ -150,7 +154,7 @@ export type ExportDeps = Pick<BridgeDeps, 'clock' | 'checksum' | 'source' | 'set
 }
 
 /** staging 写入只需要校验、源（重读原件）、staging 端本身、磁盘余量与时钟。 */
-export type StageDeps = Pick<BridgeDeps, 'checksum' | 'source' | 'staging' | 'disk' | 'clock'>
+export type StageDeps = Pick<BridgeDeps, 'checksum' | 'source' | 'staging' | 'disk' | 'clock' | 'sealedOriginalsExternal'>
 
 /** 对账只需要校验与 staging 端（基准来自快照）。 */
 export type ReconcileDeps = Pick<BridgeDeps, 'checksum' | 'staging'> & {

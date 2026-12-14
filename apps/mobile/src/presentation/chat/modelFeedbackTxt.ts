@@ -39,9 +39,37 @@ export interface ModelFeedbackDiagnosticInput {
   readonly redactText?: (value: string) => string
 }
 
+export interface ModelFeedbackStructuredDiagnostics {
+  readonly scope: 'reply' | 'error-banner'
+  readonly fileName: string
+  readonly channel?: string
+  readonly managedBilling?: boolean
+  readonly messageId?: string
+  readonly createdAt?: number
+  readonly clientRequestId?: string
+  readonly requestId?: string
+  readonly billingRoundId?: string
+  readonly model?: string
+  readonly thinking?: string
+  readonly search?: string
+  readonly status?: string
+  readonly stopReason?: string
+  readonly errorTier?: string
+  readonly ttftMs?: number
+  readonly durationMs?: number
+  readonly thinkingMs?: number
+  readonly thinkingChars?: number
+  readonly answerChars?: number
+  readonly searchHits?: number
+  readonly usageSummary?: string
+  readonly errorSummary?: string
+  readonly diagnosticReportTxt: string
+}
+
 export interface ModelFeedbackDiagnosticPack {
   readonly fileName: string
   readonly content: string
+  readonly structured: ModelFeedbackStructuredDiagnostics
 }
 
 const MAX_RECENT_EVENTS = 20
@@ -270,8 +298,66 @@ export const buildModelFeedbackDiagnosticPack = (
           }),
         ]
 
+  const fileName = `jingluo-diag-${sanitizeFileStamp(input.fileStamp)}.txt`
+  const content = [...envLines, '', ...targetLines, '', ...eventLines, ''].join('\n')
+  const pickDefinedText = (value: string | undefined): string | undefined => {
+    if (value === undefined) {
+      return undefined
+    }
+    const trimmed = value.trim()
+    if (trimmed === '' || trimmed === 'unavailable' || trimmed === 'none') {
+      return undefined
+    }
+    return trimmed
+  }
+  const safeMessageId = pickDefinedText(messageId === '' ? undefined : scrubDiagnosticText(messageId, redactText))
+  const safeClientRequestId = pickDefinedText(
+    roundMeta?.clientRequestId ? scrubDiagnosticText(roundMeta.clientRequestId, redactText) : undefined,
+  )
+  const safeRequestId = pickDefinedText(
+    requestIdValue ? scrubDiagnosticText(requestIdValue, redactText) : undefined,
+  )
+  const safeBillingRoundId = pickDefinedText(scrubDiagnosticText(billingRoundValue, redactText))
+  const safeModel = pickDefinedText(modelValue.trim() === '' ? undefined : scrubDiagnosticText(modelValue, redactText))
+  const safeChannel = pickDefinedText(resolvedChannel)
+  const safeThinking = pickDefinedText(thinkingValue)
+  const safeSearch = pickDefinedText(searchValue)
+  const safeStatus = pickDefinedText(statusValue)
+  const safeStopReason = pickDefinedText(message?.stopReason ?? undefined)
+  const safeErrorTier = pickDefinedText(errorInfo.tier)
+  const safeErrorSummary = pickDefinedText(errorInfo.summary)
+  const safeUsageSummary = usage === undefined ? undefined : tokensLine
+
   return {
-    fileName: `jingluo-diag-${sanitizeFileStamp(input.fileStamp)}.txt`,
-    content: [...envLines, '', ...targetLines, '', ...eventLines, ''].join('\n'),
+    fileName,
+    content,
+    structured: {
+      scope: isErrorBannerOnly ? 'error-banner' : 'reply',
+      fileName,
+      ...(safeChannel === undefined ? {} : { channel: safeChannel }),
+      ...(typeof resolvedManagedBilling === 'boolean' ? { managedBilling: resolvedManagedBilling } : {}),
+      ...(safeMessageId === undefined ? {} : { messageId: safeMessageId }),
+      ...(typeof message?.createdAt === 'number' && Number.isFinite(message.createdAt)
+        ? { createdAt: message.createdAt }
+        : {}),
+      ...(safeClientRequestId === undefined ? {} : { clientRequestId: safeClientRequestId }),
+      ...(safeRequestId === undefined ? {} : { requestId: safeRequestId }),
+      ...(safeBillingRoundId === undefined ? {} : { billingRoundId: safeBillingRoundId }),
+      ...(safeModel === undefined ? {} : { model: safeModel }),
+      ...(safeThinking === undefined ? {} : { thinking: safeThinking }),
+      ...(safeSearch === undefined ? {} : { search: safeSearch }),
+      ...(safeStatus === undefined ? {} : { status: safeStatus }),
+      ...(safeStopReason === undefined ? {} : { stopReason: safeStopReason }),
+      ...(safeErrorTier === undefined ? {} : { errorTier: safeErrorTier }),
+      ...(typeof roundMeta?.ttftMs === 'number' ? { ttftMs: roundMeta.ttftMs } : {}),
+      ...(typeof roundMeta?.durationMs === 'number' ? { durationMs: roundMeta.durationMs } : {}),
+      ...(stats === null ? {} : { thinkingMs: stats.thinkingMs }),
+      ...(stats === null ? {} : { thinkingChars: stats.thinkingChars }),
+      ...(stats === null ? {} : { answerChars: stats.answerChars }),
+      ...(stats === null ? {} : { searchHits: stats.searchHits }),
+      ...(safeUsageSummary === undefined ? {} : { usageSummary: safeUsageSummary }),
+      ...(safeErrorSummary === undefined ? {} : { errorSummary: safeErrorSummary }),
+      diagnosticReportTxt: content,
+    },
   }
 }

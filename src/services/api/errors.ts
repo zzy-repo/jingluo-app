@@ -1,4 +1,39 @@
 import { ApiError } from './client.js'
+import {
+  API_KEY_INVALID_PATTERNS,
+  CONTENT_FILTER_PATTERNS,
+  CONTEXT_LIMIT_PATTERNS,
+  MODEL_INVALID_PATTERNS,
+  PARAM_INVALID_PATTERNS,
+  QUOTA_EXHAUSTED_PATTERNS,
+  UPSTREAM_HTML_CODE,
+  isApiKeyInvalidText,
+  isContentFilterText,
+  isContextLimitMessage,
+  isHtmlContentType,
+  isHtmlLikeStatus,
+  isModelInvalidText,
+  isParamInvalidText,
+  isQuotaExhaustedText,
+} from '@jingluo/contracts/gatewayErrors'
+
+export {
+  API_KEY_INVALID_PATTERNS,
+  CONTENT_FILTER_PATTERNS,
+  CONTEXT_LIMIT_PATTERNS,
+  MODEL_INVALID_PATTERNS,
+  PARAM_INVALID_PATTERNS,
+  QUOTA_EXHAUSTED_PATTERNS,
+  UPSTREAM_HTML_CODE,
+  isApiKeyInvalidText,
+  isContentFilterText,
+  isContextLimitMessage,
+  isHtmlContentType,
+  isHtmlLikeStatus,
+  isModelInvalidText,
+  isParamInvalidText,
+  isQuotaExhaustedText,
+}
 
 /**
  * 接口失败的统一分类。各调用方按自己的场景给同一种情况配不同文案，
@@ -61,117 +96,8 @@ export type ApiErrorCondition =
   | 'idle'
   | 'other'
 
-/**
- * 上游说「上下文太长」的原文特征：各家措辞不同，命中任意一条就归到 contextLimit。
- * 只用来认「确实超长」，不含泛泛的报错词，避免把无关 400 也引到「开新会话」那条路上。
- */
-export const CONTEXT_LIMIT_PATTERNS: RegExp[] = [
-  /context_length_exceeded/i,
-  /maximum context length/i,
-  /context window/i,
-  /context length/i,
-  /prompt is too long/i,
-  /input is too long/i,
-  /too many tokens/i,
-  /exceeds? the (?:maximum )?(?:context|token)/i,
-  /上下文(?:长度)?[^。]{0,10}超/,
-  /超出[^。]{0,10}上下文/,
-]
+export const CONTEXT_LIMIT_ERROR_NOTE = 'see @jingluo/contracts/gatewayErrors'
 
-/** 这段文字是不是「上下文太长」（上游原文、日志、归档里的 message 都能喂进来） */
-export const isContextLimitMessage = (text: string | undefined): boolean =>
-  typeof text === 'string' && text.length > 0
-    ? CONTEXT_LIMIT_PATTERNS.some((pattern) => pattern.test(text))
-    : false
-
-/**
- * 上游用**机器可读的 code / type** 表示「额度用完」的写法（#299）。
- *
- * 只有 402 一个状态码是不够的：真实网关更常见的是 400 / 429 / 403 配一个 code，
- * 例如 OpenAI 官方的 `insufficient_quota`、中转常见的 `insufficient_balance` /
- * `quota_exhausted`、`billing_hard_limit_reached`，中文服务直接写「余额不足」。
- * 这些响应不带 402，改前分别落到「请求过于频繁」（429 还会被退避重试）和
- * 「回答没有完成，出现了未知错误」，用户只会以为 App 坏了。
- *
- * 只收「明确就是额度」的写法：限流（rate_limit_exceeded）、鉴权、参数错误、
- * 文件/存储配额（User storage quota exceeded、file count limit）都不在此列。
- */
-export const QUOTA_EXHAUSTED_PATTERNS: RegExp[] = [
-  /insufficient[_\s-]?(?:quota|balance|credit|funds)/i,
-  /quota[_\s-]?(?:exhausted|depleted)/i,
-  /exceeded[_\s-]?your[_\s-]?current[_\s-]?quota/i,
-  /billing[_\s-]?hard[_\s-]?limit[_\s-]?reached/i,
-  /credit[\s_-]?balance[\s_]*(?:is[\s_]*)?too[\s_-]?low/i,
-  /out[_\s-]?of[_\s-]?(?:credits|quota)/i,
-  /余额不足|额度不足|积分不足|余额已用完|额度已用完/,
-]
-
-/** 这段文字是不是「额度用完」（上游 code / type / message 都能喂进来，#299） */
-export const isQuotaExhaustedText = (text: string | undefined): boolean =>
-  typeof text === 'string' && text.length > 0
-    ? QUOTA_EXHAUSTED_PATTERNS.some((pattern) => pattern.test(text))
-    : false
-
-/**
- * 上游用机器可读的 code / 文案表示「内容被安全审核拦截」（#324）。
- *
- * 实测（2026-11-19，官方端点）：正常内容不会触发；一旦触发，各家网关的写法是
- * `content_filter` / `content_policy_violation` / `safety_system` 或中文「内容不合规」。
- * 收得很窄：只认「明确在说内容/审核」的写法，`moderation` 这类泛词也要求与 policy / flag 同现，
- * 避免把一份正常报错里的普通英文词认成内容拦截（正是 #299 那类错判的反面）。
- */
-export const CONTENT_FILTER_PATTERNS: RegExp[] = [
-  /content[_\s-]?filter/i,
-  /content[_\s-]?policy/i,
-  /content[_\s-]?management[_\s-]?policy/i,
-  /safety[_\s-]?(?:policy|violation|filter|system|triggered)/i,
-  /(?:moderation|flagged)[\s_-]{0,3}(?:policy|violation|unfiltered|flagged)/i,
-  /flagged as (?:harmful|unsafe|inappropriate)/i,
-  /responsible[\s_-]?ai[\s_-]?policy/i,
-  /违规内容|内容违规|内容不合规|内容安全|安全审核|审核未通过|敏感内容/,
-]
-
-/** 这段文字是不是「内容被审核拦截」 */
-export const isContentFilterText = (text: string | undefined): boolean =>
-  typeof text === 'string' && text.length > 0
-    ? CONTENT_FILTER_PATTERNS.some((pattern) => pattern.test(text))
-    : false
-
-/**
- * 上游用机器可读的 code / 文案表示「模型不存在 / 已下线」（#324）。
- *
- * 实测官方端点（2026-11-19）：400 + `error.type = invalid_request_error` +
- * `The supported API model names are deepseek-flash, deepseek-v4-pro, but you passed no-such-model.`
- * ——注意它和「空 messages」「max_tokens 非法」用的是**同一个** `error.type`，
- * 所以只能靠 message 区分，不能靠 code。
- */
-export const MODEL_INVALID_PATTERNS: RegExp[] = [
-  /model[_\s-]?not[_\s-]?found/i,
-  /model[_\s-]?not[_\s-]?exist/i,
-  /the supported api model names are/i,
-  /no such model/i,
-  /unknown model/i,
-  /invalid model/i,
-  /model[\s\S]{0,40}?(?:is )?not (?:supported|available|found|valid)/i,
-  // 「不支持」不放进来：它常常是「这个模型不支持图片/工具」这类能力差异，属于参数级拒绝，
-  // 而且上游写了中文时我们本来就照原话展示（describeReply），不该被抢成「模型已下线」
-  /模型[\s\S]{0,10}?(?:不存在|不可用|已下线|已被下线)/,
-]
-
-/** 这段文字是不是「模型不存在 / 已下线」 */
-export const isModelInvalidText = (text: string | undefined): boolean =>
-  typeof text === 'string' && text.length > 0
-    ? MODEL_INVALID_PATTERNS.some((pattern) => pattern.test(text))
-    : false
-
-/**
- * 上游「可用模型列表」那句话（#339）。
- *
- * 官方端点原文：`The supported API model names are deepseek-flash, deepseek-v4-pro, but you passed X.`
- * 列表在后半句之前结束，所以只截到行尾、再按逗号/and 切片段，遇到第一个「带空格的片段」
- * （= `but you passed X` 这类人话）就停：模型名本身不含空格，逗号与句点都可能出现在名字里
- * （`deepseek-v4.1-flash`），所以不能用「逗号或句点」直接把列表切掉。
- */
 export const SUPPORTED_MODELS_PATTERN = /supported API model names are\s+([^\n]+)/i
 
 /**
@@ -199,63 +125,7 @@ export const parseSupportedModels = (text?: string): string[] => {
  * 401 / 402 / 403 / 413 有自己的档，不在此列。
  */
 const PARAM_STATUSES: readonly number[] = [400, 422]
-
-/**
- * 其余「上游明确拒绝」的 4xx（#347）：403 权限 / 404 路径 / 405 方法 / 409 冲突 / 415 媒体类型。
- *
- * 它们以前和 400 一起归到 badRequest，界面说「请检查模型与接口配置」——对一条
- * `POST /files` 打到不存在的路径（#303 里 404 刷屏的那类）来说完全是误导。现在单独一档，
- * 文案只说「上游拒绝了请求（HTTP 404）」，上游原文放进折叠区。
- * 429 / 413 / 401 / 402 各有自己的档；更冷门的 4xx（418 / 451 …）仍走未识别兜底
- * ——那一档同样会摆出状态码与上游短码，不会退回「未知错误」。
- */
 const REJECTED_STATUSES: readonly number[] = [403, 404, 405, 409, 415]
-
-/**
- * 上游用机器可读的 code 表示「请求参数 / 字段不合法」（#347）。
- *
- * 官方端点（2026-11-19 实测）：所有 400 / 422 的 `error.type` 都是 `invalid_request_error`；
- * 中转网关常见的写法是 `invalid_parameter` / `param_invalid` / `missing_required_parameter`。
- * **只看 code，不看 message**：英文正文里出现 “parameter” 太常见，按文案判会把别的失败
- * 认成参数错误（#299 那类错判的反面）。
- */
-export const PARAM_INVALID_PATTERNS: RegExp[] = [
-  /^invalid_request_error$/i,
-  /invalid[_\s-]?param(?:eter)?/i,
-  /param(?:eter)?s?[_\s-]?(?:invalid|missing|required|error)/i,
-  /missing[_\s-]?(?:required[_\s-]?)?param(?:eter)?/i,
-  /参数(?:错误|不合法|缺失|无效)/,
-]
-
-/** 这段文字是不是「参数 / 字段不合法」的机器可读写法 */
-export const isParamInvalidText = (text: string | undefined): boolean =>
-  typeof text === 'string' && text.length > 0 ? PARAM_INVALID_PATTERNS.some((p) => p.test(text)) : false
-
-/**
- * 上游用机器可读的 code 表示「API Key 无效 / 过期」（#347）。
- *
- * 以前只认 401 状态码。但中转与自建网关常用的写法是 403 + `invalid_api_key` /
- * `authentication_error`（甚至 400），这类请求界面以前落到「未知错误」，
- * 用户看不出问题出在自己填的 Key 上 —— 本该点一下就换 Key，却只能去翻日志。
- * 同样只认 code，不收泛词（避免把「invalid_request_error」误认成 Key 问题）。
- */
-export const API_KEY_INVALID_PATTERNS: RegExp[] = [
-  /^authentication[_\s-]?error$/i,
-  /invalid[_\s-]?api[_\s-]?key/i,
-  /api[_\s-]?key[_\s-]?(?:is[_\s-]?)?(?:invalid|incorrect|expired|not[_\s-]?valid|missing)/i,
-  // 「Key 不存在 / 已被删除」（#374）：网关会写成 `api_key_not_found` / `api_key_not_exist`。
-  // 它和「无效」是同一件事的两面（那把 Key 现在确实没用了），出路也相同（换 Key），
-  // 所以归进鉴权档；具体是哪一种由 keyFailure.ts 再细分文案。
-  /api[_\s-]?key[_\s-]?(?:is[_\s-]?)?(?:not[\s_-]?(?:found|exist)|deleted|revoked|rotated)/i,
-  /(?:invalid|incorrect|expired)[_\s-]?(?:api[_\s-]?)?key$/i,
-  /key[_\s-]?(?:无效|不正确|已过期|已失效)/,
-]
-
-/** 这段文字是不是「Key 无效」的机器可读写法 */
-export const isApiKeyInvalidText = (text: string | undefined): boolean =>
-  typeof text === 'string' && text.length > 0
-    ? API_KEY_INVALID_PATTERNS.some((pattern) => pattern.test(text))
-    : false
 
 /**
  * 上游消息里「是哪个字段不合法」的解析（#347 / #353）——**只用于展示**，不参与任何拦截判定。
@@ -356,37 +226,8 @@ export type ErrorSignature = {
   /** 上游响应体里的机器可读错误码（error.code / error.type / 顶层 code） */
   code?: string
   message?: string
-  /**
-   * 响应头的 content-type（#434）。判定「上游给了个网页」只需要这一个字段：
-   * `200 + text/html` 是网关首页 / 报错页的典型形态，和「空响应」不是一回事。
-   * 流式接口正常时这里是 `text/event-stream`（= SSE），非流式接口是 `application/json`。
-   */
   contentType?: string
 }
-
-/**
- * 请求层判死「上游返回网页」时写进 `ApiError.code` 的客户端错误码（#434）。
- * 分类层必须认得它，否则这条已经明确分类过的失败会被 2xx 兜底改写成「空响应」。
- */
-export const UPSTREAM_HTML_CODE = 'upstream_returned_html'
-
-/** `text/html` 与它的 XML 变体：网关首页 / 报错页最常见的两种写法 */
-const HTML_CONTENT_TYPE_PATTERN = /(?:^|\/|;|\s)(?:text\/html|application\/xhtml\+xml)(?:;|\s|$)/i
-
-/** 这个 content-type 是不是「网页」（#434）：看类型本身，不看参数（charset 之类） */
-export const isHtmlContentType = (contentType?: string): boolean =>
-  typeof contentType === 'string' && HTML_CONTENT_TYPE_PATTERN.test(contentType.toLowerCase())
-
-/**
- * 「上游返回网页」只对 2xx / 3xx（以及没有状态码）生效（#434）。
- *
- * 为什么限定状态范围：401 + 网页、502 + 网页同样常见，但那种情况下**状态码本身更可操作**
- * ——401 该去换 Key、5xx 该重试，说成「返回的是网页」反而把出路说没了。
- * 只有「状态码说成功、正文却是网页」这一种才是纯粹的配置 / 网关地址问题，
- * 也正是 #434 里被误判成「空响应」的那条路。
- */
-export const isHtmlLikeStatus = (status?: number): boolean =>
-  status === undefined || (status >= 200 && status < 400)
 
 /** 按 HTTP 状态码归类；没有状态码（请求没到达服务端）时按网络问题处理 */
 export const classifyStatus = (status: number | undefined): ApiErrorCondition => {
@@ -445,7 +286,7 @@ export const classifyErrorSignature = ({
   ) {
     return 'upstreamReturnedHtml'
   }
-  if (status === 413 || isContextLimitMessage(message)) {
+  if (status === 413 || isContextLimitMessage(code) || isContextLimitMessage(message)) {
     return 'contextLimit'
   }
   if (status === 402 || isQuotaExhaustedText(code) || isQuotaExhaustedText(message)) {

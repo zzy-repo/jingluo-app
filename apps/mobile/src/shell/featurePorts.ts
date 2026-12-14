@@ -77,6 +77,12 @@ export type PrepareHistoryImport = (document: HistoryCommitInput['document'], st
   readonly commit: (input: Omit<HistoryCommitInput, 'document'>) => ReturnType<typeof commitImport>
 }>
 
+export type BackupProgressSnapshot = {
+  readonly stage: 'sessions' | 'attachments' | 'verify' | 'commit'
+  readonly completed: number
+  readonly total: number
+}
+
 export type FeaturePorts = {
   /** F01 accounts：`@jingluo/account` 账号服务、认证网关、鉴权传输器、会话读口与托管 Key 写口。 */
   readonly accounts: {
@@ -125,6 +131,8 @@ export type FeaturePorts = {
     readonly guard: Parameters<typeof backupNow>[0]['guard']
     readonly restore: Parameters<typeof restoreRecoveryPoint>[1]['port']
     readonly status: Omit<Parameters<typeof getProtectionStatus>[0], 'catalog'>
+    /** 可选实时备份进度订阅（用于设置页展示会话/附件/校验进度，不阻塞业务逻辑）。 */
+    readonly subscribeProgress?: (listener: (progress: BackupProgressSnapshot | null) => void) => () => void
   }
   /** F06 feedback：预览端口（脱敏 + 诊断）与提交端口（运输）。 */
   readonly feedback: {

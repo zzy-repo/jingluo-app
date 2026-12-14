@@ -65,8 +65,9 @@ export type OperationLogRecord = {
   readonly at: number
 }
 
-/** 一条待追加的记录（checksum 由本模块算，调用方不必自己拼摘要）。 */
-export type OperationLogDraft = Omit<OperationLogRecord, 'checksum' | 'commitState'> & {
+/** 一条待追加的记录（checksum 由本模块算，调用方不必自己拼摘要；省略 `seq` 时在写事务内基于最新尾号自动分配）。 */
+export type OperationLogDraft = Omit<OperationLogRecord, 'checksum' | 'commitState' | 'seq'> & {
+  readonly seq?: number
   readonly commitState?: OperationLogCommitState
 }
 
@@ -103,6 +104,21 @@ export type DurableResumePoint = {
   readonly at: number
 }
 
+export type OperationLogRepairInput = {
+  /** 外部已知最小安全序号下界（例如自动备份调度的 `coveredWriteSeq`），自愈后绝不低于该值。 */
+  readonly minSeq?: number
+  readonly opId?: string
+  readonly revision?: number
+  readonly at?: number
+}
+
+export type OperationLogRepairResult = {
+  readonly repaired: boolean
+  readonly previousLastSeq: number
+  readonly recoveredSeq: number
+  readonly retainedEntries: number
+}
+
 export type OperationLog = {
   readonly scopeId: string
   /** 在一个事务里：先写主记录，再追加这条日志；主记录失败则两者都不留。 */
@@ -113,10 +129,32 @@ export type OperationLog = {
   replay(fromSeq?: number): Promise<readonly OperationLogRecord[]>
   /** 最近一条已提交的记录（= 重启该从哪继续）。没有任何记录时返回 null。 */
   durableResumePoint(): Promise<DurableResumePoint | null>
+  /** 对损坏、校验和失配或含未决尾行的日志做单调自愈恢复。 */
+  repair?(input?: OperationLogRepairInput): Promise<OperationLogRepairResult>
 }
 
 const fail = (detail: string): never => {
   throw new Error(`operation-log: ${detail}`)
+}
+
+const RECOVERABLE_ERROR_MARKERS = [
+  'seq-regress:',
+  'seq-gap:',
+  'checksum-mismatch:',
+  'line-not-json:',
+  'entry-invalid:',
+  'entry-seq-not-increasing:',
+  'empty-file',
+  'header-kind',
+  'header-mismatch',
+] as const
+
+export const isOperationLogRecoverableError = (error: unknown): boolean => {
+  if (!(error instanceof Error) || !error.message.startsWith('operation-log: ')) {
+    return false
+  }
+  const detail = error.message.slice('operation-log: '.length)
+  return RECOVERABLE_ERROR_MARKERS.some((marker) => detail.startsWith(marker))
 }
 
 /** 每个 scope 一个日志文件：恢复时按 scope 直接读，不用扫全表。 */
@@ -139,7 +177,10 @@ const isLoggableObjectId = (value: unknown): value is string =>
  * 「不把 UI 操作写进日志」在这里是硬拦截，不是注释里的呼吁：`ui:` 前缀的 objectId 直接被拒，
  * 理由写在返回值里，调用方能原样展示 / 记诊断。
  */
-export const assertLoggableRecord = (draft: unknown): string | null => {
+export const assertLoggableRecord = (
+  draft: unknown,
+  options?: { readonly allowOmittedSeq?: boolean },
+): string | null => {
   if (!isRecord(draft)) {
     return '记录不是一个对象'
   }
@@ -155,7 +196,7 @@ export const assertLoggableRecord = (draft: unknown): string | null => {
   if (!isPositiveInt(draft.revision)) {
     return `revision 必须是 >= 1 的整数（收到 ${String(draft.revision)}）`
   }
-  if (!isPositiveInt(draft.seq)) {
+  if (!(options?.allowOmittedSeq === true && draft.seq === undefined) && !isPositiveInt(draft.seq)) {
     return `seq 必须是 >= 1 的整数（收到 ${String(draft.seq)}）`
   }
   if (draft.commitState !== undefined && draft.commitState !== 'pending' && draft.commitState !== 'committed') {
@@ -298,8 +339,10 @@ export const createOperationLog = (scopeId: string, deps: OperationLogDeps): Ope
     return { text, entries }
   }
 
-  const build = async (draft: OperationLogDraft): Promise<OperationLogRecord> => {
-    const problem = assertLoggableRecord(draft)
+  const build = async (draft: OperationLogDraft, resolvedSeq?: number): Promise<OperationLogRecord> => {
+    const seq = resolvedSeq ?? draft.seq
+    const candidate = { ...draft, seq }
+    const problem = assertLoggableRecord(candidate)
     if (problem !== null) {
       return fail(problem)
     }
@@ -308,7 +351,7 @@ export const createOperationLog = (scopeId: string, deps: OperationLogDeps): Ope
       scopeId,
       objectId: draft.objectId,
       revision: draft.revision,
-      seq: draft.seq,
+      seq: seq as number,
       commitState: draft.commitState ?? 'committed',
       at: draft.at,
     }
@@ -316,18 +359,20 @@ export const createOperationLog = (scopeId: string, deps: OperationLogDeps): Ope
     return { ...body, checksum }
   }
 
-  const commit = async (entry: OperationLogRecord): Promise<OperationLogAppendOutcome> => {
+  const commit = async (draft: OperationLogDraft, prebuilt?: OperationLogRecord): Promise<OperationLogAppendOutcome> => {
     const { text, entries } = await load()
-    const sameId = entries.find((existing) => existing.opId === entry.opId)
+    const sameId = entries.find((existing) => existing.opId === draft.opId)
     if (sameId !== undefined) {
-      if (sameId.checksum === entry.checksum && sameId.seq === entry.seq) {
+      const candidate = prebuilt ?? (await build(draft, sameId.seq))
+      if (sameId.checksum === candidate.checksum && sameId.seq === candidate.seq) {
         // 幂等命中：同一份提交重放了。不写第二行、不动文件。
         return { kind: 'duplicate', entry: sameId }
       }
       // 同 opId 不同内容：不是重试，是两个不同的提交抢一个 id。写下去就是静默丢一次真实提交。
-      return fail(`opId-conflict:${entry.opId}`)
+      return fail(`opId-conflict:${draft.opId}`)
     }
     const lastSeq = entries.length === 0 ? 0 : (entries[entries.length - 1] as OperationLogRecord).seq
+    const entry = prebuilt ?? (await build(draft, lastSeq + 1))
     if (entry.seq < lastSeq + 1) {
       return fail(`seq-regress:${entry.seq}（已有更大的 ${lastSeq}）`)
     }
@@ -338,18 +383,37 @@ export const createOperationLog = (scopeId: string, deps: OperationLogDeps): Ope
     return { kind: 'appended', entry }
   }
 
-  const append: OperationLog['append'] = async (draft) => commit(await build(draft))
+  const append: OperationLog['append'] = async (draft) => {
+    if (draft.seq === undefined) {
+      const problem = assertLoggableRecord(draft, { allowOmittedSeq: true })
+      if (problem !== null) {
+        return fail(problem)
+      }
+      return commit(draft)
+    }
+    return commit(draft, await build(draft))
+  }
 
   const appendWithMainWrite: OperationLog['appendWithMainWrite'] = async (draft, runMainWrite) => {
     if (typeof runMainWrite !== 'function') {
       return fail('appendWithMainWrite: 缺少主记录写入函数')
     }
-    const entry = await build(draft)
-    // 顺序不可换：先主记录、后日志。反过来的话，崩在中间会留下「日志说提交了、主记录没有」的假记录，
-    // 而备份的 lastDurableSequence 正是从这份日志取的 —— 那会把一次没落盘的写入算成已备份。
+    if (draft.seq !== undefined) {
+      const entry = await build(draft)
+      // 顺序不可换：先主记录、后日志。反过来的话，崩在中间会留下「日志说提交了、主记录没有」的假记录，
+      // 而备份的 lastDurableSequence 正是从这份日志取的 —— 那会把一次没落盘的写入算成已备份。
+      return deps.transaction(async () => {
+        await runMainWrite()
+        return commit(draft, entry)
+      })
+    }
+    const problem = assertLoggableRecord(draft, { allowOmittedSeq: true })
+    if (problem !== null) {
+      return fail(problem)
+    }
     return deps.transaction(async () => {
       await runMainWrite()
-      return commit(entry)
+      return commit(draft)
     })
   }
 
@@ -370,7 +434,135 @@ export const createOperationLog = (scopeId: string, deps: OperationLogDeps): Ope
     return { seq: last.seq, revision: last.revision, opId: last.opId, objectId: last.objectId, at: last.at }
   }
 
-  return { scopeId, appendWithMainWrite, append, replay, durableResumePoint }
+  const repair: NonNullable<OperationLog['repair']> = async (input = {}) =>
+    deps.transaction(async () => {
+      const rawText = await deps.store.read(key)
+      const minFloor = isPositiveInt(input.minSeq) ? input.minSeq : 0
+      if (rawText === undefined && minFloor === 0) {
+        return { repaired: false, previousLastSeq: 0, recoveredSeq: 0, retainedEntries: 0 }
+      }
+      const prefixEntries: OperationLogRecord[] = []
+      const usedOpIds = new Set<string>()
+      let headerSeen = false
+      let headerValid = false
+      let prefixBroken = rawText === undefined
+      let prefixLastSeq = 0
+      let maxObservedSeq = 0
+
+      if (rawText !== undefined) {
+        for (const line of rawText.split('\n')) {
+          if (line.trim() === '') {
+            continue
+          }
+          let raw: unknown
+          try {
+            raw = JSON.parse(line) as unknown
+          } catch {
+            prefixBroken = true
+            continue
+          }
+          if (!headerSeen) {
+            headerSeen = true
+            headerValid =
+              isRecord(raw) &&
+              raw.kind === OPERATION_LOG_KIND &&
+              raw.schemaVersion === OPERATION_LOG_SCHEMA_VERSION &&
+              raw.scopeId === scopeId
+            if (!headerValid) {
+              prefixBroken = true
+            }
+            continue
+          }
+          if (isRecord(raw) && isPositiveInt(raw.seq) && raw.seq > maxObservedSeq) {
+            maxObservedSeq = raw.seq
+          }
+          if (prefixBroken) {
+            continue
+          }
+          if (
+            !isRecord(raw) ||
+            !isNonEmptyString(raw.opId) ||
+            usedOpIds.has(raw.opId) ||
+            typeof raw.scopeId !== 'string' ||
+            raw.scopeId !== scopeId ||
+            !isLoggableObjectId(raw.objectId) ||
+            !isPositiveInt(raw.revision) ||
+            !isPositiveInt(raw.seq) ||
+            raw.seq <= prefixLastSeq ||
+            raw.commitState !== 'committed' ||
+            typeof raw.at !== 'number' ||
+            !Number.isFinite(raw.at) ||
+            typeof raw.checksum !== 'string'
+          ) {
+            prefixBroken = true
+            continue
+          }
+          const candidate: OperationLogRecord = {
+            opId: raw.opId,
+            scopeId,
+            objectId: raw.objectId,
+            revision: raw.revision,
+            seq: raw.seq,
+            checksum: raw.checksum,
+            commitState: 'committed',
+            at: raw.at,
+          }
+          const expected = await deps.checksum(operationLogBodyText(candidate))
+          if (expected !== candidate.checksum) {
+            prefixBroken = true
+            continue
+          }
+          prefixEntries.push(candidate)
+          usedOpIds.add(candidate.opId)
+          prefixLastSeq = candidate.seq
+        }
+        if (!headerSeen || !headerValid) {
+          prefixBroken = true
+        }
+      }
+
+      const targetFloorSeq = Math.max(prefixLastSeq, maxObservedSeq, minFloor)
+      if (!prefixBroken && prefixLastSeq >= targetFloorSeq) {
+        return {
+          repaired: false,
+          previousLastSeq: prefixLastSeq,
+          recoveredSeq: prefixLastSeq,
+          retainedEntries: prefixEntries.length,
+        }
+      }
+
+      const lines = [headerText(scopeId), ...prefixEntries.map((entry) => lineText(entry))]
+      let recoveredSeq = prefixLastSeq
+      if (targetFloorSeq > prefixLastSeq) {
+        let opId = isNonEmptyString(input.opId) ? input.opId : `self-heal:${scopeId}:${targetFloorSeq}`
+        let suffix = 1
+        while (usedOpIds.has(opId)) {
+          suffix += 1
+          opId = `self-heal:${scopeId}:${targetFloorSeq}:${suffix}`
+        }
+        const anchor = await build({
+          opId,
+          scopeId,
+          objectId: 'session:journal-self-heal',
+          revision: isPositiveInt(input.revision) ? input.revision : 1,
+          seq: targetFloorSeq,
+          commitState: 'committed',
+          at: typeof input.at === 'number' && Number.isFinite(input.at) ? input.at : 0,
+        })
+        lines.push(lineText(anchor))
+        recoveredSeq = targetFloorSeq
+      }
+
+      await deps.store.write(key, `${lines.join('\n')}\n`)
+      return {
+        repaired: true,
+        previousLastSeq: prefixLastSeq,
+        recoveredSeq,
+        retainedEntries: prefixEntries.length,
+      }
+    })
+
+  return { scopeId, appendWithMainWrite, append, replay, durableResumePoint, repair }
 }
 
 /**

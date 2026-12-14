@@ -21,6 +21,7 @@ const MANIFEST_SUFFIX = '.manifest.json'
 const ATTACHMENTS_SUFFIX = '.attachments.zip'
 const ARCHIVE_SUFFIX = '.zip'
 const WEB_ROLLING_CHUNK_BYTES = 4 * 1024 * 1024
+const WEB_STREAM_IMPORT_THRESHOLD_BYTES = 16 * 1024 * 1024
 
 export interface WebBrowserPickedFile {
   readonly name: string
@@ -224,9 +225,29 @@ export const pickWebLegacyBackupFiles = async (options: {
 
   for (const file of picked) {
     if (file.name === manifestFile.name) continue
-    const declared = declaredSizes.get(file.name)
-    if (declared !== undefined && declared > remainingBudget) {
+    const expectedSize = declaredSizes.get(file.name) ?? file.size
+    if (expectedSize > remainingBudget || file.size > remainingBudget) {
       throw new Error('legacy-import-too-large')
+    }
+    if (file.size > WEB_STREAM_IMPORT_THRESHOLD_BYTES) {
+      let closed = false
+      remainingBudget -= file.size
+      output.push({
+        name: file.name,
+        sizeBytes: file.size,
+        readRange: async (offset: number, length: number): Promise<Uint8Array | undefined> => {
+          if (closed) return undefined
+          throwIfAborted(options.signal)
+          if (offset < 0 || length < 0 || offset > file.size) return undefined
+          if (length === 0 || offset === file.size) return new Uint8Array(0)
+          const end = Math.min(file.size, offset + length)
+          return new Uint8Array(await file.slice(offset, end).arrayBuffer())
+        },
+        close: async (): Promise<void> => {
+          closed = true
+        },
+      })
+      continue
     }
     const bytes = await readFileChunkedBounded(file, remainingBudget, options.signal)
     remainingBudget -= bytes.byteLength

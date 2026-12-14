@@ -1532,3 +1532,135 @@ test('⑥ S05 迁移保护点：老库含缺原件/脏摘要历史附件时不�
     /快照缺项|没有元数据|原件字节缺失/,
   )
 })
+
+test('⑦ operation-log 事务内自动分配 seq + 失步/pending 尾行/校验和损坏单调自愈 + 备份还原不覆盖本机 oplog', async (t) => {
+  const { driver } = await createHost()
+  const revision = createRevisionStore({ driver })
+  await revision.ensure()
+  const db = revision.driver
+  const baseStore = createMobileSessionStore(db, { now: () => NOW })
+  const logStore = assembly.createSqlOperationLogStore(db, () => NOW)
+  const log = createOperationLog(SCOPE, {
+    store: logStore,
+    checksum: sha256Text,
+    transaction: async (run) => await db.transaction(async () => await run()),
+  })
+  let opSeq = 0
+  let coveredWriteSeq = 12
+  const events = []
+  const journaled = assembly.createJournaledSessionStore({
+    store: baseStore,
+    journalFor: () => log,
+    readScopeId: () => SCOPE,
+    readRevision: async () => 1,
+    readMinSeq: async () => coveredWriteSeq,
+    newOpId: () => `op-heal-${++opSeq}`,
+    now: () => NOW,
+    onEvent: (event, fields) => events.push({ event, fields }),
+  })
+
+  // 1) 构造 1..9 committed + 10 pending（老逻辑下 durableResumePoint 返回 9 而 commit 看 10，必死于 seq-regress:10）
+  for (let i = 1; i <= 9; i += 1) {
+    await log.append({
+      opId: `seed-${i}`,
+      scopeId: SCOPE,
+      objectId: 'session:seed',
+      revision: 1,
+      seq: i,
+      at: NOW + i,
+    })
+  }
+  await log.append({
+    opId: 'seed-10-pending',
+    scopeId: SCOPE,
+    objectId: 'session:seed',
+    revision: 1,
+    seq: 10,
+    commitState: 'pending',
+    at: NOW + 10,
+  })
+  assert.equal((await log.durableResumePoint())?.seq, 9, '对照：pending 尾行存在时 durableResumePoint 仅见 committed=9')
+
+  // 不预先冻结 seq，且直接发起新会话写入与增量 saveRoundChanges：应直接推进至 11 而非撞 seq-regress:10
+  const s = {
+    id: 's-heal-1',
+    title: '新会话',
+    rootMessageId: 'u1',
+    createdAt: NOW,
+    updatedAt: NOW,
+    messages: [
+      { id: 'u1', role: 'user', content: 'hi', files: [], createdAt: NOW, parentId: null, selectedChildId: 'a1' },
+      { id: 'a1', role: 'assistant', status: 'streaming', blocks: [], createdAt: NOW + 1, parentId: 'u1', selectedChildId: null },
+    ],
+  }
+  await journaled.saveSession(s)
+  assert.equal((await log.durableResumePoint())?.seq, 11)
+
+  // 模拟独立写入者（如后台导入/恢复）中途写入 seq 12 后再做 saveRoundChanges：不能发生 TOCTOU seq-regress
+  await log.append({
+    opId: 'external-12',
+    scopeId: SCOPE,
+    objectId: 'session:external',
+    revision: 1,
+    at: NOW + 12,
+  })
+  assert.equal((await log.durableResumePoint())?.seq, 12)
+  await journaled.saveRoundChanges(
+    {
+      ...s,
+      updatedAt: NOW + 20,
+      messages: [
+        s.messages[0],
+        { ...s.messages[1], status: 'done', blocks: [{ type: 'text', text: '嘿，在呢。' }] },
+      ],
+    },
+    'a1',
+  )
+  assert.equal((await log.durableResumePoint())?.seq, 13)
+
+  // 2) 注入校验和损坏（checksum-mismatch）：触发自愈，保留安全基线（不低于 coveredWriteSeq）并让本次落盘成功
+  const oplogKey = `operation-log/${SCOPE}.jsonl`
+  const currentText = await logStore.read(oplogKey)
+  await logStore.write(oplogKey, `${currentText}{"opId":"corrupt","scopeId":"${SCOPE}","objectId":"session:x","revision":1,"seq":14,"checksum":"deadbeef","commitState":"committed","at":1}\n`)
+  coveredWriteSeq = 15
+  await journaled.saveSession({ ...s, id: 's-heal-2', title: '损坏自愈会话' })
+  const afterHeal = await log.durableResumePoint()
+  assert.ok(afterHeal && afterHeal.seq >= 16, `自愈后序号必须 >= coveredWriteSeq+1 (实际=${afterHeal?.seq})`)
+  assert.ok(events.some((e) => e.event === 'journal:self-healed'), '自愈后必须发出 journal:self-healed 诊断事件')
+
+  // 3) 完整生产装配下，备份设置快照与恢复还原绝不覆盖当前设备的 oplog 流水
+  const host = await createHost()
+  const nodeDb = createNodeSqliteDriver()
+  t.after(() => nodeDb.close())
+  await applySqliteSchema(nodeDb, { now: () => NOW })
+  const env = await assembly.assembleFullMobileEnvironment({
+    ...host.base,
+    driver: nodeDb,
+    legacySource: assembly.createAbsentLegacyIdbSlotPorts(1),
+  })
+  const readNodeDurableSeq = async () => {
+    const nodeLog = createOperationLog(SCOPE, {
+      store: assembly.createSqlOperationLogStore(nodeDb),
+      checksum: sha256Text,
+      transaction: (run) => run(),
+    })
+    return (await nodeLog.durableResumePoint())?.seq ?? 0
+  }
+  await env.ports.features.sessions.store.saveSession({ id: 'live-1', title: '备份前', createdAt: NOW, updatedAt: NOW, messages: [] })
+  const backup = await env.ports.features.dataProtection.guard(async () => 'ok')
+  assert.ok(backup)
+  // 备份后再推进 2 次本地写入（oplog seq 来到 3）
+  await env.ports.features.sessions.store.saveSession({ id: 'live-2', title: '备份后1', createdAt: NOW, updatedAt: NOW + 1, messages: [] })
+  await env.ports.features.sessions.store.saveSession({ id: 'live-3', title: '备份后2', createdAt: NOW, updatedAt: NOW + 2, messages: [] })
+  const seqBeforeRestore = await readNodeDurableSeq()
+  assert.equal(seqBeforeRestore, 3)
+
+  const points = await env.ports.features.dataProtection.catalog.list()
+  assert.ok(points.length >= 1)
+  const restored = await env.ports.features.dataProtection.restore.restore(points[0].id)
+  assert.equal(restored.ok, true)
+  const seqAfterRestore = await readNodeDurableSeq()
+  assert.equal(seqAfterRestore, 4, '恢复备份后本地 oplog seq 必须单调递增为 4，绝不被备份里的旧 oplog 覆写倒退')
+  await env.ports.features.sessions.store.saveSession({ id: 'live-4', title: '恢复后新消息', createdAt: NOW, updatedAt: NOW + 3, messages: [] })
+  assert.equal(await readNodeDurableSeq(), 5)
+})

@@ -980,3 +980,111 @@ $`,
     h.dispose()
   }
 })
+
+test('R6 第六阶段：fcolorbox+array 状态/关系卡片消除 Yoga minWidth>maxWidth 右移、对齐列宽与超宽横滑', () => {
+  const statusCardMd = String.raw`$$
+\fcolorbox{#3b6b9c}{#0d1b2a}{
+\begin{array}{l|l}
+\colorbox{#6ba3d6}{\text{生命}} & \bullet\ 77/80 \\
+\colorbox{#6ba3d6}{\text{状态}} & \bullet\ \text{佩戴魔力抑制手环，精神受到轻微反噬} \\
+\colorbox{#6ba3d6}{\text{罪孽值}} & \bullet\ 0
+\end{array}
+}
+$$`
+  const relationCardMd = String.raw`$$
+\fcolorbox{#3b6b9c}{#0d1b2a}{
+\begin{array}{l|l|l|l}
+\text{关系} & \text{好感} & \text{状态} & \text{备注说明非常长的一段文字测试超宽表格} \\
+\hline
+\text{圆脸女仆} & 10 & \text{好奇} & \text{端着托盘站在门口观察你的动静} \\
+\text{沉稳女仆} & 5 & \text{警惕} & \text{默默记录你的每一个举动并向管家汇报}
+\end{array}
+}
+$$`
+  const ultraWideMd = String.raw`$$
+\fcolorbox{#3b6b9c}{#0d1b2a}{
+\begin{array}{l|l|l|l|l|l|l}
+\text{角色} & \text{阵营} & \text{好感} & \text{等级} & \text{职业} & \text{位置} & \text{备注} \\
+\hline
+\text{圆脸女仆} & \text{伯爵府} & 10 & 3 & \text{侍女} & \text{走廊} & \text{正在端着热茶路过}
+\end{array}
+}
+$$`
+
+  const DARK_THEME = { mode: 'dark', text: '#ffffff', background: '#0d1117', muted: '#8b949e', accent: '#3b82f6', codeBackground: '#161b22' }
+  const renderCard = (id, md) => {
+    const src = createMessageDocumentSource({
+      documentId: id,
+      epoch: 'e1',
+      initialBlocks: [{ id: `${id}:md-0`, type: 'markdown', version: 1, revision: 1, payload: { text: md } }],
+    })
+    const h = createContentSurface(
+      {
+        documentKey: src.key,
+        epoch: 'e1',
+        source: src,
+        options: { theme: DARK_THEME, fontSize: 16, lineHeight: 24, fontScale: 1, locale: 'zh-CN', latexProfile: 'chat-beautify' },
+        onEvent: () => {},
+      },
+      { resources: { pagingContract: 'opaque-anchor' } },
+    )
+    h.setViewportWidth(320)
+    h.renderBlocks(src.getBlocks())
+    const tree = h.renderBlockItem(`${id}:md-0`, { viewport: 'host', requestAssets: true })
+    h.dispose()
+    return tree
+  }
+
+  const collectAll = (root, predicate, out = []) => {
+    if (!root || typeof root !== 'object') return out
+    if (predicate(root)) out.push(root)
+    if (Array.isArray(root.children)) {
+      for (const c of root.children) collectAll(c, predicate, out)
+    }
+    return out
+  }
+
+  // 1) 状态卡片：外层 fcolorbox 严禁 minWidth > maxWidth 且左对齐；各行第 0 列宽度统一对齐；长文本与 • 合并可折行
+  const statusTree = renderCard('rpg-status', statusCardMd)
+  const colorboxes = collectAll(statusTree, (n) => typeof n.nodeId === 'string' && n.nodeId.includes('math-colorbox'))
+  assert.ok(colorboxes.length >= 1)
+  const outerBox = colorboxes[0]
+  assert.equal(outerBox.style.justifyContent, 'flex-start', '超宽 fcolorbox 卡片必须左对齐防 Yoga 居中偏移')
+  assert.ok(outerBox.style.width <= 296 && outerBox.style.maxWidth <= 296, '外框不得超出视口安全预算')
+  assert.ok(
+    outerBox.style.minWidth === undefined || outerBox.style.minWidth <= outerBox.style.maxWidth,
+    '严禁出现 minWidth > maxWidth 导致 Yoga 错算 remainingFreeSpace',
+  )
+  const rows1 = collectAll(statusTree, (n) => typeof n.nodeId === 'string' && n.nodeId.includes('math-array-row'))
+  assert.equal(rows1.length, 3)
+  const col0Widths = rows1.map((r) => r.children[0]?.style?.width)
+  assert.equal(new Set(col0Widths).size, 1, '状态卡第 0 列宽度应在所有行保持一致以对齐竖线')
+  const mergedStatusTexts = collectAll(
+    statusTree,
+    (n) => n.kind === 'text' && typeof n.text === 'string' && n.text.includes('佩戴魔力抑制手环'),
+  )
+  assert.equal(mergedStatusTexts.length, 1)
+  assert.ok(mergedStatusTexts[0].text.startsWith('• '), '圆点应与后续状态描述合并在同一可折行文本节点内')
+  assert.equal(mergedStatusTexts[0].style.flexShrink, 1, '长状态文本必须允许 flexShrink: 1 折行')
+  assert.equal(mergedStatusTexts[0].style.minWidth, undefined, '折行长文本不得带无界 minWidth')
+
+  // 2) 4 列关系表：不右移，各列总宽受控且跨行对齐
+  const relTree = renderCard('rpg-relation', relationCardMd)
+  const relOuter = collectAll(relTree, (n) => typeof n.nodeId === 'string' && n.nodeId.includes('math-colorbox'))[0]
+  assert.equal(relOuter.style.justifyContent, 'flex-start')
+  assert.ok(relOuter.style.minWidth === undefined || relOuter.style.minWidth <= relOuter.style.maxWidth)
+  const relRows = collectAll(relTree, (n) => typeof n.nodeId === 'string' && n.nodeId.includes('math-array-row'))
+  assert.equal(relRows.length, 3)
+  for (let c = 0; c < 4; c += 1) {
+    const colWidths = relRows.map((r) => r.children[c]?.style?.width)
+    assert.equal(new Set(colWidths).size, 1, `关系表第 ${c} 列在所有行宽度必须一致`)
+  }
+  const relRowWidthSum = relRows[0].children.reduce((acc, cell) => acc + (cell.style?.width ?? 0), 0)
+  assert.ok(relRowWidthSum <= 286, `关系表总列宽 (${relRowWidthSum}) 必须严格落在卡片内预算内`)
+
+  // 3) 7 列超宽表：在卡片内自动启用横向 ScrollView 兜底，严禁冲出右边框
+  const wideTree = renderCard('rpg-wide', ultraWideMd)
+  const wideScrolls = collectAll(wideTree, (n) => n.kind === 'scroll' && n.scrollAxis === 'horizontal')
+  assert.equal(wideScrolls.length, 1, '7 列超宽 array 应在卡片内启用 horizontal scrollNode 兜底')
+  assert.ok(wideScrolls[0].style.width <= 286 && wideScrolls[0].contentExtentPx > 286)
+})

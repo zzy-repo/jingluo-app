@@ -43,6 +43,10 @@ export const mobileChatCopyZh = {
   'mobileChat.workbench.label.voiceLabel': '语音',
   'mobileChat.workbench.label.attachUnavailable': '附件管理器尚未就绪，请稍后再试。',
   'mobileChat.workbench.label.voiceUnavailable': '语音还不能用，请稍后再试。',
+  'mobileChat.workbench.label.loadOlderMessages': '加载更早消息',
+  'mobileChat.workbench.label.loadOlderMessagesRemaining': '加载更早消息（还有 {count} 条）',
+  'mobileChat.workbench.label.loadingOlderMessages': '正在加载更早消息…',
+  'mobileChat.workbench.label.loadOlderMessagesRetry': '更早消息加载失败，点击重试',
 
   // chatCompactionCopy
   'mobileChat.compaction.settingsSectionTitle': '上下文压缩',
@@ -164,6 +168,10 @@ export const mobileChatCopyEn = {
   'mobileChat.workbench.label.voiceLabel': 'Voice',
   'mobileChat.workbench.label.attachUnavailable': 'Attachments are not ready yet. Please try again later.',
   'mobileChat.workbench.label.voiceUnavailable': 'Voice is not available yet. Please try again later.',
+  'mobileChat.workbench.label.loadOlderMessages': 'Load earlier messages',
+  'mobileChat.workbench.label.loadOlderMessagesRemaining': 'Load earlier messages ({count} more)',
+  'mobileChat.workbench.label.loadingOlderMessages': 'Loading earlier messages…',
+  'mobileChat.workbench.label.loadOlderMessagesRetry': 'Failed to load earlier messages. Tap to retry',
 
   // chatCompactionCopy
   'mobileChat.compaction.settingsSectionTitle': 'Context compaction',

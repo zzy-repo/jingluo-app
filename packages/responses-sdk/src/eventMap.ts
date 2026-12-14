@@ -257,14 +257,14 @@ export const mapResponsesFrame = (frame: ResponsesStreamFrame): readonly Message
       const response = asRecord(payload?.['response']) ?? {}
       const error = asRecord(response['error']) ?? {}
       throw new ResponsesStreamError(
-        asString(error['code']) ?? 'response_failed',
+        asString(error['code']) ?? asString(error['type']) ?? 'response_failed',
         asString(error['message']) ?? 'SR 报告本轮失败',
       )
     }
     case 'error': {
       const error = asRecord(payload?.['error']) ?? payload ?? {}
       throw new ResponsesStreamError(
-        asString(error['code']) ?? 'stream_error',
+        asString(error['code']) ?? asString(error['type']) ?? 'stream_error',
         asString(error['message']) ?? 'SR 流内报错',
       )
     }
@@ -318,5 +318,26 @@ export const isNeedFullContext = (
     return code === 'need_full_context'
   } catch {
     return false
+  }
+}
+
+/**
+ * 提取服务端在 `409 need_full_context` 响应中签发的一次性全量重传许可（`permit`），
+ * 以便在同一 `Idempotency-Key`（`turn_id`）下携带 `X-Jingluo-Full-Context-Permit` 无缝恢复。
+ */
+export const extractNeedFullContextPermit = (
+  status: number | undefined,
+  bodyText: string | undefined,
+): string | undefined => {
+  if (!isNeedFullContext(status, bodyText)) {
+    return undefined
+  }
+  try {
+    const payload = asRecord(JSON.parse(bodyText ?? ''))
+    const err = asRecord(payload?.['error'])
+    const permit = (asString(err?.['permit']) ?? asString(payload?.['permit']))?.trim()
+    return permit && permit !== '' ? permit : undefined
+  } catch {
+    return undefined
   }
 }

@@ -14,6 +14,7 @@ import android.os.Build
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
+import android.webkit.WebView
 import androidx.core.view.ScrollingView
 import com.facebook.react.uimanager.PointerEvents
 import com.facebook.react.uimanager.ReactPointerEventsView
@@ -26,18 +27,9 @@ import kotlin.math.roundToInt
 
 /**
  * Wraps the background and scrolling message list (`FlashList` / `SectionList`) that refracts through
- * sibling [LiquidGlassLensView] controls. Never place a lens targeting `targetId` inside
- * this view's own subtree; mount lenses as outer siblings.
- *
- * 100x Multi-Lens Capture Architecture:
- *  - Lazily allocates [sharedSnapshotNode] (`RenderNode`) only when a lens actually samples this target
- *    (so blur-only route containers and Classic `默认` mode allocate 0 snapshot `RenderNode`s).
- *  - Attaches [ViewTreeObserver.OnScrollChangedListener] ONLY while [hasActiveObservers] is true,
- *    scopes window-global scroll callbacks strictly to scroll offset changes inside the enclosing
- *    route subtree (ignoring unrelated overlay `ScrollView`s such as `/settings`, `/models`, `/wallet`),
- *    and suspends observer invalidations whenever an enclosing route root has an active backdrop blur.
- *  - Coalesces observer notifications to at most 1 fan-out per VSync traversal (`drawingTime`) and
- *    eliminates unconditional `dispatchDraw -> notifyObservers` feedback loops.
+ * sibling [LiquidGlassLensView] controls, or acts as a lightweight `skipDuringSnapshot` guard around
+ * embedded hardware-accelerated `WebView`s so `0.5x` offscreen `RenderNode` captures never clobber
+ * Chromium's single-surface `HardwareRendererViz` (`AwDrawFn`).
  */
 class LiquidGlassTargetView(
     context: Context,
@@ -59,6 +51,8 @@ class LiquidGlassTargetView(
     }
 
     private var targetId: String = "chat-primary"
+    private var skipDuringSnapshot: Boolean = false
+    private var edgeFadeSolidColor: Int = Color.TRANSPARENT
     @Volatile internal var activeCaptureDepth: Int = 0
     @Volatile internal var frameGeneration: Long = 1L
     @Volatile private var hasActiveObservers: Boolean = false
@@ -84,8 +78,11 @@ class LiquidGlassTargetView(
     private val bottomMaskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
     }
+    private val topSolidOverlayPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val bottomSolidOverlayPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private var maskShadersDirty: Boolean = true
     private var lastMaskHeight: Int = -1
+    private var lastMaskSolidColor: Int = Int.MIN_VALUE
     private var cachedTopEndPx: Float = 0f
     private var cachedBottomStartY: Float = 0f
 
@@ -93,16 +90,84 @@ class LiquidGlassTargetView(
 
     internal fun currentTargetId(): String = targetId
 
+    fun setSkipDuringSnapshot(skip: Boolean) {
+        if (skipDuringSnapshot == skip) return
+        skipDuringSnapshot = skip
+        if (isAttachedToWindow) {
+            if (skip) {
+                cleanupResources()
+            } else {
+                LiquidGlassRegistry.registerTarget(targetId, this)
+                syncScrollListener()
+            }
+        }
+    }
+
+    fun setEdgeFadeColor(rawColor: String?) {
+        val parsed = parseOpaqueColorOrTransparent(rawColor)
+        if (parsed != edgeFadeSolidColor) {
+            edgeFadeSolidColor = parsed
+            maskShadersDirty = true
+            pendingPostDrawNotify = true
+            invalidate()
+        }
+    }
+
+    private fun parseOpaqueColorOrTransparent(raw: String?): Int {
+        val s = raw?.trim() ?: return Color.TRANSPARENT
+        if (s.isEmpty() || s.equals("transparent", ignoreCase = true)) return Color.TRANSPARENT
+        if (s.startsWith("#")) {
+            return runCatching {
+                val hex = if (s.length == 4) {
+                    "#${s[1]}${s[1]}${s[2]}${s[2]}${s[3]}${s[3]}"
+                } else {
+                    s
+                }
+                val c = Color.parseColor(hex)
+                if (Color.alpha(c) == 255) c else Color.TRANSPARENT
+            }.getOrDefault(Color.TRANSPARENT)
+        }
+        if (s.startsWith("rgb(", ignoreCase = true) && s.endsWith(")")) {
+            val parts = s.substring(4, s.length - 1).split(",")
+            if (parts.size == 3) {
+                val r = parts[0].trim().toIntOrNull()
+                val g = parts[1].trim().toIntOrNull()
+                val b = parts[2].trim().toIntOrNull()
+                if (r != null && g != null && b != null) {
+                    return Color.rgb(r.coerceIn(0, 255), g.coerceIn(0, 255), b.coerceIn(0, 255))
+                }
+            }
+        }
+        return Color.TRANSPARENT
+    }
+
     private fun findEnclosingScopeRoot(): View {
         var topTarget: View = this
         var p = parent
         while (p is View) {
-            if (p is LiquidGlassTargetView) {
+            if (p is LiquidGlassTargetView && !p.skipDuringSnapshot) {
                 topTarget = p
             }
             p = p.parent
         }
         return topTarget
+    }
+
+    private fun hasVisibleWebViewDescendant(view: View, depth: Int): Boolean {
+        if (view.visibility != VISIBLE) return false
+        if (view is WebView) {
+            return view.width > 0 && view.height > 0
+        }
+        if (depth < 14 && view is ViewGroup) {
+            val count = view.childCount
+            for (i in 0 until count) {
+                val child = view.getChildAt(i) ?: continue
+                if (hasVisibleWebViewDescendant(child, depth + 1)) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     /**
@@ -136,7 +201,15 @@ class LiquidGlassTargetView(
     }
 
     private val scrollChangedListener = ViewTreeObserver.OnScrollChangedListener {
-        if (!hasActiveObservers || activeCaptureDepth != 0 || !isAttachedToWindow || width <= 0 || height <= 0) {
+        if (
+            skipDuringSnapshot ||
+            !hasActiveObservers ||
+            activeCaptureDepth != 0 ||
+            LiquidGlassRegistry.isOffscreenCapturing() ||
+            !isAttachedToWindow ||
+            width <= 0 ||
+            height <= 0
+        ) {
             return@OnScrollChangedListener
         }
         if (LiquidGlassRegistry.isTargetUnderBlurredAncestor(this)) {
@@ -151,7 +224,7 @@ class LiquidGlassTargetView(
     }
 
     private fun syncScrollListener() {
-        val shouldListen = isAttachedToWindow && hasActiveObservers
+        val shouldListen = !skipDuringSnapshot && isAttachedToWindow && hasActiveObservers
         if (shouldListen && !scrollListenerRegistered && viewTreeObserver.isAlive) {
             lastScopeScrollDigest = Long.MIN_VALUE
             viewTreeObserver.addOnScrollChangedListener(scrollChangedListener)
@@ -165,7 +238,7 @@ class LiquidGlassTargetView(
     }
 
     internal fun setHasActiveObservers(active: Boolean) {
-        if (hasActiveObservers == active) return
+        if (skipDuringSnapshot || hasActiveObservers == active) return
         hasActiveObservers = active
         syncScrollListener()
         if (active) {
@@ -182,7 +255,7 @@ class LiquidGlassTargetView(
     }
 
     internal fun resumeAfterAncestorUnblur() {
-        if (!hasActiveObservers || !isAttachedToWindow) return
+        if (skipDuringSnapshot || !hasActiveObservers || !isAttachedToWindow) return
         pendingPostDrawNotify = true
         lastScopeScrollDigest = Long.MIN_VALUE
         onTargetContentUpdated()
@@ -241,10 +314,15 @@ class LiquidGlassTargetView(
     }
 
     private fun ensureEdgeMaskShaders(h: Int) {
-        if (!maskShadersDirty && h == lastMaskHeight) return
+        if (!maskShadersDirty && h == lastMaskHeight && edgeFadeSolidColor == lastMaskSolidColor) return
         lastMaskHeight = h
+        lastMaskSolidColor = edgeFadeSolidColor
         maskShadersDirty = false
         val hf = h.toFloat().coerceAtLeast(1f)
+        val hasSolid = Color.alpha(edgeFadeSolidColor) == 255
+        val sr = Color.red(edgeFadeSolidColor)
+        val sg = Color.green(edgeFadeSolidColor)
+        val sb = Color.blue(edgeFadeSolidColor)
 
         val topEndPx = (topFadeEndDp * density).coerceIn(0f, hf)
         val topClearPx = (topFadeClearDp * density).coerceIn(0f, (topEndPx - 1f).coerceAtLeast(0f))
@@ -253,6 +331,7 @@ class LiquidGlassTargetView(
             val cFrac = (topClearPx / topEndPx).coerceIn(0f, 0.92f)
             val m1 = cFrac + (1f - cFrac) * 0.35f
             val m2 = cFrac + (1f - cFrac) * 0.70f
+            val stops = floatArrayOf(0f, cFrac, m1, m2, 1f)
             topMaskPaint.shader = LinearGradient(
                 0f, 0f, 0f, topEndPx,
                 intArrayOf(
@@ -262,11 +341,28 @@ class LiquidGlassTargetView(
                     Color.argb(188, 0, 0, 0),
                     Color.argb(255, 0, 0, 0),
                 ),
-                floatArrayOf(0f, cFrac, m1, m2, 1f),
+                stops,
                 Shader.TileMode.CLAMP,
             )
+            topSolidOverlayPaint.shader = if (hasSolid) {
+                LinearGradient(
+                    0f, 0f, 0f, topEndPx,
+                    intArrayOf(
+                        Color.argb(255, sr, sg, sb),
+                        Color.argb(255, sr, sg, sb),
+                        Color.argb(183, sr, sg, sb),
+                        Color.argb(67, sr, sg, sb),
+                        Color.argb(0, sr, sg, sb),
+                    ),
+                    stops,
+                    Shader.TileMode.CLAMP,
+                )
+            } else {
+                null
+            }
         } else {
             topMaskPaint.shader = null
+            topSolidOverlayPaint.shader = null
         }
 
         val botStartDistPx = (bottomFadeStartDp * density).coerceIn(0f, hf)
@@ -279,6 +375,7 @@ class LiquidGlassTargetView(
             val cFrac = ((clearY - botStartY) / span).coerceIn(0.08f, 1f)
             val m1 = cFrac * 0.32f
             val m2 = cFrac * 0.68f
+            val stops = floatArrayOf(0f, m1, m2, cFrac, 1f)
             bottomMaskPaint.shader = LinearGradient(
                 0f, botStartY, 0f, hf,
                 intArrayOf(
@@ -288,18 +385,35 @@ class LiquidGlassTargetView(
                     Color.argb(0, 0, 0, 0),
                     Color.argb(0, 0, 0, 0),
                 ),
-                floatArrayOf(0f, m1, m2, cFrac, 1f),
+                stops,
                 Shader.TileMode.CLAMP,
             )
+            bottomSolidOverlayPaint.shader = if (hasSolid) {
+                LinearGradient(
+                    0f, botStartY, 0f, hf,
+                    intArrayOf(
+                        Color.argb(0, sr, sg, sb),
+                        Color.argb(71, sr, sg, sb),
+                        Color.argb(187, sr, sg, sb),
+                        Color.argb(255, sr, sg, sb),
+                        Color.argb(255, sr, sg, sb),
+                    ),
+                    stops,
+                    Shader.TileMode.CLAMP,
+                )
+            } else {
+                null
+            }
         } else {
             bottomMaskPaint.shader = null
+            bottomSolidOverlayPaint.shader = null
         }
     }
 
     fun setTargetId(nextId: String?) {
         val normalized = nextId?.trim().takeUnless { it.isNullOrEmpty() } ?: "chat-primary"
         if (normalized == targetId) return
-        if (isAttachedToWindow) {
+        if (isAttachedToWindow && !skipDuringSnapshot) {
             LiquidGlassRegistry.unregisterTarget(targetId, this)
             targetId = normalized
             LiquidGlassRegistry.registerTarget(targetId, this)
@@ -310,6 +424,7 @@ class LiquidGlassTargetView(
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        if (skipDuringSnapshot) return
         frameGeneration += 1L
         lastNotifiedDrawingTime = -1L
         lastScopeScrollDigest = Long.MIN_VALUE
@@ -337,7 +452,7 @@ class LiquidGlassTargetView(
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        if (w != oldw || h != oldh) {
+        if (!skipDuringSnapshot && (w != oldw || h != oldh)) {
             pendingPostDrawNotify = true
         }
     }
@@ -362,13 +477,27 @@ class LiquidGlassTargetView(
 
     override fun onDescendantInvalidated(child: View, target: View) {
         super.onDescendantInvalidated(child, target)
-        if (hasActiveObservers && activeCaptureDepth == 0) {
-            pendingPostDrawNotify = true
-            onTargetContentUpdated()
+        if (
+            skipDuringSnapshot ||
+            !hasActiveObservers ||
+            activeCaptureDepth != 0 ||
+            LiquidGlassRegistry.isOffscreenCapturing() ||
+            target is WebView
+        ) {
+            return
         }
+        pendingPostDrawNotify = true
+        onTargetContentUpdated()
     }
 
     override fun dispatchDraw(canvas: Canvas) {
+        if (skipDuringSnapshot) {
+            if (LiquidGlassRegistry.isOffscreenCapturing()) {
+                return
+            }
+            super.dispatchDraw(canvas)
+            return
+        }
         val w = width
         val h = height
         val hasEdgeFade = (topFadeEndDp > 0.5f || bottomFadeStartDp > 0.5f) && w > 0 && h > 0
@@ -376,24 +505,43 @@ class LiquidGlassTargetView(
             ensureEdgeMaskShaders(h)
             val wf = w.toFloat()
             val hf = h.toFloat()
-            val saveCount = canvas.saveLayer(0f, 0f, wf, hf, edgeLayerPaint)
-            try {
+            if (!LiquidGlassRegistry.isOffscreenCapturing() && hasVisibleWebViewDescendant(this, 0)) {
+                // Protect active hardware WebViews (`AwDrawFn`) from Vulkan partial-damage `saveLayer`
+                // sub-FBO resizing on main-window draw. Over an opaque solid theme background
+                // (`Color.alpha(edgeFadeSolidColor) == 255`), overlay algebraically identical SRC_OVER
+                // gradient bands; over any custom/preset wallpaper (`TRANSPARENT`), draw zero solid
+                // bars so the wallpaper stays 100% full-bleed edge-to-edge.
                 super.dispatchDraw(canvas)
-                if (cachedTopEndPx > 1f && topMaskPaint.shader != null) {
-                    canvas.drawRect(0f, 0f, wf, cachedTopEndPx, topMaskPaint)
+                if (Color.alpha(edgeFadeSolidColor) == 255) {
+                    if (cachedTopEndPx > 1f && topSolidOverlayPaint.shader != null) {
+                        canvas.drawRect(0f, 0f, wf, cachedTopEndPx, topSolidOverlayPaint)
+                    }
+                    if (bottomFadeStartDp > 0.5f && bottomSolidOverlayPaint.shader != null) {
+                        canvas.drawRect(0f, cachedBottomStartY, wf, hf, bottomSolidOverlayPaint)
+                    }
                 }
-                if (bottomFadeStartDp > 0.5f && bottomMaskPaint.shader != null) {
-                    canvas.drawRect(0f, cachedBottomStartY, wf, hf, bottomMaskPaint)
+            } else {
+                val saveCount = canvas.saveLayer(0f, 0f, wf, hf, edgeLayerPaint)
+                try {
+                    super.dispatchDraw(canvas)
+                    if (cachedTopEndPx > 1f && topMaskPaint.shader != null) {
+                        canvas.drawRect(0f, 0f, wf, cachedTopEndPx, topMaskPaint)
+                    }
+                    if (bottomFadeStartDp > 0.5f && bottomMaskPaint.shader != null) {
+                        canvas.drawRect(0f, cachedBottomStartY, wf, hf, bottomMaskPaint)
+                    }
+                } finally {
+                    canvas.restoreToCount(saveCount)
                 }
-            } finally {
-                canvas.restoreToCount(saveCount)
             }
         } else {
             super.dispatchDraw(canvas)
         }
         if (pendingPostDrawNotify && hasActiveObservers && activeCaptureDepth == 0) {
-            pendingPostDrawNotify = false
-            onTargetContentUpdated()
+            if (!LiquidGlassRegistry.isOffscreenCapturing()) {
+                pendingPostDrawNotify = false
+                onTargetContentUpdated()
+            }
         }
     }
 
@@ -402,7 +550,7 @@ class LiquidGlassTargetView(
      * All sibling lenses sampling this target on the same frame reuse this single display list in O(1).
      */
     internal fun acquireSharedSnapshot(scale: Float): RenderNode? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        if (skipDuringSnapshot || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
         val w = width
         val h = height
         if (w <= 0 || h <= 0) return null
@@ -425,11 +573,13 @@ class LiquidGlassTargetView(
             node.setPosition(0, 0, snapW, snapH)
             val rec = node.beginRecording(snapW, snapH)
             activeCaptureDepth += 1
+            LiquidGlassRegistry.beginOffscreenCapture()
             try {
                 rec.clipRect(0, 0, snapW, snapH)
                 rec.scale(scale, scale)
                 draw(rec)
             } finally {
+                LiquidGlassRegistry.endOffscreenCapture()
                 activeCaptureDepth = max(0, activeCaptureDepth - 1)
                 node.endRecording()
             }
@@ -452,6 +602,12 @@ class LiquidGlassTargetModule : Module() {
             }
             Prop("targetId") { view: LiquidGlassTargetView, targetId: String? ->
                 view.setTargetId(targetId)
+            }
+            Prop("skipDuringSnapshot") { view: LiquidGlassTargetView, skip: Boolean? ->
+                view.setSkipDuringSnapshot(skip == true)
+            }
+            Prop("edgeFadeColor") { view: LiquidGlassTargetView, color: String? ->
+                view.setEdgeFadeColor(color)
             }
             Prop("topFadeClearDp") { view: LiquidGlassTargetView, v: Float? ->
                 view.setTopFadeClearDp(v ?: 0f)

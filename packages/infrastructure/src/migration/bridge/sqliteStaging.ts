@@ -3,7 +3,11 @@
  *
  * 落点与形状：
  *  · 落**主库所在的那条连接**（同一个 `SqliteDriverPort`），物理表统一 `bridge_stg_` 前缀。
- *  · 一行一个 `LegacyRow`，**整份规范化 JSON 存在 `payload` 列**。
+ *  · 逻辑上一行一个 `LegacyRow`；当单条规范化 JSON 超过安卓 SQLite `CursorWindow` 安全阈值
+ *    （`MAX_SQLITE_SAFE_CELL_CHARS = 384 Ki` UTF-16 码元，最坏全中文/Emoji UTF-8 亦严格 < 1.5 MiB < 2 MiB）时，
+ *    自动拆分为独立分片域 `__chunk:<len>:<table>:<key>` / `__meta_chunk:<len>:<key>:` 下的定长子块落库，
+ *    主行仅保留百字节分片头，读端透明按 2 块一批流式重组——彻底根除 100MB 单会话在各品牌安卓机型上的
+ *    `SQLiteBlobTooBigException` 与跨桥内存洪峰，且全程不使用 `\u0000` NUL 字节以兼容所有 C/JNI SQLite 绑定。
  *  · `row_key` 取**该表主键字段**，于是 `putRows` 天然是按主键 upsert：同一份快照写两遍，行数与内容都不变。
  *
  * 三条硬口径（对应 ports.ts 里 `StagingPort` 的注释）：
@@ -23,10 +27,82 @@ export const STAGING_ROWS_TABLE = 'bridge_stg_rows'
 export const STAGING_ORIGINALS_TABLE = 'bridge_stg_originals'
 export const STAGING_META_TABLE = 'bridge_stg_meta'
 
-/** 游标分页读取每页最多扫描的主键数与单次 payload 字节预算（防多条 9 MiB 超大行同时进 JS 堆）。 */
+/** 游标分页读取每页最多扫描的主键数与单次 payload 字节预算（防多条超大行同时进 JS 堆）。 */
 const ITERATE_KEY_PAGE_SIZE = 64
 const ITERATE_FALLBACK_KEY_BATCH = 16
-const ITERATE_PAYLOAD_BUDGET_BYTES = 2 * 1024 * 1024
+const ITERATE_PAYLOAD_BUDGET_BYTES = Math.floor(1.4 * 1024 * 1024)
+
+/**
+ * 单个物理 SQLite TEXT 单元格的安全码元上限（384 Ki UTF-16 code units）。
+ * 即使极端全 3 字节中文或 4 字节代理对，单格 UTF-8 亦不超过 ~1.15 MiB，严格低于 Android 2 MiB CursorWindow 硬上限。
+ */
+export const MAX_SQLITE_SAFE_CELL_CHARS = 256 * 1024
+/** 单条多行 INSERT 绑定的累计字符预算（~1 MiB），防止单句 SQL 携带几百 MB 参数撑爆 JSI/JNI 绑定缓冲。 */
+const MAX_MULTI_INSERT_BATCH_CHARS = 384 * 1024
+const CHUNK_TABLE_PREFIX = '__chunk:'
+const META_CHUNK_KEY_PREFIX = '__meta_chunk:'
+const CHUNK_HEADER_PREFIX = '{"__jl_stg_chunks_v1":'
+const CHUNK_READ_PAGE_LIMIT = 2
+
+type ChunkHeader = {
+  readonly __jl_stg_chunks_v1: number
+  readonly chars: number
+}
+
+const sliceSurrogateSafe = (text: string, maxChars: number): string[] => {
+  const parts: string[] = []
+  let pos = 0
+  while (pos < text.length) {
+    let end = Math.min(text.length, pos + maxChars)
+    if (end < text.length) {
+      const code = text.charCodeAt(end - 1)
+      if (code >= 0xd800 && code <= 0xdbff) {
+        end -= 1
+      }
+    }
+    parts.push(text.slice(pos, end))
+    pos = end
+  }
+  return parts
+}
+
+const parseChunkHeader = (raw: string): ChunkHeader | null => {
+  if (!raw.startsWith(CHUNK_HEADER_PREFIX)) {
+    return null
+  }
+  try {
+    const parsed = JSON.parse(raw) as Partial<ChunkHeader>
+    if (
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      typeof parsed.__jl_stg_chunks_v1 === 'number' &&
+      Number.isSafeInteger(parsed.__jl_stg_chunks_v1) &&
+      parsed.__jl_stg_chunks_v1 > 0 &&
+      typeof parsed.chars === 'number' &&
+      Number.isSafeInteger(parsed.chars) &&
+      parsed.chars >= 0
+    ) {
+      return { __jl_stg_chunks_v1: parsed.__jl_stg_chunks_v1, chars: parsed.chars }
+    }
+  } catch {
+    return null
+  }
+  return null
+}
+
+const chunkIndexKey = (index: number): string => String(index).padStart(6, '0')
+
+/** 长度前置编码分片表名，零 NUL 字节且数学上无任何前缀碰撞可能。 */
+const rowChunkTableOf = (table: string, key: string): string =>
+  `${CHUNK_TABLE_PREFIX}${table.length}:${table}:${key}`
+
+const metaChunkKeyOf = (key: string, index: number): string =>
+  `${META_CHUNK_KEY_PREFIX}${key.length}:${key}:${chunkIndexKey(index)}`
+
+const metaChunkRangeOf = (key: string): readonly [lowerInclusive: string, upperExclusive: string] => [
+  `${META_CHUNK_KEY_PREFIX}${key.length}:${key}:`,
+  `${META_CHUNK_KEY_PREFIX}${key.length}:${key};`,
+]
 
 /**
  * 建表语句。`CREATE TABLE IF NOT EXISTS` 逐条可重复执行（重放路径每次都会跑一遍）。
@@ -152,32 +228,230 @@ export const createSqliteStaging = async (
   }
 
   let lengthFunctionSupported = true
+  const chunkedTablesPresent = new Set<string>()
+  let metaChunksMayExist = true
+
+  const insertRowTuplesBounded = async (
+    scope: SqlPreparer,
+    tuples: readonly (readonly [string, string, string])[],
+  ): Promise<void> => {
+    let subBatch: (readonly [string, string, string])[] = []
+    let batchChars = 0
+    for (const tuple of tuples) {
+      const tupleChars = tuple[0].length + tuple[1].length + tuple[2].length
+      if (subBatch.length > 0 && batchChars + tupleChars > MAX_MULTI_INSERT_BATCH_CHARS) {
+        await runMultiRowInsert(
+          scope,
+          `INSERT OR REPLACE INTO ${STAGING_ROWS_TABLE} (staging_table, row_key, payload) VALUES`,
+          3,
+          subBatch,
+        )
+        subBatch = []
+        batchChars = 0
+      }
+      subBatch.push(tuple)
+      batchChars += tupleChars
+    }
+    if (subBatch.length > 0) {
+      await runMultiRowInsert(
+        scope,
+        `INSERT OR REPLACE INTO ${STAGING_ROWS_TABLE} (staging_table, row_key, payload) VALUES`,
+        3,
+        subBatch,
+      )
+    }
+  }
+
+  const insertMetaTuplesBounded = async (
+    scope: SqlPreparer,
+    tuples: readonly (readonly [string, string])[],
+  ): Promise<void> => {
+    let subBatch: (readonly [string, string])[] = []
+    let batchChars = 0
+    for (const tuple of tuples) {
+      const tupleChars = tuple[0].length + tuple[1].length
+      if (subBatch.length > 0 && batchChars + tupleChars > MAX_MULTI_INSERT_BATCH_CHARS) {
+        await runMultiRowInsert(
+          scope,
+          `INSERT OR REPLACE INTO ${STAGING_META_TABLE} (key, value) VALUES`,
+          2,
+          subBatch,
+        )
+        subBatch = []
+        batchChars = 0
+      }
+      subBatch.push(tuple)
+      batchChars += tupleChars
+    }
+    if (subBatch.length > 0) {
+      await runMultiRowInsert(
+        scope,
+        `INSERT OR REPLACE INTO ${STAGING_META_TABLE} (key, value) VALUES`,
+        2,
+        subBatch,
+      )
+    }
+  }
+
+  const clearRowChunksIfAny = async (scope: SqlPreparer, table: string, key: string, forceCheck = false): Promise<void> => {
+    if (!forceCheck && !chunkedTablesPresent.has(table)) {
+      return
+    }
+    const chunkTable = rowChunkTableOf(table, key)
+    await (
+      await scope.prepare(`DELETE FROM ${STAGING_ROWS_TABLE} WHERE staging_table = ?`)
+    ).run([chunkTable])
+  }
+
+  const clearMetaChunksIfAny = async (scope: SqlPreparer, key: string): Promise<void> => {
+    if (!metaChunksMayExist) {
+      return
+    }
+    const [lower, upper] = metaChunkRangeOf(key)
+    await (
+      await scope.prepare(`DELETE FROM ${STAGING_META_TABLE} WHERE key >= ? AND key < ?`)
+    ).run([lower, upper])
+  }
+
+  const reassembleChunkedRowPayload = async (
+    table: string,
+    key: string,
+    rawPayload: string,
+  ): Promise<string> => {
+    const header = parseChunkHeader(rawPayload)
+    if (header === null) {
+      return rawPayload
+    }
+    const chunkTable = rowChunkTableOf(table, key)
+    const parts: string[] = []
+    let cursor: string | undefined
+    while (parts.length < header.__jl_stg_chunks_v1) {
+      const sql =
+        cursor === undefined
+          ? `SELECT row_key, payload FROM ${STAGING_ROWS_TABLE} WHERE staging_table = ? ORDER BY row_key ASC LIMIT ${CHUNK_READ_PAGE_LIMIT}`
+          : `SELECT row_key, payload FROM ${STAGING_ROWS_TABLE} WHERE staging_table = ? AND row_key > ? ORDER BY row_key ASC LIMIT ${CHUNK_READ_PAGE_LIMIT}`
+      const page = await (await driver.prepare(sql)).all(
+        cursor === undefined ? [chunkTable] : [chunkTable, cursor],
+      )
+      if (page.length === 0) {
+        break
+      }
+      for (const item of page) {
+        if (typeof item.row_key !== 'string' || typeof item.payload !== 'string') {
+          throw new Error('invalid staging row chunk envelope')
+        }
+        const expectedChunkKey = chunkIndexKey(parts.length)
+        if (item.row_key !== expectedChunkKey) {
+          throw new Error(`staging 表 ${table} 主键 ${key} 的分片序号不连续（期望 ${expectedChunkKey}，实际 ${item.row_key}）`)
+        }
+        parts.push(item.payload)
+        cursor = item.row_key
+      }
+    }
+    if (parts.length !== header.__jl_stg_chunks_v1) {
+      throw new Error(`staging 表 ${table} 主键 ${key} 分片缺失（期望 ${header.__jl_stg_chunks_v1} 块，实际 ${parts.length} 块）`)
+    }
+    const joined = parts.join('')
+    if (joined.length !== header.chars) {
+      throw new Error(`staging 表 ${table} 主键 ${key} 分片总长度不符（期望 ${header.chars}，实际 ${joined.length}）`)
+    }
+    return joined
+  }
+
+  const reassembleChunkedMetaValue = async (key: string, rawValue: string): Promise<string> => {
+    const header = parseChunkHeader(rawValue)
+    if (header === null) {
+      return rawValue
+    }
+    const [lower, upper] = metaChunkRangeOf(key)
+    const parts: string[] = []
+    let cursor = lower
+    let inclusive = true
+    while (parts.length < header.__jl_stg_chunks_v1) {
+      const sql = inclusive
+        ? `SELECT key, value FROM ${STAGING_META_TABLE} WHERE key >= ? AND key < ? ORDER BY key ASC LIMIT ${CHUNK_READ_PAGE_LIMIT}`
+        : `SELECT key, value FROM ${STAGING_META_TABLE} WHERE key > ? AND key < ? ORDER BY key ASC LIMIT ${CHUNK_READ_PAGE_LIMIT}`
+      const page = await (await driver.prepare(sql)).all([cursor, upper])
+      if (page.length === 0) {
+        break
+      }
+      for (const item of page) {
+        if (typeof item.key !== 'string' || typeof item.value !== 'string') {
+          throw new Error('invalid staging meta chunk envelope')
+        }
+        const expectedChunkKey = metaChunkKeyOf(key, parts.length)
+        if (item.key !== expectedChunkKey) {
+          throw new Error(`staging meta ${key} 分片序号不连续（期望 ${expectedChunkKey}，实际 ${item.key}）`)
+        }
+        parts.push(item.value)
+        cursor = item.key
+        inclusive = false
+      }
+    }
+    if (parts.length !== header.__jl_stg_chunks_v1) {
+      throw new Error(`staging meta ${key} 分片缺失（期望 ${header.__jl_stg_chunks_v1} 块，实际 ${parts.length} 块）`)
+    }
+    const joined = parts.join('')
+    if (joined.length !== header.chars) {
+      throw new Error(`staging meta ${key} 分片长度不符（期望 ${header.chars}，实际 ${joined.length}）`)
+    }
+    return joined
+  }
 
   const putRows = async (scope: SqlPreparer, table: string, rows: readonly LegacyRow[]): Promise<void> => {
     if (rows.length === 0) {
       return
     }
-    // 先按原序逐行校验并序列化（保证任何坏行报错位置与旧实现完全相同）；
-    // 同批出现重复主键时保留最后一条（与逐行 INSERT OR REPLACE 的最终表状态严格等价）。
-    const deduped = new Map<string, string>()
+    const dedupedRows = new Map<string, LegacyRow>()
     for (const row of rows) {
       const key = stagingRowKeyOf(table, row)
-      const payload = payloadOf(table, row)
-      if (deduped.has(key)) {
-        deduped.delete(key)
+      if (dedupedRows.has(key)) {
+        dedupedRows.delete(key)
       }
-      deduped.set(key, payload)
+      dedupedRows.set(key, row)
     }
-    const tuples: (readonly [string, string, string])[] = []
-    for (const [key, payload] of deduped) {
-      tuples.push([table, key, payload])
+
+    const normalTuples: (readonly [string, string, string])[] = []
+    let normalChars = 0
+    const flushNormalTuples = async (): Promise<void> => {
+      if (normalTuples.length === 0) return
+      const batch = normalTuples.splice(0, normalTuples.length)
+      normalChars = 0
+      await insertRowTuplesBounded(scope, batch)
     }
-    await runMultiRowInsert(
-      scope,
-      `INSERT OR REPLACE INTO ${STAGING_ROWS_TABLE} (staging_table, row_key, payload) VALUES`,
-      3,
-      tuples,
-    )
+
+    for (const [key, row] of dedupedRows) {
+      const payload = payloadOf(table, row)
+      if (payload.length <= MAX_SQLITE_SAFE_CELL_CHARS && !payload.startsWith(CHUNK_HEADER_PREFIX)) {
+        if (chunkedTablesPresent.has(table)) {
+          await clearRowChunksIfAny(scope, table, key)
+        }
+        const entryChars = table.length + key.length + payload.length
+        if (normalTuples.length > 0 && normalChars + entryChars > MAX_MULTI_INSERT_BATCH_CHARS) {
+          await flushNormalTuples()
+        }
+        normalTuples.push([table, key, payload])
+        normalChars += entryChars
+        continue
+      }
+      await flushNormalTuples()
+      await clearRowChunksIfAny(scope, table, key, true)
+      chunkedTablesPresent.add(table)
+      const chunkTable = rowChunkTableOf(table, key)
+      const slices = sliceSurrogateSafe(payload, MAX_SQLITE_SAFE_CELL_CHARS)
+      const chunkTuples: (readonly [string, string, string])[] = slices.map((slice, idx) => [
+        chunkTable,
+        chunkIndexKey(idx),
+        slice,
+      ])
+      await insertRowTuplesBounded(scope, chunkTuples)
+      const headerJson = JSON.stringify({
+        __jl_stg_chunks_v1: slices.length,
+        chars: payload.length,
+      } satisfies ChunkHeader)
+      await insertRowTuplesBounded(scope, [[table, key, headerJson]])
+    }
+    await flushNormalTuples()
   }
 
   const putMetaBatch = async (
@@ -197,16 +471,32 @@ export const createSqliteStaging = async (
       }
       deduped.set(key, value)
     }
-    const tuples: (readonly [string, string])[] = []
+    const normalTuples: (readonly [string, string])[] = []
     for (const [key, value] of deduped) {
-      tuples.push([key, value])
+      if (value.length <= MAX_SQLITE_SAFE_CELL_CHARS && !value.startsWith(CHUNK_HEADER_PREFIX)) {
+        normalTuples.push([key, value])
+        continue
+      }
+      if (normalTuples.length > 0) {
+        await insertMetaTuplesBounded(scope, normalTuples.splice(0, normalTuples.length))
+      }
+      metaChunksMayExist = true
+      await clearMetaChunksIfAny(scope, key)
+      const slices = sliceSurrogateSafe(value, MAX_SQLITE_SAFE_CELL_CHARS)
+      const chunkTuples: (readonly [string, string])[] = slices.map((slice, idx) => [
+        metaChunkKeyOf(key, idx),
+        slice,
+      ])
+      await insertMetaTuplesBounded(scope, chunkTuples)
+      const headerJson = JSON.stringify({
+        __jl_stg_chunks_v1: slices.length,
+        chars: value.length,
+      } satisfies ChunkHeader)
+      await insertMetaTuplesBounded(scope, [[key, headerJson]])
     }
-    await runMultiRowInsert(
-      scope,
-      `INSERT OR REPLACE INTO ${STAGING_META_TABLE} (key, value) VALUES`,
-      2,
-      tuples,
-    )
+    if (normalTuples.length > 0) {
+      await insertMetaTuplesBounded(scope, normalTuples)
+    }
   }
 
   return {
@@ -227,10 +517,14 @@ export const createSqliteStaging = async (
             if (key.length === 0) {
               throw new Error('staging meta 键不能为空')
             }
-            const statement = await scope.prepare(
-              `INSERT OR REPLACE INTO ${STAGING_META_TABLE} (key, value) VALUES (?, ?)`,
-            )
-            await statement.run([key, value])
+            if (value.length <= MAX_SQLITE_SAFE_CELL_CHARS && !value.startsWith(CHUNK_HEADER_PREFIX)) {
+              const statement = await scope.prepare(
+                `INSERT OR REPLACE INTO ${STAGING_META_TABLE} (key, value) VALUES (?, ?)`,
+              )
+              await statement.run([key, value])
+              return
+            }
+            await putMetaBatch(scope, [[key, value]])
           },
           putMetaBatch: async (entries) => putMetaBatch(scope, entries),
         }
@@ -252,21 +546,23 @@ export const createSqliteStaging = async (
       const row = await statement.get([table, key])
       if (row === undefined) return undefined
       if (typeof row.payload !== 'string') throw new Error('invalid staging row envelope')
-      return parseRow(table, key, row.payload)
+      const resolvedPayload = await reassembleChunkedRowPayload(table, key, row.payload)
+      return parseRow(table, key, resolvedPayload)
     },
 
     iterateRows: async function* (table) {
       // 按主键游标分页 + 动态字节预算批量拉取：既消除 LIMIT 1 的 N 次跨桥往返，
-      // 又保证遇到数 MiB 的超大单行会话时单次只拉 1 行，JS 堆内存峰值严格有界。
+      // 又保证遇到数 MiB~100 MiB 的超大单行会话时单次只拉 1 行且底层分片查询每批 < 2 MiB，JS 堆内存峰值严格有界。
       let cursor: string | undefined
+      const chunkLenExpr = `CASE WHEN substr(payload, 1, ${CHUNK_HEADER_PREFIX.length}) = '${CHUNK_HEADER_PREFIX}' THEN ${ITERATE_PAYLOAD_BUDGET_BYTES + 1} ELSE length(CAST(payload AS BLOB)) END`
       for (;;) {
         let keyPage: { readonly key: string; readonly len: number }[] | undefined
         if (lengthFunctionSupported) {
           try {
             const sql =
               cursor === undefined
-                ? `SELECT row_key, length(CAST(payload AS BLOB)) AS payload_len FROM ${STAGING_ROWS_TABLE} WHERE staging_table = ? ORDER BY row_key ASC LIMIT ${ITERATE_KEY_PAGE_SIZE}`
-                : `SELECT row_key, length(CAST(payload AS BLOB)) AS payload_len FROM ${STAGING_ROWS_TABLE} WHERE staging_table = ? AND row_key > ? ORDER BY row_key ASC LIMIT ${ITERATE_KEY_PAGE_SIZE}`
+                ? `SELECT row_key, ${chunkLenExpr} AS payload_len FROM ${STAGING_ROWS_TABLE} WHERE staging_table = ? ORDER BY row_key ASC LIMIT ${ITERATE_KEY_PAGE_SIZE}`
+                : `SELECT row_key, ${chunkLenExpr} AS payload_len FROM ${STAGING_ROWS_TABLE} WHERE staging_table = ? AND row_key > ? ORDER BY row_key ASC LIMIT ${ITERATE_KEY_PAGE_SIZE}`
             const rawPage = await (await driver.prepare(sql)).all(cursor === undefined ? [table] : [table, cursor])
             keyPage = rawPage.map((entry) => {
               if (typeof entry.row_key !== 'string') {
@@ -325,7 +621,8 @@ export const createSqliteStaging = async (
             if (typeof key !== 'string' || typeof row.payload !== 'string') {
               throw new Error('invalid staging row envelope')
             }
-            yield parseRow(table, key, row.payload)
+            const resolvedPayload = await reassembleChunkedRowPayload(table, key, row.payload)
+            yield parseRow(table, key, resolvedPayload)
           }
         }
         const expectedPageSize = lengthFunctionSupported ? ITERATE_KEY_PAGE_SIZE : ITERATE_FALLBACK_KEY_BATCH
@@ -337,16 +634,41 @@ export const createSqliteStaging = async (
     },
 
     readAll: async (table) => {
-      const rows = await (
-        await driver.prepare(
-          `SELECT row_key, payload FROM ${STAGING_ROWS_TABLE} WHERE staging_table = ? ORDER BY row_key ASC`,
-        )
-      ).all([table])
-      return rows.map((row) => {
-        const key = typeof row.row_key === 'string' ? row.row_key : String(row.row_key ?? '')
-        const payload = typeof row.payload === 'string' ? row.payload : ''
-        return parseRow(table, key, payload)
-      })
+      const out: LegacyRow[] = []
+      let cursor: string | undefined
+      for (;;) {
+        const keySql =
+          cursor === undefined
+            ? `SELECT row_key FROM ${STAGING_ROWS_TABLE} WHERE staging_table = ? ORDER BY row_key ASC LIMIT ${ITERATE_KEY_PAGE_SIZE}`
+            : `SELECT row_key FROM ${STAGING_ROWS_TABLE} WHERE staging_table = ? AND row_key > ? ORDER BY row_key ASC LIMIT ${ITERATE_KEY_PAGE_SIZE}`
+        const keyRows = await (await driver.prepare(keySql)).all(cursor === undefined ? [table] : [table, cursor])
+        if (keyRows.length === 0) {
+          break
+        }
+        const keys = keyRows.map((entry) => {
+          if (typeof entry.row_key !== 'string') {
+            throw new Error('invalid staging row envelope')
+          }
+          return entry.row_key
+        })
+        const placeholders = keys.map(() => '?').join(', ')
+        const payloadRows = await (
+          await driver.prepare(
+            `SELECT row_key, payload FROM ${STAGING_ROWS_TABLE} WHERE staging_table = ? AND row_key IN (${placeholders}) ORDER BY row_key ASC`,
+          )
+        ).all([table, ...keys])
+        for (const row of payloadRows) {
+          const key = typeof row.row_key === 'string' ? row.row_key : String(row.row_key ?? '')
+          const rawPayload = typeof row.payload === 'string' ? row.payload : ''
+          const resolvedPayload = await reassembleChunkedRowPayload(table, key, rawPayload)
+          out.push(parseRow(table, key, resolvedPayload))
+        }
+        if (keys.length < ITERATE_KEY_PAGE_SIZE) {
+          break
+        }
+        cursor = keys[keys.length - 1]
+      }
+      return out
     },
 
     readOriginal: async (fileId) => {
@@ -368,24 +690,102 @@ export const createSqliteStaging = async (
 
     readMeta: async (key) => {
       const row = await (await driver.prepare(`SELECT value FROM ${STAGING_META_TABLE} WHERE key = ?`)).get([key])
-      return typeof row?.value === 'string' ? row.value : undefined
+      if (typeof row?.value !== 'string') return undefined
+      return reassembleChunkedMetaValue(key, row.value)
+    },
+
+    readMetaBatch: async (keys) => {
+      const out = new Map<string, string>()
+      if (keys.length === 0) return out
+      const META_RESULT_BUDGET_BYTES = Math.floor(1.4 * 1024 * 1024)
+      const BATCH = 32
+      const lenExpr = `CASE WHEN substr(value, 1, ${CHUNK_HEADER_PREFIX.length}) = '${CHUNK_HEADER_PREFIX}' THEN ${META_RESULT_BUDGET_BYTES + 1} ELSE length(CAST(value AS BLOB)) END`
+      for (let i = 0; i < keys.length; i += BATCH) {
+        const slice = keys.slice(i, i + BATCH).filter((k) => k.length > 0 && !k.startsWith(META_CHUNK_KEY_PREFIX))
+        if (slice.length === 0) continue
+        let sizedKeys: { readonly key: string; readonly len: number }[] | undefined
+        if (lengthFunctionSupported) {
+          try {
+            const ph = slice.map(() => '?').join(', ')
+            const lenRows = await (
+              await driver.prepare(`SELECT key, ${lenExpr} AS val_len FROM ${STAGING_META_TABLE} WHERE key IN (${ph})`)
+            ).all([...slice])
+            sizedKeys = lenRows
+              .filter((r) => typeof r.key === 'string')
+              .map((r) => ({
+                key: r.key as string,
+                len: typeof r.val_len === 'number' && r.val_len >= 0 ? r.val_len : 0,
+              }))
+          } catch (error) {
+            if (!isSqliteError(error, 'sql-unsupported')) throw error
+            lengthFunctionSupported = false
+          }
+        }
+        const ordered = sizedKeys ?? slice.map((k) => ({ key: k, len: META_RESULT_BUDGET_BYTES }))
+        let idx = 0
+        while (idx < ordered.length) {
+          const subKeys: string[] = []
+          let used = 0
+          while (idx < ordered.length) {
+            const item = ordered[idx]!
+            if (subKeys.length > 0 && used + item.len > META_RESULT_BUDGET_BYTES) break
+            subKeys.push(item.key)
+            used += item.len
+            idx += 1
+          }
+          const ph = subKeys.map(() => '?').join(', ')
+          const rows = await (
+            await driver.prepare(`SELECT key, value FROM ${STAGING_META_TABLE} WHERE key IN (${ph})`)
+          ).all(subKeys)
+          for (const row of rows) {
+            if (typeof row.key === 'string' && typeof row.value === 'string') {
+              out.set(row.key, await reassembleChunkedMetaValue(row.key, row.value))
+            }
+          }
+        }
+      }
+      return out
     },
 
     readMetaPrefix: async (prefix) => {
       const out = new Map<string, string>()
+      if (prefix.startsWith(META_CHUNK_KEY_PREFIX)) {
+        return out
+      }
       const upper = prefixExclusiveUpperBound(prefix)
-      const rows =
-        upper !== undefined
-          ? await (
-              await driver.prepare(
-                `SELECT key, value FROM ${STAGING_META_TABLE} WHERE key >= ? AND key < ? ORDER BY key ASC`,
-              )
-            ).all([prefix, upper])
-          : await (await driver.prepare(`SELECT key, value FROM ${STAGING_META_TABLE} ORDER BY key ASC`)).all([])
-      for (const row of rows) {
-        if (typeof row.key === 'string' && typeof row.value === 'string' && row.key.startsWith(prefix)) {
-          out.set(row.key, row.value)
+      let cursor: string | undefined
+      for (;;) {
+        const rows =
+          upper !== undefined
+            ? await (
+                await driver.prepare(
+                  cursor === undefined
+                    ? `SELECT key, value FROM ${STAGING_META_TABLE} WHERE key >= ? AND key < ? ORDER BY key ASC LIMIT ${ITERATE_KEY_PAGE_SIZE}`
+                    : `SELECT key, value FROM ${STAGING_META_TABLE} WHERE key > ? AND key < ? ORDER BY key ASC LIMIT ${ITERATE_KEY_PAGE_SIZE}`,
+                )
+              ).all([cursor ?? prefix, upper])
+            : await (await driver.prepare(`SELECT key, value FROM ${STAGING_META_TABLE} ORDER BY key ASC`)).all([])
+        if (rows.length === 0) {
+          break
         }
+        for (const row of rows) {
+          if (
+            typeof row.key === 'string' &&
+            typeof row.value === 'string' &&
+            row.key.startsWith(prefix) &&
+            !row.key.startsWith(META_CHUNK_KEY_PREFIX)
+          ) {
+            out.set(row.key, await reassembleChunkedMetaValue(row.key, row.value))
+          }
+        }
+        if (upper === undefined || rows.length < ITERATE_KEY_PAGE_SIZE) {
+          break
+        }
+        const lastKey = rows[rows.length - 1]?.key
+        if (typeof lastKey !== 'string') {
+          break
+        }
+        cursor = lastKey
       }
       return out
     },

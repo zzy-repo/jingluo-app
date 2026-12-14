@@ -22,6 +22,9 @@ import { createPresentationScheduler } from './whalefall/presentationScheduler.j
 import { isWhaleFallRendererEnabled } from './whalefall/rendererFeatureFlag.js'
 import { roundDiagnosticRegistry, type RoundTransportMeta } from './roundDiagnosticMeta.js'
 
+/** WhaleFall 2.1 流式呈现帧预算：16ms 对齐 60fps rAF（保留 chatViewModel.STREAM_FLUSH_MIN_MS 既有契约常量不变） */
+export const WHALEFALL_STREAM_FRAME_MS = 16
+
 export type Clock = { now(): number }
 export type IdSource = { next(): string }
 
@@ -170,6 +173,8 @@ export type ChatScreenPorts = {
   readonly ids: IdSource
 
   readonly sendGuard?: { readonly check: () => Promise<SendGuardVerdict> }
+  /** Synchronous gate for write mutations (retry / edit / continue) during forced-update read-only mode. */
+  readonly beforeMutate?: () => SendGuardVerdict
 
   readonly checkpoints?: CheckpointRecoveryPort
   readonly lifecycle?: import('../../infrastructure/platform/lifecyclePort.js').LifecyclePort
@@ -322,6 +327,30 @@ export const createChatScreenCore = (ports: ChatScreenPorts | null): ChatScreenC
   let disposed = false
   let settleSendGuard: (() => boolean) | null = null
 
+  const dispatchSendBlocked = (verdict: Extract<SendGuardVerdict, { readonly ok: false }>): void => {
+    emitTelemetry('chat.guard.blocked', {
+      code: verdict.telemetryCode ?? verdict.code,
+      ...(verdict.action === null ? {} : { action: verdict.action }),
+    })
+    dispatch({
+      type: 'sendBlocked',
+      block: {
+        code: verdict.code,
+        message: verdict.message,
+        actionLabel: verdict.actionLabel,
+        action: verdict.action,
+      },
+    })
+  }
+  const guardMutation = (): boolean => {
+    const verdict = ports?.beforeMutate?.()
+    if (verdict && !verdict.ok) {
+      dispatchSendBlocked(verdict)
+      return false
+    }
+    return true
+  }
+
   let roundInFlight: Promise<void> | null = null
   const trackRound = (round: Promise<void>): void => {
     roundInFlight = round
@@ -331,6 +360,49 @@ export const createChatScreenCore = (ports: ChatScreenPorts | null): ChatScreenC
       }
     }
     void round.then(clear, clear)
+  }
+
+  let sessionResyncInFlight: Promise<void> | undefined
+  const resyncSessionFromStore = (options?: { readonly preserveUi?: boolean }): Promise<void> => {
+    if (ports === null || disposed || state.session === null) {
+      return Promise.resolve()
+    }
+    if (sessionResyncInFlight !== undefined) {
+      return sessionResyncInFlight
+    }
+    const targetSessionId = state.session.id
+    const baselineSession = state.session
+    const preserveUi = options?.preserveUi === true
+    sessionResyncInFlight = Promise.resolve()
+      .then(() => ports.useCases.load())
+      .then((loaded) => {
+        if (
+          disposed ||
+          !loaded.ok ||
+          loaded.session === null ||
+          state.session?.id !== targetSessionId ||
+          state.chat.activeRequestId !== null ||
+          roundInFlight !== null ||
+          state.session !== baselineSession
+        ) {
+          return
+        }
+        if (sessionsEqualShallow(state.session, loaded.session)) {
+          return
+        }
+        const keepEditing =
+          state.editing.messageId !== null && hasVisibleMessageId(loaded.session, state.editing.messageId)
+        if (preserveUi || keepEditing) {
+          dispatch({ type: 'sessionRefreshed', session: loaded.session })
+        } else {
+          dispatch({ type: 'snapshotLoaded', session: loaded.session })
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        sessionResyncInFlight = undefined
+      })
+    return sessionResyncInFlight
   }
 
   const emit = (liveOnly = false): void => {
@@ -496,6 +568,7 @@ export const createChatScreenCore = (ports: ChatScreenPorts | null): ChatScreenC
       return
     }
     const isReplyAction = params.mode === 'regenerate' || params.mode === 'continue'
+    let pendingResync: false | 'sync' | 'preserveUi' = false
     const reportRejection = (error: ChatError): void => {
       if (isReplyAction && (disposed || state.chat.epoch !== params.epoch)) return
       chat({
@@ -544,7 +617,7 @@ export const createChatScreenCore = (ports: ChatScreenPorts | null): ChatScreenC
       let receivedFirstTextFallback = ''
       const scheduler = createPresentationScheduler({
         mode: ports.schedule === undefined ? 'immediate' : 'smooth',
-        intervalMs: STREAM_FLUSH_MIN_MS,
+        intervalMs: WHALEFALL_STREAM_FRAME_MS,
         identity: params.requestId,
         isCurrent: () => !disposed && state.chat.activeRequestId === params.requestId && state.chat.epoch === params.epoch,
         now: () => ports.clock.now(),
@@ -636,7 +709,7 @@ export const createChatScreenCore = (ports: ChatScreenPorts | null): ChatScreenC
         scheduler.push(event.text, params.requestId)
       }, params.requestId, state.session?.id ?? null)
       if (ports.schedule !== undefined) {
-        cancelTick = ports.schedule(STREAM_FLUSH_MIN_MS, () => {
+        cancelTick = ports.schedule(WHALEFALL_STREAM_FRAME_MS, () => {
           flushReasoning()
           const tickCb = scheduledSchedulerTick
           if (tickCb !== null) {
@@ -947,6 +1020,9 @@ export const createChatScreenCore = (ports: ChatScreenPorts | null): ChatScreenC
           }
           dispatch({ type: 'notice', error: { code: result.code, retryable: true, message: result.message } })
         }
+        if (result.code === 'chat-initial-save-timeout') {
+          pendingResync = 'sync'
+        }
         return
       }
       if (params.mode === 'send') {
@@ -958,9 +1034,15 @@ export const createChatScreenCore = (ports: ChatScreenPorts | null): ChatScreenC
           epoch: params.epoch,
           error: { code: result.code, retryable: result.retryable, message: result.message },
         })
+        if (result.code === 'chat-store-failed' || result.code === 'chat-round-not-allowed') {
+          pendingResync = 'preserveUi'
+        }
         return
       }
       reportRejection({ code: result.code, retryable: result.retryable, message: result.message })
+      if (result.code === 'chat-store-failed' || result.code === 'chat-round-not-allowed') {
+        pendingResync = 'sync'
+      }
     } catch (error) {
       rememberFailedRound()
       const failure = toChatError(error, 'chat-round-threw')
@@ -1059,6 +1141,18 @@ export const createChatScreenCore = (ports: ChatScreenPorts | null): ChatScreenC
             },
             true,
           )
+        }
+      }
+      if (pendingResync !== false) {
+        const resyncMode = pendingResync
+        const settledRound = roundInFlight
+        const triggerResync = (): void => {
+          void resyncSessionFromStore({ preserveUi: resyncMode === 'preserveUi' })
+        }
+        if (settledRound !== null) {
+          void settledRound.then(triggerResync, triggerResync)
+        } else {
+          triggerResync()
         }
       }
     }
@@ -1283,19 +1377,7 @@ export const createChatScreenCore = (ports: ChatScreenPorts | null): ChatScreenC
             proceed()
             return
           }
-          emitTelemetry('chat.guard.blocked', {
-            code: verdict.telemetryCode ?? verdict.code,
-            ...(verdict.action === null ? {} : { action: verdict.action }),
-          })
-          dispatch({
-            type: 'sendBlocked',
-            block: {
-              code: verdict.code,
-              message: verdict.message,
-              actionLabel: verdict.actionLabel,
-              action: verdict.action,
-            },
-          })
+          dispatchSendBlocked(verdict)
         })
         .catch((error: unknown) => {
           // 守卫自己炸了：不猜「可以发」，也不静默吞掉 —— 落成一次提示，让用户看得见
@@ -1353,6 +1435,7 @@ export const createChatScreenCore = (ports: ChatScreenPorts | null): ChatScreenC
     retry(messageId?: string): void {
       if (awaitHistory(() => actions.retry(messageId))) return
       if (ports === null || disposed || state.connectivity === 'offline' || state.chat.activeRequestId !== null) return
+      if (!guardMutation()) return
       const settlingRound = roundInFlight
       if (settlingRound !== null) {
         const failed = selectMessageItems(state.chat).at(-1)
@@ -1419,6 +1502,7 @@ export const createChatScreenCore = (ports: ChatScreenPorts | null): ChatScreenC
     continueGeneration(messageId: string): void {
       if (awaitHistory(() => actions.continueGeneration(messageId))) return
       if (ports === null || disposed || state.connectivity === 'offline') return
+      if (!guardMutation()) return
       if (blockWhileSettling()) return
       if (state.chat.activeRequestId !== null) {
         dispatch({
@@ -1553,6 +1637,7 @@ export const createChatScreenCore = (ports: ChatScreenPorts | null): ChatScreenC
       if (ports === null) {
         return
       }
+      if (!guardMutation()) return
       if (draftSaveDirty) {
         flushDraftSave()
       }
@@ -1586,6 +1671,7 @@ export const createChatScreenCore = (ports: ChatScreenPorts | null): ChatScreenC
           type: 'notice',
           error: { code: 'chat-edit-not-allowed', retryable: false, message: '这条提问还没落库，暂时改不了它' },
         })
+        void resyncSessionFromStore()
         return
       }
       const requestId = ports.ids.next()

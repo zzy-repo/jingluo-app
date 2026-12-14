@@ -1,5 +1,5 @@
 import { useFocusEffect } from 'expo-router'
-import { useCallback, useRef } from 'react'
+import { useCallback, useEffect, useRef } from 'react'
 import { createNavigationGate } from './settingsNavigation.js'
 
 /** Prevent duplicate native navigation, but never wait for a timer to start navigation.
@@ -12,6 +12,10 @@ export function useRouteAction(): (action: () => void) => void {
     if (timer.current !== null) clearTimeout(timer.current)
     timer.current = null
   }, [])
+  useEffect(() => () => {
+    clearTimer()
+    gate.release()
+  }, [clearTimer, gate])
   useFocusEffect(useCallback(() => {
     clearTimer()
     gate.release()

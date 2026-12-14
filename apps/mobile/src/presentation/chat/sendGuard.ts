@@ -17,6 +17,7 @@ export type SendGuardCode =
   | 'no_api_key'
   | 'api_key_format'
   | 'protocol_unsupported'
+  | 'model_unavailable'
   | SendBlockCode
 
 export type SendGuardAction = ChatErrorExit | null
@@ -48,6 +49,9 @@ export type SendGuardInput = {
   readonly spec: ProviderSpec
 
   readonly managedSource?: boolean
+
+  /** 托管渠道服务端最新上架模型清单（`status === 'ready'` 时提供；缺失/null 表示未获取或拉取失败，不误杀） */
+  readonly managedAvailableModels?: readonly string[] | null
 
   readonly unsupportedProtocol?: boolean
 }
@@ -251,6 +255,18 @@ export const checkSendGuard = (input: SendGuardInput): SendGuardVerdict => {
       SEND_GUARD_COPY.sendBlockedOpenModels,
       'models'
     )
+  }
+
+  // 托管来源下架拦截：服务端最新 /v1/models 已不含当前模型时，立即关闭调用并引导重新选择模型
+  if (input.managedSource === true && Array.isArray(input.managedAvailableModels)) {
+    const targetModel = input.model.trim()
+    if (!input.managedAvailableModels.includes(targetModel)) {
+      const message =
+        input.managedAvailableModels.length === 0
+          ? '当前暂无可用模型，请稍后再试。'
+          : '当前模型已下架或不可用，请重新选择可用模型。'
+      return block('model_unavailable', message, '选择其他模型', 'modelPicker')
+    }
   }
 
   return { ok: true }

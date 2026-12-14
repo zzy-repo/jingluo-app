@@ -62,6 +62,8 @@ export type ChatStreamEvent = MessageStreamEvent
  * 与错误映射；本模块只认这个接口，因此测试可以用脚本化的假流跑完整编排。
  */
 export type ChatTransport = {
+  /** 可选只读预备：在首次落库写事务执行期间并行预装配本地上下文/附件/端点，绝不提前发起远端推理请求 */
+  prepareRound?(request: ChatRoundRequest, cancel: Cancellation): void
   stream(request: ChatRoundRequest, cancel: Cancellation): AsyncIterable<ChatStreamEvent>
 }
 

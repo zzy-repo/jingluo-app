@@ -48,18 +48,37 @@
  * `expo-file-system` / `react-native` / `@capacitor/*`。摘要经注入的 checksum 端口（sha256 hex），
  * 不 import `node:crypto`（WebView 里没有）。ZIP 用仓内已有的 `fflate`。
  */
-import type { FilePort } from '@jingluo/contracts/files'
-import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate'
+import type { FilePort, FilePortReader } from '@jingluo/contracts/files'
+import {
+  Unzip,
+  UnzipInflate,
+  UnzipPassThrough,
+  Zip,
+  ZipDeflate,
+  ZipPassThrough,
+  strFromU8,
+  strToU8,
+  unzipSync,
+  zipSync,
+} from 'fflate'
 
+import { createSha256Stream } from '../crypto/sha256.js'
 import {
   BACKUP_CIPHER_ALGO,
+  BACKUP_GCM_TAG_BYTES,
+  BACKUP_STREAM_FRAME_HEADER_BYTES,
+  BACKUP_STREAM_HEADER_BYTES,
   BackupCryptoError,
+  DEFAULT_BACKUP_STREAM_CHUNK_BYTES,
   isBackupCipherContainer,
+  isBackupStreamContainer,
   parseBackupCipherText,
+  parseBackupStreamHeader,
   serializeBackupCipherText,
   type BackupCryptoPort,
   type BackupKdfParams,
   type BackupKeyRef,
+  type BackupStreamEncryptor,
 } from './crypto.js'
 
 /** 备份根目录（逻辑路径，`FilePort` 口径）。 */
@@ -122,6 +141,62 @@ export type TombstonePort = {
   listDeletedSessionIds(): Promise<ReadonlySet<string>>
 }
 
+/** 原生流式备份引擎密钥规格（由装配层传入，仅用于在后台原生线程执行 JBK1 v3 加密/校验）。 */
+export type NativeBackupArchiveKeySpec = {
+  readonly passphrase: string
+  readonly saltHex: string
+  readonly keyVersion: number
+  readonly kdfVersion: number
+  readonly iterations: number
+  readonly createdAt?: number
+  readonly chunkPlaintextBytes?: number
+}
+
+export type NativeBackupArchiveVerifyEntry = {
+  readonly entry: string
+  readonly bytes: number
+  readonly sha256: string
+}
+
+export type NativeBackupArchiveVerifyOutcome =
+  | { readonly ok: true }
+  | {
+      readonly ok: false
+      readonly reason: 'missing-archive' | 'checksum-mismatch' | 'auth-failed' | 'unsupported-legacy'
+      readonly detail: string
+    }
+
+/**
+ * 可选原生流式归档加速端口（Android 后台 `Dispatchers.IO` 线程实现；iOS/Web/Node 省略则自动走纯 TS 路径）。
+ * 产物与 `JBK1 v3` + 标准 ZIP 协议逐字节兼容，不含任何平台特定 import。
+ */
+export type NativeBackupArchivePort = {
+  openWriter(logicalPath: string, keySpec: NativeBackupArchiveKeySpec | null): Promise<string>
+  addTextEntry(
+    handle: string,
+    entryName: string,
+    text: string,
+    storeOnly: boolean,
+  ): Promise<{ readonly bytes: number; readonly sha256: string }>
+  addBinaryEntry(
+    handle: string,
+    entryName: string,
+    bytes: Uint8Array,
+    storeOnly: boolean,
+  ): Promise<{ readonly bytes: number; readonly sha256: string }>
+  finalizeWriter(handle: string): Promise<{ readonly bytes: number; readonly sha256: string }>
+  discardWriter(handle: string): Promise<void>
+  verifyArchive(input: {
+    readonly logicalPath: string
+    readonly expectedBytes: number
+    readonly expectedSha256: string
+    readonly expectedEntries: readonly NativeBackupArchiveVerifyEntry[]
+    readonly label: string
+    readonly keySpec: NativeBackupArchiveKeySpec | null
+  }): Promise<NativeBackupArchiveVerifyOutcome>
+  hashFile?(logicalPath: string): Promise<{ readonly byteLength: number; readonly sha256: string }>
+}
+
 export type BackupAdapterDeps = {
   /** 私有目录文件端口（写不出去就失败，不假装成功）。 */
   readonly files: FilePort
@@ -133,6 +208,8 @@ export type BackupAdapterDeps = {
   readonly rename: AtomicRenamePort
   /** 备份根目录，缺省 `backups`。 */
   readonly dir?: string
+  /** 可选原生流式归档引擎：将 ZIP 压缩、JBK1 v3 加密、SHA-256 与读回校验卸载到原生后台线程。 */
+  readonly nativeArchive?: NativeBackupArchivePort
   /**
    * 认证加密端口（§4.3 / §4.5）。**生产装配必须注入**（与 `keyRef` 成对）。
    * 两者都不注入 = 明文过渡态（只为让尚未接线的调用方与历史用例继续工作），此时清单记
@@ -201,11 +278,32 @@ export type ManifestObjectRef = {
   readonly dependsOn: readonly string[]
 }
 
+/** 流式写入接收端：每次只接收单条文档或单个附件并立刻压缩加密落盘，避免整库常驻内存。 */
+export type BackupStreamSink = {
+  writeDocument(doc: BackupDocumentInput): Promise<void>
+  writeAttachment(attachment: BackupAttachmentInput): Promise<void>
+}
+
+/**
+ * 流式备份数据源（O(1) 内存路径）：
+ * 调用方在 `produce(sink)` 内逐条写出文档与附件，写出完即可释放单条对象；
+ * 若中途抛错（如 revision 变化或附件缺失），适配器会自动丢弃所有 `.tmp` 且不落清单。
+ */
+export type BackupSetStreamSource = {
+  produce(sink: BackupStreamSink): Promise<{ readonly dependencies?: readonly ManifestDependency[] } | void>
+}
+
 export type BackupSetInput = {
   /** Reserve a distinct ID namespace for rolling, app-managed immediate backups. */
   readonly immediate?: boolean
+  /** 文档归档使用标准 ZIP STORE（无压缩直通），默认 false（启用压缩） */
+  readonly storeOnlyDocuments?: boolean
+  /** 可选阶段回调（用于 UI 展示「正在校验备份…」等实时状态） */
+  readonly onStage?: (stage: 'write' | 'verify' | 'commit') => void
   readonly documents: readonly BackupDocumentInput[]
   readonly attachments?: readonly BackupAttachmentInput[]
+  /** 可选流式数据源；提供时优先走 O(1) 内存流式管线，调用方无需把整库堆进 documents/attachments 数组。 */
+  readonly stream?: BackupSetStreamSource
   /** 归属身份（S07）。缺省 = 未接线退化口径，见 {@link BackupSetIdentity}。 */
   readonly identity?: BackupSetIdentity
   /**
@@ -305,6 +403,8 @@ export type CreateBackupSetResult =
       readonly manifest: BackupManifest
       /** 本次是否写了密文（false = 明文过渡态，清单里同样记 `encrypted: false`）。 */
       readonly encrypted: boolean
+      /** 流式提交阶段是否已完成全量归档与清单读回校验（避免调用方立即重复全包二次验算）。 */
+      readonly verifiedOnCreate?: boolean
       readonly paths: {
         readonly main: string
         readonly attachments: string | null
@@ -413,10 +513,44 @@ export type BackupStatus = {
   readonly sets: readonly { readonly id: string; readonly createdAt: number; readonly manifestPath: string }[]
 }
 
+export type VerifyBackupSetResult =
+  | { readonly ok: true; readonly id: string; readonly createdAt: number }
+  | {
+      readonly ok: false
+      readonly reason:
+        | 'not-found'
+        | 'corrupt-manifest'
+        | 'missing-archive'
+        | 'checksum-mismatch'
+        | 'auth-failed'
+        | 'tombstone-blocked'
+        | 'tombstone-unreadable'
+      readonly detail: string
+    }
+
+export type ReadDocumentFromSetResult =
+  | { readonly ok: true; readonly id: string; readonly createdAt: number; readonly body: string }
+  | {
+      readonly ok: false
+      readonly reason:
+        | 'not-found'
+        | 'corrupt-manifest'
+        | 'missing-archive'
+        | 'checksum-mismatch'
+        | 'auth-failed'
+        | 'tombstone-blocked'
+        | 'tombstone-unreadable'
+      readonly detail: string
+    }
+
 export type PrivateDirBackupAdapter = {
   createBackupSet(input: BackupSetInput): Promise<CreateBackupSetResult>
-  listBackupSets(options?: { readonly verifyBytes?: boolean }): Promise<ListBackupSetsResult>
+  listBackupSets(options?: { readonly verifyBytes?: boolean; readonly onlyId?: string }): Promise<ListBackupSetsResult>
   restoreFromSet(id: string): Promise<RestoreFromSetResult>
+  /** 低内存全量核验（流式解密 + 流式解压 + 逐条目 sha256 闭环 + 墓碑判定），不把全量内容装进内存。 */
+  verifyBackupSet?(id: string): Promise<VerifyBackupSetResult>
+  /** 流式读取备份集中的单个文档（如仅核对 `__jl_snapshot_meta`），不缓存其余条目。 */
+  readDocumentFromSet?(id: string, docId: string): Promise<ReadDocumentFromSetResult>
   pruneByRetention(input: PruneRetentionInput): Promise<PruneResult>
   /** 清掉中断留下的 `*.tmp`（永远不算有效备份，但会一直占空间）。返回删掉的文件数。 */
   sweepTemporaries(): Promise<number>
@@ -462,6 +596,18 @@ const bytesEqual = (a: Uint8Array, b: Uint8Array): boolean =>
 
 const pad4 = (index: number): string => String(index + 1).padStart(4, '0')
 
+const sharedTextEncoder = typeof TextEncoder === 'function' ? new TextEncoder() : null
+const encodeTextUtf8 = (text: string): Uint8Array =>
+  sharedTextEncoder !== null ? sharedTextEncoder.encode(text) : strToU8(text)
+
+const bytesToHex = (bytes: Uint8Array): string => {
+  let out = ''
+  for (let i = 0; i < bytes.length; i += 1) {
+    out += bytes[i]!.toString(16).padStart(2, '0')
+  }
+  return out
+}
+
 /**
  * 用 `FilePort` 原语拼一个 rename（读→写→删）。
  *
@@ -477,10 +623,141 @@ export const createFilePortRename = (files: FilePort): AtomicRenamePort => ({
   },
 })
 
+// ───────────────────────────────────────────────────────── 流式分块工具
+
+const STREAM_SLICE_BYTES = DEFAULT_BACKUP_STREAM_CHUNK_BYTES
+const YIELD_EVERY_BYTES = 256 * 1024
+const YIELD_BUDGET_MS = 12
+const yieldEventLoop = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 4))
+
+/** 时间片 + 字节双阈值让步器：每连续占用 JS 线程 ≥12ms 或处理 ≥256KiB 主动让出渲染帧，避免大库备份饿死 UI。 */
+const createYieldPacer = () => {
+  let lastYieldAt = Date.now()
+  let bytesSinceYield = 0
+  return async (deltaBytes: number): Promise<void> => {
+    bytesSinceYield += deltaBytes
+    if (bytesSinceYield >= YIELD_EVERY_BYTES || Date.now() - lastYieldAt >= YIELD_BUDGET_MS) {
+      bytesSinceYield = 0
+      await yieldEventLoop()
+      lastYieldAt = Date.now()
+    }
+  }
+}
+
+const PRECOMPRESSED_MIME_PREFIXES = [
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'image/heic',
+  'image/heif',
+  'image/avif',
+  'video/',
+  'audio/',
+  'application/pdf',
+  'application/zip',
+  'application/gzip',
+  'application/x-7z-compressed',
+  'application/vnd.openxmlformats-',
+] as const
+
+const isPrecompressedMime = (mime: string): boolean => {
+  const lower = mime.toLowerCase()
+  return PRECOMPRESSED_MIME_PREFIXES.some((prefix) => lower.startsWith(prefix))
+}
+
+const concatUint8Arrays = (parts: readonly Uint8Array[]): Uint8Array => {
+  let total = 0
+  for (const part of parts) total += part.length
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (const part of parts) {
+    out.set(part, offset)
+    offset += part.length
+  }
+  return out
+}
+
+type BufferedExactReader = {
+  readExact(length: number): Promise<Uint8Array>
+  readUpTo(maxLength: number): Promise<Uint8Array>
+  hasMore(): Promise<boolean>
+}
+
+/** 在 `FilePortReader` 之上提供精确字节数读取与全盘密文 SHA-256 同步累计（每次只缓存 ≤256 KiB）。 */
+const createBufferedExactReader = (
+  reader: FilePortReader,
+  onDiskChunk: (chunk: Uint8Array) => void,
+  readChunkBytes = STREAM_SLICE_BYTES,
+): BufferedExactReader => {
+  let buffer: Uint8Array = new Uint8Array(0)
+  let offset = 0
+  let eof = false
+
+  const fill = async (): Promise<boolean> => {
+    if (eof) return false
+    const chunk = await reader.read(readChunkBytes)
+    if (chunk.length === 0) {
+      eof = true
+      return false
+    }
+    onDiskChunk(chunk)
+    buffer = chunk
+    offset = 0
+    return true
+  }
+
+  return {
+    async readExact(length: number): Promise<Uint8Array> {
+      if (length === 0) return new Uint8Array(0)
+      if (offset < buffer.length && buffer.length - offset >= length) {
+        const out = buffer.slice(offset, offset + length)
+        offset += length
+        return out
+      }
+      const out = new Uint8Array(length)
+      let filled = 0
+      while (filled < length) {
+        if (offset >= buffer.length) {
+          if (!(await fill())) {
+            return out.subarray(0, filled)
+          }
+        }
+        const take = Math.min(length - filled, buffer.length - offset)
+        out.set(buffer.subarray(offset, offset + take), filled)
+        offset += take
+        filled += take
+      }
+      return out
+    },
+    async readUpTo(maxLength: number): Promise<Uint8Array> {
+      if (offset >= buffer.length) {
+        if (!(await fill())) return new Uint8Array(0)
+      }
+      const take = Math.min(maxLength, buffer.length - offset)
+      const out = buffer.subarray(offset, offset + take)
+      offset += take
+      return out
+    },
+    async hasMore(): Promise<boolean> {
+      if (offset < buffer.length) return true
+      return fill()
+    },
+  }
+}
+
+class StreamInputValidationError extends Error {
+  constructor(detail: string) {
+    super(detail)
+    this.name = 'StreamInputValidationError'
+  }
+}
+
 // ───────────────────────────────────────────────────────── 适配器
 
 // 适配器实例可能共用物理仓库和逻辑路径。按路径协调同一 JS 运行时的临时文件操作。
 const temporaryOperations = new Map<string, Promise<void>>()
+const activeStreamingTempPaths = new Set<string>()
 
 const runTemporaryOperation = async (path: string, operation: () => Promise<void>): Promise<void> => {
   const previous = temporaryOperations.get(path)
@@ -540,17 +817,55 @@ export const createPrivateDirBackupAdapter = (deps: BackupAdapterDeps): PrivateD
 
   /**
    * 落盘字节 → 明文。**明文历史格式直接放行**（向后兼容分支），密文走认证解密：
-   * 认证在解压之前（先 GCM tag，再 unzip），篡改/错密钥一律失败关闭。
+   * 支持单块 JBK1 v1/v2 与分块流式 JBK1 v3；认证在解压之前，篡改/错密钥一律失败关闭。
    */
   const openBytes = async (bytes: Uint8Array): Promise<Uint8Array> => {
     if (!isBackupCipherContainer(bytes)) {
       return bytes
     }
-    const parsed = parseBackupCipherText(bytes)
     const cryptoPort = deps.crypto
     if (cryptoPort === undefined) {
       throw new BackupCryptoError('unavailable', '内容已加密，但本实例没有注入 BackupCryptoPort')
     }
+    if (isBackupStreamContainer(bytes)) {
+      if (typeof cryptoPort.openStreamDecryptor !== 'function') {
+        throw new BackupCryptoError('unavailable', '内容为 JBK1 v3 流式密文，但当前加密端口不支持流式解密')
+      }
+      const header = parseBackupStreamHeader(bytes.subarray(0, BACKUP_STREAM_HEADER_BYTES))
+      const keyRef = resolveKey(header.keyVersion)
+      if (keyRef === undefined) {
+        throw new BackupCryptoError(
+          'auth-failed',
+          `本机没有 keyVersion=${header.keyVersion} 的备份密钥（密钥遗失就只能诚实失败，§4.5）`,
+        )
+      }
+      const decryptor = await cryptoPort.openStreamDecryptor(header, keyRef)
+      const chunks: Uint8Array[] = []
+      let pos = BACKUP_STREAM_HEADER_BYTES
+      while (!decryptor.finished) {
+        if (pos + BACKUP_STREAM_FRAME_HEADER_BYTES > bytes.length) {
+          throw new BackupCryptoError('auth-failed', '流式密文容器被截断（缺少帧头）')
+        }
+        const frameHeader = bytes.subarray(pos, pos + BACKUP_STREAM_FRAME_HEADER_BYTES)
+        pos += BACKUP_STREAM_FRAME_HEADER_BYTES
+        const plainLen = new DataView(frameHeader.buffer, frameHeader.byteOffset, frameHeader.byteLength).getUint32(0)
+        const bodyLen = plainLen + BACKUP_GCM_TAG_BYTES
+        if (pos + bodyLen > bytes.length) {
+          throw new BackupCryptoError('auth-failed', '流式密文容器被截断（帧体不完整）')
+        }
+        const cipherAndTag = bytes.subarray(pos, pos + bodyLen)
+        pos += bodyLen
+        const opened = await decryptor.openFrame(frameHeader, cipherAndTag)
+        if (opened.plaintext.length > 0) {
+          chunks.push(opened.plaintext)
+        }
+      }
+      if (pos !== bytes.length) {
+        throw new BackupCryptoError('auth-failed', '流式密文容器终结块后存在尾随字节')
+      }
+      return concatUint8Arrays(chunks)
+    }
+    const parsed = parseBackupCipherText(bytes)
     const keyRef = resolveKey(parsed.keyVersion)
     if (keyRef === undefined) {
       throw new BackupCryptoError(
@@ -831,7 +1146,1110 @@ export const createPrivateDirBackupAdapter = (deps: BackupAdapterDeps): PrivateD
     }
   }
 
+  // ── O(1) 内存流式归档写手与读回校验器 ──────────────────────────────────────
+
+  type StreamArchiveWriterHandle = {
+    readonly tmpPath: string
+    addTextEntry?(name: string, text: string, options?: { readonly storeOnly?: boolean }): Promise<{ readonly bytes: number; readonly sha256: string }>
+    addEntry(name: string, bytes: Uint8Array, options?: { readonly storeOnly?: boolean }): Promise<{ readonly bytes: number; readonly sha256: string }>
+    finalize(): Promise<{ readonly bytes: number; readonly sha256: string }>
+    discard(): Promise<void>
+  }
+
+  const buildNativeKeySpec = (
+    keyRef: BackupKeyRef,
+    kdf: BackupKdfParams,
+    createdAt?: number,
+  ): NativeBackupArchiveKeySpec => ({
+    passphrase: keyRef.passphrase,
+    saltHex: bytesToHex(keyRef.salt),
+    keyVersion: keyRef.keyVersion,
+    kdfVersion: kdf.version,
+    iterations: kdf.iterations,
+    ...(createdAt === undefined ? {} : { createdAt }),
+    chunkPlaintextBytes: DEFAULT_BACKUP_STREAM_CHUNK_BYTES,
+  })
+
+  const openNativeArchiveWriter = async (
+    nativeArchive: NativeBackupArchivePort,
+    targetPath: string,
+    keySpec: NativeBackupArchiveKeySpec | null,
+  ): Promise<StreamArchiveWriterHandle> => {
+    const tmpPath = `${targetPath}.tmp`
+    activeStreamingTempPaths.add(tmpPath)
+    let handle = ''
+    try {
+      await runTemporaryOperation(tmpPath, async () => {
+        if (await deps.files.exists(tmpPath)) {
+          await deps.files.remove(tmpPath)
+        }
+        handle = await nativeArchive.openWriter(tmpPath, keySpec)
+      })
+    } catch (err) {
+      activeStreamingTempPaths.delete(tmpPath)
+      throw err
+    }
+
+    let closed = false
+    const discard = async (): Promise<void> => {
+      if (closed) {
+        activeStreamingTempPaths.delete(tmpPath)
+        return
+      }
+      closed = true
+      try {
+        await nativeArchive.discardWriter(handle)
+      } catch {
+        // best-effort cleanup
+      } finally {
+        activeStreamingTempPaths.delete(tmpPath)
+      }
+    }
+
+    return {
+      tmpPath,
+      async addTextEntry(name, text, options) {
+        return nativeArchive.addTextEntry(handle, name, text, options?.storeOnly === true)
+      },
+      async addEntry(name, bytes, options) {
+        return nativeArchive.addBinaryEntry(handle, name, bytes, options?.storeOnly === true)
+      },
+      async finalize() {
+        if (closed) {
+          throw new Error('stream archive writer already finalized')
+        }
+        closed = true
+        return nativeArchive.finalizeWriter(handle)
+      },
+      discard,
+    }
+  }
+
+  const openStreamedArchiveWriter = async (
+    targetPath: string,
+    encryptor: BackupStreamEncryptor | null,
+  ): Promise<StreamArchiveWriterHandle> => {
+    const openNewWriter = deps.files.openNewWriter
+    if (typeof openNewWriter !== 'function') {
+      throw new Error('FilePort does not support openNewWriter')
+    }
+    const tmpPath = `${targetPath}.tmp`
+    activeStreamingTempPaths.add(tmpPath)
+    let writer: Awaited<ReturnType<NonNullable<FilePort['openNewWriter']>>> | null = null
+    try {
+      await runTemporaryOperation(tmpPath, async () => {
+        if (await deps.files.exists(tmpPath)) {
+          await deps.files.remove(tmpPath)
+        }
+        writer = await openNewWriter(tmpPath)
+      })
+    } catch (err) {
+      activeStreamingTempPaths.delete(tmpPath)
+      throw err
+    }
+
+    const activeWriter = writer!
+    const cipherSha = createSha256Stream()
+    let cipherBytes = 0
+    const writeDisk = async (chunk: Uint8Array): Promise<void> => {
+      if (chunk.length === 0) return
+      await activeWriter.write(chunk)
+      cipherSha.update(chunk)
+      cipherBytes += chunk.length
+    }
+
+    let closed = false
+    const discard = async (): Promise<void> => {
+      if (closed) {
+        activeStreamingTempPaths.delete(tmpPath)
+        return
+      }
+      closed = true
+      try {
+        await activeWriter.discard()
+      } catch {
+        // best-effort cleanup
+      } finally {
+        activeStreamingTempPaths.delete(tmpPath)
+      }
+    }
+
+    try {
+      if (encryptor !== null) {
+        await writeDisk(encryptor.header)
+      }
+    } catch (err) {
+      await discard()
+      throw err
+    }
+
+    const chunkLimit = encryptor?.chunkPlaintextBytes ?? STREAM_SLICE_BYTES
+    const pendingPlain = new Uint8Array(chunkLimit)
+    let pendingLen = 0
+    let zipError: unknown = null
+    let queuedZipChunks: Uint8Array[] = []
+    const maybeYield = createYieldPacer()
+
+    const zip = new Zip((err, data) => {
+      if (err) {
+        zipError = err
+        return
+      }
+      if (data.length > 0) {
+        queuedZipChunks.push(data)
+      }
+    })
+
+    const drainZipOutput = async (isFinalFlush: boolean): Promise<void> => {
+      if (zipError !== null) {
+        throw zipError
+      }
+      const chunks = queuedZipChunks
+      queuedZipChunks = []
+      for (const piece of chunks) {
+        if (encryptor === null) {
+          await writeDisk(piece)
+          continue
+        }
+        let offset = 0
+        while (offset < piece.length) {
+          const take = Math.min(chunkLimit - pendingLen, piece.length - offset)
+          pendingPlain.set(piece.subarray(offset, offset + take), pendingLen)
+          pendingLen += take
+          offset += take
+          if (pendingLen === chunkLimit) {
+            const frame = await encryptor.sealChunk(pendingPlain, false)
+            await writeDisk(frame)
+            pendingLen = 0
+            await maybeYield(chunkLimit)
+          }
+        }
+      }
+      if (isFinalFlush && encryptor !== null) {
+        const tail = pendingPlain.subarray(0, pendingLen)
+        const frame = await encryptor.sealChunk(tail, true)
+        await writeDisk(frame)
+        pendingLen = 0
+      }
+    }
+
+    return {
+      tmpPath,
+      async addEntry(name, bytes, options) {
+        const entry = options?.storeOnly === true ? new ZipPassThrough(name) : new ZipDeflate(name, { level: 1 })
+        zip.add(entry)
+        const entrySha = createSha256Stream()
+        if (bytes.length === 0) {
+          entry.push(new Uint8Array(0), true)
+          await drainZipOutput(false)
+        } else {
+          for (let offset = 0; offset < bytes.length; offset += STREAM_SLICE_BYTES) {
+            const end = Math.min(bytes.length, offset + STREAM_SLICE_BYTES)
+            const slice = bytes.subarray(offset, end)
+            entrySha.update(slice)
+            entry.push(slice, end === bytes.length)
+            await drainZipOutput(false)
+            await maybeYield(slice.length)
+          }
+        }
+        return { bytes: bytes.length, sha256: entrySha.digest() }
+      },
+      async finalize() {
+        if (closed) {
+          throw new Error('stream archive writer already finalized')
+        }
+        zip.end()
+        await drainZipOutput(true)
+        await activeWriter.close()
+        closed = true
+        return { bytes: cipherBytes, sha256: cipherSha.digest() }
+      },
+      discard,
+    }
+  }
+
+  type StreamReadMode =
+    | {
+        readonly kind: 'verify'
+        readonly expected: ReadonlyMap<string, { readonly bytes: number; readonly sha256: string }>
+        readonly label: string
+      }
+    | {
+        readonly kind: 'collect-all'
+      }
+    | {
+        readonly kind: 'single-entry'
+        readonly targetEntry: string
+      }
+
+  type StreamReadOutcome =
+    | { readonly ok: true; readonly entries?: Record<string, Uint8Array>; readonly single?: Uint8Array | null }
+    | { readonly ok: false; readonly reason: 'missing-archive' | 'checksum-mismatch' | 'auth-failed'; readonly detail: string }
+
+  /**
+   * 单遍流式读回归档（O(1) 内存用于 `verify` 与 `single-entry`）：
+   * 同时核对磁盘长度 + 密文 SHA-256 + JBK1 v3 逐帧 GCM 认证 + 流式 Unzip 解压与条目摘要闭包。
+   * 遇到历史单块 JBK1 v1/v2 时回落原单块解密路径，100% 兼容旧备份。
+   */
+  const streamReadArchive = async (
+    archive: ManifestArchive,
+    mode: StreamReadMode,
+  ): Promise<StreamReadOutcome> => {
+    const openReader = deps.files.openReader
+    if (typeof openReader !== 'function') {
+      return { ok: false, reason: 'checksum-mismatch', detail: 'FilePort 未提供 openReader' }
+    }
+    let reader: FilePortReader
+    try {
+      reader = await openReader(archive.path)
+    } catch (err) {
+      return { ok: false, reason: isNotFound(err) ? 'missing-archive' : 'checksum-mismatch', detail: describe(err) }
+    }
+
+    const diskSha = createSha256Stream()
+    let diskBytes = 0
+    const buffered = createBufferedExactReader(reader, (chunk) => {
+      diskSha.update(chunk)
+      diskBytes += chunk.length
+    })
+
+    let fallbackLegacySingleBlob = false
+    try {
+      const magicProbe = await buffered.readExact(5)
+      const isCipher = isBackupCipherContainer(magicProbe)
+      const isStreamV3 = isBackupStreamContainer(magicProbe)
+      if (isCipher && !isStreamV3) {
+        fallbackLegacySingleBlob = true
+      } else {
+        // 建立流式 Unzip 管线
+        let unzipError: string | null = null
+        const seenEntries = new Set<string>()
+        const collectedAll: Record<string, Uint8Array> = {}
+        let singleEntryBytes: Uint8Array | null = null
+
+        const unzip = new Unzip((file) => {
+          if (unzipError !== null) return
+          if (seenEntries.has(file.name)) {
+            unzipError = `归档内存在重复条目 ${file.name}`
+            return
+          }
+          seenEntries.add(file.name)
+
+          if (mode.kind === 'verify') {
+            const expected = mode.expected.get(file.name)
+            if (expected === undefined) {
+              unzipError = `${mode.label}里有清单外的条目 ${file.name}`
+              return
+            }
+            const entrySha = createSha256Stream()
+            let entryBytes = 0
+            file.ondata = (err, chunk, final) => {
+              if (unzipError !== null) return
+              if (err) {
+                unzipError = `解压条目 ${file.name} 失败：${describe(err)}`
+                return
+              }
+              if (chunk.length > 0) {
+                entrySha.update(chunk)
+                entryBytes += chunk.length
+              }
+              if (final) {
+                if (entryBytes !== expected.bytes) {
+                  unzipError = `条目 ${file.name} 字节数 ${entryBytes} ≠ 清单 ${expected.bytes}`
+                } else if (entrySha.digest() !== expected.sha256) {
+                  unzipError = `条目 ${file.name} sha256 与清单不符`
+                }
+              }
+            }
+            file.start()
+            return
+          }
+
+          if (mode.kind === 'single-entry') {
+            if (file.name !== mode.targetEntry) {
+              return
+            }
+            const parts: Uint8Array[] = []
+            file.ondata = (err, chunk, final) => {
+              if (unzipError !== null) return
+              if (err) {
+                unzipError = `解压条目 ${file.name} 失败：${describe(err)}`
+                return
+              }
+              if (chunk.length > 0) {
+                parts.push(chunk.slice())
+              }
+              if (final) {
+                singleEntryBytes = concatUint8Arrays(parts)
+              }
+            }
+            file.start()
+            return
+          }
+
+          // collect-all
+          const parts: Uint8Array[] = []
+          file.ondata = (err, chunk, final) => {
+            if (unzipError !== null) return
+            if (err) {
+              unzipError = `解压条目 ${file.name} 失败：${describe(err)}`
+              return
+            }
+            if (chunk.length > 0) {
+              parts.push(chunk.slice())
+            }
+            if (final) {
+              collectedAll[file.name] = concatUint8Arrays(parts)
+            }
+          }
+          file.start()
+        })
+        unzip.register(UnzipPassThrough)
+        unzip.register(UnzipInflate)
+
+        const maybeYield = createYieldPacer()
+        const pushPlain = async (chunk: Uint8Array, final: boolean): Promise<void> => {
+          try {
+            unzip.push(chunk, final)
+          } catch (err) {
+            if (unzipError === null) {
+              unzipError = `归档解不开：${describe(err)}`
+            }
+          }
+          await maybeYield(chunk.length)
+        }
+
+        if (isStreamV3) {
+          const restHeader = await buffered.readExact(BACKUP_STREAM_HEADER_BYTES - magicProbe.length)
+          if (magicProbe.length + restHeader.length < BACKUP_STREAM_HEADER_BYTES) {
+            return { ok: false, reason: 'auth-failed', detail: `${archive.path} 流式容器头被截断` }
+          }
+          const fullHeader = concatUint8Arrays([magicProbe, restHeader])
+          const cryptoPort = deps.crypto
+          if (cryptoPort === undefined || typeof cryptoPort.openStreamDecryptor !== 'function') {
+            return { ok: false, reason: 'auth-failed', detail: `${archive.path} 为 JBK1 v3 流式密文，但加密端口不支持流式解密` }
+          }
+          let header: ReturnType<typeof parseBackupStreamHeader>
+          try {
+            header = parseBackupStreamHeader(fullHeader)
+          } catch (err) {
+            return {
+              ok: false,
+              reason: err instanceof BackupCryptoError && err.kind === 'unsupported-version' ? 'checksum-mismatch' : 'auth-failed',
+              detail: `${archive.path} 容器头解析失败：${describe(err)}`,
+            }
+          }
+          const keyRef = resolveKey(header.keyVersion)
+          if (keyRef === undefined) {
+            return {
+              ok: false,
+              reason: 'auth-failed',
+              detail: `${archive.path} 认证失败：本机没有 keyVersion=${header.keyVersion} 的备份密钥`,
+            }
+          }
+          let decryptor: Awaited<ReturnType<NonNullable<BackupCryptoPort['openStreamDecryptor']>>>
+          try {
+            decryptor = await cryptoPort.openStreamDecryptor(header, keyRef)
+          } catch (err) {
+            return { ok: false, reason: 'auth-failed', detail: `${archive.path} 初始化解密器失败：${describe(err)}` }
+          }
+
+          while (!decryptor.finished) {
+            const frameHeader = await buffered.readExact(BACKUP_STREAM_FRAME_HEADER_BYTES)
+            if (frameHeader.length !== BACKUP_STREAM_FRAME_HEADER_BYTES) {
+              return { ok: false, reason: 'auth-failed', detail: `${archive.path} 流式密文被截断（缺少帧头）` }
+            }
+            const plainLen = new DataView(frameHeader.buffer, frameHeader.byteOffset, frameHeader.byteLength).getUint32(0)
+            if (plainLen > header.chunkPlaintextBytes) {
+              return { ok: false, reason: 'auth-failed', detail: `${archive.path} 流式分块声明长度非法：${plainLen}` }
+            }
+            const bodyLen = plainLen + BACKUP_GCM_TAG_BYTES
+            const cipherAndTag = await buffered.readExact(bodyLen)
+            if (cipherAndTag.length !== bodyLen) {
+              return { ok: false, reason: 'auth-failed', detail: `${archive.path} 流式密文被截断（帧体不完整）` }
+            }
+            let opened: { readonly plaintext: Uint8Array; readonly isFinal: boolean }
+            try {
+              opened = await decryptor.openFrame(frameHeader, cipherAndTag)
+            } catch (err) {
+              return { ok: false, reason: 'auth-failed', detail: `${archive.path} 认证失败：${describe(err)}` }
+            }
+            await pushPlain(opened.plaintext, opened.isFinal)
+          }
+          if (await buffered.hasMore()) {
+            return { ok: false, reason: 'auth-failed', detail: `${archive.path} 认证失败：终结帧后存在尾随字节` }
+          }
+        } else {
+          // 明文历史归档：分块直通 Unzip
+          if (magicProbe.length > 0) {
+            await pushPlain(magicProbe, false)
+          }
+          for (;;) {
+            const piece = await buffered.readUpTo(STREAM_SLICE_BYTES)
+            if (piece.length === 0) {
+              await pushPlain(new Uint8Array(0), true)
+              break
+            }
+            await pushPlain(piece, false)
+          }
+        }
+
+        if (diskBytes !== archive.bytes) {
+          return {
+            ok: false,
+            reason: 'checksum-mismatch',
+            detail: `${archive.path} 字节数 ${diskBytes} ≠ 清单 ${archive.bytes}`,
+          }
+        }
+        if (diskSha.digest() !== archive.sha256) {
+          return {
+            ok: false,
+            reason: 'checksum-mismatch',
+            detail: `${archive.path} sha256 与清单不符`,
+          }
+        }
+        if (unzipError !== null) {
+          return { ok: false, reason: 'checksum-mismatch', detail: unzipError }
+        }
+        if (mode.kind === 'verify') {
+          for (const entryName of mode.expected.keys()) {
+            if (!seenEntries.has(entryName)) {
+              return { ok: false, reason: 'checksum-mismatch', detail: `${mode.label}缺条目 ${entryName}（悬空引用）` }
+            }
+          }
+          return { ok: true }
+        }
+        if (mode.kind === 'single-entry') {
+          return { ok: true, single: singleEntryBytes }
+        }
+        return { ok: true, entries: collectedAll }
+      }
+    } finally {
+      try {
+        await reader.close()
+      } catch {
+        // ignore close errors
+      }
+    }
+
+    if (fallbackLegacySingleBlob) {
+      // 历史单块 JBK1 v1/v2：走兼容整包解密路径
+      const legacy = await readArchiveLegacy(archive)
+      if (!legacy.ok) return legacy
+      if (mode.kind === 'verify') {
+        for (const [entryName, expected] of mode.expected.entries()) {
+          const got = legacy.entries[entryName]
+          if (got === undefined) {
+            return { ok: false, reason: 'checksum-mismatch', detail: `${mode.label}缺条目 ${entryName}（悬空引用）` }
+          }
+          if (got.length !== expected.bytes || (await digest(got)) !== expected.sha256) {
+            return { ok: false, reason: 'checksum-mismatch', detail: `条目 ${entryName} 与清单不符` }
+          }
+        }
+        for (const name of Object.keys(legacy.entries)) {
+          if (!mode.expected.has(name)) {
+            return { ok: false, reason: 'checksum-mismatch', detail: `${mode.label}里有清单外的条目 ${name}` }
+          }
+        }
+        return { ok: true }
+      }
+      if (mode.kind === 'single-entry') {
+        return { ok: true, single: legacy.entries[mode.targetEntry] ?? null }
+      }
+      return { ok: true, entries: legacy.entries }
+    }
+
+    return { ok: false, reason: 'checksum-mismatch', detail: `${archive.path} 未能完成读取` }
+  }
+
+  /**
+   * 校验单个归档文件：优先走原生 `Dispatchers.IO` 流式校验（毫秒级、零 JS 线程阻塞），
+   * 若遇到历史单块 JBK1 v1/v2 容器或未注入原生引擎则无缝回落至 `streamReadArchive`。
+   */
+  const verifyArchiveStream = async (
+    archive: ManifestArchive,
+    expected: ReadonlyMap<string, { readonly bytes: number; readonly sha256: string }>,
+    label: string,
+    manifestCrypto: ManifestCrypto | null,
+  ): Promise<StreamReadOutcome> => {
+    const nativeArchive = deps.nativeArchive
+    if (nativeArchive !== undefined) {
+      let keySpec: NativeBackupArchiveKeySpec | null = null
+      if (manifestCrypto !== null) {
+        const keyRef = resolveKey(manifestCrypto.keyVersion)
+        if (keyRef === undefined) {
+          return {
+            ok: false,
+            reason: 'auth-failed',
+            detail: `${archive.path} 认证失败：本机没有 keyVersion=${manifestCrypto.keyVersion} 的备份密钥`,
+          }
+        }
+        keySpec = buildNativeKeySpec(keyRef, manifestCrypto.kdf)
+      }
+      const expectedEntries: NativeBackupArchiveVerifyEntry[] = []
+      for (const [entry, info] of expected.entries()) {
+        expectedEntries.push({ entry, bytes: info.bytes, sha256: info.sha256 })
+      }
+      try {
+        const nativeRes = await nativeArchive.verifyArchive({
+          logicalPath: archive.path,
+          expectedBytes: archive.bytes,
+          expectedSha256: archive.sha256,
+          expectedEntries,
+          label,
+          keySpec,
+        })
+        if (nativeRes.ok) {
+          return { ok: true }
+        }
+        if (nativeRes.reason !== 'unsupported-legacy') {
+          return { ok: false, reason: nativeRes.reason, detail: nativeRes.detail }
+        }
+      } catch {
+        // 原生校验不可用时回落至纯 TS 流式校验（不放宽任何安全门）
+      }
+    }
+    return streamReadArchive(archive, { kind: 'verify', expected, label })
+  }
+
   const createBackupSet = async (input: BackupSetInput): Promise<CreateBackupSetResult> => {
+    const streamSource = input?.stream
+    const documents = input?.documents ?? []
+    const attachments = input?.attachments ?? []
+
+    // ── S07：归属身份先验一遍（缺一不备份，别写出一份说不清来路的包）──────────
+    const identity: BackupSetIdentity = input?.identity ?? {
+      scopeId: DEFAULT_SCOPE_ID,
+      generation: 1,
+      parentBackupId: null,
+      snapshotRevision: 0,
+      lastDurableSequence: null,
+    }
+    if (!isNonEmptyString(identity.scopeId)) {
+      return { ok: false, reason: 'invalid-input', detail: 'identity.scopeId 必须是非空字符串（不得默认成某个账号）' }
+    }
+    if (!isNonNegInt(identity.generation) || identity.generation < 1) {
+      return { ok: false, reason: 'invalid-input', detail: `identity.generation 必须是 >= 1 的整数（收到 ${String(identity.generation)}）` }
+    }
+    if (identity.parentBackupId !== null && !isNonEmptyString(identity.parentBackupId)) {
+      return { ok: false, reason: 'invalid-input', detail: 'identity.parentBackupId 必须是 null 或非空字符串' }
+    }
+    if (!isNonNegInt(identity.snapshotRevision)) {
+      return { ok: false, reason: 'invalid-input', detail: `identity.snapshotRevision 必须是 >= 0 的整数（收到 ${String(identity.snapshotRevision)}）` }
+    }
+    if (identity.lastDurableSequence !== null && (!isNonNegInt(identity.lastDurableSequence) || identity.lastDurableSequence < 1)) {
+      return { ok: false, reason: 'invalid-input', detail: 'identity.lastDurableSequence 必须是 null 或 >= 1 的整数' }
+    }
+
+    // 加密口径：crypto 与 keyRef 必须成对注入。只注入一半是装配错误，不能猜。
+    const cryptoPort = deps.crypto
+    const keyRef = deps.keyRef
+    if ((cryptoPort === undefined) !== (keyRef === undefined)) {
+      return {
+        ok: false,
+        reason: 'crypto-unavailable',
+        detail: 'BackupCryptoPort 与 keyRef 必须成对注入：密钥只能由装配层注入，不得从设备绑定密钥硬推（§4.5）',
+      }
+    }
+    const encrypted = cryptoPort !== undefined && keyRef !== undefined
+
+    const canStreamFiles =
+      deps.nativeArchive !== undefined ||
+      (typeof deps.files.openNewWriter === 'function' && typeof deps.files.openReader === 'function')
+    const canStreamCrypto =
+      !encrypted ||
+      deps.nativeArchive !== undefined ||
+      (typeof cryptoPort.openStreamEncryptor === 'function' &&
+        typeof cryptoPort.openStreamDecryptor === 'function')
+
+    if (canStreamFiles && canStreamCrypto) {
+      return createBackupSetStreamed(input, identity, encrypted, cryptoPort, keyRef)
+    }
+
+    // 非流式宿主（如 Web / 内存 FakeFilePort）回落：若传入 stream，先收集到数组后走既有逻辑
+    let eagerDocuments: readonly BackupDocumentInput[] = documents
+    let eagerAttachments: readonly BackupAttachmentInput[] = attachments
+    let extraDependencies: readonly ManifestDependency[] | undefined
+    if (streamSource !== undefined) {
+      const collectedDocs: BackupDocumentInput[] = [...documents]
+      const collectedAttachments: BackupAttachmentInput[] = [...attachments]
+      try {
+        const produced = await streamSource.produce({
+          writeDocument: async (doc) => {
+            collectedDocs.push(doc)
+          },
+          writeAttachment: async (attachment) => {
+            collectedAttachments.push(attachment)
+          },
+        })
+        extraDependencies = produced?.dependencies
+      } catch (err) {
+        return { ok: false, reason: 'write-failed', detail: `流式采集失败：${describe(err)}` }
+      }
+      eagerDocuments = collectedDocs
+      eagerAttachments = collectedAttachments
+    }
+
+    return createBackupSetEager(
+      {
+        ...input,
+        documents: eagerDocuments,
+        attachments: eagerAttachments,
+        ...(extraDependencies === undefined
+          ? {}
+          : { dependencies: [...(input?.dependencies ?? []), ...extraDependencies] }),
+      },
+      identity,
+      encrypted,
+      cryptoPort,
+      keyRef,
+    )
+  }
+
+  const createBackupSetStreamed = async (
+    input: BackupSetInput,
+    identity: BackupSetIdentity,
+    encrypted: boolean,
+    cryptoPort: BackupCryptoPort | undefined,
+    keyRef: BackupKeyRef | undefined,
+  ): Promise<CreateBackupSetResult> => {
+    const initialDocs = input?.documents ?? []
+    const initialAttachments = input?.attachments ?? []
+    const streamSource = input?.stream
+
+    // 静态数组先做轻量入参校验（若非流式输入，非法输入在碰盘之前直接拒单）
+    if (streamSource === undefined) {
+      const checkSeenDoc = new Set<string>()
+      for (const doc of initialDocs) {
+        if (!doc || !isNonEmptyString(doc.id) || typeof doc.body !== 'string') {
+          return { ok: false, reason: 'invalid-input', detail: '文档需要非空 id 与字符串正文' }
+        }
+        if (checkSeenDoc.has(doc.id)) {
+          return { ok: false, reason: 'invalid-input', detail: `文档 id 重复：${doc.id}` }
+        }
+        checkSeenDoc.add(doc.id)
+      }
+      const checkSeenAttachment = new Set<string>()
+      for (const attachment of initialAttachments) {
+        if (!attachment || !isNonEmptyString(attachment.id) || !isNonEmptyString(attachment.mime)) {
+          return { ok: false, reason: 'invalid-input', detail: '附件需要非空 id 与 MIME' }
+        }
+        if (!(attachment.bytes instanceof Uint8Array)) {
+          return { ok: false, reason: 'invalid-input', detail: `附件 ${attachment.id} 的字节不是 Uint8Array` }
+        }
+        if (checkSeenAttachment.has(attachment.id)) {
+          return { ok: false, reason: 'invalid-input', detail: `附件 id 重复：${attachment.id}` }
+        }
+        checkSeenAttachment.add(attachment.id)
+      }
+      if (initialDocs.length === 0 && initialAttachments.length === 0) {
+        return { ok: false, reason: 'invalid-input', detail: '文档与附件不能同时为空（空备份不算有效备份）' }
+      }
+      const known = new Set<string>([...checkSeenDoc, ...checkSeenAttachment])
+      for (const dependency of input?.dependencies ?? []) {
+        if (!dependency || !isNonEmptyString(dependency.from) || !isNonEmptyString(dependency.to)) {
+          return { ok: false, reason: 'invalid-input', detail: '依赖条目必须是 { from, to } 非空字符串' }
+        }
+        if (!known.has(dependency.from) || !known.has(dependency.to)) {
+          return {
+            ok: false,
+            reason: 'invalid-input',
+            detail: `依赖 ${dependency.from} → ${dependency.to} 引用了本次备份里不存在的对象（悬空引用）`,
+          }
+        }
+      }
+    }
+
+    const nativeArchive = deps.nativeArchive
+    // 先验证加密器可用性（fail-closed：加密不可用时 0 字节落盘）
+    let mainEncryptor: BackupStreamEncryptor | null = null
+    if (encrypted && nativeArchive === undefined) {
+      try {
+        mainEncryptor = await cryptoPort!.openStreamEncryptor!(keyRef!)
+      } catch (err) {
+        return {
+          ok: false,
+          reason: 'crypto-unavailable',
+          detail: `归档加密失败（未写任何字节）：${describe(err)}`,
+        }
+      }
+    } else if (encrypted && nativeArchive !== undefined) {
+      if (
+        !isNonEmptyString(keyRef!.passphrase) ||
+        !(keyRef!.salt instanceof Uint8Array) ||
+        keyRef!.salt.length < 16 ||
+        !isNonNegInt(keyRef!.keyVersion) ||
+        keyRef!.keyVersion < 1
+      ) {
+        return {
+          ok: false,
+          reason: 'crypto-unavailable',
+          detail: '归档加密失败（未写任何字节）：备份密钥参数不完整',
+        }
+      }
+    }
+
+    const createdAt = deps.now()
+    const nativeKeySpec =
+      encrypted && nativeArchive !== undefined
+        ? buildNativeKeySpec(keyRef!, cryptoPort!.kdf, createdAt)
+        : null
+    const immediate = input.immediate === true
+    let id: string
+    try {
+      id = await allocateId(createdAt, immediate)
+    } catch (err) {
+      return { ok: false, reason: 'write-failed', detail: describe(err) }
+    }
+
+    try {
+      await sweepTemporaries(immediate)
+      if (immediate) {
+        for (const path of await deps.files.list(root)) {
+          const match = /^b-immediate-\d+(?=\.(?:attachments\.)?zip$)/.exec(path.slice(root.length + 1))
+          if (match !== null && !(await deps.files.exists(manifestPathOf(match[0])))) {
+            await deps.files.remove(path)
+          }
+        }
+      }
+    } catch {
+      // 清不掉不影响本次提交。
+    }
+
+    let deletedSessions: string[]
+    try {
+      deletedSessions = await collectDeletedSessions()
+    } catch (err) {
+      return { ok: false, reason: 'tombstone-unreadable', detail: `读不到删除墓碑：${describe(err)}（不折成空集）` }
+    }
+
+    const mainPath = mainPathOf(id)
+    const manifestPath = manifestPathOf(id)
+    let attachmentsPath: string | null = null
+
+    input.onStage?.('write')
+    let mainWriter: StreamArchiveWriterHandle
+    try {
+      mainWriter =
+        nativeArchive !== undefined
+          ? await openNativeArchiveWriter(nativeArchive, mainPath, nativeKeySpec)
+          : await openStreamedArchiveWriter(mainPath, mainEncryptor)
+    } catch (err) {
+      return { ok: false, reason: 'write-failed', detail: `创建主归档临时文件失败：${describe(err)}` }
+    }
+
+    const attachState: { writer: StreamArchiveWriterHandle | null } = { writer: null }
+    const cleanupWriters = async (): Promise<void> => {
+      await mainWriter.discard()
+      if (attachState.writer !== null) {
+        await attachState.writer.discard()
+      }
+    }
+
+    const seenDoc = new Set<string>()
+    const seenAttachment = new Set<string>()
+    const manifestDocuments: ManifestDocument[] = []
+    const manifestAttachments: ManifestAttachment[] = []
+    let docIndex = 0
+    let attachmentIndex = 0
+
+    const writeDoc = async (doc: BackupDocumentInput): Promise<void> => {
+      if (!doc || !isNonEmptyString(doc.id) || typeof doc.body !== 'string') {
+        throw new StreamInputValidationError('文档需要非空 id 与字符串正文')
+      }
+      if (seenDoc.has(doc.id)) {
+        throw new StreamInputValidationError(`文档 id 重复：${doc.id}`)
+      }
+      seenDoc.add(doc.id)
+      const entry = `documents/${pad4(docIndex)}.txt`
+      docIndex += 1
+      const storeOnly = input.storeOnlyDocuments === true
+      const written =
+        typeof mainWriter.addTextEntry === 'function'
+          ? await mainWriter.addTextEntry(entry, doc.body, { storeOnly })
+          : await mainWriter.addEntry(entry, encodeTextUtf8(doc.body), { storeOnly })
+      manifestDocuments.push({ id: doc.id, entry, bytes: written.bytes, sha256: written.sha256 })
+    }
+
+    const writeAttachment = async (attachment: BackupAttachmentInput): Promise<void> => {
+      if (!attachment || !isNonEmptyString(attachment.id) || !isNonEmptyString(attachment.mime)) {
+        throw new StreamInputValidationError('附件需要非空 id 与 MIME')
+      }
+      if (!(attachment.bytes instanceof Uint8Array)) {
+        throw new StreamInputValidationError(`附件 ${attachment.id} 的字节不是 Uint8Array`)
+      }
+      if (seenAttachment.has(attachment.id)) {
+        throw new StreamInputValidationError(`附件 id 重复：${attachment.id}`)
+      }
+      seenAttachment.add(attachment.id)
+      if (attachState.writer === null) {
+        attachmentsPath = attachmentsPathOf(id)
+        if (nativeArchive !== undefined) {
+          attachState.writer = await openNativeArchiveWriter(nativeArchive, attachmentsPath, nativeKeySpec)
+        } else {
+          const attachEncryptor = encrypted ? await cryptoPort!.openStreamEncryptor!(keyRef!) : null
+          attachState.writer = await openStreamedArchiveWriter(attachmentsPath, attachEncryptor)
+        }
+      }
+      const entry = `attachments/${pad4(attachmentIndex)}.bin`
+      attachmentIndex += 1
+      const written = await attachState.writer.addEntry(entry, attachment.bytes, {
+        storeOnly: isPrecompressedMime(attachment.mime),
+      })
+      manifestAttachments.push({
+        id: attachment.id,
+        mime: attachment.mime,
+        entry,
+        bytes: written.bytes,
+        sha256: written.sha256,
+      })
+    }
+
+    let extraDeps: readonly ManifestDependency[] | undefined
+    let mainArchiveRef: ManifestArchive
+    let attachmentsArchiveRef: ManifestArchive | null = null
+    try {
+      for (const doc of initialDocs) {
+        await writeDoc(doc)
+      }
+      for (const attachment of initialAttachments) {
+        await writeAttachment(attachment)
+      }
+      if (streamSource !== undefined) {
+        const produced = await streamSource.produce({
+          writeDocument: writeDoc,
+          writeAttachment: writeAttachment,
+        })
+        extraDeps = produced?.dependencies
+      }
+      if (manifestDocuments.length === 0 && manifestAttachments.length === 0) {
+        throw new StreamInputValidationError('文档与附件不能同时为空（空备份不算有效备份）')
+      }
+      const finalizedMain = await mainWriter.finalize()
+      mainArchiveRef = { path: mainPath, bytes: finalizedMain.bytes, sha256: finalizedMain.sha256 }
+      if (attachState.writer !== null && attachmentsPath !== null) {
+        const finalizedAttach = await attachState.writer.finalize()
+        attachmentsArchiveRef = {
+          path: attachmentsPath,
+          bytes: finalizedAttach.bytes,
+          sha256: finalizedAttach.sha256,
+        }
+      }
+    } catch (err) {
+      await cleanupWriters()
+      if (err instanceof StreamInputValidationError) {
+        return { ok: false, reason: 'invalid-input', detail: err.message }
+      }
+      if (err instanceof BackupCryptoError) {
+        return { ok: false, reason: 'crypto-unavailable', detail: `归档加密失败：${describe(err)}` }
+      }
+      return { ok: false, reason: 'write-failed', detail: `流式写入备份失败：${describe(err)}` }
+    }
+
+    // 校验依赖关系闭环（在发布改名之前）
+    const knownObjectIds = new Set<string>([...seenDoc, ...seenAttachment])
+    const dependencies: ManifestDependency[] = []
+    const seenDependency = new Set<string>()
+    for (const dependency of [...(input?.dependencies ?? []), ...(extraDeps ?? [])]) {
+      if (!dependency || !isNonEmptyString(dependency.from) || !isNonEmptyString(dependency.to)) {
+        await cleanupWriters()
+        return { ok: false, reason: 'invalid-input', detail: '依赖条目必须是 { from, to } 非空字符串' }
+      }
+      if (!knownObjectIds.has(dependency.from) || !knownObjectIds.has(dependency.to)) {
+        await cleanupWriters()
+        return {
+          ok: false,
+          reason: 'invalid-input',
+          detail: `依赖 ${dependency.from} → ${dependency.to} 引用了本次备份里不存在的对象（悬空引用）`,
+        }
+      }
+      const mapKey = `${dependency.from}\u0000${dependency.to}`
+      if (seenDependency.has(mapKey)) continue
+      seenDependency.add(mapKey)
+      dependencies.push({ from: dependency.from, to: dependency.to })
+    }
+
+    let manifest: BackupManifest
+    let manifestPlain: Uint8Array
+    let manifestBytes: Uint8Array
+    try {
+      const dependsOnOf = (objectId: string): readonly string[] =>
+        dependencies.filter((dependency) => dependency.from === objectId).map((dependency) => dependency.to).sort()
+      const objects: ManifestObjectRef[] = [
+        ...manifestDocuments.map((doc) => ({
+          id: doc.id,
+          kind: 'document' as const,
+          entry: doc.entry,
+          bytes: doc.bytes,
+          sha256: doc.sha256,
+          dependsOn: dependsOnOf(doc.id),
+        })),
+        ...manifestAttachments.map((attachment) => ({
+          id: attachment.id,
+          kind: 'attachment' as const,
+          entry: attachment.entry,
+          bytes: attachment.bytes,
+          sha256: attachment.sha256,
+          dependsOn: dependsOnOf(attachment.id),
+        })),
+      ]
+      const totalBytes = objects.reduce((sum, object) => sum + object.bytes, 0)
+      manifest = {
+        formatVersion: MANIFEST_FORMAT_VERSION,
+        schemaVersion: MANIFEST_SCHEMA_VERSION,
+        backupId: id,
+        id,
+        parentBackupId: identity.parentBackupId,
+        generation: identity.generation,
+        scopeId: identity.scopeId,
+        createdAt,
+        snapshotRevision: identity.snapshotRevision,
+        lastDurableSequence: identity.lastDurableSequence,
+        recordCounts: {
+          documents: manifestDocuments.length,
+          attachments: manifestAttachments.length,
+          bytes: totalBytes,
+        },
+        counts: { documents: manifestDocuments.length, attachments: manifestAttachments.length },
+        objects,
+        dependencies,
+        commitState: 'COMMITTED',
+        encryption: {
+          algorithm: encrypted ? BACKUP_CIPHER_ALGO : 'none',
+          keyVersion: encrypted ? keyRef!.keyVersion : null,
+        },
+        encrypted,
+        crypto: encrypted
+          ? { algo: BACKUP_CIPHER_ALGO, keyVersion: keyRef!.keyVersion, kdf: cryptoPort!.kdf }
+          : null,
+        deletedSessions,
+        mainArchive: mainArchiveRef,
+        attachmentsArchive: attachmentsArchiveRef,
+        documents: manifestDocuments,
+        attachments: manifestAttachments,
+      }
+      manifestPlain = encodeTextUtf8(JSON.stringify(manifest, null, 2))
+      manifestBytes = await sealBytes(manifestPlain)
+    } catch (err) {
+      await rollbackArtifacts([mainWriter.tmpPath, attachState.writer?.tmpPath ?? null])
+      activeStreamingTempPaths.delete(mainWriter.tmpPath)
+      if (attachState.writer !== null) activeStreamingTempPaths.delete(attachState.writer.tmpPath)
+      return { ok: false, reason: 'write-failed', detail: `清单组装 / 加密失败：${describe(err)}` }
+    }
+
+    // 门②：清单认证（严格在写清单之前）
+    const authentication = await verifyManifestAuthentication(manifestBytes, manifestPlain, encrypted)
+    if (authentication !== null) {
+      await rollbackArtifacts([mainWriter.tmpPath, attachState.writer?.tmpPath ?? null])
+      activeStreamingTempPaths.delete(mainWriter.tmpPath)
+      if (attachState.writer !== null) activeStreamingTempPaths.delete(attachState.writer.tmpPath)
+      return { ok: false, reason: 'verify-failed', detail: `${authentication}（未写任何字节，无 COMMITTED 代次）` }
+    }
+
+    // 原子改名发布主归档与附件归档（不经内存拷贝）
+    try {
+      await runTemporaryOperation(mainWriter.tmpPath, async () => {
+        await deps.rename.rename(mainWriter.tmpPath, mainPath)
+      })
+      activeStreamingTempPaths.delete(mainWriter.tmpPath)
+      if (attachState.writer !== null && attachmentsPath !== null) {
+        const attachTmp = attachState.writer.tmpPath
+        const attachDest = attachmentsPath
+        await runTemporaryOperation(attachTmp, async () => {
+          await deps.rename.rename(attachTmp, attachDest)
+        })
+        activeStreamingTempPaths.delete(attachTmp)
+      }
+      if (!immediate) await writeStatus('create', id, createdAt)
+    } catch (err) {
+      activeStreamingTempPaths.delete(mainWriter.tmpPath)
+      if (attachState.writer !== null) activeStreamingTempPaths.delete(attachState.writer.tmpPath)
+      return { ok: false, reason: 'write-failed', detail: `写入备份失败：${describe(err)}` }
+    }
+
+    // 门① + 门③（流式单遍读回校验归档：磁盘长度 + 密文 SHA-256 + 逐帧 GCM 认证 + 全量对象闭包 SHA-256，O(1) 内存）
+    input.onStage?.('verify')
+    const mainExpected = new Map(manifestDocuments.map((doc) => [doc.entry, { bytes: doc.bytes, sha256: doc.sha256 }]))
+    const mainVerified = await verifyArchiveStream(manifest.mainArchive, mainExpected, '主归档', manifest.crypto)
+    if (!mainVerified.ok) {
+      await rollbackArtifacts([mainPath, attachmentsPath])
+      return {
+        ok: false,
+        reason: 'verify-failed',
+        detail: `归档读回校验失败：${mainVerified.detail}（已撤回，无 COMMITTED 代次）`,
+      }
+    }
+    if (manifest.attachmentsArchive !== null) {
+      const attachExpected = new Map(
+        manifestAttachments.map((item) => [item.entry, { bytes: item.bytes, sha256: item.sha256 }]),
+      )
+      const attachVerified = await verifyArchiveStream(
+        manifest.attachmentsArchive,
+        attachExpected,
+        '附件归档',
+        manifest.crypto,
+      )
+      if (!attachVerified.ok) {
+        await rollbackArtifacts([mainPath, attachmentsPath])
+        return {
+          ok: false,
+          reason: 'verify-failed',
+          detail: `附件归档读回校验失败：${attachVerified.detail}（已撤回，无 COMMITTED 代次）`,
+        }
+      }
+    }
+
+    // 清单最后原子提交
+    input.onStage?.('commit')
+    try {
+      await commitFile(manifestPath, manifestBytes)
+    } catch (err) {
+      await rollbackArtifacts([mainPath, attachmentsPath])
+      return { ok: false, reason: 'write-failed', detail: `写入清单失败：${describe(err)}` }
+    }
+
+    // 门③（清单侧）：读回 + 认证 + 重新解析
+    const manifestCheck = await readBackAndCheck(manifestPath, manifestBytes, manifestPlain)
+    let manifestProblem: string | null = manifestCheck.ok ? null : manifestCheck.detail
+    if (manifestCheck.ok) {
+      const reparsed = parseManifest(strFromU8(manifestCheck.opened))
+      if (!reparsed.ok) {
+        manifestProblem = `读回的清单解析失败：${reparsed.detail}`
+      } else if (reparsed.manifest.id !== manifest.id) {
+        manifestProblem = `读回的清单 id ${reparsed.manifest.id} ≠ ${manifest.id}`
+      }
+    }
+    if (manifestProblem !== null) {
+      await rollbackArtifacts([manifestPath, mainPath, attachmentsPath])
+      try {
+        if (!immediate) await writeStatus('create-verify-failed', id, deps.now())
+      } catch {
+        // 状态写不出不影响「没有 COMMITTED 代次」这个结论。
+      }
+      return {
+        ok: false,
+        reason: 'verify-failed',
+        detail: `清单读回校验失败：${manifestProblem}（已撤回清单，不产生 COMMITTED 代次）`,
+      }
+    }
+
+    return {
+      ok: true,
+      id,
+      encrypted,
+      verifiedOnCreate: true,
+      manifest,
+      paths: { main: mainPath, attachments: attachmentsPath, manifest: manifestPath, status: statusPath },
+    }
+  }
+
+  const createBackupSetEager = async (
+    input: BackupSetInput,
+    identity: BackupSetIdentity,
+    encrypted: boolean,
+    cryptoPort: BackupCryptoPort | undefined,
+    keyRef: BackupKeyRef | undefined,
+  ): Promise<CreateBackupSetResult> => {
     const documents = input?.documents ?? []
     const attachments = input?.attachments ?? []
     const seenDoc = new Set<string>()
@@ -858,29 +2276,6 @@ export const createPrivateDirBackupAdapter = (deps: BackupAdapterDeps): PrivateD
       seenAttachment.add(attachment.id)
     }
 
-    // ── S07：归属身份与依赖关系先验一遍（缺一不备份，别写出一份说不清来路的包）──────────
-    const identity: BackupSetIdentity = input?.identity ?? {
-      scopeId: DEFAULT_SCOPE_ID,
-      generation: 1,
-      parentBackupId: null,
-      snapshotRevision: 0,
-      lastDurableSequence: null,
-    }
-    if (!isNonEmptyString(identity.scopeId)) {
-      return { ok: false, reason: 'invalid-input', detail: 'identity.scopeId 必须是非空字符串（不得默认成某个账号）' }
-    }
-    if (!isNonNegInt(identity.generation) || identity.generation < 1) {
-      return { ok: false, reason: 'invalid-input', detail: `identity.generation 必须是 >= 1 的整数（收到 ${String(identity.generation)}）` }
-    }
-    if (identity.parentBackupId !== null && !isNonEmptyString(identity.parentBackupId)) {
-      return { ok: false, reason: 'invalid-input', detail: 'identity.parentBackupId 必须是 null 或非空字符串' }
-    }
-    if (!isNonNegInt(identity.snapshotRevision)) {
-      return { ok: false, reason: 'invalid-input', detail: `identity.snapshotRevision 必须是 >= 0 的整数（收到 ${String(identity.snapshotRevision)}）` }
-    }
-    if (identity.lastDurableSequence !== null && (!isNonNegInt(identity.lastDurableSequence) || identity.lastDurableSequence < 1)) {
-      return { ok: false, reason: 'invalid-input', detail: 'identity.lastDurableSequence 必须是 null 或 >= 1 的整数' }
-    }
     const knownObjectIds = new Set<string>([...seenDoc, ...seenAttachment])
     const dependencies: ManifestDependency[] = []
     const seenDependency = new Set<string>()
@@ -889,7 +2284,6 @@ export const createPrivateDirBackupAdapter = (deps: BackupAdapterDeps): PrivateD
         return { ok: false, reason: 'invalid-input', detail: '依赖条目必须是 { from, to } 非空字符串' }
       }
       if (!knownObjectIds.has(dependency.from) || !knownObjectIds.has(dependency.to)) {
-        // 悬空引用：清单里写一条指向不在包里的对象的依赖 = 恢复时必然 `dangling-reference`。
         return {
           ok: false,
           reason: 'invalid-input',
@@ -903,18 +2297,6 @@ export const createPrivateDirBackupAdapter = (deps: BackupAdapterDeps): PrivateD
       seenDependency.add(mapKey)
       dependencies.push({ from: dependency.from, to: dependency.to })
     }
-
-    // 加密口径：crypto 与 keyRef 必须成对注入。只注入一半是装配错误，不能猜。
-    const cryptoPort = deps.crypto
-    const keyRef = deps.keyRef
-    if ((cryptoPort === undefined) !== (keyRef === undefined)) {
-      return {
-        ok: false,
-        reason: 'crypto-unavailable',
-        detail: 'BackupCryptoPort 与 keyRef 必须成对注入：密钥只能由装配层注入，不得从设备绑定密钥硬推（§4.5）',
-      }
-    }
-    const encrypted = cryptoPort !== undefined && keyRef !== undefined
 
     const createdAt = deps.now()
     const immediate = input.immediate === true
@@ -1059,11 +2441,11 @@ export const createPrivateDirBackupAdapter = (deps: BackupAdapterDeps): PrivateD
         commitState: 'COMMITTED',
         encryption: {
           algorithm: encrypted ? BACKUP_CIPHER_ALGO : 'none',
-          keyVersion: encrypted ? keyRef.keyVersion : null,
+          keyVersion: encrypted ? keyRef!.keyVersion : null,
         },
         encrypted,
         crypto: encrypted
-          ? { algo: BACKUP_CIPHER_ALGO, keyVersion: keyRef.keyVersion, kdf: cryptoPort.kdf }
+          ? { algo: BACKUP_CIPHER_ALGO, keyVersion: keyRef!.keyVersion, kdf: cryptoPort!.kdf }
           : null,
         deletedSessions,
         mainArchive: { path: mainPath, bytes: mainBytes.length, sha256: await digest(mainBytes) },
@@ -1151,13 +2533,18 @@ export const createPrivateDirBackupAdapter = (deps: BackupAdapterDeps): PrivateD
       ok: true,
       id,
       encrypted,
+      verifiedOnCreate: true,
       manifest,
       paths: { main: mainPath, attachments: attachmentsPath, manifest: manifestPath, status: statusPath },
     }
   }
 
-  const listBackupSets = async (options?: { readonly verifyBytes?: boolean }): Promise<ListBackupSetsResult> => {
+  const listBackupSets = async (options?: {
+    readonly verifyBytes?: boolean
+    readonly onlyId?: string
+  }): Promise<ListBackupSetsResult> => {
     const verifyBytes = options?.verifyBytes === true
+    const onlyId = typeof options?.onlyId === 'string' && options.onlyId.trim() !== '' ? options.onlyId.trim() : undefined
     let paths: string[]
     try {
       paths = await listManifestPaths()
@@ -1167,12 +2554,21 @@ export const createPrivateDirBackupAdapter = (deps: BackupAdapterDeps): PrivateD
     const sets: BackupSetSummary[] = []
     const rejected: RejectedManifest[] = []
     for (const path of paths) {
+      if (onlyId !== undefined) {
+        const fileName = path.slice(path.lastIndexOf('/') + 1)
+        if (fileName !== `${onlyId}.manifest.json`) {
+          continue
+        }
+      }
       const read = await readManifest(path)
       if (!read.ok) {
         rejected.push({ path, detail: read.detail })
         continue
       }
       const manifest = read.manifest
+      if (onlyId !== undefined && manifest.id !== onlyId) {
+        continue
+      }
       const problems: string[] = []
       let bytes = 0
       const archives: (ManifestArchive | null)[] = [manifest.mainArchive, manifest.attachmentsArchive]
@@ -1192,13 +2588,28 @@ export const createPrivateDirBackupAdapter = (deps: BackupAdapterDeps): PrivateD
           continue
         }
         if (verifyBytes) {
-          // 逐字节核：列一份 200MB 的备份就要读 200MB，所以只在显式要求时做（默认只看存在性）。
+          // 优先走原生后台线程 `nativeArchive.hashFile`，其次流式 `files.hashFile`（O(1) 256 KiB 内存），最后回落 `readBytes`。
           try {
-            const content = await deps.files.readBytes(archive.path)
-            if (content.length !== archive.bytes) {
-              problems.push(`${archive.path} 字节数 ${content.length} ≠ 清单 ${archive.bytes}`)
-            } else if ((await digest(content)) !== archive.sha256) {
-              problems.push(`${archive.path} sha256 与清单不符`)
+            const hashFn =
+              typeof deps.nativeArchive?.hashFile === 'function'
+                ? deps.nativeArchive.hashFile.bind(deps.nativeArchive)
+                : typeof deps.files.hashFile === 'function'
+                  ? deps.files.hashFile.bind(deps.files)
+                  : null
+            if (hashFn !== null) {
+              const actual = await hashFn(archive.path)
+              if (actual.byteLength !== archive.bytes) {
+                problems.push(`${archive.path} 字节数 ${actual.byteLength} ≠ 清单 ${archive.bytes}`)
+              } else if (actual.sha256.toLowerCase() !== archive.sha256) {
+                problems.push(`${archive.path} sha256 与清单不符`)
+              }
+            } else {
+              const content = await deps.files.readBytes(archive.path)
+              if (content.length !== archive.bytes) {
+                problems.push(`${archive.path} 字节数 ${content.length} ≠ 清单 ${archive.bytes}`)
+              } else if ((await digest(content)) !== archive.sha256) {
+                problems.push(`${archive.path} sha256 与清单不符`)
+              }
             }
           } catch (err) {
             problems.push(`${archive.path} 读不出来：${describe(err)}`)
@@ -1224,7 +2635,7 @@ export const createPrivateDirBackupAdapter = (deps: BackupAdapterDeps): PrivateD
     return { ok: true, sets, rejected }
   }
 
-  const readArchive = async (
+  const readArchiveLegacy = async (
     archive: ManifestArchive
   ): Promise<
     | { ok: true; entries: Record<string, Uint8Array> }
@@ -1262,6 +2673,114 @@ export const createPrivateDirBackupAdapter = (deps: BackupAdapterDeps): PrivateD
     } catch (err) {
       return { ok: false, reason: 'checksum-mismatch', detail: `解压失败：${describe(err)}` }
     }
+  }
+
+  const readArchive = async (
+    archive: ManifestArchive,
+  ): Promise<
+    | { ok: true; entries: Record<string, Uint8Array> }
+    | { ok: false; reason: 'missing-archive' | 'checksum-mismatch' | 'auth-failed'; detail: string }
+  > => {
+    if (typeof deps.files.openReader === 'function') {
+      const streamed = await streamReadArchive(archive, { kind: 'collect-all' })
+      if (!streamed.ok) return streamed
+      return { ok: true, entries: streamed.entries ?? {} }
+    }
+    return readArchiveLegacy(archive)
+  }
+
+  const verifyBackupSet = async (id: string): Promise<VerifyBackupSetResult> => {
+    if (!isNonEmptyString(id)) {
+      return { ok: false, reason: 'not-found', detail: '备份 id 为空' }
+    }
+    const manifestPath = manifestPathOf(id)
+    const read = await readManifest(manifestPath)
+    if (!read.ok) {
+      const missing = !(await deps.files.exists(manifestPath).catch(() => false))
+      return { ok: false, reason: missing ? 'not-found' : 'corrupt-manifest', detail: read.detail }
+    }
+    const manifest = read.manifest
+    const blocked = await blockedSessions(manifest)
+    if (!blocked.ok) {
+      return { ok: false, reason: 'tombstone-unreadable', detail: blocked.detail }
+    }
+    if (blocked.ids.length > 0) {
+      return {
+        ok: false,
+        reason: 'tombstone-blocked',
+        detail: `拒绝复活已永久删除的会话（DS07）：${blocked.ids.join(', ')}`,
+      }
+    }
+    if (deps.nativeArchive !== undefined || typeof deps.files.openReader === 'function') {
+      const mainExpected = new Map(manifest.documents.map((doc) => [doc.entry, { bytes: doc.bytes, sha256: doc.sha256 }]))
+      const mainRes = await verifyArchiveStream(manifest.mainArchive, mainExpected, '主归档', manifest.crypto)
+      if (!mainRes.ok) return mainRes
+      if (manifest.attachmentsArchive !== null) {
+        const attachExpected = new Map(
+          manifest.attachments.map((item) => [item.entry, { bytes: item.bytes, sha256: item.sha256 }]),
+        )
+        const attachRes = await verifyArchiveStream(
+          manifest.attachmentsArchive,
+          attachExpected,
+          '附件归档',
+          manifest.crypto,
+        )
+        if (!attachRes.ok) return attachRes
+      }
+      return { ok: true, id: manifest.id, createdAt: manifest.createdAt }
+    }
+    const fallback = await restoreFromSet(id)
+    return fallback.ok
+      ? { ok: true, id: fallback.id, createdAt: fallback.createdAt }
+      : { ok: false, reason: fallback.reason, detail: fallback.detail }
+  }
+
+  const readDocumentFromSet = async (id: string, docId: string): Promise<ReadDocumentFromSetResult> => {
+    if (!isNonEmptyString(id) || !isNonEmptyString(docId)) {
+      return { ok: false, reason: 'not-found', detail: '备份 id 或文档 id 为空' }
+    }
+    const manifestPath = manifestPathOf(id)
+    const read = await readManifest(manifestPath)
+    if (!read.ok) {
+      const missing = !(await deps.files.exists(manifestPath).catch(() => false))
+      return { ok: false, reason: missing ? 'not-found' : 'corrupt-manifest', detail: read.detail }
+    }
+    const manifest = read.manifest
+    const blocked = await blockedSessions(manifest)
+    if (!blocked.ok) {
+      return { ok: false, reason: 'tombstone-unreadable', detail: blocked.detail }
+    }
+    if (blocked.ids.length > 0) {
+      return {
+        ok: false,
+        reason: 'tombstone-blocked',
+        detail: `拒绝复活已永久删除的会话（DS07）：${blocked.ids.join(', ')}`,
+      }
+    }
+    const target = manifest.documents.find((doc) => doc.id === docId)
+    if (target === undefined) {
+      return { ok: false, reason: 'not-found', detail: `清单中不存在文档 ${docId}` }
+    }
+    let entryBytes: Uint8Array | null
+    if (typeof deps.files.openReader === 'function') {
+      const streamed = await streamReadArchive(manifest.mainArchive, {
+        kind: 'single-entry',
+        targetEntry: target.entry,
+      })
+      if (!streamed.ok) return streamed
+      entryBytes = streamed.single ?? null
+    } else {
+      const legacy = await readArchiveLegacy(manifest.mainArchive)
+      if (!legacy.ok) return legacy
+      entryBytes = legacy.entries[target.entry] ?? null
+    }
+    if (entryBytes === null) {
+      return { ok: false, reason: 'checksum-mismatch', detail: `主归档里没有 ${target.entry}` }
+    }
+    if (entryBytes.length !== target.bytes || (await digest(entryBytes)) !== target.sha256) {
+      return { ok: false, reason: 'checksum-mismatch', detail: `条目 ${target.entry} 与清单不符` }
+    }
+    return { ok: true, id: manifest.id, createdAt: manifest.createdAt, body: strFromU8(entryBytes) }
   }
 
   const restoreFromSet = async (id: string): Promise<RestoreFromSetResult> => {
@@ -1399,7 +2918,8 @@ export const createPrivateDirBackupAdapter = (deps: BackupAdapterDeps): PrivateD
       if (
         !path.endsWith('.tmp') ||
         path.startsWith(`${root}/b-immediate-`) !== immediate ||
-        temporaryOperations.has(path)
+        temporaryOperations.has(path) ||
+        activeStreamingTempPaths.has(path)
       ) {
         continue
       }
@@ -1428,7 +2948,16 @@ export const createPrivateDirBackupAdapter = (deps: BackupAdapterDeps): PrivateD
     }
   }
 
-  return { createBackupSet, listBackupSets, restoreFromSet, pruneByRetention, sweepTemporaries, readStatus }
+  return {
+    createBackupSet,
+    listBackupSets,
+    restoreFromSet,
+    verifyBackupSet,
+    readDocumentFromSet,
+    pruneByRetention,
+    sweepTemporaries,
+    readStatus,
+  }
 }
 
 // ───────────────────────────────────────────────────────── 清单解析

@@ -8,13 +8,9 @@ import java.net.URI
 import java.util.Locale
 
 /**
- * Ephemeral cross-engine IndexedDB mirror between Huawei System WebView (`app_hws_webview`) and
- * standard Android / HarmonyOS NEXT container AOSP WebView (`app_webview`).
- *
- * When a user migrates via Huawei Phone Clone from an EMUI / HarmonyOS 2-4 device (`app_hws_webview`)
- * into a HarmonyOS NEXT container or AOSP WebView runtime (`app_webview`) — or vice versa — the active
- * system `WebView(context)` only mounts its own engine root and returns `db-not-found` even though the
- * legacy LevelDB files are intact in the sibling WebView root.
+ * Ephemeral cross-engine IndexedDB mirror between vendor-customized WebView roots (`app_hws_webview`,
+ * `app_hihonor_webview`, `app_<vendor>_webview`, `app_xwalkcore`, `app_tbs`, `app_ucmsdk`, etc.) and
+ * the active system WebView runtime (`app_webview` or vendor primary root).
  *
  * Safety invariants:
  *  1. Never mutates or deletes any file in the source WebView directory.
@@ -22,9 +18,18 @@ import java.util.Locale
  *     when that target directory does NOT already exist (or is completely empty).
  *  3. Skips transient `LOCK` files during copy so read-only open never inherits a stale lock.
  *  4. Every path is verified to remain strictly inside `dataDir.canonicalPath + File.separator`.
- *  5. `cleanup()` removes only the directories created by this mirror lease on teardown.
+ *  5. Pre-checks disk free space (`MIN_MIRROR_FREE_BYTES` = 16 MiB headroom) and throws a structured
+ *     `InsufficientMirrorSpaceException` rather than failing mid-copy or masking ENOSPC.
+ *  6. `cleanup()` removes only the directories created by this mirror lease on teardown.
  */
 internal object LegacyIdbCrossEngineMirror {
+
+    const val MIN_MIRROR_FREE_BYTES = 16L * 1024 * 1024
+
+    class InsufficientMirrorSpaceException(
+        val availableBytes: Long,
+        val requiredBytes: Long,
+    ) : IllegalStateException("Insufficient storage space for cross-engine legacy mirror ($availableBytes < $requiredBytes)")
 
     private val ENGINE_PAIRS = listOf(
         "app_hws_webview" to "app_webview",
@@ -90,23 +95,42 @@ internal object LegacyIdbCrossEngineMirror {
         return children.isEmpty() || children.all { it.isFile && (it.name == "LOCK" || it.length() == 0L) }
     }
 
+    private fun measureDirectoryBytes(dir: File, canonicalDataPrefix: String): Long {
+        if (!dir.isDirectory || !isStrictlyInsideSandbox(dir, canonicalDataPrefix)) return 0L
+        val entries = runCatching { dir.listFiles() }.getOrNull() ?: return 0L
+        var sum = 0L
+        for (entry in entries) {
+            if (entry.name == "LOCK") continue
+            if (entry.isDirectory) {
+                sum += measureDirectoryBytes(entry, canonicalDataPrefix)
+            } else if (entry.isFile) {
+                sum += entry.length().coerceAtLeast(0L)
+            }
+        }
+        return sum
+    }
+
     private fun discoverCandidatePairs(dataDir: File, canonicalDataPrefix: String): List<Pair<String, String>> {
         val pairs = LinkedHashSet<Pair<String, String>>(ENGINE_PAIRS)
         val discoveredSources = LinkedHashSet<String>(LegacyIdbEvidence.ALL_PRIMARY_WEBVIEW_ROOTS)
-        val siblings = runCatching { dataDir.listFiles() }.getOrNull().orEmpty()
-        for (sibling in siblings) {
-            if (!sibling.isDirectory || !isStrictlyInsideSandbox(sibling, canonicalDataPrefix)) continue
-            val lower = sibling.name.lowercase(Locale.US)
-            if (lower.startsWith("app_") && lower.contains("webview")) {
-                discoveredSources.add(sibling.name)
-            }
-        }
+        discoveredSources.addAll(LegacyIdbEvidence.EXTRA_CUSTOM_WEBVIEW_DIRS)
         val activeTargets = LinkedHashSet<String>()
         activeTargets.add("app_webview")
         for (primaryRoot in LegacyIdbEvidence.ALL_PRIMARY_WEBVIEW_ROOTS) {
             val dir = File(dataDir, primaryRoot)
             if (dir.isDirectory && isStrictlyInsideSandbox(dir, canonicalDataPrefix)) {
                 activeTargets.add(primaryRoot)
+            }
+        }
+        val siblings = runCatching { dataDir.listFiles() }.getOrNull().orEmpty()
+        for (sibling in siblings) {
+            if (!sibling.isDirectory || !isStrictlyInsideSandbox(sibling, canonicalDataPrefix)) continue
+            val lower = sibling.name.lowercase(Locale.US)
+            if ((lower.startsWith("app_") && lower.contains("webview")) || lower in LegacyIdbEvidence.EXTRA_CUSTOM_WEBVIEW_DIRS) {
+                discoveredSources.add(sibling.name)
+                if (LegacyIdbEvidence.isDynamicPrimaryWebViewDir(sibling.name)) {
+                    activeTargets.add(sibling.name)
+                }
             }
         }
         for (source in discoveredSources) {
@@ -131,52 +155,71 @@ internal object LegacyIdbCrossEngineMirror {
         val allCreated = ArrayList<File>(4)
         var totalCopiedBytes = 0L
 
-        for (subPath in subPathForLocation(locationId)) {
-            for ((sourceRoot, targetRoot) in candidatePairs) {
-                val sourceIdbBase = File(dataDir, "$sourceRoot/$subPath")
-                val sourceLevelDb = File(sourceIdbBase, leveldbDirName)
-                if (!hasRegularLevelDbFiles(sourceLevelDb, canonicalDataPrefix)) continue
+        try {
+            for (subPath in subPathForLocation(locationId)) {
+                for ((sourceRoot, targetRoot) in candidatePairs) {
+                    val sourceIdbBase = File(dataDir, "$sourceRoot/$subPath")
+                    val sourceLevelDb = File(sourceIdbBase, leveldbDirName)
+                    if (!hasRegularLevelDbFiles(sourceLevelDb, canonicalDataPrefix)) continue
 
-                val targetIdbBase = File(dataDir, "$targetRoot/$subPath")
-                val targetLevelDb = File(targetIdbBase, leveldbDirName)
-                if (!isAbsentOrEmptyDir(targetLevelDb)) continue
-
-                val created = ArrayList<File>(2)
-                var copiedBytes = totalCopiedBytes
-                val ok = runCatching {
-                    val targetPreExisted = targetLevelDb.exists()
-                    if (!targetIdbBase.exists()) targetIdbBase.mkdirs()
-                    check(isStrictlyInsideSandbox(targetIdbBase, canonicalDataPrefix))
-                    if (!targetPreExisted) {
-                        check(targetLevelDb.mkdirs() || targetLevelDb.isDirectory)
-                        created.add(targetLevelDb)
-                    }
-                    check(isStrictlyInsideSandbox(targetLevelDb, canonicalDataPrefix))
-                    copiedBytes += copyDirectoryRecursive(sourceLevelDb, targetLevelDb, canonicalDataPrefix, copiedBytes)
+                    val targetIdbBase = File(dataDir, "$targetRoot/$subPath")
+                    val targetLevelDb = File(targetIdbBase, leveldbDirName)
+                    if (!isAbsentOrEmptyDir(targetLevelDb)) continue
 
                     val sourceBlob = File(sourceIdbBase, blobDirName)
                     val targetBlob = File(targetIdbBase, blobDirName)
-                    if (sourceBlob.isDirectory && isStrictlyInsideSandbox(sourceBlob, canonicalDataPrefix) && isAbsentOrEmptyDir(targetBlob)) {
-                        val blobPreExisted = targetBlob.exists()
-                        if (!blobPreExisted) {
-                            check(targetBlob.mkdirs() || targetBlob.isDirectory)
-                            created.add(targetBlob)
-                        }
-                        check(isStrictlyInsideSandbox(targetBlob, canonicalDataPrefix))
-                        copiedBytes += copyDirectoryRecursive(sourceBlob, targetBlob, canonicalDataPrefix, copiedBytes)
+                    val copyBlob = sourceBlob.isDirectory && isStrictlyInsideSandbox(sourceBlob, canonicalDataPrefix) && isAbsentOrEmptyDir(targetBlob)
+                    val estimatedBytes = measureDirectoryBytes(sourceLevelDb, canonicalDataPrefix) +
+                        (if (copyBlob) measureDirectoryBytes(sourceBlob, canonicalDataPrefix) else 0L)
+                    val usableBytes = dataDir.usableSpace.coerceAtLeast(0L)
+                    val requiredBytes = estimatedBytes + MIN_MIRROR_FREE_BYTES
+                    if (usableBytes < requiredBytes) {
+                        throw InsufficientMirrorSpaceException(usableBytes, requiredBytes)
                     }
-                    true
-                }.getOrDefault(false)
 
-                if (ok && created.isNotEmpty()) {
-                    allCreated.addAll(created)
-                    totalCopiedBytes = copiedBytes
-                } else {
-                    for (dir in created) {
-                        runCatching { if (isStrictlyInsideSandbox(dir, canonicalDataPrefix)) dir.deleteRecursively() }
+                    val created = ArrayList<File>(2)
+                    var copiedBytes = totalCopiedBytes
+                    val ok = runCatching {
+                        val targetPreExisted = targetLevelDb.exists()
+                        if (!targetIdbBase.exists()) targetIdbBase.mkdirs()
+                        check(isStrictlyInsideSandbox(targetIdbBase, canonicalDataPrefix))
+                        if (!targetPreExisted) {
+                            check(targetLevelDb.mkdirs() || targetLevelDb.isDirectory)
+                            created.add(targetLevelDb)
+                        }
+                        check(isStrictlyInsideSandbox(targetLevelDb, canonicalDataPrefix))
+                        copiedBytes += copyDirectoryRecursive(sourceLevelDb, targetLevelDb, canonicalDataPrefix, copiedBytes)
+
+                        if (copyBlob) {
+                            val blobPreExisted = targetBlob.exists()
+                            if (!blobPreExisted) {
+                                check(targetBlob.mkdirs() || targetBlob.isDirectory)
+                                created.add(targetBlob)
+                            }
+                            check(isStrictlyInsideSandbox(targetBlob, canonicalDataPrefix))
+                            copiedBytes += copyDirectoryRecursive(sourceBlob, targetBlob, canonicalDataPrefix, copiedBytes)
+                        }
+                        true
+                    }.getOrElse { err ->
+                        if (err is InsufficientMirrorSpaceException) throw err
+                        false
+                    }
+
+                    if (ok && created.isNotEmpty()) {
+                        allCreated.addAll(created)
+                        totalCopiedBytes = copiedBytes
+                    } else {
+                        for (dir in created) {
+                            runCatching { if (isStrictlyInsideSandbox(dir, canonicalDataPrefix)) dir.deleteRecursively() }
+                        }
                     }
                 }
             }
+        } catch (err: InsufficientMirrorSpaceException) {
+            for (dir in allCreated) {
+                runCatching { if (isStrictlyInsideSandbox(dir, canonicalDataPrefix)) dir.deleteRecursively() }
+            }
+            throw err
         }
         return if (allCreated.isNotEmpty()) MirrorLease(allCreated, canonicalDataPrefix) else null
     }

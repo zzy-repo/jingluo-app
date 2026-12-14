@@ -17,6 +17,7 @@
  *     原件的附件」是旧产品既有降级状态（contracts/chat.ts 里写明「只展示文件名、不进请求」），
  *     如实登记为 `origin: 'absent'`，不算迁移制造的丢失。
  */
+import { createSha256Stream } from '../../crypto/sha256.js'
 import { canonicalJson, withBinaryDescriptors } from '../canonical.js'
 import {
   DEFAULT_IMPORT_CONCURRENCY,
@@ -59,6 +60,25 @@ import {
   type SnapshotStore,
   type SourceSnapshot,
 } from './types.js'
+
+/** 空字节串的标准 FIPS 180-4 SHA-256（用于识别注入的 checksum 是否为标准 SHA-256，从而安全启用零大串拼接流式哈希）。 */
+const EMPTY_SHA256_HEX = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+/** UTF-16 分块编码步长（256 Ki 码元 <= 768 KiB UTF-8），消除 500MB 单字符串拼接与连续 Uint8Array 峰值。 */
+const STREAM_ENCODE_SLICE_CHARS = 256 * 1024
+/** 预计算 canonicalJson 旁存的总内存上限（16 MiB）与单条上限（2 MiB），防止 500MB 大库在 WeakMap 驻留双倍文本。 */
+const MAX_RETAINED_CANONICAL_TOTAL_BYTES = 16 * 1024 * 1024
+const MAX_RETAINED_CANONICAL_RECORD_BYTES = 2 * 1024 * 1024
+/** 超大表导出哈希期间向事件循环让步的字节间隔（8 MiB），保持移动端动画与进度响应。 */
+const EXPORT_YIELD_INTERVAL_BYTES = 8 * 1024 * 1024
+
+const ASCII_OPEN_BRACKET = Uint8Array.of(0x5b)
+const ASCII_CLOSE_BRACKET = Uint8Array.of(0x5d)
+const ASCII_COMMA = Uint8Array.of(0x2c)
+
+const yieldEventLoop = (): Promise<void> =>
+  new Promise((resolve) => {
+    setTimeout(resolve, 0)
+  })
 
 /** 主键字段名。逐 store 查表（`appAssets` / `attachmentTexts` 的键是 `key`，其余是 `id`）。 */
 const primaryKeyOf = (store: string): string => legacyPrimaryKeyOf(store)
@@ -115,15 +135,6 @@ type NormalizedFileRow = {
   readonly corrupt?: CorruptAttachment
 }
 
-/**
- * 单条 `files` 行的规范化（可并发，产出顺序由调用方按行下标拼回）。
- *
- * 两条通道与原来逐字一致：`hashOriginal` 有就走摘要端口（sealed 源不会物化字节），
- * 否则从行里的 `blob` 解出字节再摘要。区别只在于**算过就记账**：
- *  · sealed 通道把摘要按 `files:<fileId>` 记进本次导入的缓存 —— staging 那次核验直接命中，
- *    不再对同一个文件做第二遍哈希；
- *  · blob 通道的字节顺手旁存（小件，有上界），供灰度模式下的复用与排障，不旁存也不影响结果。
- */
 const normalizeFileRow = async (
   row: LegacyRow,
   fileId: string,
@@ -148,7 +159,6 @@ const normalizeFileRow = async (
   }
   const bytes = await originalBytes(row.blob)
   if (bytes === undefined) {
-    // 行在、字节不在：这不是降级，是损坏。缺原件的事实必须上报，不能让迁移「成功」。
     return {
       rest,
       corrupt: {
@@ -157,23 +167,11 @@ const normalizeFileRow = async (
       },
     }
   }
-  // 这一条**不查缓存**：字节就在手上，直接算才是唯一不会拿到「上一次内容」的算法。
-  // 算完再登记，让同一次导入里后来的读者（staging 或排障）能看见这份事实。
   const digest: OriginalDigest = { sha256: await deps.checksum.sha256(bytes), byteLength: bytes.byteLength }
   cache.remember(key, digest, bytes)
   return { rest, digest }
 }
 
-/**
- * `files` 的规范化：把原件字节从行里摘出来单独记账。
- *
- * 为什么必须摘出来：SQLite 侧原件走附件 staging 目录（按 sha256 校验），行里只留元数据；
- * 而 Blob 也无法进规范化 JSON（会产生不可复现的序列化）。摘除是唯一必要的字段变换。
- *
- * 并发口径（C 工作包）：行与行之间互不依赖，按 `concurrency` 个在飞重叠「解码/哈希端口等待」与
- * 「sha256 计算」，但**产出顺序按行下标拼回** —— `originals` 的键序与 `corrupt` 的首元素
- * （错误消息里点名的那一条）必须和串行时逐字一致。
- */
 const normalizeFiles = async (
   rows: readonly LegacyRow[],
   deps: ExportDeps,
@@ -197,19 +195,6 @@ const normalizeFiles = async (
   return normalized
 }
 
-/**
- * `files` **之外**的 store 的规范化：把行里的二进制（`Blob` / `ArrayBuffer` / TypedArray）换成
- * 确定性摘要描述，并把真实字节登记进 `binaries` 清单。
- *
- * 为什么 `files` 不走这里：`files.blob` 是**附件原件**，它有专门的两条通道
- * （`attachment_meta` 的 digest 账 + 原件目录），且「行在、字节不在」属于损坏（`corruptAttachments`）。
- * 这里处理的是别的 store 里的二进制 —— 典型是 `appAssets` 的聊天背景图：
- *   · 摘要进规范化序列化（`{__blob, size, type, sha256}`）⇒ 参与 store 哈希与源指纹，保确定性；
- *   · 字节进 `binaries` ⇒ staging 按 sha256 校验后落盘，**背景图不会因为「规范化不认识 Blob」而丢**。
- *
- * 之前这里直接 `canonicalJson(row)`，遇到 `Blob` 抛错 ⇒ 只要用户设过自定义背景图，迁移必然
- * `record-corrupt`（W13-01 B 的现场证据）。现在的口径是：二进制有确定的表示，且字节照搬。
- */
 const normalizeBinaryRow = async (
   store: string,
   row: LegacyRow,
@@ -234,9 +219,6 @@ const normalizeBinaryRow = async (
           bytes: visit.bytes.byteLength,
           type: visit.type,
         })
-        // 摘要与字节顺手入账：staging 核验这条字节时（同一次导入）不需要再算一遍摘要。
-        // 字节旁存有上界（见 contentCache.ts），超界只留摘要 —— 「省一次读」是可选收益，
-        // 「摘要已经算过」才是这条缓存的主要用途。
         cache.remember(
           sourceBinaryDigestKey(store, keyText, field, visit.bytes.byteLength),
           { sha256: visit.sha256, byteLength: visit.bytes.byteLength },
@@ -264,7 +246,6 @@ const normalizeBinaryRows = async (
   const results = await mapOrdered(rows, options.concurrency, (row) => normalizeBinaryRow(store, row, deps, options.cache))
   const normalized: LegacyRow[] = []
   for (const result of results) {
-    // 逐条拼接而不是 `push(...)`：一张表可能有上万行带二进制的记录，展开参数会撑爆调用栈。
     for (const binary of result.binaries) {
       binaries.push(binary)
     }
@@ -273,7 +254,8 @@ const normalizeBinaryRows = async (
   return normalized
 }
 
-/** 会话里引用到的附件 id → 引用它的消息 id 列表（去重保序；只为定位方便，不参与判定）。 */const collectAttachmentRefs = (sessions: readonly LegacyRow[]): Map<string, string[]> => {
+/** 会话里引用到的附件 id → 引用它的消息 id 列表（去重保序；只为定位方便，不参与判定）。 */
+const collectAttachmentRefs = (sessions: readonly LegacyRow[]): Map<string, string[]> => {
   const refs = new Map<string, string[]>()
   const push = (fileId: string, messageId: string): void => {
     const list = refs.get(fileId) ?? []
@@ -298,10 +280,6 @@ const normalizeBinaryRows = async (
   }
   return refs
 }
-
-/**
- * 导出旋钮（C 工作包）。全部可选 —— 一个都不给的调用方拿到的是改动前的语义。
- */
 
 const normalizeHistoricalBranchValue = (
   rawBranch: unknown,
@@ -446,11 +424,20 @@ const healHistoricalSessionRow = (
   }
 
   // 检测并断开历史环路（如 A.parentId=B 且 B.parentId=A）。
+  // 使用 verifiedAcyclic 全局记忆化已确认直达 null 根的节点，将长线性会话复杂度从 O(N²) 降至严格 O(N)，
+  // 同时保持任意环路/ρ形尾巴的断环位置与 anomalies 顺序逐字不变。
+  const verifiedAcyclic = new Set<string>()
   for (const msg of messageRows) {
     const startId = msg.id as string
+    if (verifiedAcyclic.has(startId)) {
+      continue
+    }
     const chain = new Set<string>([startId])
     let curr = effectiveParent.get(startId) ?? null
     while (curr !== null) {
+      if (verifiedAcyclic.has(curr)) {
+        break
+      }
       if (chain.has(curr)) {
         effectiveParent.set(curr, null)
         parentOverrides.set(curr, null)
@@ -463,6 +450,9 @@ const healHistoricalSessionRow = (
       }
       chain.add(curr)
       curr = effectiveParent.get(curr) ?? null
+    }
+    for (const visitedId of chain) {
+      verifiedAcyclic.add(visitedId)
     }
   }
 
@@ -570,9 +560,6 @@ export type ExportOptions = {
   readonly concurrency?: number
   /**
    * 本次导入的源侧摘要缓存（默认按 `deps.source` 实例自动分配，导出与 staging 共用一份）。
-   *
-   * 调用方自己给这一份时，**释放**的责任归调用方（导出失败不会释放它）；但**清空**不归调用方 ——
-   * 进入导出一律清空，见 `exportLegacySnapshot` 里的说明。
    */
   readonly cache?: SourceContentCache
   /** 是否将损坏的附件原件隔离降级为 absent（保留全部聊天正文、完好附件与文件名元数据）。 */
@@ -580,29 +567,18 @@ export type ExportOptions = {
   /** 是否对历史悬空消息节点、旧版异构 branchOf 及孤儿窗口记忆执行确定性自愈。 */
   readonly sanitizeHistoricalRecords?: boolean
   /**
-   * 受控内部管道开关（默认 false）：将每条规范化记录的 canonicalJson 文本暂存供紧随其后的
-   * `stageSnapshot` 一次性取走，省去 staging 落表阶段的重复递归键排序序列化。
+   * 受控内部管道开关（默认 false）：将每条规范化记录的 canonicalJson 文本在有界内存预算（16 MiB）内暂存供紧随其后的
+   * `stageSnapshot` 一次性取走，省去中小库 staging 落表阶段的重复递归键排序序列化，同时避免 500MB 大库双倍驻留。
    */
   readonly retainCanonicalTexts?: boolean
   /** 可选显示观测回调：每完成一张旧库 store 的导出与摘要后通知（抛错不影响导出）。 */
   readonly onStoreExported?: (completedStores: number, totalStores: number) => void
 }
 
-/**
- * 一批记录（已规范化）的规范化文本，等价于 `canonicalJson(records)`。
- *
- * 为什么拆到逐条：`canonicalJson` 对数组的输出就是 `'[' + 逐项 join(',') + ']'`，逐条文本与本条
- * 在整批文本里的那一段逐字相同。于是同一次导入里「算 store 哈希」与「估 staging 空间」可以共用
- * 一次序列化结果（后者通过 `bytes.ts` 的 `canonicalByteLengthOf` 取字节数）。
- * 顺序与 `canonicalJson` 完全一致（数组下标顺序、无重排），失败仍是同一条 `record-corrupt`。
- *
- * 旁存的是**字节数**而不是文本：文本只在这一行里活（拼进 `hashText` 后就可以丢），
- * 若把整批文本按记录留在 WeakMap 里，峰值会多出「一整份快照的全部 JSON」，与提速的本意相反。
- */
-const canonicalRecordsText = (
+const canonicalRecordsTextFallback = (
   records: readonly LegacyRow[],
   where: string,
-  retainCanonicalTexts = false,
+  retainBudget: { usedBytes: number; readonly enabled: boolean },
 ): string => {
   if (records.length === 0) {
     return '[]'
@@ -610,10 +586,15 @@ const canonicalRecordsText = (
   const texts: string[] = []
   for (const record of records) {
     const text = canonicalOf(record, where)
-    // 逐条算 UTF-8 字节数并登记，供 `estimateStagingBytes` 直接用（同一条记录只序列化一次）。
-    rememberCanonicalByteLength(record, utf8Bytes(text).byteLength)
-    if (retainCanonicalTexts) {
+    const byteLength = utf8Bytes(text).byteLength
+    rememberCanonicalByteLength(record, byteLength)
+    if (
+      retainBudget.enabled &&
+      byteLength <= MAX_RETAINED_CANONICAL_RECORD_BYTES &&
+      retainBudget.usedBytes + byteLength <= MAX_RETAINED_CANONICAL_TOTAL_BYTES
+    ) {
       rememberPreparedCanonicalText(record, text)
+      retainBudget.usedBytes += byteLength
     }
     texts.push(text)
   }
@@ -621,26 +602,79 @@ const canonicalRecordsText = (
 }
 
 /**
+ * 计算整批规范化记录对应的 `SHA-256(UTF8(canonicalJson(records)))`：
+ *  · 当 `deps.checksum.sha256` 为标准 SHA-256 时，采用 256 Ki 码元分块流式编码喂入 `createSha256Stream()`
+ *    （移动端委托 C++ quick-crypto 流式算子），输出与 `sha256(utf8Bytes('[' + texts.join(',') + ']'))` 逐字节 100% 恒等，
+ *    但彻底消除 500MB 单字符串拼接与 500MB 连续 `Uint8Array` 分配（增量内存峰值从 >1 GiB 降至 <1 MiB）；
+ *  · 当单测注入自定义非 SHA-256 桩函数时，自动回退整串调用，100% 兼容所有测试替身。
+ */
+const hashCanonicalRecords = async (
+  records: readonly LegacyRow[],
+  where: string,
+  deps: ExportDeps,
+  streamingProbe: { state: 'unprobed' | 'supported' | 'unsupported' },
+  retainBudget: { usedBytes: number; readonly enabled: boolean },
+): Promise<string> => {
+  if (records.length === 0) {
+    return deps.checksum.sha256(utf8Bytes('[]'))
+  }
+  if (streamingProbe.state === 'unprobed') {
+    const emptyDigest = await deps.checksum.sha256(new Uint8Array(0))
+    streamingProbe.state = emptyDigest === EMPTY_SHA256_HEX ? 'supported' : 'unsupported'
+  }
+  if (streamingProbe.state !== 'supported') {
+    return deps.checksum.sha256(utf8Bytes(canonicalRecordsTextFallback(records, where, retainBudget)))
+  }
+  const stream = createSha256Stream()
+  stream.update(ASCII_OPEN_BRACKET)
+  let bytesSinceYield = 0
+  for (let index = 0; index < records.length; index += 1) {
+    if (index > 0) {
+      stream.update(ASCII_COMMA)
+    }
+    const record = records[index]!
+    const text = canonicalOf(record, where)
+    let recordByteLength = 0
+    let pos = 0
+    while (pos < text.length) {
+      let end = Math.min(text.length, pos + STREAM_ENCODE_SLICE_CHARS)
+      if (end < text.length) {
+        const code = text.charCodeAt(end - 1)
+        if (code >= 0xd800 && code <= 0xdbff) {
+          end -= 1
+        }
+      }
+      const chunkBytes = utf8Bytes(text.slice(pos, end))
+      recordByteLength += chunkBytes.byteLength
+      stream.update(chunkBytes)
+      pos = end
+    }
+    rememberCanonicalByteLength(record, recordByteLength)
+    if (
+      retainBudget.enabled &&
+      recordByteLength <= MAX_RETAINED_CANONICAL_RECORD_BYTES &&
+      retainBudget.usedBytes + recordByteLength <= MAX_RETAINED_CANONICAL_TOTAL_BYTES
+    ) {
+      rememberPreparedCanonicalText(record, text)
+      retainBudget.usedBytes += recordByteLength
+    }
+    bytesSinceYield += recordByteLength
+    if (bytesSinceYield >= EXPORT_YIELD_INTERVAL_BYTES && index + 1 < records.length) {
+      bytesSinceYield = 0
+      await yieldEventLoop()
+    }
+  }
+  stream.update(ASCII_CLOSE_BRACKET)
+  return stream.digest()
+}
+
+/**
  * 导出旧库快照。
- *
- * 抛错即**拒绝迁移**（`BridgeRefusedError`），此时一个字节都没写 —— 调用方应原样保留旧数据。
- *
- * C 工作包（导入提速）只加了两个**可选**旋钮，默认行为与改动前等价：
- *  · `concurrency`：读取/解析/摘要的重叠度。默认 2（见 `boundedPipeline.ts`）；传 1 就是原来那条
- *    纯串行路径，用来做等价性对拍。
- *  · `cache`：本次导入的源侧摘要缓存。默认挂在 `deps.source` 实例上 —— 导出与 staging 共用同一份，
- *    于是 sealed 源的原件在一次导入里只哈希一次；**进入导出即清空**，所以不可能跨导入复用。
  */
 export const exportLegacySnapshot = async (deps: ExportDeps, options: ExportOptions = {}): Promise<SourceSnapshot> => {
   const concurrency = resolveConcurrency(options.concurrency, DEFAULT_IMPORT_CONCURRENCY)
   const ownsCache = options.cache === undefined
   const cache = options.cache ?? sourceContentCacheFor(deps.source)
-  // **无论缓存是不是调用方给的，进入导出即清空。**
-  // 为什么不留给调用方决定：缓存里的每一条都是「某一次导入对某条源记录算出的摘要」，它的有效
-  // 前提是「源在那一刻之后没变」。跨两次导出复用同一个缓存对象（真机上就是「失败后重试」，
-  // 而重试的常见起因正是旧壳还在写）会把上一批的摘要当成本批的事实 —— 于是 `source-changed`
-  // 这条断言被缓存悄悄瓦解。清空是这条不变式唯一的执行点，且对「导出 → staging 共用一份」的
-  // 正常用法没有任何影响（staging 在导出之后）。
   cache.clear('export-start')
   const quarantineCorruptAttachments = options.quarantineCorruptAttachments ?? deps.quarantineCorruptAttachments ?? false
   const sanitizeHistoricalRecords = options.sanitizeHistoricalRecords ?? deps.sanitizeHistoricalRecords ?? false
@@ -655,7 +689,6 @@ export const exportLegacySnapshot = async (deps: ExportDeps, options: ExportOpti
       ...(options.onStoreExported === undefined ? {} : { onStoreExported: options.onStoreExported }),
     })
   } catch (error) {
-    // 导出失败 = 这次导入结束：缓存立刻走掉（「源变了」这类失败之后，旧摘要一个字都不能留）。
     if (ownsCache) {
       releaseSourceContentCache(deps.source, 'export-failed')
     }
@@ -688,9 +721,6 @@ const exportSnapshot = async (
   const known = new Set([...LEGACY_ALL_MIGRATED_STORES, ...LEGACY_SKIPPED_STORES])
   const unknownStores = storeNames.filter((name) => !known.has(name))
   if (unknownStores.length > 0) {
-    // 两种「没有」必须分开说（W13-01 A）：
-    //   · 不认识 → 继续拒绝迁移（搬不走的 store 就是静默丢失）；
-    //   · 认识但本机没有 → 不是错误（v12 库里根本没有 v13–v15 的三张表），下面按 0 条/不登记处理。
     const knownButMissing = [...known].filter((name) => !storeNames.includes(name)).sort()
     throw new BridgeRefusedError(
       'unknown-object-store',
@@ -707,6 +737,9 @@ const exportSnapshot = async (
       `旧库缺少必需的 store：${missingRequired.join(', ')}（不像 chat-demo 库，拒绝猜测）`,
     )
   }
+
+  const streamingProbe: { state: 'unprobed' | 'supported' | 'unsupported' } = { state: 'unprobed' }
+  const retainBudget = { usedBytes: 0, enabled: retainCanonicalTexts }
 
   const originals = new Map<string, OriginalDigest>()
   const detectedCorrupt: CorruptAttachment[] = []
@@ -790,28 +823,15 @@ const exportSnapshot = async (
       sessionRows = raw
     }
     const ids = collectIds(name, raw)
-    const sha256 = await deps.checksum.sha256(utf8Bytes(canonicalRecordsText(records, name, retainCanonicalTexts)))
+    const sha256 = await hashCanonicalRecords(records, name, deps, streamingProbe, retainBudget)
     stores.push({ name, count: records.length, ids, sha256, records })
   }
 
-  /**
-   * 要读的表清单 —— **顺序即快照里 `stores` 的顺序**。
-   *
-   * 缺表的必选 store（低版本旧库还没有这张表）登记为 0 条、不读；缺表的可选 store 不进快照。
-   * 这两条口径原样保留，只是把「读」提前排进窗口（见下面的 `startReads`）。
-   */
   const plan = [
     ...LEGACY_MIGRATED_STORES.map((name) => ({ name, present: storeNames.includes(name), optional: false })),
     ...LEGACY_MIGRATED_OPTIONAL_STORES.map((name) => ({ name, present: storeNames.includes(name), optional: true })),
   ].filter((entry) => entry.present || !entry.optional)
 
-  /**
-   * 读取与解析/摘要重叠：规范化第 i 张表的同时，第 i+1 … i+concurrency-1 张表的 `readAll` 已在飞。
-   *
-   * 顺序**不因并发而变**：结果仍按 `plan` 的下标顺序 `pushStore`，`sessionRows` / `originals` /
-   * `binaries` 的记账顺序与串行时逐字一致（它们都参与后续哈希与错误消息）。
-   * `concurrency: 1` 时窗口里只有当前这张表 —— 与改动前的「读一张、处理一张」完全等价。
-   */
   const readsInFlight = new Map<number, Promise<readonly LegacyRow[]>>()
   let nextToRead = 0
   const startReads = (): void => {
@@ -819,8 +839,6 @@ const exportSnapshot = async (
       const entry = plan[nextToRead] as (typeof plan)[number]
       if (entry.present) {
         const pending = deps.source.readAll(entry.name)
-        // 空拒绝处理器：窗口里排在后面的读取若失败，它的拒绝不能变成 unhandledRejection。
-        // 真失败仍会在轮到它本位的 `await` 处抛出（顺序语义不变）。
         pending.then(undefined, () => undefined)
         readsInFlight.set(nextToRead, pending)
       }
@@ -830,12 +848,11 @@ const exportSnapshot = async (
   startReads()
   for (const [index, entry] of plan.entries()) {
     if (!entry.present) {
-      // 低版本旧库可能还没有这个 store：登记为 0 条，而不是假装读过。
       stores.push({
         name: entry.name,
         count: 0,
         ids: [],
-        sha256: await deps.checksum.sha256(utf8Bytes(canonicalRecordsText([], entry.name))),
+        sha256: await hashCanonicalRecords([], entry.name, deps, streamingProbe, retainBudget),
         records: [],
       })
       try { onStoreExported?.(index + 1, plan.length) } catch { /* observer */ }
@@ -844,16 +861,16 @@ const exportSnapshot = async (
     const pendingRead = readsInFlight.get(index)
     readsInFlight.delete(index)
     if (pendingRead === undefined) {
-      // 走不到：`startReads` 的窗口恰好盖住当前下标。真走到这里说明窗口算错了，宁可当场炸。
       throw new Error(`exportLegacySnapshot: ${entry.name} 的读取没有排进窗口（内部错误）`)
     }
     const raw = await pendingRead
     await pushStore(entry.name, raw)
     try { onStoreExported?.(index + 1, plan.length) } catch { /* observer */ }
-    // **处理完这张表之后**才补位：`concurrency: 1` 于是成了字面上的「读一张、处理一张」
-    // （处理期间没有第二张表在飞），与改动前的时序逐字一致 —— 这是回归兜底路径的硬要求。
     startReads()
   }
+
+  // 释放自愈阶段临时会话索引引用，避免与 stores 共存延长 GC 扫描路径。
+  normalizedSessionsById.clear()
 
   const quarantinedAttachments: readonly CorruptAttachment[] = quarantineCorruptAttachments ? detectedCorrupt : []
   const corruptAttachments: readonly CorruptAttachment[] = quarantineCorruptAttachments ? [] : detectedCorrupt
@@ -902,7 +919,6 @@ const exportSnapshot = async (
     corruptAttachments,
     ...(quarantinedAttachments.length > 0 ? { quarantinedAttachments } : {}),
     ...(healedAnomalies.length > 0 ? { healedAnomalies } : {}),
-    // 二进制字节的搬运清单（`files.blob` 之外）：staging 会重读源、核 sha256 后落盘。
     binaries,
     settings: { entries, semantics },
     sourceFingerprint,

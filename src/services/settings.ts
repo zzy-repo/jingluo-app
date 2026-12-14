@@ -19,13 +19,6 @@ export type { ThinkingDisplay }
 
 export type Locale = 'zh-CN' | 'en-US'
 
-/**
- * 快速 / 专家模式。**不是纯样式**：它是「本轮请求的思考档位」的唯一入口，
- * 由 services/chat/store.ts 的 createReply 读进 AssistantMessage.thinking，
- * 最终落到请求体的 thinking.type（disabled / enabled）—— 见 issue #25。
- */
-export type ChatMode = 'fast' | 'expert'
-
 /** 主题偏好；默认跟随系统 */
 export type ThemePreference = 'light' | 'dark' | 'system'
 
@@ -51,7 +44,7 @@ export type ReadingLineHeight = 'compact' | 'standard' | 'relaxed'
 export type EnterKeyMode = 'enter-send' | 'modifier-send' | 'button-only'
 
 /**
- * 本机设置，存 localStorage：语言、主题、位置、朗读音色、快速/专家模式（= 深度思考档位）、
+ * 本机设置，存 localStorage：语言、主题、位置、朗读音色、深度思考开关、
  * 思考过程显示方式、智能搜索开关、侧边栏收起状态。
  * API Key 不再单独存放，改由 providers.ts 的模型服务配置管理（旧 chat-demo:api-key 仅用于迁移）。
  */
@@ -61,8 +54,7 @@ type Settings = {
   uiTheme: UiTheme
   location: UserLocation | null
   ttsVoice: TtsVoice
-  chatMode: ChatMode
-  /** 深度思考开关的镜像值，恒等于 chatMode === 'expert'；留着是为了不改读它的旧代码 */
+  /** 深度思考开关（默认开启，由输入栏「深度思考」独立控制） */
   thinking: boolean
   thinkingDisplay: ThinkingDisplay
   readingFontSize: ReadingFontSize
@@ -79,7 +71,6 @@ const KEYS = {
   themePreference: 'chat-demo:theme-preference',
   uiTheme: 'chat-demo:ui-theme',
   ttsVoice: 'chat-demo:tts-voice',
-  chatMode: 'chat-demo:chat-mode',
   thinking: 'chat-demo:thinking',
   thinkingDisplay: 'chat-demo:thinking-display',
   readingFontSize: 'chat-demo:reading-font-size',
@@ -148,7 +139,7 @@ const initialThemePreference = (): ThemePreference => {
 
 const initialUiTheme = (): UiTheme => {
   const saved = read(KEYS.uiTheme)
-  return saved === 'liquid-glass' ? 'liquid-glass' : 'classic'
+  return saved === 'classic' ? 'classic' : 'liquid-glass'
 }
 
 /** 思考过程默认折叠；脏值回落折叠，不把非法值渲染出去 */
@@ -191,38 +182,25 @@ const initialEnterKeyMode = (): EnterKeyMode => {
 const initialTtsVoice = (): TtsVoice => (read(KEYS.ttsVoice) === 'tide' ? 'tide' : 'stella')
 
 /**
- * 档位默认值 = 专家模式（开思考）。
- *
- * #363 的线上取证：1516 个请求里 765 个显式 `reasoning_effort=none`、750 个不带任何思考字段、
- * **只有 1 个 high** —— 不开思考平均输出 79–121 token，`finish_reason` 全是 `stop`，
- * 用户反馈的「内容很短」不是被 `max_tokens` 砍的，就是没走推理。产品口径是
- * 「默认就思考，想省钱/要快可以自己关」（#363 第 2 点），所以缺省档从 fast 改成 expert。
- *
- * 已存过档位的用户完全不受影响（`chat-demo:chat-mode` 一读就返回他们自己选的值）；
- * 只有从没碰过这个开关的机器才会落到缺省值。老键 `chat-demo:thinking` 仍是迁移依据：
- * 用户明确关过（'false'）才沿用 fast，其余（含从没写过）按新的缺省档走。
- *
- * 注意这里改的只是「默认开不开」：某个渠道到底发不发思考字段，仍由 `REQUEST_GATES.reasoning_param`
- * 按渠道能力决定（#341 / #297 的设计不动，第三方 openai 渠道默认仍是零字段）。
+ * 深度思考开关默认值 = 开启（true）。
+ * 仅在老设备尚未写过 `chat-demo:thinking` 且旧键明确为 `'fast'` 时做一次性兼容迁移。
  */
-const initialChatMode = (): ChatMode => {
-  const saved = read(KEYS.chatMode)
-  if (saved === 'fast' || saved === 'expert') {
-    return saved
+const initialThinking = (): boolean => {
+  const saved = read(KEYS.thinking)
+  if (saved === 'true' || saved === 'false') {
+    return saved === 'true'
   }
-  return read(KEYS.thinking) === 'false' ? 'fast' : 'expert'
+  return read('chat-demo:chat-mode') !== 'fast'
 }
 
 export const useSettings = create<Settings>(() => {
-  const chatMode = initialChatMode()
   return {
     locale: initialLocale(),
     location: initialLocation(),
     themePreference: initialThemePreference(),
     uiTheme: initialUiTheme(),
     ttsVoice: initialTtsVoice(),
-    chatMode,
-    thinking: chatMode === 'expert',
+    thinking: initialThinking(),
     thinkingDisplay: initialThinkingDisplay(),
     readingFontSize: initialReadingFontSize(),
     readingFontWeight: initialReadingFontWeight(),
@@ -253,19 +231,11 @@ export const setTtsVoice = (ttsVoice: TtsVoice) => {
   useSettings.setState({ ttsVoice })
 }
 
-/**
- * 切换快速 / 专家模式（唯一写入口）。新模式落 localStorage，刷新、切会话都不丢；
- * 旧键 chat-demo:thinking 一起同步，读 thinking 的旧代码（输入行开关、回复快照）行为不变。
- */
-export const setChatMode = (chatMode: ChatMode) => {
-  const thinking = chatMode === 'expert'
-  write(KEYS.chatMode, chatMode)
+/** 切换输入栏的「深度思考」开关（直接落盘，不再关联已移除的快速/专家模式）。 */
+export const setThinking = (thinking: boolean) => {
   write(KEYS.thinking, String(thinking))
-  useSettings.setState({ chatMode, thinking })
+  useSettings.setState({ thinking })
 }
-
-/** 输入行的「深度思考」开关与模式是同一件事，点它等于切模式 */
-export const setThinking = (thinking: boolean) => setChatMode(thinking ? 'expert' : 'fast')
 
 export const setThinkingDisplay = (thinkingDisplay: ThinkingDisplay) => {
   write(KEYS.thinkingDisplay, thinkingDisplay)

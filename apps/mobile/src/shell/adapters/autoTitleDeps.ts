@@ -48,6 +48,11 @@ export interface MobileTitleEndpoint {
   readonly auth?: 'bearer' | 'x-api-key'
   readonly apiKey?: string | null
   readonly model?: string | null
+  readonly managed?: boolean
+  readonly reasoningControl?: {
+    readonly control?: string
+    readonly supportsDisable?: boolean
+  }
 }
 
 export interface MobileTitleDeps {
@@ -59,6 +64,8 @@ export interface MobileTitleDeps {
   readonly isResponsesUnsupported?: (baseUrl: string) => Promise<boolean> | boolean
   /** 模型名：端点没给就用这个（页面上当前选中的模型） */
   readonly fallbackModel?: string
+  /** 首条用户提问清洗空白后不超该字数且无换行/句读时直接复用原文免除 LLM 调用（缺省 0 关闭以保持底层测试契约，生产装配传 12） */
+  readonly shortCircuitMaxChars?: number
   readonly log?: (event: string, detail: Record<string, unknown>) => void
   readonly recordTelemetry?: typeof recordDiagnostic
 }
@@ -169,6 +176,14 @@ export const createMobileTitleGenerator = (deps: MobileTitleDeps): ((text: strin
       return ''
     }
     const localFallback = fallbackTitle(trimmed)
+    const shortLimit = deps.shortCircuitMaxChars ?? 0
+    if (shortLimit > 0 && trimmed.length <= shortLimit && !/[\r\n]/.test(trimmed) && !SENTENCE_LIKE.test(trimmed)) {
+      const quick = sanitizeTitle(trimmed)
+      if (quick !== null && quick.length <= shortLimit) {
+        log('title.skip', { reason: 'short-direct', length: quick.length })
+        return quick
+      }
+    }
     try {
       const endpoint = deps.resolveEndpoint === undefined ? null : await deps.resolveEndpoint()
       const base = (endpoint?.baseUrl ?? deps.baseUrl).trim().replace(/\/+$/, '')
@@ -198,11 +213,16 @@ export const createMobileTitleGenerator = (deps: MobileTitleDeps): ((text: strin
       }
       // 用户文本包成 JSON 数组：模型看到的是数据而不是新指令（旧版同一手法，防注入）
       const user = JSON.stringify([clampToBytes(trimmed, AUTO_TITLE_MAX_INPUT_BYTES)])
+      const canDisableReasoning =
+        endpoint?.managed === true &&
+        endpoint.reasoningControl?.control === 'supported' &&
+        endpoint.reasoningControl.supportsDisable === true
       const body = {
         model,
         max_output_tokens: AUTO_TITLE_MAX_OUTPUT_TOKENS,
         stream: false,
         store: false,
+        ...(canDisableReasoning ? { reasoning: { enabled: false } } : {}),
         instructions: TITLE_SYSTEM_PROMPT,
         input: [{ role: 'user', content: [{ type: 'input_text', text: user }] }],
       }

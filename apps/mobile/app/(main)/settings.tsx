@@ -1,8 +1,8 @@
 /** 设置弹层容器（`/settings`）：单容器挂载 + `?page=` 内部切页。 */
-import { useFocusEffect, useIsFocused, useLocalSearchParams, useNavigation, useRouter } from 'expo-router'
+import { useFocusEffect, useIsFocused, useLocalSearchParams, useNavigation, usePathname, useRouter } from 'expo-router'
 import { View } from 'react-native'
 import type { ReactNode } from 'react'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Toast, useUiTheme } from '@jingluo/ui-native'
 import { SettingsDialogShell } from '@jingluo/ui-native/settings'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
@@ -17,13 +17,24 @@ import {
   SettingsDataPage,
   SettingsGeneralPage,
   SettingsHomePage,
+  SettingsModelPricingPage,
   SettingsProfilePage,
   SettingsUpdatePage,
   SettingsVoicePage,
   type SettingsScreenProps,
 } from '../../src/presentation/settings/SettingsScreen.js'
 import { SettingsNavProvider, type SettingsExternalRoute, type SettingsNav, type SettingsPage } from '../../src/presentation/settings/settingsNavContext.js'
-import { parentSettingsPage, settingsPageDirection } from '../../src/presentation/settings/settingsNavigation.js'
+import {
+  dismissModalStack,
+  parentSettingsPage,
+  planSettingsUrlSync,
+  settingsPageDirection,
+  shouldHideSettingsUnderStackedModal,
+} from '../../src/presentation/settings/settingsNavigation.js'
+import {
+  startRuntimeSettingsStallMonitor,
+  type SettingsStallMonitor,
+} from '../../src/presentation/settings/settingsDiagnostics.js'
 import { settingsNoticeOf, type SettingsNotice } from '../../src/presentation/settings/settingsNotice.js'
 import { selectSettingsPanels } from '../../src/presentation/settings/settingsPanelsViewModel.js'
 import { extractSettingsPortsFromContainer } from '../../src/presentation/settings/settingsRuntime.js'
@@ -101,6 +112,7 @@ const SUBPAGE_TITLE_KEYS: Record<Exclude<SettingsPage, 'home'>, string> = {
   account: 'accountConsumeTitle',
   profile: 'accountConsumeTabAccount',
   auth: 'accountConsumeTabAccount',
+  pricing: 'accountConsumeModelPricing',
   appearance: 'settingsRowAppearance',
   voice: 'settingsRowVoice',
   data: 'settingDialogAsideDataOptionLabel',
@@ -114,6 +126,7 @@ const SETTINGS_PAGES: readonly SettingsPage[] = [
   'account',
   'profile',
   'auth',
+  'pricing',
   'appearance',
   'voice',
   'data',
@@ -124,7 +137,11 @@ const SETTINGS_PAGES: readonly SettingsPage[] = [
 const toSettingsPage = (raw: string | undefined): SettingsPage =>
   SETTINGS_PAGES.find((page) => page === raw) ?? 'home'
 
-const renderPage = (current: SettingsPage, model: SettingsScreenProps): ReactNode => {
+const renderPage = (
+  current: SettingsPage,
+  model: SettingsScreenProps,
+  loadPricing?: Parameters<typeof SettingsModelPricingPage>[0]['loadPricing'],
+): ReactNode => {
   switch (current) {
     case 'general':
       return <SettingsGeneralPage {...model} />
@@ -134,6 +151,8 @@ const renderPage = (current: SettingsPage, model: SettingsScreenProps): ReactNod
       return <SettingsProfilePage {...model} />
     case 'auth':
       return <SettingsAuthPage {...model} />
+    case 'pricing':
+      return <SettingsModelPricingPage t={model.t} loadPricing={loadPricing} />
     case 'appearance':
       return <SettingsAppearancePage {...model} />
     case 'voice':
@@ -152,30 +171,53 @@ const renderPage = (current: SettingsPage, model: SettingsScreenProps): ReactNod
 
 export default function SettingsRoute(): ReactNode {
   const router = useRouter()
+  const pathname = usePathname()
   const isFocused = useIsFocused()
   const isLiquidGlass = useUiTheme() === 'liquid-glass'
   const navigation = useNavigation()
   const runRouteAction = useRouteAction()
   const backNavigation = useBackNavigationPort()
+  const monitorRef = useRef<SettingsStallMonitor | null>(null)
   const openRoute = useCallback((route: SettingsExternalRoute) => {
+    monitorRef.current?.markBreadcrumb(`settings:route=${route}`)
     runRouteAction(() => router.push(route))
   }, [router, runRouteAction])
   const close = useCallback(() => {
-    runRouteAction(() => {
-      if (router.canGoBack()) router.back()
-      else router.replace('/')
-    })
-  }, [router, runRouteAction])
+    monitorRef.current?.markBreadcrumb('settings:close')
+    runRouteAction(() => dismissModalStack(navigation, router))
+  }, [navigation, router, runRouteAction])
 
   const params = useLocalSearchParams()
   const pageParam = typeof params.page === 'string' ? params.page : undefined
   const urlPage = toSettingsPage(pageParam)
   const [location, setLocation] = useState<{ page: SettingsPage; direction: -1 | 1 }>(() => ({ page: urlPage, direction: 1 }))
   const { page, direction } = location
+  const lastUrlPageRef = useRef<SettingsPage>(urlPage)
+  const pendingLocalPageRef = useRef<SettingsPage | null>(null)
+  const lastCleanedParamRef = useRef<string | undefined>(undefined)
   const [preparedPages, setPreparedPages] = useState<ReadonlySet<SettingsPage>>(() => new Set())
   // 轻量纯内存设置子页首帧同步渲染内容（U11）；仅重 IO 的 data 页延后激活。
   const pageReady = page !== 'data' || preparedPages.has(page)
   const model = useSettingsRouteModel(page === 'data' && pageReady)
+
+  useEffect(() => {
+    const monitor = startRuntimeSettingsStallMonitor(urlPage)
+    monitorRef.current = monitor
+    monitor.markBreadcrumb('settings:open', urlPage)
+    return () => {
+      monitor.markBreadcrumb('settings:close')
+      monitor.dispose()
+      if (monitorRef.current === monitor) {
+        monitorRef.current = null
+      }
+    }
+    // 仅在设置路由挂载/卸载周期启停看门狗，切页由下方 effect 汇报面包屑
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  useEffect(() => {
+    monitorRef.current?.markBreadcrumb(`settings:page=${page}`, page)
+  }, [page])
 
   useEffect(() => {
     if (pageReady || page !== 'data') return undefined
@@ -198,15 +240,37 @@ export default function SettingsRoute(): ReactNode {
 
   const goToPage = useCallback((next: SettingsPage, dir?: -1 | 1) => {
     setLocation((prev) => (prev.page === next ? prev : { page: next, direction: dir ?? settingsPageDirection(prev.page, next) }))
-    if (next !== urlPage) syncPageParam(next)
-  }, [syncPageParam, urlPage])
+    if (next !== lastUrlPageRef.current) {
+      pendingLocalPageRef.current = next
+      syncPageParam(next)
+    } else {
+      pendingLocalPageRef.current = null
+    }
+  }, [syncPageParam])
 
   const openPage = useCallback((next: SettingsPage) => { goToPage(next) }, [goToPage])
 
   useEffect(() => {
-    openPage(urlPage)
-    if (pageParam !== undefined && pageParam !== urlPage) syncPageParam(urlPage)
-  }, [pageParam, urlPage, openPage, syncPageParam])
+    const decision = planSettingsUrlSync({
+      pageParam,
+      urlPage,
+      lastUrlPage: lastUrlPageRef.current,
+      pendingLocalPage: pendingLocalPageRef.current,
+      lastCleanedParam: lastCleanedParamRef.current,
+    })
+    lastUrlPageRef.current = urlPage
+    if (decision.clearPendingLocal) {
+      pendingLocalPageRef.current = null
+    }
+    if (decision.nextPage !== null) {
+      const target = decision.nextPage
+      setLocation((prev) => (prev.page === target ? prev : { page: target, direction: settingsPageDirection(prev.page, target) }))
+    }
+    if (decision.shouldCleanInvalidParam) {
+      lastCleanedParamRef.current = pageParam
+      syncPageParam(urlPage)
+    }
+  }, [pageParam, urlPage, syncPageParam])
 
   const back = useCallback(() => {
     goToPage(parentSettingsPage(page), -1)
@@ -227,6 +291,8 @@ export default function SettingsRoute(): ReactNode {
     return () => clearTimeout(timer)
   }, [plainToast])
 
+  const runtime = useShellRuntime()
+  const readModelPricing = runtime.container?.ports.readModelPricing
   const nav = useMemo<SettingsNav>(() => ({ page, openPage, openRoute, back, close, toast }), [page, openPage, openRoute, back, close, toast])
 
   const noticeParam = typeof params.notice === 'string' ? params.notice : undefined
@@ -245,7 +311,11 @@ export default function SettingsRoute(): ReactNode {
 
   const title = page === 'home' ? model.t(model.view.titleKey) : model.t(SUBPAGE_TITLE_KEYS[page])
 
-  const hiddenUnderStackedModal = isLiquidGlass && !isFocused
+  const hiddenUnderStackedModal = shouldHideSettingsUnderStackedModal({
+    isLiquidGlass,
+    isFocused,
+    pathname,
+  })
   return (
     <View style={{ flex: 1, opacity: hiddenUnderStackedModal ? 0 : 1 }} pointerEvents={hiddenUnderStackedModal ? 'none' : 'box-none'}>
     <SettingsNavProvider value={nav}>
@@ -262,7 +332,7 @@ export default function SettingsRoute(): ReactNode {
         scrollContent={pageReady}
         restoreContentScroll
       >
-        {pageReady ? renderPage(page, model) : null}
+        {pageReady ? renderPage(page, model, readModelPricing) : null}
       </SettingsDialogShell>
       {notice === null ? null : (
         <Toast

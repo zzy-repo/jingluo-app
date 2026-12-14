@@ -49,6 +49,7 @@
  * 多算一遍换「不会把被换过的原件判成一致」，值得。需要省 IO 的宿主可以显式改成 `'column'`
  * （口径差异写在 {@link SqliteFileDigestSource} 上，不是静默切换）。
  */
+import { prepareCached } from '../../storage/sqlite/batchStatements.js'
 import type { SqliteDriverPort } from '../../storage/sqlite/driver.js'
 import {
   createSqliteSessionRepository,
@@ -77,6 +78,7 @@ import {
  */
 export type SqliteReadRepository = {
   readonly loadSession: (id: string) => Promise<unknown | undefined>
+  readonly loadSessionsBatch?: (ids: readonly string[]) => Promise<ReadonlyMap<string, unknown>>
   readonly loadSessionSummaries?: () => Promise<readonly unknown[]>
   readonly loadFile: (id: string) => Promise<unknown | undefined>
 }
@@ -117,8 +119,12 @@ export const sqliteReadRepositoryOf = (
     ...(options.hasher === undefined ? {} : { hasher: options.hasher }),
     ...(options.objects === undefined ? {} : { objects: options.objects }),
   })
+  const loadSession = repository.loadSession
+  const loadSessionsBatch: SqliteReadRepository['loadSessionsBatch'] = (ids) => repository.loadSessionsBatch(ids)
+  Object.defineProperty(loadSessionsBatch, '__ownerLoadSession', { value: loadSession, enumerable: false, configurable: true })
   return {
-    loadSession: repository.loadSession,
+    loadSession,
+    loadSessionsBatch,
     loadSessionSummaries: repository.loadSessionSummaries,
     // 与 repository.loadFile 同一仓储读路径（包含内容仓完整性检查），但对账只需字节；
     // RN 的 Blob 不支持用 Uint8Array 构造后再调 arrayBuffer()。
@@ -147,7 +153,7 @@ const describeSqlValueOf = (value: unknown): string => {
  * 只是元数据来自批量查询）——只改一处判定要同时改两处，否则「合并判定说一致、读回校验说不一致」。
  */
 const loadDiskFileDigest = (driver: SqliteDriverPort, options: SqliteTargetPortsOptions) => async (id: string) => {
-  const row = await (await driver.prepare('SELECT storage_path, sha256, byte_length FROM file_objects WHERE attachment_id = ?')).get([id])
+  const row = await (await prepareCached(driver, 'SELECT storage_path, sha256, byte_length FROM file_objects WHERE attachment_id = ?')).get([id])
   if (typeof row?.storage_path !== 'string' || row.storage_path === '') return undefined
   const binding = options.objects
   if (!binding || typeof row.sha256 !== 'string' || typeof row.byte_length !== 'number' ||
@@ -229,12 +235,30 @@ export const createSqliteTargetProbePort = (
       const existing = await selectExistingSessionIds(driver, unique)
 
       const found: Record<string, unknown> = {}
+      if (existing.size === 0) {
+        return found
+      }
+      const repoBatchFn = repository.loadSessionsBatch
+      const repoBatchOwner = (repoBatchFn as { readonly __ownerLoadSession?: unknown } | undefined)?.__ownerLoadSession
+      if (
+        existing.size > 1 &&
+        typeof repoBatchFn === 'function' &&
+        (repoBatchOwner === undefined || repoBatchOwner === repository.loadSession)
+      ) {
+        const hitIds = unique.filter((id) => existing.has(id))
+        const batchLoaded = await repoBatchFn(hitIds)
+        for (const id of hitIds) {
+          const session = batchLoaded.get(id)
+          if (session !== undefined && session !== null) {
+            found[id] = session
+          }
+        }
+        return found
+      }
       for (const id of unique) {
-        // 目标库里没有这一行 = 不进映射。**不是**「读失败」：读失败在上面那条查询里已经抛了。
         if (!existing.has(id)) {
           continue
         }
-        // 3) 命中的才走仓储全量加载（hydrate messages / blocks / files）；读失败照旧往外抛。
         const session = await repository.loadSession(id)
         if (session !== undefined && session !== null) {
           found[id] = session

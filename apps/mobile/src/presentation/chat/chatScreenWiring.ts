@@ -25,7 +25,13 @@ import { getReplyText, settleReply } from '../../../../../src/services/chat/inde
 import { guessExtensionByLanguage } from '../../../../../src/services/markdown/codeLines.js'
 import type { BranchCreationResult } from './BranchFromHereDialog.js'
 import type { RoundDiagnosticChannel } from './roundDiagnosticMeta.js'
-import { patchCachedSessionMeta, setCachedSession, subscribeCachedSessionMeta, type CachedSessionMetaListener } from './chatSessionCache.js'
+import {
+  patchCachedSessionMeta,
+  setCachedSession,
+  subscribeCachedSessionMeta,
+  updateCachedSessionIfPresent,
+  type CachedSessionMetaListener,
+} from './chatSessionCache.js'
 import type { AttachmentErrorCode } from './attachmentDraft.js'
 import type { RichCopyPayload } from './RichMessageBody.js'
 import { normalizeProviderKind } from './chatRichViewModel.js'
@@ -973,6 +979,7 @@ export type RecoveredReplyRow = {
 export type RecoverInterruptedRepliesDeps = {
   readonly store: SessionStoreForRecovery
   readonly isActive?: (sessionId: string) => boolean
+  readonly onSessionRecovered?: (session: Session) => void
 
   readonly now: () => number
 }
@@ -1017,11 +1024,21 @@ export const recoverInterruptedReplies = async (
     if (changed) {
       const next = { ...session, messages }
       const save = deps.store.saveRecoveredSession
+      let saved = false
       if (save === undefined) {
-        if (canWrite()) await deps.store.saveSession(next)
-        else recovered.length = recoveredBeforeSession
-      } else if (!(await save.call(deps.store, session, next, canWrite))) {
+        if (canWrite()) {
+          await deps.store.saveSession(next)
+          saved = true
+        } else {
+          recovered.length = recoveredBeforeSession
+        }
+      } else if (await save.call(deps.store, session, next, canWrite)) {
+        saved = true
+      } else {
         recovered.length = recoveredBeforeSession
+      }
+      if (saved) {
+        deps.onSessionRecovered?.(next)
       }
     }
   }
@@ -1293,11 +1310,45 @@ export const createChatScreenPorts = (
         ? cachedKey
         : ((await container.ports.readManagedModelApiKey?.()) ?? '')
     }
+    // 托管渠道发送前按严格新鲜窗口（5s）核对服务端 /v1/models 名单，下架模型立即拦截不发调用；
+    // 加 2.5s 软预算，避免弱网 4G 机型撞上 5s SEND_GUARD_TIMEOUT_MS 误报错（超时则交由底层 prepare() 继续兜底）
+    let managedAvailableModels: readonly string[] | null = null
+    if (locked && identity !== null && key.trim() !== '' && typeof container.ports.readManagedModelDirectory === 'function') {
+      const directory = await new Promise<Awaited<ReturnType<NonNullable<typeof container.ports.readManagedModelDirectory>>> | undefined>((resolve) => {
+        let settled = false
+        const timer = setTimeout(() => {
+          if (!settled) {
+            settled = true
+            resolve(undefined)
+          }
+        }, 2_500)
+        void container.ports.readManagedModelDirectory!({ maxAgeMs: 5_000 }).then(
+          (res) => {
+            if (!settled) {
+              settled = true
+              clearTimeout(timer)
+              resolve(res)
+            }
+          },
+          () => {
+            if (!settled) {
+              settled = true
+              clearTimeout(timer)
+              resolve(undefined)
+            }
+          },
+        )
+      })
+      if (directory?.status === 'ready') {
+        managedAvailableModels = directory.options
+      }
+    }
     return {
       updateRequired: false,
       authenticated: identity !== null,
       apiKey: key,
       managedSource: locked,
+      managedAvailableModels,
       unsupportedProtocol: !isSupportedCatalogProtocol(facts?.protocol),
       baseUrl: selection?.baseUrl || facts?.defaults.baseUrl || '',
       model: selection?.model || facts?.defaults.model || '',
@@ -1551,6 +1602,12 @@ export const createChatScreenPorts = (
     checkpoints: createCheckpointRecoveryPort({
       store: container.ports.features.sessions.store,
       isActive: (sessionId) => container.ports?.features?.chat?.registry?.isActive?.(sessionId) === true,
+      onSessionRecovered: (recovered) => {
+        updateCachedSessionIfPresent(container, recovered)
+        if (!detached && current !== null && current.id === recovered.id) {
+          current = recovered
+        }
+      },
       now: () => container.ports.clock.now(),
     }),
     useCases: {

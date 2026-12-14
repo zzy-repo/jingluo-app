@@ -1,28 +1,21 @@
 /**
- * 聊天「请求参数」的运行期持有者（深度思考 / 智能搜索 / 快速·专家 / 本会话自定义提示词）。
+ * 聊天「请求参数」的运行期持有者（深度思考 / 智能搜索 / 本会话自定义提示词 / 当前模型）。
  *
- * 为什么需要它：这四个开关以前只活在 ui-native `useChatPreferences` 的 `useState` 里，
- * 点了只改胶囊的高亮，**从不进入请求体**（`createReply` 读的是 `plan.settings.read()`，
- * 装配层给的是写死的 `{thinking:false, search:false}`）。这里提供一份**同步可读**的持有者：
+ * 为什么需要它：这些开关以前只活在组件局部状态里，点了只改胶囊高亮、不进请求体。
+ * 这里提供一份**同步可读**的持有者：
  *   · 界面（`app/index.tsx`）经 `useChatRequestPreferences` 订阅并写入；
  *   · 装配层（`productionAssembly` → `createProductionChatDeps`）在每一轮构造请求时同步读它。
  *
- * 模式提供思考默认值（专家开、快速关）；显式选择覆盖默认并在切模式时保留。
- * 生产装配从活跃工作区的 settings 表预读模式和覆盖值，旧版仅提供默认档位。
- * 搜索及旧 Web 模式镜像仍通过基准 settings 写入口。思考内容显示偏好不在此持有者内。
- *
- * 自定义提示词仍走 settings 特性自己的存储（见 `sessionPromptSpec`），持有者里只是内存副本。
+ * 深度思考开关默认开启（`thinking: true`），由输入栏「深度思考」胶囊直接控制并落盘；
+ * 生产装配从活跃工作区的 settings 表预读深度思考状态（平滑兼容历史旧存值）。
+ * 思考内容显示偏好不在此持有者内；自定义提示词仍走 settings 特性自己的存储。
  */
 import { jsonCodec, type SettingSpec } from '../../../../../src/features/settings/index.js'
-import { setChatMode, setSearch, useSettings } from '../../../../../src/services/settings.js'
+import { setSearch, setThinking, useSettings } from '../../../../../src/services/settings.js'
 import type { ResponsesReasoningMode } from '@jingluo/contracts/apiWire'
 
-export type ChatRequestMode = 'fast' | 'expert'
-
 export type ChatRequestPreferencesState = {
-  readonly mode: ChatRequestMode
   readonly thinking: boolean
-  readonly thinkingOverride?: boolean | null
   readonly reasoning?: ResponsesReasoningMode
   readonly search: boolean
   /** 当前会话的自定义提示词（已 trim；空串 = 没有） */
@@ -46,13 +39,11 @@ export type ChatRequestPreferences = {
 }
 
 /**
- * 基准的初值（不在这里写字面量）：冷启动时 `useSettings` 已经按基准口径把
- * 「没存过 = 专家 / 深度思考开 / 智能搜索关」展开好了，直接取它即可。
+ * 基准初值：冷启动时默认「深度思考开 / 智能搜索关」。
  */
 const initialChatRequestPreferences = (): ChatRequestPreferencesState => {
   const settings = useSettings.getState()
   return {
-    mode: settings.chatMode,
     thinking: settings.thinking,
     search: settings.search,
     customPrompt: '',
@@ -75,7 +66,7 @@ export const createChatRequestPreferences = (
   return {
     get: () => state,
     async bindReasoningStore(store) {
-      const fallbackMode = DEFAULT_CHAT_REQUEST_PREFERENCES.mode
+      const fallbackThinking = DEFAULT_CHAT_REQUEST_PREFERENCES.thinking
       reasoningStore = store
       const before = reasoningRevision
       try {
@@ -85,45 +76,67 @@ export const createChatRequestPreferences = (
         try {
           saved = raw === null ? null : JSON.parse(raw)
         } catch {
-          // Invalid preference values fall back to the legacy/default mode.
+          // Invalid preference values fall back to legacy/default thinking state.
         }
-        const value = saved as { mode?: unknown; override?: unknown; reasoning?: unknown } | null
-        let mode = value?.mode
-        if (mode !== 'fast' && mode !== 'expert') {
-          mode = await store.read('chat-demo:chat-mode')
-          if (mode !== 'fast' && mode !== 'expert') {
-            mode = (await store.read('chat-demo:thinking')) === 'false' ? 'fast' : fallbackMode
+        const value = saved as { thinking?: unknown; override?: unknown; mode?: unknown; reasoning?: unknown } | null
+        const reasoning: ResponsesReasoningMode =
+          value?.reasoning === 'on' || value?.reasoning === 'off' ? value.reasoning : 'auto'
+        let restoredThinking: boolean | null = null
+        if (typeof value?.thinking === 'boolean') {
+          restoredThinking = value.thinking
+        } else if (typeof value?.override === 'boolean') {
+          restoredThinking = value.override
+        } else if (value?.mode === 'fast' || value?.mode === 'expert') {
+          restoredThinking = value.mode === 'expert'
+        } else {
+          const legacyThinking = await store.read('chat-demo:thinking')
+          if (legacyThinking === 'true' || legacyThinking === 'false') {
+            restoredThinking = legacyThinking === 'true'
+          } else {
+            const legacyMode = await store.read('chat-demo:chat-mode')
+            restoredThinking = legacyMode === 'fast' ? false : fallbackThinking
           }
         }
         if (reasoningStore !== store || reasoningRevision !== before) return
-        const restoredMode: ChatRequestMode = mode === 'fast' ? 'fast' : 'expert'
-        const thinkingOverride = typeof value?.override === 'boolean' ? value.override : null
-        const reasoning = value?.reasoning === 'on' || value?.reasoning === 'off' ? value.reasoning : 'auto'
-        state = { ...state, mode: restoredMode, thinkingOverride, thinking: thinkingOverride ?? (restoredMode === 'expert'), reasoning }
+        const thinking = reasoning === 'on' ? true : reasoning === 'off' ? false : restoredThinking
+        state = { ...state, thinking, reasoning }
         for (const listener of [...listeners]) listener()
       } catch {
         // An unavailable preference store must not make app startup fail.
       }
     },
     set(patch) {
-      // 落盘走基准的两个写入口：`mode` → `setChatMode`（顺带把 `thinking` 镜像写成
-      // `mode === 'expert'`，与基准 `settings.ts:233-238` 一致）、`search` → `setSearch`。
-      // 其余字段（`customPrompt` / `model`）仍只放内存。
-      if (patch.mode !== undefined) {
-        setChatMode(patch.mode)
+      const changedReasoning = patch.thinking !== undefined || patch.reasoning !== undefined
+      if (changedReasoning) reasoningRevision += 1
+      const nextReasoning =
+        patch.reasoning !== undefined
+          ? patch.reasoning
+          : patch.thinking !== undefined
+            ? (patch.thinking ? 'on' : 'off')
+            : state.reasoning
+      const nextThinking =
+        patch.thinking !== undefined
+          ? patch.thinking
+          : patch.reasoning === 'on'
+            ? true
+            : patch.reasoning === 'off'
+              ? false
+              : state.thinking
+      if (changedReasoning) {
+        setThinking(nextThinking)
       }
       if (patch.search !== undefined) {
         setSearch(patch.search)
       }
-      const changedReasoning = patch.mode !== undefined || patch.thinking !== undefined ||
-        patch.thinkingOverride !== undefined || patch.reasoning !== undefined
-      if (changedReasoning) reasoningRevision += 1
-      const mode = patch.mode ?? state.mode
-      const thinkingOverride = patch.thinking ?? (patch.thinkingOverride !== undefined ? patch.thinkingOverride : state.thinkingOverride ?? null)
-      const next = { ...state, ...patch, mode, thinkingOverride, thinking: thinkingOverride ?? (mode === 'expert') }
+      const next: ChatRequestPreferencesState = {
+        ...state,
+        ...patch,
+        thinking: nextThinking,
+        ...(nextReasoning === undefined ? {} : { reasoning: nextReasoning }),
+      }
       const store = reasoningStore
       if (store !== undefined && changedReasoning) {
-        const value = JSON.stringify({ mode, override: thinkingOverride, reasoning: next.reasoning })
+        const value = JSON.stringify({ thinking: next.thinking, reasoning: next.reasoning ?? 'auto' })
         pendingWrite = pendingWrite.then(() => store.write(CHAT_REASONING_KEY, value)).catch(() => {})
       }
       const changed = (Object.keys(next) as (keyof ChatRequestPreferencesState)[]).some(
@@ -156,13 +169,33 @@ export const effectiveThinking = (state: ChatRequestPreferencesState): boolean =
 /** 自定义提示词的最大长度（码点），照旧版 `promptLimit.ts` 的 1000 字。 */
 export const SESSION_PROMPT_MAX_CHARS = 1000
 
+/** 会话级系统提示词在 SQLite `settings` 表中的键前缀与 ASCII B-Tree 范围上界（'.' = 46, '/' = 47）。 */
+export const SESSION_PROMPT_KEY_PREFIX = 'chat.sessionPrompt.'
+export const SESSION_PROMPT_KEY_RANGE_END = 'chat.sessionPrompt/'
+
 /**
  * 「仅对当前聊天生效」的提示词：每个会话一把键，值是 JSON 字符串。
  * 走 `features.settings`（SQLite `settings` 表），不碰 localStorage，也不改 `Session` 契约。
  */
 export const sessionPromptSpec = (sessionId: string): SettingSpec<string> => ({
-  key: `chat.sessionPrompt.${sessionId}`,
+  key: `${SESSION_PROMPT_KEY_PREFIX}${sessionId}`,
   defaultValue: '',
   codec: jsonCodec<string>(),
   owner: 'settings',
 })
+
+const sessionPromptChangeListeners = new Set<() => void>()
+
+/** 备份导入或恢复点恢复批量改写 `chat.sessionPrompt.*` 后，通知活跃会话 UI 重读最新系统提示词。 */
+export const notifySessionPromptsChanged = (): void => {
+  for (const listener of [...sessionPromptChangeListeners]) {
+    listener()
+  }
+}
+
+export const subscribeSessionPromptsChanged = (listener: () => void): (() => void) => {
+  sessionPromptChangeListeners.add(listener)
+  return () => {
+    sessionPromptChangeListeners.delete(listener)
+  }
+}

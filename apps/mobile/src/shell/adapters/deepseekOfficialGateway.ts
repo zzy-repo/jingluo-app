@@ -10,9 +10,14 @@
  */
 import { ANTHROPIC_VERSION, SAFETY_CHECK, serverTools } from './responsesRoundRequest.js'
 import {
+  formatHtmlPreviewDetail,
+  isHtmlContentType,
+  isHtmlLikeStatus,
+  readGatewayUpstreamErrorLabels,
   readMessageEvent,
   readServerSentEvents,
   StreamIdleTimeoutError,
+  UPSTREAM_HTML_CODE,
   type AttemptEvidence,
   type FetchLike,
   type ResponsesGateway,
@@ -24,8 +29,6 @@ import {
 const OFFICIAL_IDLE_TIMEOUT_MS = 60_000
 
 const utf8ByteLength = (text: string): number => new TextEncoder().encode(text).byteLength
-
-type OfficialUpstreamCode = NonNullable<AttemptEvidence['error']>['upstreamCode']
 
 const parseDataUrl = (url: string): { readonly mediaType: string; readonly data: string } | null => {
   const match = /^data:([^;,]+);base64,(.+)$/isu.exec(url.trim())
@@ -102,51 +105,8 @@ const toAnthropicMessages = (items: readonly ResponsesInputItem[]): OutboundMess
   return out
 }
 
-const mapUpstreamCode = (status: number, rawCode: string | undefined, message: string | undefined): OfficialUpstreamCode => {
-  if (
-    rawCode === 'invalid_image' ||
-    rawCode === 'invalid_reasoning_control' ||
-    rawCode === 'model_not_found' ||
-    rawCode === 'unsupported_reasoning_control' ||
-    rawCode === 'upstream_error'
-  ) {
-    return rawCode
-  }
-  if (status === 400 && message && /supported api model names|model.*not found|unknown model/i.test(message)) {
-    return 'model_not_found'
-  }
-  if (status >= 500) {
-    return 'upstream_error'
-  }
-  return undefined
-}
-
-const readUpstreamErrorLabels = (
-  status: number,
-  raw: string,
-): { readonly upstreamCode?: OfficialUpstreamCode; readonly message?: string } => {
-  try {
-    const parsed = JSON.parse(raw) as Record<string, unknown>
-    const err =
-      typeof parsed?.error === 'object' && parsed.error !== null
-        ? (parsed.error as Record<string, unknown>)
-        : parsed
-    const rawCode =
-      typeof err?.code === 'string' && err.code.trim() !== ''
-        ? err.code.trim()
-        : typeof err?.type === 'string' && err.type.trim() !== ''
-          ? err.type.trim()
-          : undefined
-    const msg = typeof err?.message === 'string' && err.message.trim() !== '' ? err.message.trim() : undefined
-    const upstreamCode = mapUpstreamCode(status, rawCode, msg)
-    return {
-      ...(upstreamCode === undefined ? {} : { upstreamCode }),
-      ...(msg === undefined ? {} : { message: msg }),
-    }
-  } catch {
-    return status >= 500 ? { upstreamCode: 'upstream_error' } : {}
-  }
-}
+const readUpstreamErrorLabels = (status: number | undefined, raw: string) =>
+  readGatewayUpstreamErrorLabels(status, raw, { include404ModelNotFound: false })
 
 const safeRequestIdOf = (headers: Awaited<ReturnType<FetchLike>>['headers']): string | undefined => {
   try {
@@ -294,6 +254,25 @@ export const createDeepSeekOfficialGateway = (
     }
 
     const contentType = response.headers?.get('content-type') ?? ''
+    if (isHtmlLikeStatus(status) && isHtmlContentType(contentType)) {
+      const rawHtml = await response.text().catch(() => '')
+      return {
+        status: 'error',
+        mode: 'full',
+        reason: 'disabled',
+        text: '',
+        attempts: [
+          makeEvidence({
+            error: {
+              code: UPSTREAM_HTML_CODE,
+              message: '服务返回了网页内容',
+              detail: formatHtmlPreviewDetail(contentType, rawHtml),
+            },
+          }),
+        ],
+        committed: false,
+      }
+    }
     if (response.body === null || !contentType.toLowerCase().includes('text/event-stream')) {
       return {
         status: 'error',
@@ -324,7 +303,7 @@ export const createDeepSeekOfficialGateway = (
           }
         }
         if (frame.event === 'error') {
-          const labels = readUpstreamErrorLabels(500, frame.data)
+          const labels = readUpstreamErrorLabels(undefined, frame.data)
           return {
             status: 'error',
             mode: 'full',

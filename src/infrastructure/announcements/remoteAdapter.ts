@@ -74,6 +74,11 @@ export type RemoteAnnouncementResult = {
   readonly attempts: readonly RemoteAnnouncementAttempt[]
 }
 
+export type AnnouncementEtagEntry = {
+  readonly etag: string
+  readonly parsed: ParsedAnnouncementPayload
+}
+
 export type RemoteAnnouncementDeps = {
   network: NetworkPort
   /** 主站在前、备用在后。**为空 = 没配置源**，直接 `null`（不猜域名） */
@@ -81,6 +86,8 @@ export type RemoteAnnouncementDeps = {
   path?: string
   signal?: AbortSignal
   timeoutMs?: number
+  /** 可选 ETag 条件缓存（`createAnnouncementPort` 实例级自动持有，支持 `304 Not Modified` 零正文复用） */
+  etagCache?: Map<string, AnnouncementEtagEntry>
   /** 失败 / 坏行 / 空列表时回调一次；回调自己抛错也不影响拉取结果 */
   onDiagnostic?: (event: RemoteAnnouncementDiagnostic) => void
 }
@@ -241,15 +248,46 @@ export const fetchAnnouncements = async (
       attempts.push({ url, ok: false, reason: 'aborted' })
       return null
     }
+    const cached = deps.etagCache?.get(url)
     try {
-      const response = await deps.network.fetchJson<unknown>(
-        { url, method: 'GET', headers: { accept: 'application/json' }, timeoutMs },
-        deps.signal ? { signal: deps.signal } : undefined
-      )
+      let response
+      try {
+        response = await deps.network.fetchJson<unknown>(
+          {
+            url,
+            method: 'GET',
+            headers: cached
+              ? { accept: 'application/json', 'if-none-match': cached.etag }
+              : { accept: 'application/json' },
+            timeoutMs,
+          },
+          deps.signal ? { signal: deps.signal } : undefined
+        )
+      } catch (condErr) {
+        // 304 Not Modified：服务端确认与上次 ETag 完全一致，直接零解析返回缓存行
+        if (cached !== undefined && (condErr as { status?: unknown } | null)?.status === 304) {
+          attempts.push({ url, ok: true })
+          return { rows: cached.parsed.rows, invalid: cached.parsed.invalid, baseUrl: baseOf(baseUrl), attempts }
+        }
+        // 若跨源静态站在浏览器端未对 If-None-Match 开放 CORS 预检，自动剔除条件头退回普通 GET
+        if (cached !== undefined && reasonOf(condErr) === 'network' && !deps.signal?.aborted) {
+          deps.etagCache?.delete(url)
+          response = await deps.network.fetchJson<unknown>(
+            { url, method: 'GET', headers: { accept: 'application/json' }, timeoutMs },
+            deps.signal ? { signal: deps.signal } : undefined
+          )
+        } else {
+          throw condErr
+        }
+      }
       const parsed = parseAnnouncementPayload(response.data)
       if (parsed === null) {
         attempts.push({ url, ok: false, reason: 'payload' })
         continue
+      }
+      const responseEtag = response.headers?.etag ?? response.headers?.ETag
+      if (deps.etagCache && typeof responseEtag === 'string' && responseEtag.trim() !== '') {
+        deps.etagCache.set(url, { etag: responseEtag.trim(), parsed })
       }
       attempts.push({ url, ok: true })
       return { rows: parsed.rows, invalid: parsed.invalid, baseUrl: baseOf(baseUrl), attempts }
@@ -285,9 +323,10 @@ export type RemoteAnnouncementSource = {
  */
 export const createAnnouncementPort = (deps: RemoteAnnouncementDeps): RemoteAnnouncementSource => {
   let last: RemoteAnnouncementResult | null = null
+  const etagCache = deps.etagCache ?? new Map<string, AnnouncementEtagEntry>()
   return {
     async list(signal?: AbortSignal) {
-      last = await fetchAnnouncements({ ...deps, signal: signal ?? deps.signal })
+      last = await fetchAnnouncements({ ...deps, etagCache, signal: signal ?? deps.signal })
       if (last === null) {
         throw new Error('announcements-unavailable')
       }

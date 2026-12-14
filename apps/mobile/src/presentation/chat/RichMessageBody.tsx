@@ -52,8 +52,8 @@ import { createMarkdownCommitter } from './markdownCommitter.js'
 import { StreamingParagraph } from './StreamingParagraph.js'
 import { useReplyPlayback, type RegisterVisibleReply } from './useReplyPlayback.js'
 
-/** Active, paced reply only: 50ms batches target about 3–4 graphemes at the normal 60–80/s cadence. */
-const ACTIVE_MARKDOWN_PARSE_WINDOW_MS = 50
+/** Active, paced reply only: 16ms aligns Markdown incremental tail commits with 60fps rAF frame budget. */
+const ACTIVE_MARKDOWN_PARSE_WINDOW_MS = 16
 const metrics = pickTokens('light')
 const PLAIN_CHUNK_CHARS = 2000
 const EMPTY_SPACING: MarkdownBlockSpacing = Object.freeze({ marginTop: 0, marginBottom: 0 })

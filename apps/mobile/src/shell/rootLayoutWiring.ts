@@ -79,6 +79,28 @@ export const applyReplyFixture = async (environment: RootEnvironment): Promise<r
  * 于是坏会话会被当成好会话继续用 —— 判定必须由服务端给。
  * 401（网关归一成 `kind: 'noSession'`）→ `rejected`；断网 / 5xx / 超时 → `transient`（不降级）。
  */
+const prewarmSubscribedContainers = new WeakSet<object>()
+
+const attachModelDirectoryPrewarm = (container: RootContainer): void => {
+  const prewarmDir = (container as { ports?: { readManagedModelDirectory?: () => Promise<unknown> } }).ports
+    ?.readManagedModelDirectory
+  if (typeof prewarmDir !== 'function') return
+  const service = container.features.accounts.service
+  if (!prewarmSubscribedContainers.has(container as unknown as object) && typeof service.subscribe === 'function') {
+    prewarmSubscribedContainers.add(container as unknown as object)
+    let lastEpoch = service.getSnapshot().epoch
+    service.subscribe((snap) => {
+      if (snap.identity !== null && snap.epoch !== lastEpoch) {
+        lastEpoch = snap.epoch
+        void prewarmDir().catch(() => undefined)
+      }
+    })
+  }
+  if (service.getSnapshot().identity !== null) {
+    void prewarmDir().catch(() => undefined)
+  }
+}
+
 export const restoreAccountSessionFromContainer = async (
   container: RootContainer,
   installIdentity?: string,
@@ -112,7 +134,10 @@ export const restoreAccountSessionFromContainer = async (
     verify: createSessionVerify(container),
   })
   const expectedEpoch = outcome.status === 'expired' ? signedOutEpoch : restoredEpoch
-  return service.getSnapshot().epoch === expectedEpoch ? outcome : { status: 'none' }
+  const finalOutcome = service.getSnapshot().epoch === expectedEpoch ? outcome : { status: 'none' as const }
+  // 壳层启动恢复与后续交互登录完成后后台静默预热托管模型 API Key 与 /v1/models 目录，且不干扰无壳层单测容器
+  attachModelDirectoryPrewarm(container)
+  return finalOutcome
 }
 
 /** `fetchProfile` 的结构化判定：网关的扩展方法不在 `AccountGateway` 四方法契约里，运行时认形状 */
@@ -243,12 +268,24 @@ export const verifyPrimaryEnvironmentSessionReadiness = async (
       }
     },
   }
+  const probeReadable = async (sessionId: string): Promise<boolean> => {
+    const pagedStore = store as typeof store & {
+      loadRecentHistoryPage?: (id: string, limit: number) => Promise<unknown>
+    }
+    if (typeof pagedStore.loadRecentHistoryPage === 'function') {
+      const page = await pagedStore.loadRecentHistoryPage(sessionId, 1)
+      if (page !== undefined) return true
+    }
+    const loaded = await store.loadSession(sessionId)
+    return loaded !== null && loaded !== undefined
+  }
   try {
     await verifyStartupSessionReadiness(
       sessionsPort,
       null,
       expectedSessionIds,
       store.loadStartupSessionSample,
+      probeReadable,
     )
   } catch (error) {
     const rawMsg = error instanceof Error ? error.message : String(error)
@@ -276,3 +313,4 @@ export const flushBackgroundPersistenceFromEnvironment = async (
     // Best-effort passive WAL checkpoint.
   }
 }
+

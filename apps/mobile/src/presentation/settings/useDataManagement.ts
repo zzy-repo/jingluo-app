@@ -50,8 +50,9 @@ const PROGRESS_YIELD_INTERVAL_MS = 16
 const createStageProgressReporter = (
   mounted: { readonly current: boolean },
   setProgress: (value: { readonly processed: number; readonly total: number } | null) => void,
-  options: { readonly yieldFrame: boolean } = { yieldFrame: true },
+  options: { readonly yieldFrame?: boolean; readonly yieldIntervalMs?: number } = {},
 ) => {
+  const yieldIntervalMs = options.yieldIntervalMs ?? PROGRESS_YIELD_INTERVAL_MS
   let lastPercent = -1
   let lastPaintAt = Date.now()
   let paintedIntermediate = false
@@ -67,7 +68,7 @@ const createStageProgressReporter = (
     lastPercent = percent
     setProgress({ processed: clamped, total })
     const firstIntermediate = !paintedIntermediate && percent > 0 && percent < 100
-    if (options.yieldFrame && percentChanged && (firstIntermediate || now - lastPaintAt >= PROGRESS_YIELD_INTERVAL_MS)) {
+    if (options.yieldFrame !== false && percentChanged && (firstIntermediate || now - lastPaintAt >= yieldIntervalMs)) {
       if (percent > 0 && percent < 100) {
         paintedIntermediate = true
       }
@@ -249,7 +250,8 @@ export const useDataManagement = (overrides: UseDataManagementOptions = {}): Dat
         setImportStageProgress(null)
         setImportStage('validate')
         await paintImportStage()
-        const reportWriteProgress = createStageProgressReporter(mounted, setImportStageProgress)
+        // 写入阶段只为首次中间进度或 ≥250ms 间隔让出一帧刷新进度条，避免在事务锁内高频 setTimeout(0) 空转。
+        const reportWriteProgress = createStageProgressReporter(mounted, setImportStageProgress, { yieldIntervalMs: 250 })
         const outcome = await runArchiveImport(ports, entries, mode, async () => {
           setImportStageProgress(null)
           setImportStage('write')

@@ -198,6 +198,16 @@ export const setCachedSession = (
   upsertSummaryIntoList(entry, nextSummary)
 }
 
+export const updateCachedSessionIfPresent = (
+  scope: object | null | undefined,
+  session: Session | null | undefined,
+): void => {
+  if (scope === null || scope === undefined || session === null || session === undefined) return
+  const entry = caches.get(scope)
+  if (entry === undefined || !entry.sessions.has(session.id)) return
+  setCachedSession(scope, session)
+}
+
 export const patchCachedSessionMeta = (
   scope: object | null | undefined,
   sessionId: string,

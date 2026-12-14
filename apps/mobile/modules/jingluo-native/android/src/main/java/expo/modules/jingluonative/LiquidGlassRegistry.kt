@@ -11,6 +11,7 @@ import android.view.animation.DecelerateInterpolator
 import java.lang.ref.WeakReference
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 
 /**
@@ -21,6 +22,9 @@ import kotlin.math.abs
  *  - Pushes `hasActiveObservers` state directly onto [LiquidGlassTargetView] whenever observer count
  *    crosses `0 <-> >0`, so targets with zero active lenses (all of Classic `默认` mode, `chat-route-root`,
  *    `main-route-root`, and closed drawers) detach `OnScrollChangedListener` and perform 0 per-frame work.
+ *  - Tracks global UI-thread [offscreenCaptureDepth] across nested [LiquidGlassTargetView] snapshots so
+ *    embedded hardware-accelerated `WebView` containers (`skipDuringSnapshot`) short-circuit `dispatchDraw`
+ *    during `0.5x` offscreen `RenderNode` capture without corrupting Chromium `HardwareRendererViz` (`AwDrawFn`).
  *  - Suspends background target snapshot invalidations whenever an enclosing route root (`chat-route-root`,
  *    `main-route-root`, or `android.R.id.content`) is occluded under an active modal backdrop `RenderEffect`
  *    blur, preventing overlay `ScrollView`s (e.g. `/settings`, `/models`, `/wallet`, `/login`) from triggering
@@ -35,6 +39,7 @@ internal object LiquidGlassRegistry {
 
     private val targets = ConcurrentHashMap<String, WeakReference<LiquidGlassTargetView>>()
     private val observers = ConcurrentHashMap<String, CopyOnWriteArraySet<LensObserver>>()
+    private val offscreenCaptureDepth = AtomicInteger(0)
 
     private var currentBackdropBlurDp: Float = 0f
     private var lastAppliedRootBlurPx: Float = 0f
@@ -43,6 +48,20 @@ internal object LiquidGlassRegistry {
     private val targetAppliedBlurPxMap = ConcurrentHashMap<String, Float>()
     private val targetBlurAnimators = ConcurrentHashMap<String, ValueAnimator>()
     private val blurInterpolator = DecelerateInterpolator(1.6f)
+
+    fun beginOffscreenCapture() {
+        offscreenCaptureDepth.incrementAndGet()
+    }
+
+    fun endOffscreenCapture() {
+        while (true) {
+            val cur = offscreenCaptureDepth.get()
+            if (cur <= 0) return
+            if (offscreenCaptureDepth.compareAndSet(cur, cur - 1)) return
+        }
+    }
+
+    fun isOffscreenCapturing(): Boolean = offscreenCaptureDepth.get() > 0
 
     fun registerTarget(targetId: String, view: LiquidGlassTargetView) {
         if (targetId.isEmpty()) return
@@ -165,13 +184,16 @@ internal object LiquidGlassRegistry {
      * (`0dp <-> radiusDp`) so opening/closing sheets and modals never snaps in a single frame.
      */
     fun setMainContentBackdropBlur(activity: Activity?, radiusDp: Float) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || activity == null) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || activity == null || activity.isFinishing || activity.isDestroyed) return
         val targetDp = radiusDp.coerceIn(0f, 36f)
         activity.runOnUiThread {
+            if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
             runCatching {
                 val root = activity.findViewById<View>(android.R.id.content) ?: return@runOnUiThread
+                if (!root.isAttachedToWindow) return@runOnUiThread
                 val density = activity.resources.displayMetrics.density.coerceAtLeast(1f)
                 backdropBlurAnimator?.cancel()
+                backdropBlurAnimator = null
 
                 if (abs(currentBackdropBlurDp - targetDp) < 0.35f) {
                     applyRootBlurDp(root, targetDp, density, force = true)
@@ -183,6 +205,10 @@ internal object LiquidGlassRegistry {
                     duration = durationMs
                     interpolator = blurInterpolator
                     addUpdateListener { anim ->
+                        if (activity.isFinishing || activity.isDestroyed || !root.isAttachedToWindow) {
+                            anim.cancel()
+                            return@addUpdateListener
+                        }
                         val value = (anim.animatedValue as? Float) ?: targetDp
                         applyRootBlurDp(root, value, density, force = anim.animatedFraction >= 0.999f)
                     }
@@ -198,15 +224,16 @@ internal object LiquidGlassRegistry {
      * (`(main)`: `/settings`, `/models`, `/wallet`) blur the underlying chat/drawer without blurring themselves.
      */
     fun setTargetBackdropBlur(activity: Activity?, targetId: String, radiusDp: Float) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || activity == null || targetId.isEmpty()) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || activity == null || activity.isFinishing || activity.isDestroyed || targetId.isEmpty()) return
         val targetDp = radiusDp.coerceIn(0f, 36f)
         activity.runOnUiThread {
+            if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
             runCatching {
                 val density = activity.resources.displayMetrics.density.coerceAtLeast(1f)
                 targetBlurAnimators.remove(targetId)?.cancel()
                 val startDp = targetBlurDpMap[targetId] ?: 0f
                 val view = targets[targetId]?.get()
-                if (view == null || abs(startDp - targetDp) < 0.35f) {
+                if (view == null || !view.isAttachedToWindow || abs(startDp - targetDp) < 0.35f) {
                     applyTargetBlurDp(targetId, view, targetDp, density, force = true)
                     return@runOnUiThread
                 }
@@ -215,10 +242,20 @@ internal object LiquidGlassRegistry {
                     duration = durationMs
                     interpolator = blurInterpolator
                     addUpdateListener { anim ->
+                        if (activity.isFinishing || activity.isDestroyed) {
+                            anim.cancel()
+                            return@addUpdateListener
+                        }
+                        val liveView = targets[targetId]?.get()
+                        if (liveView == null || !liveView.isAttachedToWindow) {
+                            targetBlurAnimators.remove(targetId)
+                            anim.cancel()
+                            return@addUpdateListener
+                        }
                         val value = (anim.animatedValue as? Float) ?: targetDp
                         applyTargetBlurDp(
                             targetId,
-                            targets[targetId]?.get(),
+                            liveView,
                             value,
                             density,
                             force = anim.animatedFraction >= 0.999f,
@@ -233,28 +270,30 @@ internal object LiquidGlassRegistry {
 
     private fun applyTargetBlurDp(targetId: String, view: View?, dp: Float, density: Float, force: Boolean = false) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        val attachedView = if (view != null && view.isAttachedToWindow) view else null
         if (dp <= 0.4f) {
             targetBlurDpMap[targetId] = 0f
             val prevPx = targetAppliedBlurPxMap.remove(targetId) ?: 0f
             if (force || prevPx > 0f) {
-                view?.setRenderEffect(null)
+                attachedView?.setRenderEffect(null)
                 if (prevPx > 0f) {
                     refreshAllActiveTargetsAfterUnblur()
                 }
             }
         } else {
             targetBlurDpMap[targetId] = dp
+            if (attachedView == null) return
             val px = (dp * density).coerceIn(1f, 84f)
             val prevPx = targetAppliedBlurPxMap[targetId] ?: -10f
-            if (force || abs(px - prevPx) >= 0.35f) {
+            if (force || abs(px - prevPx) >= 1.5f) {
                 targetAppliedBlurPxMap[targetId] = px
-                view?.setRenderEffect(RenderEffect.createBlurEffect(px, px, Shader.TileMode.CLAMP))
+                attachedView.setRenderEffect(RenderEffect.createBlurEffect(px, px, Shader.TileMode.CLAMP))
             }
         }
     }
 
     private fun applyRootBlurDp(root: View, dp: Float, density: Float, force: Boolean = false) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || !root.isAttachedToWindow) return
         currentBackdropBlurDp = dp
         if (dp <= 0.4f) {
             currentBackdropBlurDp = 0f
@@ -268,7 +307,7 @@ internal object LiquidGlassRegistry {
             }
         } else {
             val px = (dp * density).coerceIn(1f, 84f)
-            if (force || abs(px - lastAppliedRootBlurPx) >= 0.35f) {
+            if (force || abs(px - lastAppliedRootBlurPx) >= 1.5f) {
                 lastAppliedRootBlurPx = px
                 root.setRenderEffect(RenderEffect.createBlurEffect(px, px, Shader.TileMode.CLAMP))
             }

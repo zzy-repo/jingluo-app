@@ -5,6 +5,7 @@ import Svg, { Circle, Path, Rect } from 'react-native-svg'
 
 import { AppText, CHAT_TOOL_IDS, liquidGlassRimStyle, useGlassControlSheen, useTokens, useUiTheme } from '@jingluo/ui-native'
 import { IconDocumentOutline16 } from '@jingluo/ui-native/icons'
+import { useAttachmentPanelKeepOpenProps } from './attachmentPanelOutsideDismiss.js'
 import { useTranslate } from './chatI18n.js'
 
 export interface AttachmentPanelProps {
@@ -117,6 +118,7 @@ export function AttachmentPanel(props: AttachmentPanelProps): ReactNode {
   // 底部安全区：面板是输入卡里最靠下的一块，展开时由它把「手势条 / home indicator」让开
   // （`ChatComposer` 在面板展开时不再自己叠 `insetsBottom`，否则同一段安全区会算两遍；列表内原地编辑态无需叠加安全区）
   const insets = useSafeAreaInsets()
+  const keepOpenProps = useAttachmentPanelKeepOpenProps(props.visible)
 
   if (!props.visible) {
     return null
@@ -126,6 +128,9 @@ export function AttachmentPanel(props: AttachmentPanelProps): ReactNode {
   const bottomSafeInset = props.suppressBottomInset === true ? 0 : insets.bottom
   return (
     <View
+      ref={keepOpenProps.ref}
+      onTouchStart={keepOpenProps.onTouchStart}
+      collapsable={false}
       testID={CHAT_TOOL_IDS.attachmentPanel}
       style={{
         paddingTop: tokens.space.md,

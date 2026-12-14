@@ -152,6 +152,9 @@ export type RunBridgeOptions = {
   readonly preflightSnapshot?: SourceSnapshot
   /** 可选显示观测回调：准备迁移阶段（导出 / staging 落表 / 8 项对账）的细粒度进度。 */
   readonly onMigratingProgress?: (processedItems: number, totalItems: number) => void
+  /** 对账与见证提交完成后、进入主库 target 搬运前释放快照中的全量记录引用，避免 500MB 大库双份驻留。 */
+  readonly releasePreflightRecordsBeforeTarget?: boolean
+  readonly onBeforeTargetApply?: () => Promise<void> | void
 }
 
 const releaseSnapshotCaches = (deps: BridgeDeps, snapshot?: SourceSnapshot): void => {
@@ -393,6 +396,7 @@ export const runBridgeMigration = async (deps: BridgeDeps, options: RunBridgeOpt
     await advance('staging', 'staging')
     const staged = await stageSnapshot(deps, snapshot, {
       verifySource: deps.source.hashOriginal !== undefined ? 'cached' : 'rehash',
+      ...(deps.sealedOriginalsExternal === undefined ? {} : { sealedOriginalsExternal: deps.sealedOriginalsExternal }),
       ...(options.onMigratingProgress === undefined
         ? {}
         : {
@@ -433,6 +437,15 @@ export const runBridgeMigration = async (deps: BridgeDeps, options: RunBridgeOpt
      * 幂等由两件事共同保证：搬运端只做按主键 upsert；`committed_at` 与 journal 的
      * succeeded 一起把「已经搬完」挡在重放之前（重放也不会产生重复行）。
      */
+    releaseSnapshotCaches(deps, snapshot)
+    if (options.releasePreflightRecordsBeforeTarget === true) {
+      for (const store of snapshot.stores) {
+        ;(store as { records: readonly unknown[] }).records = []
+      }
+    }
+    if (options.onBeforeTargetApply !== undefined) {
+      await options.onBeforeTargetApply()
+    }
     await advance('applying', 'committing')
     const applied = await target({
       staging: deps.staging,

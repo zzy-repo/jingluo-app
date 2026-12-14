@@ -33,7 +33,7 @@ export type SettingsEvent =
 
 export const createSettingsState = (overrides: Partial<SettingsState> = {}): SettingsState => ({
   theme: 'system',
-  uiTheme: 'classic',
+  uiTheme: 'liquid-glass',
   sections: ['chat', 'appearance', 'dataProtection'],
   navigationIntent: null,
   ...overrides,

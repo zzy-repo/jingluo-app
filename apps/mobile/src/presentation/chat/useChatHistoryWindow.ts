@@ -17,10 +17,18 @@ export const useChatHistoryWindow = <Message extends { readonly id: string }>(
   loadOlderPage?: () => Promise<readonly Message[]>,
   authoritative = false,
 ) => {
-  const [olderPagesState, setOlderPagesState] = useState<{ sessionId: typeof sessionId; pages: readonly (readonly Message[])[]; hasMore: boolean }>({ sessionId, pages: [], hasMore: true })
+  const [olderPagesState, setOlderPagesState] = useState<{
+    sessionId: typeof sessionId
+    pages: readonly (readonly Message[])[]
+    hasMore: boolean
+    loading: boolean
+    error: boolean
+  }>({ sessionId, pages: [], hasMore: true, loading: false, error: false })
   const [revealingAll, setRevealingAll] = useState(false)
   const olderPages = loadOlderPage !== undefined && olderPagesState.sessionId === sessionId ? olderPagesState.pages : []
   const hasMorePages = olderPagesState.sessionId === sessionId ? olderPagesState.hasMore : true
+  const loadingOlder = olderPagesState.sessionId === sessionId ? olderPagesState.loading : false
+  const olderLoadError = !authoritative && olderPagesState.sessionId === sessionId ? olderPagesState.error : false
   const pageRequest = useRef<Promise<void> | null>(null)
   const pendingLocalStepRef = useRef<string | null | undefined>(undefined)
   const currentSession = useRef(sessionId)
@@ -30,7 +38,7 @@ export const useChatHistoryWindow = <Message extends { readonly id: string }>(
     pendingLocalStepRef.current = undefined
   }
   useEffect(() => {
-    setOlderPagesState({ sessionId, pages: [], hasMore: true })
+    setOlderPagesState({ sessionId, pages: [], hasMore: true, loading: false, error: false })
   }, [sessionId])
   const [window, setWindow] = useState<{ sessionId: typeof sessionId; firstLoadedId: string | null }>()
 
@@ -47,6 +55,9 @@ export const useChatHistoryWindow = <Message extends { readonly id: string }>(
   if (pendingLocalStepRef.current !== undefined && activeFirstLoadedId === pendingLocalStepRef.current) {
     pendingLocalStepRef.current = undefined
   }
+  useEffect(() => {
+    pendingLocalStepRef.current = undefined
+  }, [activeFirstLoadedId, messages, sessionId])
 
   const historyStart = useMemo(() => resolveStartWithIndex(
     messages.length,
@@ -111,20 +122,30 @@ export const useChatHistoryWindow = <Message extends { readonly id: string }>(
     if (loadOlderPage !== undefined && hasMorePages) {
       if (pageRequest.current !== null) return pageRequest.current ?? undefined
       const requestedSession = sessionId
+      setOlderPagesState((current) =>
+        current.sessionId === requestedSession
+          ? { ...current, loading: true, error: false }
+          : { sessionId: requestedSession, pages: [], hasMore: true, loading: true, error: false },
+      )
       const request = loadOlderPage().then((page) => {
         if (currentSession.current !== requestedSession || pageRequest.current !== request) return
         if (page.length === 0) {
           const previousStart = Math.max(0, historyStart - CHAT_HISTORY_PAGE_SIZE)
           setWindow({ sessionId, firstLoadedId: messages[previousStart]?.id ?? null })
-          setOlderPagesState((current) => current.sessionId === requestedSession ? { ...current, hasMore: false } : current)
+          setOlderPagesState((current) => current.sessionId === requestedSession ? { ...current, hasMore: false, loading: false, error: false } : current)
           return
         }
 
         setOlderPagesState((current) => current.sessionId === requestedSession
-          ? { ...current, pages: [page, ...current.pages] }
-          : { sessionId: requestedSession, pages: [page], hasMore: true })
+          ? { ...current, pages: [page, ...current.pages], loading: false, error: false }
+          : { sessionId: requestedSession, pages: [page], hasMore: true, loading: false, error: false })
       }).catch(() => {
-        // Keep the current window and let the next scroll retry the read.
+        // Keep the current window and expose a visible retry state so scrolling or tapping can retry.
+        if (currentSession.current === requestedSession) {
+          setOlderPagesState((current) =>
+            current.sessionId === requestedSession ? { ...current, loading: false, error: true } : current,
+          )
+        }
       }).finally(() => {
         if (pageRequest.current === request) pageRequest.current = null
       })
@@ -176,6 +197,8 @@ export const useChatHistoryWindow = <Message extends { readonly id: string }>(
             sessionId: requestedSession,
             pages: collected.length > 0 ? [...collected, ...basePages] : basePages,
             hasMore: reachedEnd ? false : (current.sessionId === requestedSession ? current.hasMore : true),
+            loading: false,
+            error: false,
           }
         })
       }
@@ -184,15 +207,19 @@ export const useChatHistoryWindow = <Message extends { readonly id: string }>(
     }
   }, [authoritative, loadOlderPage, sessionId])
   const effectiveStart = authoritative ? authoritativeStart : historyStart
+  const hasMoreHistory = authoritative
+    ? authoritativeStart > 0
+    : (loadOlderPage === undefined ? historyStart > 0 : hasMorePages)
   return {
     historyStart: effectiveStart,
     visibleMessages,
     loadOlderHistory,
     revealAllHistory,
     revealingAll,
-    hasMoreHistory: authoritative
-      ? authoritativeStart > 0
-      : (loadOlderPage === undefined ? historyStart > 0 : hasMorePages),
+    hasMoreHistory,
+    loadingOlder: loadingOlder || revealingAll,
+    olderLoadError,
+    hiddenOlderCount: authoritative ? authoritativeStart : null,
   }
 }
 

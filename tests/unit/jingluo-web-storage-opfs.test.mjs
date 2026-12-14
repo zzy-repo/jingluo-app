@@ -826,3 +826,87 @@ test('上游 PR #380-#386 对齐：Web 多文件批量附件解析与救援态�
     globalThis.location = prevLocation
   }
 })
+
+test('上游 v2.1.0 (PR #387-#416) 对齐：OPFS openReader 流式读取、超大旧备份 readRange 零拷贝区间读取与正式生产域名对齐', async () => {
+  // 1. 验证 OpfsDurableFilePort.openReader 按块顺序流式读取且关闭后拒绝读取
+  const mockOpfs = createMockOpfsStorage()
+  const port = createOpfsDurableFilePort({
+    rootDirectoryName: 'jingluo-stream-test',
+    storageManager: mockOpfs,
+    locks: null,
+    chunkBytes: 16 * 1024,
+  })
+  const payload = new Uint8Array(40 * 1024)
+  for (let i = 0; i < payload.byteLength; i += 1) payload[i] = i & 0xff
+  await port.writeAtomic('backups/stream-set.bin', payload)
+
+  const reader = await port.openReader('backups/stream-set.bin')
+  assert.equal(reader.size, payload.byteLength)
+  const chunks = []
+  for (;;) {
+    const part = await reader.read(9 * 1024)
+    if (part.byteLength === 0) break
+    chunks.push(part)
+  }
+  assert.ok(chunks.length >= 5, '应按给定 maxBytes 分多块顺序读取')
+  const reassembled = new Uint8Array(chunks.reduce((sum, c) => sum + c.byteLength, 0))
+  let offset = 0
+  for (const c of chunks) {
+    reassembled.set(c, offset)
+    offset += c.byteLength
+  }
+  assert.deepEqual(reassembled, payload)
+  await reader.close()
+  await assert.rejects(() => reader.read(1024), /reader already closed/)
+
+  // 2. 验证超过 16 MiB 的旧版备份三件套在 Web 端走 readRange 区间零拷贝读取（不整份加载进 JS 堆）
+  const setId = 'b-20261214T100000000Z'
+  const fakeLargeSize = 24 * 1024 * 1024
+  let fullReadTriggered = false
+  const manifestBytes = new TextEncoder().encode(
+    JSON.stringify({ archiveBytes: fakeLargeSize }),
+  )
+  const controller = new AbortController()
+  const pickedSet = await pickWebLegacyBackupFiles({
+    signal: controller.signal,
+    pickFiles: async () => [
+      {
+        name: `${setId}.manifest.json`,
+        size: manifestBytes.byteLength,
+        slice: (s = 0, e = manifestBytes.byteLength) => ({
+          arrayBuffer: async () => manifestBytes.slice(s, e).buffer,
+        }),
+      },
+      {
+        name: `${setId}.zip`,
+        size: fakeLargeSize,
+        slice: (s = 0, e = fakeLargeSize) => ({
+          arrayBuffer: async () => {
+            if (e - s > 1024 * 1024) fullReadTriggered = true
+            const buf = new Uint8Array(e - s)
+            for (let i = 0; i < buf.length; i += 1) buf[i] = (s + i) & 0xff
+            return buf.buffer
+          },
+        }),
+      },
+    ],
+  })
+  assert.equal(pickedSet?.length, 2)
+  const zipItem = pickedSet?.find((item) => item.name.endsWith('.zip'))
+  assert.equal(zipItem?.bytes, undefined, '超大 ZIP 不得整份读入 bytes')
+  assert.equal(zipItem?.sizeBytes, fakeLargeSize)
+  assert.equal(typeof zipItem?.readRange, 'function')
+  const tailSlice = await zipItem.readRange(fakeLargeSize - 16, 16)
+  assert.equal(tailSlice?.byteLength, 16)
+  assert.equal(tailSlice?.[0], (fakeLargeSize - 16) & 0xff)
+  assert.equal(fullReadTriggered, false)
+  await zipItem.close?.()
+  assert.equal(await zipItem.readRange(0, 8), undefined)
+
+  // 3. 验证 Nginx 与 Caddy 生产反代配置已全面对齐正式网关 api.nekoai.com.cn，无遗留测试端口 18442
+  for (const rel of ['deploy/web/nginx.conf', 'deploy/web/Caddyfile']) {
+    const conf = readFileSync(new URL(`../../${rel}`, import.meta.url), 'utf8')
+    assert.match(conf, /https:\/\/api\.nekoai\.com\.cn/)
+    assert.doesNotMatch(conf, /test\.nekoai\.com\.cn|18442/)
+  }
+})

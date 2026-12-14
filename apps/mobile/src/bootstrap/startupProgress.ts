@@ -1,7 +1,7 @@
 type StartupMilestone = 'checking' | 'staging' | 'sealing' | 'migrating' | 'applying' | 'readback' | 'verifying' | 'preparing'
 
 export type StartupProgressStatus = Readonly<
-  { phase: StartupMilestone; processedBytes?: number; totalBytes?: number; processedItems?: number; totalItems?: number } |
+  { phase: StartupMilestone; processedBytes?: number; totalBytes?: number; processedItems?: number; totalItems?: number; unit?: 'sessions' | 'originals' } |
   { phase: 'spool'; processedBytes: number; totalBytes?: number } |
   { phase: 'transfer'; processedBytes: number; totalBytes: number }
 >
@@ -41,6 +41,8 @@ const STAGE_NEXT_TICKS: Record<StartupMilestone | 'spool', number> = {
   preparing: 0.99,
 }
 
+const READBACK_ORIGINALS_START = 0.87
+
 export const advanceStartupProgress = (
   previous: StartupProgressSnapshot,
   status: StartupProgressStatus,
@@ -51,18 +53,23 @@ export const advanceStartupProgress = (
     return {
       status,
       position: Math.max(previous.position, TRANSFER_START + (ratio ?? 0) * (MILESTONES.sealing - TRANSFER_START)),
-      active: ratio === undefined,
+      active: ratio === undefined || ratio >= 1,
     }
   }
-  const start = MILESTONES[status.phase]
+  const isReadbackOriginals = status.phase === 'readback' && 'unit' in status && status.unit === 'originals'
+  const start = isReadbackOriginals ? READBACK_ORIGINALS_START : MILESTONES[status.phase]
   const itemRatio = 'processedItems' in status ? startupProgressRatio(status.processedItems, status.totalItems) : undefined
   const ratio = startupProgressRatio(status.processedBytes, status.totalBytes) ?? itemRatio
   if (ratio !== undefined) {
-    const end = STAGE_NEXT_TICKS[status.phase]
+    const end =
+      status.phase === 'readback' && !isReadbackOriginals
+        ? READBACK_ORIGINALS_START
+        : STAGE_NEXT_TICKS[status.phase]
     return {
       status,
       position: Math.max(previous.position, start + ratio * (end - start)),
-      active: false,
+      // 当子阶段计数到顶（如 208/208）但尚未切换下一阶段时恢复流动指示，避免收尾工作期间界面看似假死。
+      active: ratio >= 1,
     }
   }
   // interrupted-commit recovery may read back, then re-enter apply; keep the fill but report the real work.

@@ -39,6 +39,7 @@ const RE_FILE = /^apk\/[A-Za-z0-9._-]+\.apk$/;
 const RE_RELEASED_AT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00$/;
 const VARIANTS = ['internal', 'standard'];
 const VARIANT_SOURCES = ['apk-manifest', 'sha256-allowlist'];
+const UPDATE_TIERS = ['normal', 'soft', 'forced'];
 
 function validate(data) {
   const errors = [];
@@ -51,6 +52,12 @@ function validate(data) {
     return { errors, warnings, records: [] };
   }
   if (typeof data.latest !== 'string' || !data.latest) E('缺少 latest（version 字符串）');
+  if (
+    data.minRequiredVersionCode !== undefined &&
+    (!Number.isInteger(data.minRequiredVersionCode) || data.minRequiredVersionCode <= 0)
+  ) {
+    E(`minRequiredVersionCode 必须是正整数: ${JSON.stringify(data.minRequiredVersionCode)}`);
+  }
   if (!Array.isArray(data.releases) || !data.releases.length) {
     E('releases 必须是非空数组');
     return { errors, warnings, records: [] };
@@ -116,6 +123,32 @@ function validate(data) {
 
     // breaking
     if (r.breaking !== undefined && typeof r.breaking !== 'boolean') E(`${at}: breaking 必须是布尔`);
+
+    // updateTier / updatePolicy（可选）
+    if (r.updateTier !== undefined && !UPDATE_TIERS.includes(r.updateTier)) {
+      E(`${at}: updateTier 只能是 ${UPDATE_TIERS.join('|')}: ${JSON.stringify(r.updateTier)}`);
+    }
+    if (r.updatePolicy !== undefined) {
+      if (!r.updatePolicy || typeof r.updatePolicy !== 'object' || Array.isArray(r.updatePolicy)) {
+        E(`${at}: updatePolicy 必须是对象`);
+      } else {
+        if (!UPDATE_TIERS.includes(r.updatePolicy.mode)) {
+          E(`${at}: updatePolicy.mode 只能是 ${UPDATE_TIERS.join('|')}: ${JSON.stringify(r.updatePolicy.mode)}`);
+        }
+        if (
+          r.updatePolicy.minSupportedVersionCode !== undefined &&
+          (!Number.isInteger(r.updatePolicy.minSupportedVersionCode) || r.updatePolicy.minSupportedVersionCode <= 0)
+        ) {
+          E(`${at}: updatePolicy.minSupportedVersionCode 必须是正整数`);
+        }
+        if (r.updatePolicy.reason !== undefined && typeof r.updatePolicy.reason !== 'string') {
+          E(`${at}: updatePolicy.reason 必须是字符串`);
+        }
+        if (r.updatePolicy.expiresAt !== undefined && (typeof r.updatePolicy.expiresAt !== 'string' || Number.isNaN(Date.parse(r.updatePolicy.expiresAt)))) {
+          E(`${at}: updatePolicy.expiresAt 必须是合法 ISO 时间`);
+        }
+      }
+    }
 
     // sha256（新增，可选）
     if (r.sha256 !== undefined && (typeof r.sha256 !== 'string' || !RE_SHA256.test(r.sha256))) {

@@ -7,7 +7,7 @@ import { createNodeSqliteDriver } from '../helpers/node-sqlite-driver.mjs'
 import { installTsResolve, loadTsModule } from '../helpers/dom-env.mjs'
 
 installTsResolve()
-const { readAndConsumeStagedLegacy } = await loadTsModule('apps/mobile/src/shell/adapters/legacyIdbNativeStage.ts')
+const { parseLegacyNativeStageReceipt, readAndConsumeStagedLegacy } = await loadTsModule('apps/mobile/src/shell/adapters/legacyIdbNativeStage.ts')
 const source = { dbName: 'fixture', locationId: 'synthetic', origin: 'https://localhost' }
 const { buildLegacyStagedReadHtml } = await loadTsModule('apps/mobile/src/shell/adapters/legacyIdbStagedWebView.ts')
 
@@ -154,4 +154,75 @@ test('real producer and consumer preserve a 9 MiB row, but roll back files and m
       assert.equal(released, true)
     } finally { await driver.close() }
   }
+})
+
+test('staged WebView allows explicit undefined object properties (2.0.2 selectedChildId) and surfaces receipt failure codes', async () => {
+  const indexedDB = new IDBFactory()
+  await new Promise((resolve, reject) => {
+    const request = indexedDB.open(source.dbName, 3)
+    request.onupgradeneeded = () => {
+      request.result.createObjectStore('sessions', { keyPath: 'id' }).add({
+        id: 's-undef',
+        title: '2.0.2 import',
+        createdAt: 1,
+        updatedAt: 2,
+        pinnedAt: undefined,
+        rootMessageId: 'm1',
+        messages: [
+          { id: 'm1', role: 'user', content: 'hi', createdAt: 1, parentId: null, selectedChildId: 'm2', files: [] },
+          { id: 'm2', role: 'assistant', createdAt: 2, parentId: 'm1', selectedChildId: undefined, status: 'done', blocks: [{ type: 'text', text: 'ok' }] },
+        ],
+      })
+      request.result.createObjectStore('files', { keyPath: 'id' })
+    }
+    request.onerror = () => reject(request.error)
+    request.onsuccess = () => { request.result.close(); resolve() }
+  })
+
+  const frames = []
+  await runInNewContext(buildLegacyStagedReadHtml(source.dbName).match(/<script>([\s\S]*?)<\/script>/u)[1], {
+    Object, Array, Blob, TextEncoder, btoa, ArrayBuffer, Uint8Array,
+    window: {
+      indexedDB,
+      localStorage: { length: 0 },
+      ReactNativeWebView: { postMessage: text => frames.push(JSON.parse(text)) },
+    },
+  })
+  const final = frames.at(-1)
+  assert.equal(final.ok, true)
+  assert.equal(final.final, true)
+
+  const arrayUndefFactory = new IDBFactory()
+  await new Promise((resolve, reject) => {
+    const request = arrayUndefFactory.open(source.dbName, 3)
+    request.onupgradeneeded = () => {
+      request.result.createObjectStore('sessions', { keyPath: 'id' }).add({
+        id: 's-arr-undef',
+        messages: [{ id: 'm1', tags: [undefined] }],
+      })
+    }
+    request.onerror = () => reject(request.error)
+    request.onsuccess = () => { request.result.close(); resolve() }
+  })
+  const errFrames = []
+  await runInNewContext(buildLegacyStagedReadHtml(source.dbName).match(/<script>([\s\S]*?)<\/script>/u)[1], {
+    Object, Array, Blob, TextEncoder, btoa, ArrayBuffer, Uint8Array,
+    window: {
+      indexedDB: arrayUndefFactory,
+      localStorage: { length: 0 },
+      ReactNativeWebView: { postMessage: text => errFrames.push(JSON.parse(text)) },
+    },
+  })
+  assert.equal(errFrames.at(-1).ok, false)
+  assert.equal(errFrames.at(-1).code, 'read-failed')
+  assert.equal(errFrames.at(-1).detail, 'untransmittable-value')
+
+  assert.throws(
+    () => parseLegacyNativeStageReceipt(JSON.stringify({ ok: false, code: 'page-error', detail: 'bad' })),
+    /Invalid legacy staging receipt \(page-error\)/u,
+  )
+  assert.throws(
+    () => parseLegacyNativeStageReceipt(JSON.stringify({ ok: true, messages: [JSON.stringify({ ok: false, code: 'read-failed' })] })),
+    /Invalid legacy staging receipt \(page:read-failed\)/u,
+  )
 })

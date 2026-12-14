@@ -574,7 +574,7 @@ const hydrateOnce = (port: SettingsPreferencePort, themePersistence: ThemePersis
           if (themePersistence === 'native-store') {
             dispatchSettings({ type: 'setUiTheme', uiTheme: uiThemeRaw })
           } else {
-            if (useKernelSettings.getState().uiTheme === 'classic') {
+            if (useKernelSettings.getState().uiTheme === 'liquid-glass') {
               dispatchSettings({ type: 'setUiTheme', uiTheme: uiThemeRaw })
             }
             eraseWebUiTheme = true

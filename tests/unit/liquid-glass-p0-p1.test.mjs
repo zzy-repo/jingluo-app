@@ -164,12 +164,8 @@ test('源码门禁：原生 AGSL 重入保护、ui-native 零原生依赖、三�
   assert.match(drawerSource, /stickySectionHeadersEnabled=\{false\}/, '侧边栏分组标题随列表自然滚入渐进模糊带，杜绝“今天”与会话行重叠')
 
   const buttonSource = await readFile(path.join(ROOT, 'packages/ui-native/src/components/Button.tsx'), 'utf8')
-  const switchSource = await readFile(path.join(ROOT, 'packages/ui-native/src/components/ChatModeSwitch.tsx'), 'utf8')
   assert.match(buttonSource, /Animated\.createAnimatedComponent\(Pressable\)/)
   assert.match(buttonSource, /props\.style/)
-  assert.match(switchSource, /onLayout=/)
-  assert.match(switchSource, /withSpring\(activeRect\.x/)
-  assert.match(switchSource, /withSpring\(activeRect\.width/)
 
   assert.match(kotlinLensSource, /smoothRoundBoxSdf/, 'AGSL 透镜必须采用 C1 平滑 SDF 消除 45° 对角折痕与灰色条纹')
   assert.match(kotlinLensSource, /uDarkMode/, 'AGSL 透镜必须支持深浅色自适应菲涅尔边缘')
@@ -181,8 +177,6 @@ test('源码门禁：原生 AGSL 重入保护、ui-native 零原生依赖、三�
     'utf8',
   )
   assert.match(kotlinRegistrySource, /ValueAnimator/, '主窗口背景 GPU 模糊必须支持平滑插值过渡动画')
-
-  assert.match(switchSource, /4 \* p \* \(1 - p\)/, '水滴滑块必须采用中点峰值速度钟形拉伸曲线')
 
   const mainLayoutSource = await readFile(
     path.join(ROOT, 'apps/mobile/app/(main)/_layout.tsx'),
@@ -453,7 +447,6 @@ test('全端控件扁平化液态玻璃边缘折射统一 + 去蓝化纯中性�
     modelsSrc,
     walletSrc,
     authPartsSrc,
-    modeSwitchSrc,
   ] = await Promise.all([
     readFile(path.join(ROOT, 'apps/mobile/src/shell/adapters/glassSurfaceAdapter.tsx'), 'utf8'),
     readFile(
@@ -472,7 +465,6 @@ test('全端控件扁平化液态玻璃边缘折射统一 + 去蓝化纯中性�
     readFile(path.join(ROOT, 'apps/mobile/src/presentation/models/ModelsScreen.tsx'), 'utf8'),
     readFile(path.join(ROOT, 'apps/mobile/src/presentation/wallet/WalletScreen.tsx'), 'utf8'),
     readFile(path.join(ROOT, 'apps/mobile/src/presentation/accounts/AuthGateParts.tsx'), 'utf8'),
-    readFile(path.join(ROOT, 'packages/ui-native/src/components/ChatModeSwitch.tsx'), 'utf8'),
   ])
 
   assert.doesNotMatch(
@@ -495,7 +487,6 @@ test('全端控件扁平化液态玻璃边缘折射统一 + 去蓝化纯中性�
     ['ChatComposer.tsx', composerSrc],
     ['ComposerModelPicker.tsx', pickerSrc],
     ['AuthGateParts.tsx', authPartsSrc],
-    ['ChatModeSwitch.tsx', modeSwitchSrc],
   ]
   for (const [name, content] of pureLiquidFiles) {
     assert.doesNotMatch(
@@ -542,7 +533,8 @@ test('P0 回归 2：字号与背景滑动条复刻 Liquid Glass RangeSlider 宽�
   assert.match(settingsSrc, /1 - 0\.44 \* pc/, 'ReadingSizePanel 必须实现 RangeSlider 两端内缩钳制，杜绝 0% / 100% 胶囊悬出轨道')
   assert.match(settingsSrc, /frostPillAnimStyle/, 'ReadingSizePanel 常态白霜胶囊按住时必须平滑消融为清透折射透镜')
   assert.match(chatSettingsSrc, /SHEET_LENS_W/, 'ChatSettingsSheet SettingsSlider 必须同步支持液态玻璃宽透镜滑块')
-  assert.match(chatSettingsSrc, /<GestureHandlerRootView\s+style=\{styles\.gestureRoot\}>/, 'ChatSettingsSheet 独立 RNModal 窗口内必须包裹 GestureHandlerRootView 否则 Android 无法派发原生滑块手势')
+  assert.doesNotMatch(chatSettingsSrc, /<RNModal\b|<GestureHandlerRootView\b/, 'ChatSettingsSheet 必须作为同窗浮层复用根级 GestureHandlerRootView，避免 RNModal 窗口销毁焦点阻塞')
+  assert.match(chatSettingsSrc, /useGlassRouteBackdropEffect\(props\.visible\)/, 'ChatSettingsSheet 背景模糊必须绑定 props.visible 与退场动画并行解除')
   assert.match(chatSettingsSrc, /Gesture\.Pan\(\)[\s\S]{0,200}\.activeOffsetX\(\[-3,\s*3\]\)[\s\S]{0,80}\.failOffsetY\(\[-10,\s*10\]\)/, 'SettingsSlider 必须使用原生 UI 线程 Gesture.Pan 解决 Android ACTION_DOWN 不绑定导致滑不动的问题')
   assert.match(chatSettingsSrc, /1 - 0\.44 \* pc/, 'SettingsSlider 必须实现 RangeSlider 两端内缩钳制，解决 0 px 白色胶囊向左溢出轨道边缘')
 })
@@ -742,4 +734,20 @@ test('P0 回归 7：Android 原生透镜/目标层实现 ReactPointerEventsView 
     assert.match(src, /const SELECTION_ENTER_ID = testId\('chat', 'siderSelectionEnter'\)/, `${name} 必须暴露 siderSelectionEnter testID`)
     assert.match(src, /onPress=\{\(\) => \{ flushActiveRename\(\); props\.onEnterSelection\(\) \}\}/, `${name} 点击「选择」时必须先冲刷在途改名再进入多选模式`)
   }
+})
+
+test('P0 回归 8：本轮消耗额度弹窗原生下滑使用 GestureHandlerRootView + UI 线程 GestureDetector/Reanimated 驱动', async () => {
+  const usageSrc = await readFile(
+    path.join(ROOT, 'apps/mobile/src/presentation/chat/MessageTokenUsageEntry.tsx'),
+    'utf8',
+  )
+  assert.match(usageSrc, /<GestureHandlerRootView\b/, 'Modal 内部必须包入 GestureHandlerRootView 确保 Android 原生手势可用')
+  assert.match(usageSrc, /Gesture\.Simultaneous\(contentPan,\s*nativeScroll\)/, '内容下滑手势必须与 Gesture.Native() 协同避免与 ScrollView 互相拉扯')
+  assert.match(
+    usageSrc,
+    /<GestureDetector gesture=\{contentGesture\}>\{\s*scrollNode\s*\}<\/GestureDetector>/,
+    '内容区 GestureDetector 必须直接包裹 ScrollView（scrollNode），不得再隔 View 导致 Android ScrollView 无法滑动',
+  )
+  assert.match(usageSrc, /useAnimatedStyle\(\(\)\s*=>\s*\{\s*'worklet'/, '面板位移必须走 UI 线程 Reanimated worklet')
+  assert.doesNotMatch(usageSrc, /\bPanResponder\.create\b|import\b[^\n]*\bPanResponder\b/, '原生弹窗下滑不得回退 JS 线程 PanResponder 导致慢滑掉帧')
 })

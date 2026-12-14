@@ -544,6 +544,7 @@ export function RootModalGlassProvider(props: { readonly children: ReactNode }):
   const adapter = useMemo<GlassHostAdapter>(
     () => ({
       acquireModalBackdropBlur: acquireSharedModalBackdropBlur,
+      acquireRouteBackdropBlur: acquireChatRouteBackdropBlur,
       renderAmbientBackdrop: renderAmbientBackdropNode,
       renderControlSheen: renderControlSheenNode,
       renderBackdropLayer: (params) => (isDomHost() && !params.reducedMotion ? renderDomBackdropGlass(params) : null),
@@ -708,6 +709,7 @@ export function DrawerGlassViewport(props: DrawerGlassViewportProps): ReactNode 
 
 export interface ChatGlassViewportProps {
   readonly backgroundColor: string
+  readonly edgeFadeColor?: string
   readonly backdrop?: ReactNode
   readonly header?: ReactNode
   readonly topNotice?: ReactNode
@@ -827,10 +829,14 @@ export function ChatGlassViewport(props: ChatGlassViewportProps): ReactNode {
     </GlassProvider>
   )
 
+  const resolvedEdgeFadeColor =
+    props.backdrop != null ? 'transparent' : (props.edgeFadeColor ?? 'transparent')
+
   const edgeDissolvingMessagesNode =
     NativeTargetView !== null ? (
       <NativeTargetView
         targetId="chat-messages"
+        edgeFadeColor={resolvedEdgeFadeColor}
         topFadeClearDp={topFadeClearDp}
         topFadeEndDp={topBlurBandHeight}
         bottomFadeStartDp={bottomBlurBandHeight}

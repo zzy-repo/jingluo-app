@@ -39,7 +39,7 @@ import type { LegacyBackupDirPort, LegacyBackupFileEntry } from './legacyBackupA
  * 参数顺序与 Kotlin 一致：`filesDir` 在前。返回值允许 `undefined` / `null`（原生读不到时）。
  */
 export const LEGACY_BACKUP_READ_CHUNK_BYTES = 4 * 1024 * 1024
-export const LEGACY_BACKUP_MAX_CHUNKED_READ_BYTES = 512 * 1024 * 1024
+export const LEGACY_BACKUP_MAX_CHUNKED_READ_BYTES = 1536 * 1024 * 1024
 
 export type LegacyBackupNativeBridge = {
   /** App 的 `filesDir` 绝对路径（旧壳 `context.filesDir`）。**不是** `backups` 目录本身。 */
@@ -123,7 +123,7 @@ export const createNativeLegacyBackupDirPort = (
     return entries
   }
 
-  return {
+  const port: LegacyBackupDirPort = {
     list: readEntries,
     async read(name) {
       const direct = toBytes(await bridge.read(bridge.filesDir, name))
@@ -158,6 +158,20 @@ export const createNativeLegacyBackupDirPort = (
       return merged
     },
   }
+  if (typeof bridge.readChunk === 'function') {
+    const readChunk = bridge.readChunk.bind(bridge)
+    Object.defineProperty(port, 'readRange', {
+      enumerable: false,
+      value: async (name: string, offset: number, length: number): Promise<Uint8Array | undefined> => {
+        if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 || length < 0) {
+          return undefined
+        }
+        if (length === 0) return new Uint8Array(0)
+        return toBytes(await readChunk(bridge.filesDir, name, offset, length))
+      },
+    })
+  }
+  return port
 }
 
 /**
@@ -186,5 +200,6 @@ export const createNativeLegacyBackupDirPortWithDigests = (
       return withDigests
     },
     read: (name) => base.read(name),
+    ...(base.readRange === undefined ? {} : { readRange: base.readRange }),
   }
 }

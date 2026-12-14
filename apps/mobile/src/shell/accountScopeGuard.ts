@@ -836,6 +836,13 @@ export const requireAccountScopeStorage = <T>(built: T | null | undefined, detai
  */
 export type ScopeOwnershipLookupPort = {
   claim(input: { readonly kind: string; readonly objectId: string; readonly scopeId: string; readonly at: number }): Promise<unknown>
+  claimBatch?(input: {
+    readonly kind: string
+    readonly objectIds: readonly string[]
+    readonly scopeId: string
+    readonly at: number
+    readonly ignoreConflicts?: boolean
+  }): Promise<void>
   ownerOf(kind: string, objectId: string): Promise<string | null>
   ownersOf(kind: string, objectIds: readonly string[]): Promise<ReadonlyMap<string, string>>
 }
@@ -849,7 +856,9 @@ export type ScopedSessionStoreLike = {
   searchHistory?(query: string, limit?: number, offset?: number): Promise<unknown>
   loadInterruptedReplySessionIds?(): Promise<readonly string[]>
   loadSession(id: string): Promise<{ readonly id: string } | null | undefined>
+  loadSessionsBatch?(ids: readonly string[]): Promise<ReadonlyMap<string, { readonly id: string }>>
   saveSession(session: { readonly id: string }, guard?: () => boolean): Promise<void>
+  saveSessionsBatch?(sessions: readonly { readonly id: string }[]): Promise<void>
   saveRoundChanges?(session: { readonly id: string }, replyId: string, previous?: { readonly id: string }, guard?: () => boolean): Promise<void>
   pinSession?(id: string, pinnedAt: number | undefined): Promise<void>
   updateSelectedChild?(sessionId: string, parentId: string | null, childId: string, activeTipId: string | null): Promise<void>
@@ -938,6 +947,10 @@ export const createScopedSessionStore = <T extends ScopedSessionStoreLike>(input
       loadInterruptedReplySessionIds: input.store.loadInterruptedReplySessionIds.bind(input.store),
     }),
     loadSession: async (id) => input.store.loadSession(id),
+    ...(typeof input.store.loadSessionsBatch === 'function' &&
+    (input.store as { __batchLoadOwner?: unknown }).__batchLoadOwner === input.store.loadSession
+      ? { loadSessionsBatch: (ids: readonly string[]) => input.store.loadSessionsBatch!(ids) }
+      : {}),
     ...(input.store.saveRoundChanges === undefined ? {} : {
       saveRoundChanges: input.store.saveRoundChanges.bind(input.store),
     }),
@@ -973,8 +986,42 @@ export const createScopedSessionStore = <T extends ScopedSessionStoreLike>(input
         }
       }
     },
+    ...(typeof input.store.saveSessionsBatch === 'function' &&
+    (input.store as { __batchSaveOwner?: unknown }).__batchSaveOwner === input.store.saveSession
+      ? {
+          saveSessionsBatch: async (sessions: readonly { readonly id: string }[]) => {
+            if (sessions.length === 0) return
+            await input.store.saveSessionsBatch!(sessions)
+            const scopeId = activeScope()
+            const timestamp = now()
+            if (typeof input.ownership.claimBatch === 'function') {
+              await input.ownership.claimBatch({
+                kind,
+                objectIds: sessions.map((s) => s.id),
+                scopeId,
+                at: timestamp,
+                ignoreConflicts: true,
+              })
+            } else {
+              for (const session of sessions) {
+                try {
+                  await input.ownership.claim({ kind, objectId: session.id, scopeId, at: timestamp })
+                } catch (error) {
+                  if (!isClaimConflict(error)) throw error
+                }
+              }
+            }
+          },
+        }
+      : {}),
     renameSession: async (id, title) => input.store.renameSession(id, title),
     deleteSession: async (id) => input.store.deleteSession(id),
+  }
+  if (typeof wrapped.loadSessionsBatch === 'function') {
+    Object.defineProperty(wrapped, '__batchLoadOwner', { value: wrapped.loadSession, enumerable: false })
+  }
+  if (typeof wrapped.saveSessionsBatch === 'function') {
+    Object.defineProperty(wrapped, '__batchSaveOwner', { value: wrapped.saveSession, enumerable: false })
   }
   return wrapped as unknown as T
 }

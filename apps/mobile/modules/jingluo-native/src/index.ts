@@ -25,6 +25,10 @@ export {
 } from './LiquidGlassNativeViews.js'
 export type {
   JingluoAppUpdateHandle,
+  JingluoBackupArchiveHandle,
+  JingluoBackupArchiveKeySpec,
+  JingluoBackupArchiveVerifyEntry,
+  JingluoBackupArchiveVerifyOutcome,
   JingluoCheckoutHandle,
   JingluoDeviceIdentityHandle,
   JingluoLegacyIdbHandle,

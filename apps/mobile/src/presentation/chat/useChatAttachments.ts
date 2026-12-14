@@ -122,6 +122,12 @@ export const useChatAttachments = (input: UseChatAttachmentsInput): ChatAttachme
           isImage: true,
         },
       })
+      // 选图完成后在后台静默触发受管网关 CAS 预上传，用户编辑完问题点发送时即可 0ms 复用 cas:// 引用
+      void ports?.preuploadResponsesImageCas?.({
+        sha256,
+        mimeType: prepared.mimeType,
+        bytes: prepared.bytes,
+      }).catch(() => undefined)
       return { text: '' }
     } catch (error) {
       const reason = error instanceof PickedImageError ? error.reason : 'corrupt'

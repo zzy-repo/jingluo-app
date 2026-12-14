@@ -9,8 +9,11 @@
 //   6. m-acc-3：Kotlin filesDir.usableSpace 兜底防磁盘余量误拒 + StartupProgress 会话级细粒度写入/读回进度展示。
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { runInNewContext } from 'node:vm'
 
@@ -265,6 +268,69 @@ test('m-speed-2：prepareOversizeLegacyStartup 使用有界缓存落盘临时库
   assert.ok(executedSql.includes('PRAGMA cache_size = -2048'))
   assert.ok(deletedDbs.filter((n) => n === 'legacy-staged-startup.db').length >= 2, '打开前清理残骸 + 关闭后立即删除临时库')
   assert.equal(prepared.recordCount, 1)
+
+  // 真实落盘 SQLite 文件回归：严禁在临时库打开期间触发 deleteTempDatabase（否则 POSIX unlink 会直接引发 SQLITE_IOERR_FSTAT / disk I/O error）
+  const tempDir = mkdtempSync(path.join(tmpdir(), 'jingluo-startup-tempdb-'))
+  const tempDbPath = path.join(tempDir, 'legacy-staged-startup.db')
+  let isTempDbOpen = false
+  let deletedWhileOpen = 0
+  const diskFiles = createMemoryDurablePort().port
+  try {
+    const diskPrepared = await startupAudit.prepareOversizeLegacyStartup(
+      {
+        open: async () =>
+          JSON.stringify({
+            ok: true,
+            stageHandle,
+            stageDigest: sha256HexNode(Buffer.from(wire)),
+            batches: frames.length,
+            bytes: Buffer.byteLength(wire),
+            stageProtocol: 'units-v1',
+            messages: [],
+          }),
+        pull: async (_h, seq) => frames[seq],
+        release: async () => true,
+      },
+      { dbName: 'chat-demo', origin: ORIGIN, locationId: 'app-webview-default' },
+      {
+        ...diskFiles,
+        openNewWriter: async (p) => ({
+          write: async (b) => diskFiles.writeBytes(p, b),
+          close: async () => {},
+          discard: async () => diskFiles.remove(p),
+        }),
+        hashFile: async (p) => {
+          const b = await diskFiles.readBytes(p)
+          return { byteLength: b.byteLength, sha256: sha256HexNode(b) }
+        },
+      },
+      undefined,
+      undefined,
+      {
+        openDriver: async () => {
+          isTempDbOpen = true
+          const d = createNodeSqliteDriver(new DatabaseSync(tempDbPath))
+          return {
+            ...d,
+            close: async () => {
+              await d.close()
+              isTempDbOpen = false
+            },
+          }
+        },
+        deleteTempDatabase: async () => {
+          if (isTempDbOpen) deletedWhileOpen += 1
+          rmSync(tempDbPath, { force: true })
+        },
+      },
+    )
+    assert.equal(deletedWhileOpen, 0, '严禁在临时 SQLite 库仍处于打开状态时调用 deleteTempDatabase')
+    assert.equal(isTempDbOpen, false, '退出前必须先关闭临时库句柄')
+    assert.equal(existsSync(tempDbPath), false, '关库后磁盘临时库文件应已被彻底清理')
+    assert.equal(diskPrepared.recordCount, 1)
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true })
+  }
 })
 
 test('m-speed-3：原生 C++ SHA-256 在迁移前即激活，且空目标库跳过全会话预哈希与冗余存在性 SELECT/DELETE', async (t) => {

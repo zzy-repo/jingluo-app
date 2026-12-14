@@ -1,5 +1,7 @@
 /** Local-only Responses image policy, CAS reference cache, and wire encoding. No picker URI or provider ID is replayable. */
 import type { AttachmentPorts } from '@jingluo/core/assets'
+import { sha256Hex } from '@jingluo/infrastructure/crypto/sha256'
+import { gzipBytesOrNull } from '../../infrastructure/gzipBytes.js'
 
 export const MAX_RESPONSES_IMAGE_BYTES = 20 * 1024 ** 2
 export const MAX_RESPONSES_ROUND_IMAGE_BYTES = 30 * 1024 ** 2
@@ -7,7 +9,10 @@ export const MAX_RESPONSES_IMAGE_EDGE = 2048
 export const MAX_RESPONSES_IMAGE_COMPACT_BYTES = 512 * 1024
 export const RESPONSES_IMAGE_COMPRESS_QUALITY = 0.82
 export const ATTACHMENT_CAS_MAX_ENTRIES = 64
-export const ATTACHMENT_CAS_TTL_MS = 2 * 60 * 60 * 1000
+export const ATTACHMENT_CAS_DEFAULT_SERVER_TTL_SEC = 7200
+export const ATTACHMENT_CAS_SAFETY_MARGIN_MS = 10 * 60 * 1000
+/** 预留 15 分钟安全提前量（服务端 Redis 默认 2h TTL），避免边界时刻命中刚过期的 CAS 引用。 */
+export const ATTACHMENT_CAS_TTL_MS = 105 * 60 * 1000
 export const DEFAULT_ATTACHMENT_CAS_MIN_BYTES = 16 * 1024
 export const RESPONSES_IMAGE_UNSUPPORTED = '当前渠道不支持发送图片，请移除图片后再发'
 export const RESPONSES_IMAGE_MISSING = '图片原件不可用，请移除该图片或重新选择原件'
@@ -25,7 +30,13 @@ export const supportsResponsesImages = (endpoint: {
   // a claim that a proxy recognizes any model purely because of its name.
   try {
     const url = new URL(endpoint.baseUrl ?? '')
-    if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) return false
+    const isManagedLoopbackHttp =
+      url.protocol === 'http:' &&
+      endpoint.managed === true &&
+      ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+    if ((url.protocol !== 'https:' && !isManagedLoopbackHttp) || url.username || url.password || url.search || url.hash) {
+      return false
+    }
     const model = endpoint.model?.trim() ?? ''
     if (model === '') return false
     if (endpoint.vision === true) return true
@@ -198,39 +209,74 @@ export type AttachmentCasEntry = {
   readonly size: number
   readonly casRef?: string
   readonly uploadedAt: number
+  readonly expiresAt?: number
 }
 
 export type AttachmentCasCache = {
   get(accountScope: string, sha256: string): AttachmentCasEntry | undefined
   set(accountScope: string, entry: Omit<AttachmentCasEntry, 'uploadedAt'> & { readonly uploadedAt?: number }): AttachmentCasEntry
   has(accountScope: string, sha256: string): boolean
+  delete(accountScope: string, sha256: string): boolean
   deleteScope(accountScope: string): number
+  deleteByAccount?(accountId: string): number
   clear(): void
   size(): number
 }
 
+export type PersistedAttachmentCasCache = AttachmentCasCache & {
+  hydrate(): Promise<void>
+  flush(): Promise<void>
+  deleteByAccount(accountId: string): number
+}
+
+/** 构造按「账号/scope + 网关 baseUrl」隔离的 CAS 分区键，切换账号或网关地址时天然不串用。 */
+export const casPartitionScope = (accountIdOrScope: string, baseUrl?: string): string => {
+  const acct = accountIdOrScope.trim()
+  if (acct === '') return ''
+  const normalizedBase = (baseUrl ?? '').trim().replace(/\/+$/, '')
+  return normalizedBase === '' ? acct : `${acct}\u0001${normalizedBase}`
+}
+
+/** 依据网关返回的 expires_in（秒，默认 7200s）计算本地安全过期时间戳（毫秒），预留提前量避免撞边界 409。 */
+export const computeCasExpiresAt = (nowMs: number, expiresInSec?: number): number => {
+  if (typeof expiresInSec === 'number' && Number.isFinite(expiresInSec) && expiresInSec > 0) {
+    const ttlMs = Math.floor(expiresInSec * 1000)
+    const margin = Math.min(ATTACHMENT_CAS_SAFETY_MARGIN_MS, Math.floor(ttlMs * 0.25))
+    return nowMs + Math.max(1_000, ttlMs - margin)
+  }
+  return nowMs + ATTACHMENT_CAS_TTL_MS
+}
+
+const isCasEntryExpired = (entry: AttachmentCasEntry, at: number, fallbackTtlMs: number): boolean =>
+  entry.expiresAt !== undefined ? at >= entry.expiresAt : at - entry.uploadedAt >= fallbackTtlMs
+
 /**
- * 进程内附件 CAS 引用 LRU 登记表（键 `${accountScope}:${sha256}`，TTL 2 小时，上限 64 项）。
+ * 进程内附件 CAS 引用 LRU 登记表（键 `${accountScope}:${sha256}`，支持显式 `expiresAt` 与默认 TTL）。
  * 面向内置网关的多轮对话中，已上传过的图片与大文档在后续追问轮次可复用摘要元数据，避免重复传数兆 Base64。
  */
 export const createAttachmentCasCache = (options: {
   readonly maxEntries?: number
   readonly ttlMs?: number
   readonly now?: () => number
-} = {}): AttachmentCasCache => {
+  readonly entriesMap?: Map<string, AttachmentCasEntry>
+  readonly onMutate?: () => void
+} = {}): AttachmentCasCache & { deleteByAccount(accountId: string): number } => {
   const maxEntries = Math.max(1, Math.floor(options.maxEntries ?? ATTACHMENT_CAS_MAX_ENTRIES))
   const ttlMs = Math.max(1, Math.floor(options.ttlMs ?? ATTACHMENT_CAS_TTL_MS))
   const now = options.now ?? Date.now
-  const entries = new Map<string, AttachmentCasEntry>()
+  const entries = options.entriesMap ?? new Map<string, AttachmentCasEntry>()
 
   const keyOf = (accountScope: string, sha256: string): string => `${accountScope}:${sha256.toLowerCase()}`
 
-  const pruneExpired = (at: number): void => {
+  const pruneExpired = (at: number): boolean => {
+    let changed = false
     for (const [key, entry] of entries) {
-      if (at - entry.uploadedAt >= ttlMs) {
+      if (isCasEntryExpired(entry, at, ttlMs)) {
         entries.delete(key)
+        changed = true
       }
     }
+    return changed
   }
 
   const get = (accountScope: string, sha256: string): AttachmentCasEntry | undefined => {
@@ -239,8 +285,9 @@ export const createAttachmentCasCache = (options: {
     const entry = entries.get(key)
     if (entry === undefined) return undefined
     const current = now()
-    if (current - entry.uploadedAt >= ttlMs) {
+    if (isCasEntryExpired(entry, current, ttlMs)) {
       entries.delete(key)
+      options.onMutate?.()
       return undefined
     }
     entries.delete(key)
@@ -262,6 +309,7 @@ export const createAttachmentCasCache = (options: {
         size: input.size,
         ...(input.casRef === undefined ? {} : { casRef: input.casRef }),
         uploadedAt: current,
+        ...(input.expiresAt === undefined ? {} : { expiresAt: input.expiresAt }),
       }
       if (entries.has(key)) {
         entries.delete(key)
@@ -273,9 +321,16 @@ export const createAttachmentCasCache = (options: {
         }
       }
       entries.set(key, stored)
+      options.onMutate?.()
       return stored
     },
     has: (accountScope, sha256) => get(accountScope, sha256) !== undefined,
+    delete: (accountScope, sha256) => {
+      if (accountScope.trim() === '' || sha256.trim() === '') return false
+      const deleted = entries.delete(keyOf(accountScope, sha256))
+      if (deleted) options.onMutate?.()
+      return deleted
+    },
     deleteScope: (accountScope) => {
       const prefix = `${accountScope}:`
       let removed = 0
@@ -285,13 +340,127 @@ export const createAttachmentCasCache = (options: {
           removed += 1
         }
       }
+      if (removed > 0) options.onMutate?.()
       return removed
     },
-    clear: () => entries.clear(),
+    deleteByAccount: (accountId) => {
+      const acct = accountId.trim()
+      if (acct === '') return 0
+      const legacyPrefix = `${acct}:`
+      const scopedPrefix = `${acct}\u0001`
+      let removed = 0
+      for (const key of entries.keys()) {
+        if (key.startsWith(legacyPrefix) || key.startsWith(scopedPrefix)) {
+          entries.delete(key)
+          removed += 1
+        }
+      }
+      if (removed > 0) options.onMutate?.()
+      return removed
+    },
+    clear: () => {
+      if (entries.size === 0) return
+      entries.clear()
+      options.onMutate?.()
+    },
     size: () => {
-      pruneExpired(now())
+      if (pruneExpired(now())) options.onMutate?.()
       return entries.size
     },
+  }
+}
+
+/** 持久化 CAS 有效期索引（仅保存摘要/过期时间戳，不存任何正文；单飞 hydrate + 串行写盘）。 */
+export const createPersistedAttachmentCasCache = (deps: {
+  readonly read: (key: string) => Promise<string | null>
+  readonly write: (key: string, value: string) => Promise<void>
+  readonly now?: () => number
+  readonly maxEntries?: number
+  readonly ttlMs?: number
+  readonly storageKey?: string
+}): PersistedAttachmentCasCache => {
+  const storageKey = deps.storageKey ?? 'jingluo.attachments.casIndex.v1'
+  const maxEntries = Math.max(1, Math.floor(deps.maxEntries ?? 256))
+  const ttlMs = Math.max(1, Math.floor(deps.ttlMs ?? ATTACHMENT_CAS_TTL_MS))
+  const now = deps.now ?? Date.now
+  const entries = new Map<string, AttachmentCasEntry>()
+  let hydratePromise: Promise<void> | null = null
+  let flushChain: Promise<void> = Promise.resolve()
+
+  const hydrate = (): Promise<void> => {
+    if (hydratePromise !== null) return hydratePromise
+    hydratePromise = (async () => {
+      try {
+        const raw = await deps.read(storageKey)
+        if (!raw) return
+        const parsed: unknown = JSON.parse(raw)
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return
+        const at = now()
+        for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+          if (!key || !value || typeof value !== 'object') continue
+          const rec = value as Partial<AttachmentCasEntry>
+          if (
+            typeof rec.sha256 === 'string' &&
+            (rec.kind === 'image' || rec.kind === 'document') &&
+            typeof rec.mimeType === 'string' &&
+            typeof rec.size === 'number' &&
+            typeof rec.uploadedAt === 'number' &&
+            typeof rec.casRef === 'string' &&
+            rec.casRef.trim().startsWith('cas://')
+          ) {
+            const candidate: AttachmentCasEntry = {
+              sha256: rec.sha256.toLowerCase(),
+              kind: rec.kind,
+              mimeType: rec.mimeType,
+              size: rec.size,
+              casRef: rec.casRef.trim(),
+              uploadedAt: rec.uploadedAt,
+              ...(typeof rec.expiresAt === 'number' && Number.isFinite(rec.expiresAt) ? { expiresAt: rec.expiresAt } : {}),
+            }
+            if (!isCasEntryExpired(candidate, at, ttlMs) && !entries.has(key)) {
+              entries.set(key, candidate)
+            }
+          }
+        }
+      } catch {
+        // 索引损坏不影响正常在线上传兜底
+      }
+    })()
+    return hydratePromise
+  }
+
+  const flush = (): Promise<void> => {
+    const next = flushChain.then(async () => {
+      await hydrate()
+      const at = now()
+      for (const [key, entry] of entries) {
+        if (isCasEntryExpired(entry, at, ttlMs)) entries.delete(key)
+      }
+      while (entries.size > maxEntries) {
+        const oldest = entries.keys().next().value
+        if (oldest === undefined) break
+        entries.delete(oldest)
+      }
+      await deps.write(storageKey, JSON.stringify(Object.fromEntries(entries))).catch(() => undefined)
+    })
+    flushChain = next.catch(() => undefined)
+    return next
+  }
+
+  const core = createAttachmentCasCache({
+    maxEntries,
+    ttlMs,
+    now,
+    entriesMap: entries,
+    onMutate: () => {
+      void flush()
+    },
+  })
+
+  return {
+    ...core,
+    hydrate,
+    flush,
   }
 }
 
@@ -309,6 +478,12 @@ export const lookupUploadedAttachmentCas = (
   cache: AttachmentCasCache = attachmentCasCache,
 ): AttachmentCasEntry | undefined => cache.get(accountScope, sha256)
 
+export const invalidateUploadedAttachmentCas = (
+  accountScope: string,
+  sha256: string,
+  cache: AttachmentCasCache = attachmentCasCache,
+): boolean => cache.delete(accountScope, sha256)
+
 export type BinaryGzipPayload = {
   readonly body: Uint8Array
   readonly compressed: boolean
@@ -316,37 +491,12 @@ export type BinaryGzipPayload = {
   readonly rawBytes: number
 }
 
-/** 将二进制或文本载荷优先压为 Gzip Uint8Array（宿主不支持 CompressionStream 时原样回退明文字节）。 */
+/** 将二进制或文本载荷优先压为 Gzip Uint8Array（Hermes 等无 CompressionStream 宿主自动回退纯 JS fflate；不可压缩载荷原样回退）。 */
 export const compressGzipPayload = async (input: Uint8Array | string): Promise<BinaryGzipPayload> => {
   const raw = typeof input === 'string' ? new TextEncoder().encode(input) : input
-  const StreamCtor = (globalThis as { CompressionStream?: typeof CompressionStream }).CompressionStream
-  if (typeof StreamCtor === 'function') {
-    try {
-      const cs = new StreamCtor('gzip')
-      const writer = cs.writable.getWriter()
-      const writePromise = writer.write(new Uint8Array(raw)).then(() => writer.close())
-      const reader = cs.readable.getReader()
-      const chunks: Uint8Array[] = []
-      let total = 0
-      for (;;) {
-        const { done, value } = await reader.read()
-        if (done) break
-        if (value !== undefined) {
-          chunks.push(value)
-          total += value.byteLength
-        }
-      }
-      await writePromise
-      const out = new Uint8Array(total)
-      let offset = 0
-      for (const chunk of chunks) {
-        out.set(chunk, offset)
-        offset += chunk.byteLength
-      }
-      return { body: out, compressed: true, contentEncoding: 'gzip', rawBytes: raw.byteLength }
-    } catch {
-      // 回退未压缩二进制载荷
-    }
+  const compressedOut = await gzipBytesOrNull(raw)
+  if (compressedOut !== null && compressedOut.byteLength < raw.byteLength) {
+    return { body: compressedOut, compressed: true, contentEncoding: 'gzip', rawBytes: raw.byteLength }
   }
   return { body: raw, compressed: false, rawBytes: raw.byteLength }
 }
@@ -424,13 +574,42 @@ export type UploadAttachmentCasInput = {
   readonly bytes: Uint8Array
   readonly kind: AttachmentCasKind
 }
-export type UploadAttachmentCas = (input: UploadAttachmentCasInput) => Promise<string | null>
+export type UploadAttachmentCasResult =
+  | string
+  | {
+      readonly casRef: string
+      readonly expiresInSec?: number
+    }
+export type UploadAttachmentCas = (input: UploadAttachmentCasInput) => Promise<UploadAttachmentCasResult | null>
 export type ReadResponsesImageOptions = {
   readonly accountScope?: string
   readonly reuseCas?: boolean
   readonly casCache?: AttachmentCasCache
   readonly uploadCas?: UploadAttachmentCas
   readonly casMinBytes?: number
+  readonly now?: () => number
+  readonly onUploadStart?: (size: number) => void
+  readonly onUploadDone?: (size: number) => void
+}
+
+export const normalizeCasUploadResult = (
+  result: UploadAttachmentCasResult | null | undefined,
+): { readonly casRef: string; readonly expiresInSec?: number } | null => {
+  if (typeof result === 'string') {
+    const trimmed = result.trim()
+    return trimmed.startsWith('cas://') ? { casRef: trimmed } : null
+  }
+  if (result && typeof result === 'object' && typeof result.casRef === 'string') {
+    const trimmed = result.casRef.trim()
+    if (!trimmed.startsWith('cas://')) return null
+    return {
+      casRef: trimmed,
+      ...(typeof result.expiresInSec === 'number' && Number.isFinite(result.expiresInSec) && result.expiresInSec > 0
+        ? { expiresInSec: result.expiresInSec }
+        : {}),
+    }
+  }
+  return null
 }
 
 const resolveDefaultCasMinBytes = (): number => {
@@ -459,11 +638,18 @@ export const readResponsesImage = async (
   }
   if (options?.reuseCas === true && options.accountScope !== undefined && options.accountScope.trim() !== '') {
     const casHit = (options.casCache ?? attachmentCasCache).get(options.accountScope, meta.sha256)
-    if (casHit !== undefined && casHit.mimeType === meta.mimeType && casHit.size === meta.size) {
+    // 仅当真正收到服务端成功响应并登记了非空 casRef 时才允许发 cas:// 引用，杜绝上传失败后次轮伪命中导致 invalid_image
+    if (
+      casHit !== undefined &&
+      casHit.mimeType === meta.mimeType &&
+      casHit.size === meta.size &&
+      typeof casHit.casRef === 'string' &&
+      casHit.casRef.trim() !== ''
+    ) {
       return {
         block: {
           type: 'input_image',
-          image_url: casHit.casRef ?? `cas://sha256/${meta.sha256}`,
+          image_url: casHit.casRef.trim(),
           detail: 'auto',
           sha256: meta.sha256,
           cas_reused: true,
@@ -487,15 +673,18 @@ export const readResponsesImage = async (
     options.uploadCas !== undefined &&
     bytes.length >= (options.casMinBytes ?? resolveDefaultCasMinBytes())
   ) {
-    const casRef = await options.uploadCas({
+    options.onUploadStart?.(bytes.length)
+    const rawResult = await options.uploadCas({
       sha256: meta.sha256,
       mimeType: meta.mimeType,
       size: bytes.length,
       bytes,
       kind: 'image',
     }).catch(() => null)
-    if (typeof casRef === 'string' && casRef.trim() !== '') {
-      const normalizedRef = casRef.trim()
+    options.onUploadDone?.(bytes.length)
+    const uploaded = normalizeCasUploadResult(rawResult)
+    if (uploaded !== null) {
+      const nowMs = (options.now ?? Date.now)()
       registerUploadedAttachmentCas(
         options.accountScope,
         {
@@ -503,14 +692,22 @@ export const readResponsesImage = async (
           mimeType: meta.mimeType,
           size: bytes.length,
           kind: 'image',
-          casRef: normalizedRef,
+          casRef: uploaded.casRef,
+          uploadedAt: nowMs,
+          expiresAt: computeCasExpiresAt(nowMs, uploaded.expiresInSec),
         },
         options.casCache,
       )
+      rememberCasSourcePayload(options.accountScope, {
+        sha256: meta.sha256,
+        mimeType: meta.mimeType,
+        kind: 'image',
+        bytes,
+      })
       return {
         block: {
           type: 'input_image',
-          image_url: normalizedRef,
+          image_url: uploaded.casRef,
           detail: 'auto',
           sha256: meta.sha256,
         },
@@ -531,4 +728,315 @@ export const readResponsesImage = async (
   }
   setCachedImageBlock(cacheKey, encoded)
   return encoded
+}
+
+type CasSourcePayload = {
+  readonly sha256: string
+  readonly mimeType: string
+  readonly kind: AttachmentCasKind
+  readonly bytes: Uint8Array
+  readonly text?: string
+}
+
+const RECENT_CAS_SOURCE_MAX_ITEMS = 32
+const RECENT_CAS_SOURCE_MAX_BYTES = 24 * 1024 * 1024
+const recentCasSources = new Map<string, CasSourcePayload>()
+let recentCasSourceBytes = 0
+
+export const rememberCasSourcePayload = (accountScope: string, item: CasSourcePayload): void => {
+  if (accountScope.trim() === '' || item.sha256.trim() === '' || item.bytes.byteLength > RECENT_CAS_SOURCE_MAX_BYTES) {
+    return
+  }
+  const key = `${accountScope}:${item.sha256.toLowerCase()}`
+  const existing = recentCasSources.get(key)
+  if (existing !== undefined) {
+    recentCasSourceBytes -= existing.bytes.byteLength
+    recentCasSources.delete(key)
+  }
+  while (
+    recentCasSources.size >= RECENT_CAS_SOURCE_MAX_ITEMS ||
+    recentCasSourceBytes + item.bytes.byteLength > RECENT_CAS_SOURCE_MAX_BYTES
+  ) {
+    const oldestKey = recentCasSources.keys().next().value
+    if (oldestKey === undefined) break
+    const oldest = recentCasSources.get(oldestKey)
+    if (oldest !== undefined) recentCasSourceBytes -= oldest.bytes.byteLength
+    recentCasSources.delete(oldestKey)
+  }
+  recentCasSources.set(key, { ...item, sha256: item.sha256.toLowerCase() })
+  recentCasSourceBytes += item.bytes.byteLength
+}
+
+export const lookupCasSourcePayload = (accountScope: string, sha256: string): CasSourcePayload | undefined =>
+  recentCasSources.get(`${accountScope}:${sha256.toLowerCase()}`)
+
+const utf8TextEncoder = new TextEncoder()
+const utf8TextDecoder = new TextDecoder()
+
+/**
+ * 将已完成上下文预算编排的长文档用户消息无损映射为服务端 text/plain CAS 引用（`cas://sha256/<hex>`）。
+ * 网关 `CASAttachmentService.ResolveBodyReferences` 会在收到请求后原地逐字节还原为同一字符串，模型输入 100% 不变。
+ */
+export const resolveDocumentTextCasContent = async (
+  content: string,
+  options?: {
+    readonly accountScope?: string
+    readonly reuseCas?: boolean
+    readonly casCache?: AttachmentCasCache
+    readonly uploadCas?: UploadAttachmentCas
+    readonly minChars?: number
+    readonly now?: () => number
+    readonly onUploadStart?: (size: number) => void
+    readonly onUploadDone?: (size: number) => void
+  },
+): Promise<string> => {
+  const minChars = options?.minChars ?? 4096
+  const scope = options?.accountScope?.trim() ?? ''
+  if (options?.reuseCas !== true || scope === '' || content.length < minChars) {
+    return content
+  }
+  const bytes = utf8TextEncoder.encode(content)
+  const sha = sha256Hex(bytes)
+  const mimeType = 'text/plain; charset=utf-8'
+  rememberCasSourcePayload(scope, { sha256: sha, mimeType, kind: 'document', bytes, text: content })
+
+  const cache = options.casCache ?? attachmentCasCache
+  const casHit = cache.get(scope, sha)
+  if (
+    casHit !== undefined &&
+    casHit.kind === 'document' &&
+    casHit.size === bytes.byteLength &&
+    typeof casHit.casRef === 'string' &&
+    casHit.casRef.trim().startsWith('cas://')
+  ) {
+    return casHit.casRef.trim()
+  }
+
+  if (options.uploadCas === undefined) {
+    return content
+  }
+  options.onUploadStart?.(bytes.byteLength)
+  const rawResult = await options.uploadCas({
+    sha256: sha,
+    mimeType: 'text/plain',
+    size: bytes.byteLength,
+    bytes,
+    kind: 'document',
+  }).catch(() => null)
+  options.onUploadDone?.(bytes.byteLength)
+  const uploaded = normalizeCasUploadResult(rawResult)
+  if (uploaded !== null) {
+    const nowMs = (options.now ?? Date.now)()
+    registerUploadedAttachmentCas(
+      scope,
+      {
+        sha256: sha,
+        mimeType,
+        size: bytes.byteLength,
+        kind: 'document',
+        casRef: uploaded.casRef,
+        uploadedAt: nowMs,
+        expiresAt: computeCasExpiresAt(nowMs, uploaded.expiresInSec),
+      },
+      cache,
+    )
+    return uploaded.casRef
+  }
+  return content
+}
+
+/** 解析网关 `HTTP 409 cas_miss` 响应中的缺失/过期 sha256 列表。 */
+export const extractCasMissHashes = (status: number | undefined, bodyText: string | undefined): readonly string[] => {
+  if (status !== 409 || typeof bodyText !== 'string' || bodyText.trim() === '') return []
+  try {
+    const parsed = JSON.parse(bodyText) as Record<string, unknown> | null
+    if (parsed === null || typeof parsed !== 'object') return []
+    const err = (parsed.error && typeof parsed.error === 'object' ? parsed.error : parsed) as Record<string, unknown>
+    const code = typeof err.code === 'string' ? err.code : typeof err.type === 'string' ? err.type : ''
+    if (code !== 'cas_miss') return []
+    const list = Array.isArray(err.missing_sha256) ? err.missing_sha256 : []
+    const seen = new Set<string>()
+    const out: string[] = []
+    for (const item of list) {
+      if (typeof item === 'string' && /^[a-f0-9]{64}$/i.test(item.trim())) {
+        const lower = item.trim().toLowerCase()
+        if (!seen.has(lower)) {
+          seen.add(lower)
+          out.push(lower)
+        }
+      }
+    }
+    return out
+  } catch {
+    return []
+  }
+}
+
+const replaceCasRefInJsonBody = (rawJson: string, sha256: string, inlineValue: string): string => {
+  const escaped = JSON.stringify(inlineValue)
+  return rawJson
+    .split(`"cas://sha256/${sha256}"`).join(escaped)
+    .split(`"cas://${sha256}"`).join(escaped)
+}
+
+export type CasRecoverableFetchInit = {
+  readonly method: string
+  readonly headers: Readonly<Record<string, string>>
+  readonly body: string
+  readonly signal?: AbortSignal
+}
+
+export type CasRecoverableFetchResponse = {
+  readonly ok: boolean
+  readonly status: number
+  readonly headers?: { get(name: string): string | null }
+  text: () => Promise<string>
+  readonly body: ReadableStream<Uint8Array> | null
+}
+
+export type CasRecoveryDiagnosticEvent = {
+  readonly status: number
+  readonly bodyLen: number
+  readonly missingCount: number
+  readonly sourceFound?: boolean
+  readonly outcome: 'no_missing_hashes' | 'aborted' | 'missing_source' | 'reupload_ok' | 'inline_fallback'
+}
+
+/**
+ * 为托管渠道的 `responsesFetch` 挂载 `409 cas_miss` 透明自愈（仅限单次恢复）：
+ * 当服务端 Redis 重启或 TTL 竞态导致 CAS 未命中时，自动驱逐本地缓存、重传原件（重传失败则无损退回内联原文/Base64）并重发请求。
+ */
+export const wrapFetchWithCasMissRecovery = <
+  TFetch extends (url: string, init: CasRecoverableFetchInit) => Promise<CasRecoverableFetchResponse>,
+>(
+  baseFetch: TFetch,
+  deps: {
+    readonly accountScope: string
+    readonly casCache?: AttachmentCasCache
+    readonly uploadCas?: UploadAttachmentCas
+    readonly imageReader?: LocalImageReader
+    readonly now?: () => number
+    readonly onRecoveryDiagnostic?: (detail: CasRecoveryDiagnosticEvent) => void
+  },
+): TFetch => {
+  const cache = deps.casCache ?? attachmentCasCache
+  const withReplayableErrorText = (
+    first: CasRecoverableFetchResponse,
+    rawErrorText: string,
+  ): CasRecoverableFetchResponse => ({
+    ...first,
+    ok: first.ok,
+    status: first.status,
+    ...(first.headers === undefined ? {} : { headers: first.headers }),
+    text: async () => rawErrorText,
+    body: null,
+  })
+  const wrapped = async (url: string, init: CasRecoverableFetchInit): Promise<CasRecoverableFetchResponse> => {
+    const first = await baseFetch(url, init)
+    if (first.status !== 409 || typeof init.body !== 'string' || !init.body.includes('cas://')) {
+      return first
+    }
+    const rawErrorText = await first.text().catch(() => '')
+    const missing = extractCasMissHashes(first.status, rawErrorText)
+    if (missing.length === 0) {
+      deps.onRecoveryDiagnostic?.({
+        status: first.status,
+        bodyLen: rawErrorText.length,
+        missingCount: 0,
+        outcome: 'no_missing_hashes',
+      })
+      return withReplayableErrorText(first, rawErrorText)
+    }
+    if (init.signal?.aborted) {
+      deps.onRecoveryDiagnostic?.({
+        status: first.status,
+        bodyLen: rawErrorText.length,
+        missingCount: missing.length,
+        outcome: 'aborted',
+      })
+      return withReplayableErrorText(first, rawErrorText)
+    }
+
+    let nextBody = init.body
+    let inlineFallbackCount = 0
+    for (const sha of missing) {
+      invalidateUploadedAttachmentCas(deps.accountScope, sha, cache)
+      let source = lookupCasSourcePayload(deps.accountScope, sha)
+      if (source === undefined && deps.imageReader !== undefined) {
+        const attId = `att:${sha}`
+        const meta = await deps.imageReader.readMeta(attId).catch(() => undefined)
+        const bytes = meta !== undefined ? await deps.imageReader.readOriginal(attId).catch(() => undefined) : undefined
+        if (meta !== undefined && bytes !== undefined && bytes.byteLength === meta.size) {
+          const detectedMime = imageMimeOf(bytes) ?? meta.mimeType
+          source = { sha256: sha, mimeType: detectedMime, kind: 'image', bytes }
+          rememberCasSourcePayload(deps.accountScope, source)
+        }
+      }
+      if (source === undefined) {
+        // 缺少本地原件无法恢复时原样交回 409，不伪造数据
+        deps.onRecoveryDiagnostic?.({
+          status: first.status,
+          bodyLen: rawErrorText.length,
+          missingCount: missing.length,
+          sourceFound: false,
+          outcome: 'missing_source',
+        })
+        return withReplayableErrorText(first, rawErrorText)
+      }
+
+      let rawReupload: UploadAttachmentCasResult | null = null
+      if (deps.uploadCas !== undefined) {
+        rawReupload = await deps.uploadCas({
+          sha256: sha,
+          mimeType: source.kind === 'document' ? 'text/plain' : source.mimeType,
+          size: source.bytes.byteLength,
+          bytes: source.bytes,
+          kind: source.kind,
+        }).catch(() => null)
+      }
+      const reuploaded = normalizeCasUploadResult(rawReupload)
+      if (reuploaded !== null) {
+        const nowMs = (deps.now ?? Date.now)()
+        registerUploadedAttachmentCas(
+          deps.accountScope,
+          {
+            sha256: sha,
+            mimeType: source.mimeType,
+            size: source.bytes.byteLength,
+            kind: source.kind,
+            casRef: reuploaded.casRef,
+            uploadedAt: nowMs,
+            expiresAt: computeCasExpiresAt(nowMs, reuploaded.expiresInSec),
+          },
+          cache,
+        )
+      } else {
+        inlineFallbackCount += 1
+        const inlineFallback = source.kind === 'document'
+          ? (source.text ?? utf8TextDecoder.decode(source.bytes))
+          : `data:${source.mimeType};base64,${encodeBase64(source.bytes)}`
+        nextBody = replaceCasRefInJsonBody(nextBody, sha, inlineFallback)
+      }
+    }
+
+    if (init.signal?.aborted) {
+      deps.onRecoveryDiagnostic?.({
+        status: first.status,
+        bodyLen: rawErrorText.length,
+        missingCount: missing.length,
+        sourceFound: true,
+        outcome: 'aborted',
+      })
+      throw new Error('Responses request aborted')
+    }
+    deps.onRecoveryDiagnostic?.({
+      status: first.status,
+      bodyLen: rawErrorText.length,
+      missingCount: missing.length,
+      sourceFound: true,
+      outcome: inlineFallbackCount > 0 ? 'inline_fallback' : 'reupload_ok',
+    })
+    return await baseFetch(url, { ...init, body: nextBody })
+  }
+  return wrapped as TFetch
 }

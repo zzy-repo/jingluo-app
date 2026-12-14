@@ -34,6 +34,9 @@ const scopeOf = (key: ContinuationKey): string =>
     .map((part) => encodeURIComponent(part))
     .join('\u0001')
 
+/** 服务端 Redis 增量续接默认 6h TTL，本地持久化恢复默认采用 5.5h 安全有效期。 */
+export const DEFAULT_CONTINUATION_MAX_AGE_MS = Math.floor(5.5 * 60 * 60 * 1000)
+
 /**
  * Responses 增量续接 SDK。
  *
@@ -215,9 +218,47 @@ export class ResponsesContinuationSdk {
     this.pendings.clear()
   }
 
-  /** 只读快照，给诊断与测试用。 */
+  /** 只读快照，给诊断与持久化对账用。 */
   inspect(key: ContinuationKey): ContinuationPoint | undefined {
     return this.points.get(scopeOf(key))
+  }
+
+  /**
+   * 从本地权威存储（如 SQLite）恢复有效期内的续接锚点。
+   * 后续 `prepare()` 仍会严格校验 `semanticsHash` 与 `nextInputHash`，历史哪怕差一个字也会安全回退全量。
+   */
+  hydrate(
+    key: ContinuationKey,
+    point: ContinuationPoint,
+    options?: { readonly maxAgeMs?: number; readonly now?: number },
+  ): boolean {
+    if (!this.config.enabled) return false
+    if (
+      typeof point?.responseId !== 'string' || point.responseId.trim() === '' ||
+      typeof point.semanticsHash !== 'string' || point.semanticsHash.trim() === '' ||
+      typeof point.nextInputHash !== 'string' || point.nextInputHash.trim() === '' ||
+      typeof point.committedAt !== 'number' || !Number.isFinite(point.committedAt)
+    ) {
+      return false
+    }
+    const now = options?.now ?? Date.now()
+    const maxAgeMs = options?.maxAgeMs ?? DEFAULT_CONTINUATION_MAX_AGE_MS
+    if (now - point.committedAt > maxAgeMs || point.committedAt > now + 60_000) {
+      return false
+    }
+    const scope = scopeOf(key)
+    const existing = this.points.get(scope)
+    if (existing !== undefined && existing.committedAt >= point.committedAt) {
+      return false
+    }
+    this.points.set(scope, {
+      responseId: point.responseId,
+      semanticsHash: point.semanticsHash,
+      nextInputHash: point.nextInputHash,
+      fullInputLength: typeof point.fullInputLength === 'number' ? point.fullInputLength : 0,
+      committedAt: point.committedAt,
+    })
+    return true
   }
 
   /** 当前持有的续接点数量。 */

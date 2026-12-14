@@ -1,4 +1,4 @@
-const DEFAULT_INTERVAL_MS = 32;
+const DEFAULT_INTERVAL_MS = 16;
 const DEFAULT_MAX_QUEUE_CHARS = 64 * 1024;
 const DEFAULT_MAX_CHARS_PER_TICK = 4096;
 const DEFAULT_MAX_BURST_CHARS_PER_TICK = 520;
@@ -377,7 +377,8 @@ export function createPresentationScheduler({
     }
     if (firstRelease) {
       firstRelease = false;
-      drain(Math.min(initialBatchChars, adaptiveStepFor(pending.length + deferredChars())));
+      // 首个非空流式分片到达时直接同步释放不超过 initialBatchChars (256) 的完整安全前缀，避免被 tier1Step=8 截断拖慢首字
+      drain(initialBatchChars);
     }
     schedule();
     return true;

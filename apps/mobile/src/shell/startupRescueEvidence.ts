@@ -8,7 +8,8 @@ const NATIVE_REASONS = [
 ] as const
 const NATIVE_BRIDGE_CODES = [
   'timeout', 'webview-unavailable', 'bridge-missing', 'page-error', 'load-failed', 'render-process-gone',
-  'batch-too-large', 'header-too-large', 'batch-count-cap', 'accumulated-cap', 'protocol', 'concurrent-read', 'bad-options',
+  'batch-too-large', 'header-too-large', 'batch-count-cap', 'accumulated-cap', 'insufficient-space',
+  'protocol', 'concurrent-read', 'bad-options',
   'native-threw', 'host-malformed-payload',
 ] as const
 export const allowLegacyNativeBridgeCode = (code: unknown) => allowed(NATIVE_BRIDGE_CODES, code)
@@ -49,10 +50,16 @@ export const sanitizeStartupRescueEvidence = (input: {
   }
   const nativeBridgeCode = allowLegacyNativeBridgeCode(input.nativeBridgeCode)
   const { observedBytes, limitBytes } = input
-  const sizeEvidence = (nativeBridgeCode === 'header-too-large' || nativeBridgeCode === 'batch-too-large' || nativeBridgeCode === 'accumulated-cap')
-    && typeof observedBytes === 'number' && Number.isSafeInteger(observedBytes)
-    && typeof limitBytes === 'number' && Number.isSafeInteger(limitBytes) && limitBytes > 0 && observedBytes > limitBytes
-    ? { observedBytes, limitBytes } : {}
+  const validBytes =
+    typeof observedBytes === 'number' && Number.isSafeInteger(observedBytes) && observedBytes >= 0 &&
+    typeof limitBytes === 'number' && Number.isSafeInteger(limitBytes) && limitBytes > 0
+  const sizeEvidence =
+    validBytes && (
+      ((nativeBridgeCode === 'header-too-large' || nativeBridgeCode === 'batch-too-large' || nativeBridgeCode === 'accumulated-cap') && observedBytes > limitBytes) ||
+      (nativeBridgeCode === 'insufficient-space' && observedBytes < limitBytes)
+    )
+      ? { observedBytes, limitBytes }
+      : {}
   return {
     nativeReason: allowed(NATIVE_REASONS, input.nativeReason),
     nativeBridgeCode,

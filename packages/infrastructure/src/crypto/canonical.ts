@@ -72,16 +72,19 @@ export const isBinaryValue = (value: unknown): boolean => {
   return value instanceof ArrayBuffer || ArrayBuffer.isView(value)
 }
 
-/** 复制到独立缓冲，只取视图覆盖的字节。 */
+/** 零拷贝优先提取字节视图：标准 ArrayBuffer 视图直接共享只读子视图，仅 SharedArrayBuffer 时做安全拷贝。 */
 export const binaryBytesOf = async (value: unknown): Promise<Uint8Array> => {
   if (typeof Blob !== 'undefined' && value instanceof Blob) {
     return new Uint8Array(await value.arrayBuffer())
   }
   if (value instanceof ArrayBuffer) {
-    return new Uint8Array(value.slice(0))
+    return new Uint8Array(value)
   }
   if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(value)) {
     const view = value as ArrayBufferView
+    if (view.buffer instanceof ArrayBuffer) {
+      return new Uint8Array(view.buffer, view.byteOffset, view.byteLength)
+    }
     const copy = new Uint8Array(view.byteLength)
     copy.set(new Uint8Array(view.buffer, view.byteOffset, view.byteLength))
     return copy
@@ -123,6 +126,57 @@ export type BinaryWalkOptions = {
   readonly ancestors?: Set<object>
 }
 
+/**
+ * 同步校验整棵对象树是否为不含任何二进制叶子的干净纯 JSON 结构（同时照常执行循环引用与非纯对象原型校验）。
+ * 若返回 true，说明整棵子树既无二进制也无需剥离 undefined 键或稀疏空洞，可直接零拷贝返回原值，
+ * 彻底省去大会话树（数万条消息）在 Hermes 上的数十万至数百万次 async/await 微任务与路径数组拷贝。
+ */
+const isPurePlainJsonWithoutBinary = (value: unknown, ancestors: Set<object>): boolean => {
+  if (value === null || typeof value !== 'object') {
+    return true
+  }
+  if (isBinaryValue(value)) {
+    return false
+  }
+  if (ancestors.has(value)) {
+    throw new TypeError('canonicalJson: circular reference')
+  }
+  if (Array.isArray(value)) {
+    ancestors.add(value)
+    try {
+      for (let i = 0; i < value.length; i += 1) {
+        if (!(i in value)) {
+          return false
+        }
+        const item = value[i]
+        if (item !== undefined && !isPurePlainJsonWithoutBinary(item, ancestors)) {
+          return false
+        }
+      }
+      return true
+    } finally {
+      ancestors.delete(value)
+    }
+  }
+  const proto = Object.getPrototypeOf(value) as unknown
+  if (proto !== Object.prototype && proto !== null) {
+    throw new TypeError('canonicalJson: non-plain object')
+  }
+  const record = value as Record<string, unknown>
+  ancestors.add(value)
+  try {
+    for (const key of Object.keys(record)) {
+      const item = record[key]
+      if (item === undefined || !isPurePlainJsonWithoutBinary(item, ancestors)) {
+        return false
+      }
+    }
+    return true
+  } finally {
+    ancestors.delete(value)
+  }
+}
+
 /** 先将二进制叶子替换为摘要描述，再交给 canonicalJson 序列化。 */
 export const createBinaryDescriptorWalker = (resolveType: BinaryTypeOf) =>
   async function withBinaryDescriptors(
@@ -130,9 +184,13 @@ export const createBinaryDescriptorWalker = (resolveType: BinaryTypeOf) =>
     sha256: Sha256Fn,
     options: BinaryWalkOptions = {},
   ): Promise<unknown> {
+    const ancestors = options.ancestors ?? new Set<object>()
+    if (isPurePlainJsonWithoutBinary(value, ancestors)) {
+      return value
+    }
     return visitBinary(value, sha256, resolveType, {
       ...options,
-      ancestors: options.ancestors ?? new Set<object>(),
+      ancestors,
       path: [],
     })
   }
@@ -203,17 +261,30 @@ export const utf8 = (text: string): Uint8Array => encoder.encode(text)
 
 export const canonicalBytes = (value: unknown): Uint8Array => utf8(canonicalJson(value))
 
-const toHex = (buffer: ArrayBuffer): string =>
-  [...new Uint8Array(buffer)].map((byte) => byte.toString(16).padStart(2, '0')).join('')
+const BYTE_TO_HEX = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'))
+
+const toHex = (buffer: ArrayBuffer): string => {
+  const bytes = new Uint8Array(buffer)
+  let hex = ''
+  for (let i = 0; i < bytes.byteLength; i += 1) {
+    hex += BYTE_TO_HEX[bytes[i]!]
+  }
+  return hex
+}
 
 export const webCryptoSha256: HashFn = async (data) => {
   const subtle = globalThis.crypto?.subtle
-  // 复制成独立 ArrayBuffer，避免 SharedArrayBuffer / 视图偏移带来的歧义。
-  const copy = new Uint8Array(data.byteLength)
-  copy.set(data)
+  const safeView =
+    data.buffer instanceof ArrayBuffer
+      ? (data as Uint8Array<ArrayBuffer>)
+      : (() => {
+          const copy = new Uint8Array(data.byteLength)
+          copy.set(data)
+          return copy
+        })()
   if (!subtle) {
     // 非安全上下文没有 subtle，使用同一算法的纯 TS 标准 SHA-256。
-    return sha256Hex(copy)
+    return sha256Hex(safeView)
   }
-  return toHex(await subtle.digest('SHA-256', copy))
+  return toHex(await subtle.digest('SHA-256', safeView))
 }

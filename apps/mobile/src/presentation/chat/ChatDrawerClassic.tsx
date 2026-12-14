@@ -24,6 +24,7 @@ import {
 import { translateUntrusted } from './chatI18n.js'
 import type { SessionSummary } from './chatScreenModel.js'
 import type { ChatDrawerProps } from './ChatDrawer.js'
+import { LegacyRecoveryBanner } from './LegacyRecoveryBanner.js'
 import { PINNED_GROUP_KEY, drawerPlaceholderKey, sessionRowTitle } from './chatDrawerViewModel.js'
 import { dismissKeyboard, listKeyboardDismissMode, supportsNativeDrawerSwipe, usesWebChatRenderer } from './chatPlatformAdapter.js'
 import { useWorkbenchI18n } from './chatScreenLabels.js'
@@ -570,6 +571,8 @@ export function ClassicChatDrawer(props: ChatDrawerProps): ReactNode {
             )}
           </View>
         )}
+
+        <LegacyRecoveryBanner surface="drawer" recovery={props.legacyRecovery} />
 
         <PinnedDraggingScope value={pinnedDrag.activeCellId}>
           <DrawerHistoryDragRegion pan={closePan}>

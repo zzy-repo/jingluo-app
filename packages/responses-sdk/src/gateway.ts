@@ -1,7 +1,17 @@
 import type { MessageStreamEvent } from '@jingluo/contracts/apiWire'
+import {
+  extractGatewayUpstreamLabels,
+  formatHtmlPreviewDetail,
+  isHtmlContentType,
+  isHtmlLikeStatus,
+  mapGatewayUpstreamSignal,
+  UPSTREAM_HTML_CODE,
+  type GatewayUpstreamCode,
+} from './upstreamErrors.js'
 import { nextInputOf, type ResponsesContinuationSdk } from './continuation.js'
 import {
   createResponsesFrameMapper,
+  extractNeedFullContextPermit,
   isContinuationInvalid,
   isNeedFullContext,
   ResponsesStreamError,
@@ -48,32 +58,25 @@ export type FetchLike = (
 }>
 
 type HttpErrorLabels = {
-  readonly upstreamCode?: 'invalid_image' | 'unsupported_reasoning_control' | 'invalid_reasoning_control' | 'model_not_found' | 'upstream_error'
+  readonly upstreamCode?: GatewayUpstreamCode
   readonly upstreamParam?: 'input' | 'image_url'
 }
 
-const readHttpErrorLabels = (raw: string): HttpErrorLabels => {
-  let envelope: unknown
-  try {
-    envelope = JSON.parse(raw)
-  } catch {
-    return {}
+const firstNonEmptyString = (...values: readonly unknown[]): string | undefined => {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim() !== '') {
+      return value.trim()
+    }
   }
-  if (envelope === null || typeof envelope !== 'object' || !('error' in envelope)) return {}
-  const error = envelope.error
-  // Only the HTTP JSON error.code is an upstream code. A type, a message, or a local SDK code isn't.
-  if (error === null || typeof error !== 'object' || !('code' in error)) return {}
-  if (error.code === 'unsupported_reasoning_control' || error.code === 'invalid_reasoning_control' ||
-    error.code === 'model_not_found' || error.code === 'upstream_error') {
-    return { upstreamCode: error.code }
+  return undefined
+}
+
+const readHttpErrorLabels = (status: number, raw: string): HttpErrorLabels => {
+  const extracted = extractGatewayUpstreamLabels(status, raw)
+  return {
+    ...(extracted.upstreamCode === undefined ? {} : { upstreamCode: extracted.upstreamCode }),
+    ...(extracted.upstreamParam === undefined ? {} : { upstreamParam: extracted.upstreamParam }),
   }
-  if (error.code !== 'invalid_image') return {}
-  const param = 'param' in error ? error.param : undefined
-  // Emit fixed labels, never the provider's original parameter path or value.
-  const upstreamParam = param === 'input' ? 'input'
-    : param === 'image_url' || (typeof param === 'string' && /^input\[\d+\]\.content\[\d+\]\.image_url$/.test(param))
-      ? 'image_url' : undefined
-  return { upstreamCode: 'invalid_image', ...(upstreamParam === undefined ? {} : { upstreamParam }) }
 }
 
 /** Accept the gateway UUID format only. Free-form header values can carry sensitive data. */
@@ -111,9 +114,11 @@ export type AttemptEvidence = {
   readonly invalidated: boolean
   /** 服务端返回 409 `need_full_context`，要求重建全量上下文重试。 */
   readonly needFullContext?: boolean
+  /** 服务端随 409 `need_full_context` 签发的一次性全量重传许可。 */
+  readonly fullContextPermit?: string
   readonly aborted: boolean
   /** `code` is the SDK classification for HTTP failures; only the allowlisted labels describe the upstream error. */
-  readonly error?: { readonly code: string; readonly message: string } & HttpErrorLabels
+  readonly error?: { readonly code: string; readonly message: string; readonly detail?: string } & HttpErrorLabels
   readonly durationMs: number
 }
 
@@ -450,9 +455,17 @@ export class ResponsesGateway {
       if (rebuilt !== null) {
         attempts.push(evidence)
         const baseIdempotency = roundHeaders['Idempotency-Key']
-        const recoveryOptions: SendOptions = baseIdempotency !== undefined
-          ? { ...baseOptions, headers: { ...roundHeaders, 'Idempotency-Key': `${baseIdempotency}:recovery` } }
-          : baseOptions
+        const permit = evidence.fullContextPermit
+        const recoveryHeaders: Record<string, string> =
+          permit !== undefined
+            ? { ...roundHeaders, 'X-Jingluo-Full-Context-Permit': permit }
+            : baseIdempotency !== undefined
+              ? { ...roundHeaders, 'Idempotency-Key': `${baseIdempotency}:recovery` }
+              : roundHeaders
+        const recoveryOptions: SendOptions =
+          Object.keys(recoveryHeaders).length > 0
+            ? { ...baseOptions, headers: recoveryHeaders }
+            : baseOptions
         evidence = await this.attempt(rebuilt.mode, rebuilt.reason, rebuilt.body, recoveryOptions, roundStarted)
       }
     }
@@ -598,7 +611,7 @@ export class ResponsesGateway {
       emitted: boolean
       completed: boolean
       responseId: string | undefined
-      streamError: { code: string; message: string } | undefined
+      streamError: { code: string; message: string; upstreamCode?: GatewayUpstreamCode; detail?: string } | undefined
     } = {
       text: '',
       emitted: false,
@@ -746,19 +759,24 @@ export class ResponsesGateway {
         if (signal.aborted) throw new Error('Responses attempt aborted')
         const invalidated = mode === 'incremental' && isContinuationInvalid(response.status, raw)
         const needFullContext = mode === 'incremental' && isNeedFullContext(response.status, raw)
+        const fullContextPermit = needFullContext ? extractNeedFullContextPermit(response.status, raw) : undefined
         return settle(response.status, {
           invalidated,
           ...(needFullContext ? { needFullContext: true } : {}),
+          ...(fullContextPermit === undefined ? {} : { fullContextPermit }),
           ...(invalidated
             ? {}
-            : { error: { code: `http_${response.status}`, message: `HTTP ${response.status}`, ...readHttpErrorLabels(raw) } }),
+            : { error: { code: `http_${response.status}`, message: `HTTP ${response.status}`, ...readHttpErrorLabels(response.status, raw) } }),
         })
       }
 
+      const responseContentType = response.headers?.get('content-type')
       if (!useStream) {
         const raw = await awaitActive(() => response.text().catch(() => ''))
         checkExpiry()
-        if (signal.aborted) throw new Error('Responses attempt aborted')
+        if (signal.aborted) {
+          throw new Error('Responses attempt aborted')
+        }
         let parsed: Record<string, unknown> | undefined
         try {
           const value: unknown = JSON.parse(raw)
@@ -770,6 +788,15 @@ export class ResponsesGateway {
           parsed = undefined
         }
         if (parsed === undefined) {
+          if (isHtmlLikeStatus(response.status) && (isHtmlContentType(responseContentType) || /^\s*<(?:!doctype|html)\b/i.test(raw))) {
+            return settle(response.status, {
+              error: {
+                code: UPSTREAM_HTML_CODE,
+                message: '服务返回了网页内容',
+                detail: formatHtmlPreviewDetail(responseContentType, raw),
+              },
+            })
+          }
           return settle(response.status, {
             error: { code: 'bad_json', message: raw.slice(0, 300) },
           })
@@ -781,16 +808,21 @@ export class ResponsesGateway {
         const flat = parsed['output_text']
         progress.text = typeof flat === 'string' ? flat : collectText(parsed)
         progress.emitted = progress.text !== ''
-        if (progress.emitted) markProgress()
+        if (progress.emitted) {
+          markProgress()
+        }
         progress.completed = parsed['status'] === 'completed'
         const failure = parsed['error']
         if (failure !== undefined && failure !== null && typeof failure === 'object') {
           const record = failure as Record<string, unknown>
+          const failureCode = firstNonEmptyString(record['code'], record['type']) ?? 'response_failed'
+          const failureMsg = typeof record['message'] === 'string' ? record['message'] : 'SR 报告本轮失败'
+          const mappedCode = mapGatewayUpstreamSignal(undefined, failureCode, failureMsg)
           return settle(response.status, {
             error: {
-              code: typeof record['code'] === 'string' ? record['code'] : 'response_failed',
-              message:
-                typeof record['message'] === 'string' ? record['message'] : 'SR 报告本轮失败',
+              code: failureCode,
+              message: failureMsg,
+              ...(mappedCode === undefined ? {} : { upstreamCode: mappedCode }),
             },
           })
         }
@@ -803,6 +835,17 @@ export class ResponsesGateway {
           })
         }
         return settle(response.status, {})
+      }
+
+      if (isHtmlLikeStatus(response.status) && isHtmlContentType(responseContentType)) {
+        const htmlPreview = await awaitActive(() => response.text().catch(() => ''))
+        return settle(response.status, {
+          error: {
+            code: UPSTREAM_HTML_CODE,
+            message: '服务返回了网页内容',
+            detail: formatHtmlPreviewDetail(responseContentType, htmlPreview),
+          },
+        })
       }
 
       if (response.body === null) {
@@ -830,7 +873,12 @@ export class ResponsesGateway {
           events = mapResponsesFrame(frame)
         } catch (error) {
           if (error instanceof ResponsesStreamError) {
-            progress.streamError = { code: error.code, message: error.message }
+            const mappedCode = mapGatewayUpstreamSignal(undefined, error.code, error.message)
+            progress.streamError = {
+              code: error.code,
+              message: error.message,
+              ...(mappedCode === undefined ? {} : { upstreamCode: mappedCode }),
+            }
             return
           }
           throw error

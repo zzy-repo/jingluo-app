@@ -12,6 +12,7 @@ export {
   useGlassControlSheen,
   useGlassModalBackdropEffect,
   useGlassPopoverPortal,
+  useGlassRouteBackdropEffect,
   useGlassViewportInsets,
   type GlassBackdropRenderParams,
   type GlassControlSheenParams,
@@ -42,15 +43,9 @@ export {
 } from './ErrorState.js'
 // 全局错误页卡片：复刻旧版 `src/app/ErrorBoundary.module.css`（铺满整屏 + 居中卡片 + 两个动作）
 export { ErrorBoundaryCard, type ErrorBoundaryCardProps } from './ErrorBoundaryCard.js'
-// WP-E：主聊天界面的旧版视觉组件（气泡 / 快速-专家分段切换 + 界面偏好 hook）
+// WP-E：主聊天界面的视觉组件（气泡 + 界面偏好 hook）
 export { ChatBubble, type ChatBubbleProps, type ChatBubbleRole, type ChatBubbleStatus } from './ChatBubble.js'
-export {
-  ChatModeSwitch,
-  useChatPreferences,
-  type ChatMode,
-  type ChatModeSwitchProps,
-  type ChatPreferences,
-} from './ChatModeSwitch.js'
+export { useChatPreferences, type ChatPreferences } from './useChatPreferences.js'
 // WP-F：base 组的三个浮层 + 图片预览（旧版 `src/components/base/{Menu,Select,Tooltip,ImagePreview}`）
 export { Menu, type MenuOption, type MenuProps } from './Menu.js'
 export { computeSelectPlacement, Select, type SelectOption, type SelectProps } from './Select.js'

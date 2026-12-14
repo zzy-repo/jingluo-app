@@ -175,17 +175,53 @@ export type BackupDecryptInput = {
   readonly createdAt?: number
 }
 
+/** 流式分块容器头解析结果（JBK1 v3，40 字节头）。 */
+export type BackupStreamHeader = {
+  readonly algo: string
+  readonly keyVersion: number
+  readonly kdf: BackupKdfParams
+  readonly containerVersion: 3
+  readonly createdAt: number
+  readonly baseNonce: Uint8Array
+  readonly chunkPlaintextBytes: number
+}
+
+/** 分块流式加密器：单次 PBKDF2 派生后，每块独立 GCM 认证加密（防篡改/重排/截断/尾随垃圾）。 */
+export type BackupStreamEncryptor = {
+  readonly header: Uint8Array
+  readonly chunkPlaintextBytes: number
+  readonly createdAt: number
+  sealChunk(plaintext: Uint8Array, isFinal: boolean): Promise<Uint8Array>
+}
+
+/** 分块流式解密器：逐帧核对头绑定 AAD、块序与终结标记，认证失败立刻抛 auth-failed。 */
+export type BackupStreamDecryptor = {
+  readonly header: BackupStreamHeader
+  readonly finished: boolean
+  openFrame(
+    frameHeader: Uint8Array,
+    cipherAndTag: Uint8Array,
+  ): Promise<{ readonly plaintext: Uint8Array; readonly isFinal: boolean }>
+}
+
 /**
  * 备份认证加密端口。
  *
  * `encrypt` / `decrypt` 对**任何字节**都适用：归档（ZIP 明文进、容器出）与 manifest 走同一对方法，
  * 于是「manifest 认证」不需要第二套 HMAC 实现 —— GCM 的 tag 就是认证标签。
+ * 大归档另提供可选分块流式口（`openStreamEncryptor` / `openStreamDecryptor`），单次派生密钥、
+ * 逐 256 KiB 块 GCM 封包与认证解包，峰值内存常量级。
  */
 export type BackupCryptoPort = {
   /** 本实例写入时使用的 KDF 参数（写进 manifest 头的那一份）。 */
   readonly kdf: BackupKdfParams
   encrypt(plainBytes: Uint8Array, keyRef: BackupKeyRef): Promise<BackupEncryptResult>
   decrypt(cipher: BackupDecryptInput, keyRef: BackupKeyRef): Promise<Uint8Array>
+  openStreamEncryptor?(
+    keyRef: BackupKeyRef,
+    options?: { readonly chunkPlaintextBytes?: number },
+  ): Promise<BackupStreamEncryptor>
+  openStreamDecryptor?(header: BackupStreamHeader, keyRef: BackupKeyRef): Promise<BackupStreamDecryptor>
 }
 
 // ───────────────────────────────────────────────────────── 宿主能力（fail-closed）
@@ -977,7 +1013,181 @@ export const createBackupCrypto = (options: BackupCryptoOptions = {}): BackupCry
     }
   }
 
-  return { kdf, encrypt, decrypt }
+  const openStreamEncryptor = async (
+    keyRef: BackupKeyRef,
+    streamOptions?: { readonly chunkPlaintextBytes?: number },
+  ): Promise<BackupStreamEncryptor> => {
+    const key = assertKeyRef(keyRef)
+    const chunkPlaintextBytes = assertStreamChunkBytes(
+      streamOptions?.chunkPlaintextBytes ?? DEFAULT_BACKUP_STREAM_CHUNK_BYTES,
+    )
+    await engine.ensureAvailable()
+    const createdAt = assertCreatedAt(now())
+    const baseNonce = nonceFromEngine(engine)
+    const aes = await engine.deriveAesKey(key.passphrase, key.salt, kdf, 'encrypt')
+    const header = serializeBackupStreamHeader({
+      algo: BACKUP_CIPHER_ALGO,
+      keyVersion: key.keyVersion,
+      kdf,
+      containerVersion: BACKUP_STREAM_CONTAINER_VERSION,
+      createdAt,
+      baseNonce,
+      chunkPlaintextBytes,
+    })
+    let chunkIndex = 0
+    let finished = false
+
+    return {
+      header,
+      chunkPlaintextBytes,
+      createdAt,
+      async sealChunk(plaintext: Uint8Array, isFinal: boolean): Promise<Uint8Array> {
+        if (finished) {
+          return invalid('流式加密器已结束，不能再封入更多分块')
+        }
+        if (!(plaintext instanceof Uint8Array)) {
+          return invalid('plaintext 必须是 Uint8Array')
+        }
+        if (plaintext.length > chunkPlaintextBytes) {
+          return invalid(`分块明文 ${plaintext.length} 超过声明上限 ${chunkPlaintextBytes}`)
+        }
+        if (!isFinal && plaintext.length === 0) {
+          return invalid('非终结分块不能为空')
+        }
+        if (chunkIndex > MAX_STREAM_CHUNK_INDEX) {
+          return invalid('分块序号超过 uint32 上限')
+        }
+        const nonce = deriveStreamChunkNonce(baseNonce, chunkIndex)
+        const aad = backupStreamChunkAadOf({
+          keyVersion: key.keyVersion,
+          kdfVersion: kdf.version,
+          iterations: kdf.iterations,
+          createdAt,
+          chunkPlaintextBytes,
+          chunkIndex,
+          isFinal,
+          plainLength: plaintext.length,
+        })
+        const sealed = await engine.seal(aes, nonce, aad, plaintext)
+        if (!(sealed instanceof Uint8Array) || sealed.length !== plaintext.length + BACKUP_GCM_TAG_BYTES) {
+          throw new BackupCryptoError(
+            'unavailable',
+            `引擎产出的流式分块密文形状不对（长度 ${sealed instanceof Uint8Array ? sealed.length : -1}，` +
+              `期望 ${plaintext.length + BACKUP_GCM_TAG_BYTES}）`,
+          )
+        }
+        const frame = new Uint8Array(BACKUP_STREAM_FRAME_HEADER_BYTES + sealed.length)
+        const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength)
+        view.setUint32(0, plaintext.length)
+        view.setUint8(4, isFinal ? 1 : 0)
+        frame.set(sealed, BACKUP_STREAM_FRAME_HEADER_BYTES)
+        chunkIndex += 1
+        if (isFinal) {
+          finished = true
+        }
+        return frame
+      },
+    }
+  }
+
+  const openStreamDecryptor = async (
+    header: BackupStreamHeader,
+    keyRef: BackupKeyRef,
+  ): Promise<BackupStreamDecryptor> => {
+    if (header === null || typeof header !== 'object') {
+      return invalid('流式容器头必须是对象')
+    }
+    if (header.containerVersion !== BACKUP_STREAM_CONTAINER_VERSION) {
+      throw new BackupCryptoError('unsupported-version', `不支持的流式容器版本：${String(header.containerVersion)}`)
+    }
+    if (header.algo !== BACKUP_CIPHER_ALGO) {
+      throw new BackupCryptoError('unsupported-version', `不支持的加密算法 ${String(header.algo)}`)
+    }
+    const key = assertKeyRef(keyRef)
+    if (!Number.isSafeInteger(header.keyVersion) || header.keyVersion < 0) {
+      return invalid(`流式容器头 keyVersion 不合法：${String(header.keyVersion)}`)
+    }
+    if (header.keyVersion !== key.keyVersion) {
+      throw new BackupCryptoError('auth-failed', '解密失败：密钥版本不符或口令错误')
+    }
+    const baseNonce = assertNonce(header.baseNonce)
+    const createdAt = assertCreatedAt(header.createdAt)
+    const chunkPlaintextBytes = assertStreamChunkBytes(header.chunkPlaintextBytes)
+    const registered = resolveBackupKdfParams(header.kdf?.version ?? Number.NaN)
+    const iterations = assertIterations(header.kdf.iterations, registered)
+    const params: BackupKdfParams = { kdf: BACKUP_KDF, iterations, version: registered.version }
+
+    await engine.ensureAvailable()
+    const aes = await engine.deriveAesKey(key.passphrase, key.salt, params, 'decrypt')
+    let chunkIndex = 0
+    let finished = false
+    const normalizedHeader: BackupStreamHeader = Object.freeze({
+      algo: BACKUP_CIPHER_ALGO,
+      keyVersion: header.keyVersion,
+      kdf: params,
+      containerVersion: BACKUP_STREAM_CONTAINER_VERSION,
+      createdAt,
+      baseNonce: baseNonce.slice(),
+      chunkPlaintextBytes,
+    })
+
+    return {
+      header: normalizedHeader,
+      get finished() {
+        return finished
+      },
+      async openFrame(frameHeader: Uint8Array, cipherAndTag: Uint8Array) {
+        if (finished) {
+          throw new BackupCryptoError('auth-failed', '流式容器终结块后存在尾随字节（已失败关闭）')
+        }
+        if (!(frameHeader instanceof Uint8Array) || frameHeader.length !== BACKUP_STREAM_FRAME_HEADER_BYTES) {
+          throw new BackupCryptoError('auth-failed', '流式分块帧头长度不合法')
+        }
+        if (chunkIndex > MAX_STREAM_CHUNK_INDEX) {
+          throw new BackupCryptoError('auth-failed', '流式分块序号越界')
+        }
+        const view = new DataView(frameHeader.buffer, frameHeader.byteOffset, frameHeader.byteLength)
+        const plainLength = view.getUint32(0)
+        const flags = view.getUint8(4)
+        if (flags !== 0 && flags !== 1) {
+          throw new BackupCryptoError('auth-failed', `流式分块标志位非法：${flags}`)
+        }
+        const isFinal = flags === 1
+        if (plainLength > chunkPlaintextBytes || (!isFinal && plainLength === 0)) {
+          throw new BackupCryptoError('auth-failed', `流式分块声明长度非法：${plainLength}`)
+        }
+        if (!(cipherAndTag instanceof Uint8Array) || cipherAndTag.length !== plainLength + BACKUP_GCM_TAG_BYTES) {
+          throw new BackupCryptoError('auth-failed', '流式分块密文被截断或长度不符')
+        }
+        const nonce = deriveStreamChunkNonce(baseNonce, chunkIndex)
+        const aad = backupStreamChunkAadOf({
+          keyVersion: key.keyVersion,
+          kdfVersion: params.version,
+          iterations: params.iterations,
+          createdAt,
+          chunkPlaintextBytes,
+          chunkIndex,
+          isFinal,
+          plainLength,
+        })
+        try {
+          const plain = await engine.open(aes, nonce, aad, cipherAndTag)
+          if (!(plain instanceof Uint8Array) || plain.length !== plainLength) {
+            throw new BackupCryptoError('auth-failed', '流式分块解密长度不符（已失败关闭）')
+          }
+          chunkIndex += 1
+          if (isFinal) {
+            finished = true
+          }
+          return { plaintext: new Uint8Array(plain), isFinal }
+        } catch {
+          throw new BackupCryptoError('auth-failed', '认证失败：流式密文分块被篡改、重排或密钥错误（已失败关闭）')
+        }
+      },
+    }
+  }
+
+  return { kdf, encrypt, decrypt, openStreamEncryptor, openStreamDecryptor }
 }
 
 // ───────────────────────────────────────────────────────── 密文容器（落盘形态）
@@ -1109,5 +1319,126 @@ export const parseBackupCipherText = (bytes: Uint8Array): BackupDecryptInput => 
     containerVersion,
     createdAt,
     kdf: { kdf: BACKUP_KDF, iterations, version: registered.version },
+  }
+}
+
+// ───────────────────────────────────────────────────────── JBK1 v3 流式分块容器
+
+/** 分块流式容器版本（与单块 v1/v2 共用 'JBK1' 魔数，靠版本字节 3 区分）。 */
+export const BACKUP_STREAM_CONTAINER_VERSION = 3 as const
+/** v3 头固定 40 字节：v2 头(36) + chunkPlaintextBytes(uint32 BE, 4)。 */
+export const BACKUP_STREAM_HEADER_BYTES = 40
+/** 每帧头 5 字节：plainLength(uint32 BE, 4) + flags(uint8, 0=继续 / 1=终结)。 */
+export const BACKUP_STREAM_FRAME_HEADER_BYTES = 5
+/** 默认分块明文上限：256 KiB（压缩、加密、读回均稳定在亚 MB 级工作集）。 */
+export const DEFAULT_BACKUP_STREAM_CHUNK_BYTES = 256 * 1024
+export const BACKUP_STREAM_MIN_CHUNK_BYTES = 4 * 1024
+export const BACKUP_STREAM_MAX_CHUNK_BYTES = 4 * 1024 * 1024
+const MAX_STREAM_CHUNK_INDEX = 0xffff_ffff
+
+const assertStreamChunkBytes = (value: unknown): number => {
+  if (
+    typeof value !== 'number' ||
+    !Number.isSafeInteger(value) ||
+    value < BACKUP_STREAM_MIN_CHUNK_BYTES ||
+    value > BACKUP_STREAM_MAX_CHUNK_BYTES
+  ) {
+    throw new BackupCryptoError(
+      'invalid-input',
+      `流式分块大小 ${String(value)} 超出允许范围 [${BACKUP_STREAM_MIN_CHUNK_BYTES}, ${BACKUP_STREAM_MAX_CHUNK_BYTES}]`,
+    )
+  }
+  return value
+}
+
+/** 每块独立 96-bit nonce：`baseNonce XOR uint32_be(chunkIndex)`（单容器覆盖 >1000 TiB 不复现）。 */
+const deriveStreamChunkNonce = (baseNonce: Uint8Array, chunkIndex: number): Uint8Array => {
+  const out = baseNonce.slice()
+  out[8] = (out[8]! ^ ((chunkIndex >>> 24) & 0xff)) & 0xff
+  out[9] = (out[9]! ^ ((chunkIndex >>> 16) & 0xff)) & 0xff
+  out[10] = (out[10]! ^ ((chunkIndex >>> 8) & 0xff)) & 0xff
+  out[11] = (out[11]! ^ (chunkIndex & 0xff)) & 0xff
+  return out
+}
+
+const backupStreamChunkAadOf = (input: {
+  readonly keyVersion: number
+  readonly kdfVersion: number
+  readonly iterations: number
+  readonly createdAt: number
+  readonly chunkPlaintextBytes: number
+  readonly chunkIndex: number
+  readonly isFinal: boolean
+  readonly plainLength: number
+}): Uint8Array =>
+  new TextEncoder().encode(
+    `${BACKUP_CIPHER_ALGO}|cv=${BACKUP_STREAM_CONTAINER_VERSION}|kv=${input.keyVersion}|kdf=${input.kdfVersion}` +
+      `|iter=${input.iterations}|created=${String(input.createdAt)}|cs=${input.chunkPlaintextBytes}` +
+      `|ci=${input.chunkIndex}|fin=${input.isFinal ? 1 : 0}|len=${input.plainLength}`,
+  )
+
+/** 判断前缀字节是否为 JBK1 v3 流式分块密文容器。 */
+export const isBackupStreamContainer = (bytes: Uint8Array): boolean =>
+  isBackupCipherContainer(bytes) &&
+  bytes.length >= CONTAINER_MAGIC.length + 1 &&
+  bytes[4] === BACKUP_STREAM_CONTAINER_VERSION
+
+export const serializeBackupStreamHeader = (header: BackupStreamHeader): Uint8Array => {
+  const algoCode = ALGO_CODE[header.algo]
+  if (algoCode === undefined) {
+    throw new BackupCryptoError('unsupported-version', `未知算法 ${String(header.algo)}，无法写流式容器头`)
+  }
+  const createdAt = assertCreatedAt(header.createdAt)
+  const baseNonce = assertNonce(header.baseNonce)
+  const chunkPlaintextBytes = assertStreamChunkBytes(header.chunkPlaintextBytes)
+  const out = new Uint8Array(BACKUP_STREAM_HEADER_BYTES)
+  out.set(CONTAINER_MAGIC, 0)
+  const view = new DataView(out.buffer)
+  view.setUint8(4, BACKUP_STREAM_CONTAINER_VERSION)
+  view.setUint8(5, algoCode)
+  view.setUint32(6, header.keyVersion)
+  view.setUint16(10, header.kdf.version)
+  view.setUint32(12, header.kdf.iterations)
+  view.setFloat64(16, createdAt)
+  out.set(baseNonce, 24)
+  view.setUint32(36, chunkPlaintextBytes)
+  return out
+}
+
+/** 解析 40 字节 JBK1 v3 流式容器头；任何字段非法/版本不认立即抛错。 */
+export const parseBackupStreamHeader = (bytes: Uint8Array): BackupStreamHeader => {
+  if (!(bytes instanceof Uint8Array)) {
+    return invalid('流式容器头必须是 Uint8Array')
+  }
+  if (!isBackupCipherContainer(bytes)) {
+    return invalid('不是 JBK 密文容器')
+  }
+  if (bytes.length < BACKUP_STREAM_HEADER_BYTES) {
+    return invalid(`流式密文容器头被截断：${bytes.length} 字节（需 ${BACKUP_STREAM_HEADER_BYTES} 字节）`)
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const version = view.getUint8(4)
+  if (version !== BACKUP_STREAM_CONTAINER_VERSION) {
+    throw new BackupCryptoError('unsupported-version', `流式容器版本不匹配：${version}`)
+  }
+  const algo = ALGO_BY_CODE[view.getUint8(5)]
+  if (algo === undefined) {
+    throw new BackupCryptoError('unsupported-version', `未知算法码 ${view.getUint8(5)}`)
+  }
+  const keyVersion = view.getUint32(6)
+  const kdfVersion = view.getUint16(10)
+  const registered = resolveBackupKdfParams(kdfVersion)
+  const iterations = assertIterations(view.getUint32(12), registered)
+  const createdAt = assertCreatedAt(view.getFloat64(16))
+  const baseNonce = bytes.slice(24, 24 + BACKUP_NONCE_BYTES)
+  const chunkPlaintextBytes = assertStreamChunkBytes(view.getUint32(36))
+  return {
+    algo,
+    keyVersion,
+    kdf: { kdf: BACKUP_KDF, iterations, version: registered.version },
+    containerVersion: BACKUP_STREAM_CONTAINER_VERSION,
+    createdAt,
+    baseNonce,
+    chunkPlaintextBytes,
   }
 }

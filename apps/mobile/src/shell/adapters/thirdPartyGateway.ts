@@ -13,11 +13,17 @@
  */
 import { ANTHROPIC_VERSION } from './responsesRoundRequest.js'
 import {
+  formatHtmlPreviewDetail,
+  isHtmlContentType,
+  isHtmlLikeStatus,
+  mapGatewayUpstreamCode,
   OpenAIStreamError,
+  readGatewayUpstreamErrorLabels,
   readMessageEvent,
   readServerSentEvents,
   StreamIdleTimeoutError,
   translateOpenAIStream,
+  UPSTREAM_HTML_CODE,
   type AttemptEvidence,
   type FetchLike,
   type ResponsesGateway,
@@ -32,8 +38,6 @@ const ANTHROPIC_MAX_TOKENS_DEFAULT = 8_192
 const ANTHROPIC_MAX_TOKENS_WITH_THINKING = 16_000
 
 const utf8ByteLength = (text: string): number => new TextEncoder().encode(text).byteLength
-
-type UpstreamCode = NonNullable<AttemptEvidence['error']>['upstreamCode']
 
 export const anthropicMessagesUrlOf = (baseUrl: string): string => {
   const base = baseUrl.trim().replace(/\/+$/, '')
@@ -187,55 +191,11 @@ const toOpenAIChatMessages = (
   return out
 }
 
-const mapUpstreamCode = (status: number, rawCode: string | undefined, message: string | undefined): UpstreamCode => {
-  if (
-    rawCode === 'invalid_image' ||
-    rawCode === 'invalid_reasoning_control' ||
-    rawCode === 'model_not_found' ||
-    rawCode === 'unsupported_reasoning_control' ||
-    rawCode === 'upstream_error'
-  ) {
-    return rawCode
-  }
-  if (
-    (status === 400 || status === 404) &&
-    message &&
-    /supported api model names|model.*not[ _-]?found|unknown model|does not exist/i.test(message)
-  ) {
-    return 'model_not_found'
-  }
-  if (status >= 500) {
-    return 'upstream_error'
-  }
-  return undefined
-}
+const mapUpstreamCode = (status: number | undefined, rawCode: string | undefined, message: string | undefined) =>
+  mapGatewayUpstreamCode(status, rawCode, message, { include404ModelNotFound: true })
 
-const readUpstreamErrorLabels = (
-  status: number,
-  raw: string,
-): { readonly upstreamCode?: UpstreamCode; readonly message?: string } => {
-  try {
-    const parsed = JSON.parse(raw) as Record<string, unknown>
-    const err =
-      typeof parsed?.error === 'object' && parsed.error !== null
-        ? (parsed.error as Record<string, unknown>)
-        : parsed
-    const rawCode =
-      typeof err?.code === 'string' && err.code.trim() !== ''
-        ? err.code.trim()
-        : typeof err?.type === 'string' && err.type.trim() !== ''
-          ? err.type.trim()
-          : undefined
-    const msg = typeof err?.message === 'string' && err.message.trim() !== '' ? err.message.trim() : undefined
-    const upstreamCode = mapUpstreamCode(status, rawCode, msg)
-    return {
-      ...(upstreamCode === undefined ? {} : { upstreamCode }),
-      ...(msg === undefined ? {} : { message: msg }),
-    }
-  } catch {
-    return status >= 500 ? { upstreamCode: 'upstream_error' } : {}
-  }
-}
+const readUpstreamErrorLabels = (status: number | undefined, raw: string) =>
+  readGatewayUpstreamErrorLabels(status, raw, { include404ModelNotFound: true })
 
 const safeRequestIdOf = (headers: Awaited<ReturnType<FetchLike>>['headers']): string | undefined => {
   try {
@@ -446,6 +406,25 @@ export const createThirdPartyAnthropicGateway = (
     }
 
     const contentType = response.headers?.get('content-type') ?? ''
+    if (isHtmlLikeStatus(status) && isHtmlContentType(contentType)) {
+      const rawHtml = await response.text().catch(() => '')
+      return {
+        status: 'error',
+        mode: 'full',
+        reason: 'disabled',
+        text: '',
+        attempts: [
+          makeEvidence({
+            error: {
+              code: UPSTREAM_HTML_CODE,
+              message: '服务返回了网页内容',
+              detail: formatHtmlPreviewDetail(contentType, rawHtml),
+            },
+          }),
+        ],
+        committed: false,
+      }
+    }
     if (response.body === null || !contentType.toLowerCase().includes('text/event-stream')) {
       return {
         status: 'error',
@@ -476,7 +455,7 @@ export const createThirdPartyAnthropicGateway = (
           continue
         }
         if (frame.event === 'error' || (typeof parsed === 'object' && parsed !== null && (parsed as { type?: unknown }).type === 'error')) {
-          const labels = readUpstreamErrorLabels(502, trimmed)
+          const labels = readUpstreamErrorLabels(undefined, trimmed)
           return {
             status: 'error',
             mode: 'full',
@@ -764,6 +743,25 @@ export const createOpenAIChatCompletionsGateway = (
     }
 
     const contentType = response.headers?.get('content-type') ?? ''
+    if (isHtmlLikeStatus(status) && isHtmlContentType(contentType)) {
+      const rawHtml = await response.text().catch(() => '')
+      return {
+        status: 'error',
+        mode: 'full',
+        reason: 'disabled',
+        text: '',
+        attempts: [
+          makeEvidence({
+            error: {
+              code: UPSTREAM_HTML_CODE,
+              message: '服务返回了网页内容',
+              detail: formatHtmlPreviewDetail(contentType, rawHtml),
+            },
+          }),
+        ],
+        committed: false,
+      }
+    }
     if (response.body === null || !contentType.toLowerCase().includes('text/event-stream')) {
       return {
         status: 'error',
@@ -834,6 +832,7 @@ export const createOpenAIChatCompletionsGateway = (
         }
       }
       if (error instanceof OpenAIStreamError) {
+        const streamUpstreamCode = mapUpstreamCode(undefined, undefined, error.message)
         return {
           status: 'error',
           mode: 'full',
@@ -844,9 +843,7 @@ export const createOpenAIChatCompletionsGateway = (
               error: {
                 code: 'stream_failed',
                 message: error.message,
-                ...(mapUpstreamCode(400, undefined, error.message) === undefined
-                  ? {}
-                  : { upstreamCode: mapUpstreamCode(400, undefined, error.message) }),
+                ...(streamUpstreamCode === undefined ? {} : { upstreamCode: streamUpstreamCode }),
               },
             }),
           ],
@@ -921,9 +918,22 @@ export const shouldFallbackToChatCompletions = (
   const upstreamCode = last.error?.upstreamCode
   const msg = last.error?.message ?? ''
 
-  if (upstreamCode === 'model_not_found') return false
-  if (status === 404 || status === 405 || status === 501) return true
-  if (code === 'invalid_content_type' || code === 'empty_stream') return true
+  if (
+    status === 402 ||
+    upstreamCode === 'model_not_found' ||
+    upstreamCode === 'insufficient_quota' ||
+    upstreamCode === 'invalid_api_key' ||
+    upstreamCode === 'content_filter' ||
+    upstreamCode === 'context_length_exceeded'
+  ) {
+    return false
+  }
+  if (status === 404 || status === 405 || status === 501) {
+    return true
+  }
+  if (code === 'invalid_content_type' || code === UPSTREAM_HTML_CODE || code === 'empty_stream') {
+    return true
+  }
   if (
     (status === 400 || status === 422) &&
     /responses|unknown.*endpoint|unsupported.*(?:path|route|endpoint)|not.*found|no route|invalid.*url|\bmessages\b.*required/i.test(

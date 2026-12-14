@@ -77,6 +77,11 @@ import type { HashFn } from '@jingluo/contracts/attachments'
 import type { AssistantMessage, FileAttachment, Message, Session, UserMessage } from '../../../../../src/services/contracts/chat.js'
 import type { FeaturePorts } from '../featurePorts.js'
 import {
+  SESSION_PROMPT_KEY_PREFIX,
+  notifySessionPromptsChanged,
+  sessionPromptSpec,
+} from './chatRequestPreferences.js'
+import {
   applyUndoRecord,
   collectBeforeImages,
   createHighRiskTxn,
@@ -134,14 +139,83 @@ const toArchiveMessage = (message: Message): ArchiveMessage => {
   }
 }
 
-export const sessionToArchiveSession = (session: Session): ArchiveSession => ({
-  id: session.id,
-  title: session.title,
-  rootMessageId: session.rootMessageId ?? null,
-  createdAt: session.createdAt,
-  updatedAt: session.updatedAt,
-  messages: session.messages.map(toArchiveMessage),
+export type SessionPromptStorePort = {
+  readonly readBatch: (sessionIds: readonly string[]) => Promise<ReadonlyMap<string, string>>
+  readonly writeBatch: (entries: ReadonlyMap<string, string | null>) => Promise<void>
+}
+
+export const createSqlSessionPromptStore = (
+  driver: Pick<SqliteDriverPort, 'prepare'>,
+  now: () => number = Date.now,
+): SessionPromptStorePort => ({
+  readBatch: async (sessionIds) => {
+    const uniqueIds = [...new Set(sessionIds.filter((id) => id !== ''))]
+    const found = new Map<string, string>()
+    for (let offset = 0; offset < uniqueIds.length; offset += 256) {
+      const batchIds = uniqueIds.slice(offset, offset + 256)
+      if (batchIds.length === 0) continue
+      const keys = batchIds.map((id) => sessionPromptSpec(id).key)
+      const stmt = await driver.prepare(
+        `SELECT key, value FROM settings WHERE key IN (${keys.map(() => '?').join(', ')})`,
+      )
+      for (const row of await stmt.all(keys)) {
+        if (typeof row.key !== 'string' || !row.key.startsWith(SESSION_PROMPT_KEY_PREFIX)) continue
+        if (typeof row.value !== 'string') continue
+        const sessionId = row.key.slice(SESSION_PROMPT_KEY_PREFIX.length)
+        if (sessionId === '') continue
+        const decoded = sessionPromptSpec(sessionId).codec.decode(row.value)
+        if (decoded.ok && decoded.value !== '') {
+          found.set(sessionId, decoded.value)
+        }
+      }
+    }
+    return found
+  },
+  writeBatch: async (entries) => {
+    if (entries.size === 0) return
+    const ts = now()
+    for (const [sessionId, promptText] of entries) {
+      if (sessionId === '') continue
+      const spec = sessionPromptSpec(sessionId)
+      if (typeof promptText === 'string' && promptText !== '') {
+        const upsert = await driver.prepare(
+          'INSERT OR REPLACE INTO settings (key, value, is_default, updated_at, schema_version) VALUES (?, ?, ?, ?, ?)',
+        )
+        await upsert.run([spec.key, spec.codec.encode(promptText), 0, ts, 1])
+      } else {
+        const erase = await driver.prepare('DELETE FROM settings WHERE key = ?')
+        await erase.run([spec.key])
+      }
+    }
+  },
 })
+
+export const extractArchiveSessionSystemPrompt = (archive: ArchiveSession): string | null => {
+  const raw = archive.extras?.systemPrompt
+  return typeof raw === 'string' && raw !== '' ? raw : null
+}
+
+export const sessionToArchiveSession = (session: Session, systemPrompt?: string): ArchiveSession => {
+  const nextExtras: Record<string, unknown> = { ...(session.archiveExtras ?? {}) }
+  if (systemPrompt !== undefined) {
+    if (systemPrompt !== '') {
+      nextExtras.systemPrompt = systemPrompt
+    } else {
+      delete nextExtras.systemPrompt
+    }
+  } else if (typeof nextExtras.systemPrompt === 'string' && nextExtras.systemPrompt === '') {
+    delete nextExtras.systemPrompt
+  }
+  return {
+    id: session.id,
+    title: session.title,
+    rootMessageId: session.rootMessageId ?? null,
+    createdAt: session.createdAt,
+    updatedAt: session.updatedAt,
+    messages: session.messages.map(toArchiveMessage),
+    ...(Object.keys(nextExtras).length === 0 ? {} : { extras: nextExtras }),
+  }
+}
 
 export const archiveSessionToSession = (archive: ArchiveSession): Session => {
   const childMap = new Map<string, string>()
@@ -211,14 +285,76 @@ export const archiveSessionToSession = (archive: ArchiveSession): Session => {
   }
 }
 
+type PublishedOriginalReceipt = {
+  readonly sha256: string
+  readonly byteLength: number
+  readonly storagePath: string | null
+  readonly deduplicated: boolean
+}
+
+type BatchCapableAttachmentPorts = Pick<AttachmentPorts, 'readMeta' | 'writeMeta' | 'readOriginal' | 'writeOriginal'> & {
+  readonly writeMetaBatch?: (metas: readonly AttachmentMeta[]) => Promise<void>
+  readonly prepublishOriginals?: (
+    items: readonly { readonly id: string; readonly sha256: string; readonly bytes: Uint8Array }[],
+    requireExistingShas?: ReadonlySet<string>,
+  ) => Promise<ReadonlyMap<string, PublishedOriginalReceipt>>
+  readonly writePublishedOriginalsBatch?: (
+    items: readonly {
+      readonly attachmentId: string
+      readonly mimeType: string
+      readonly bytes: Uint8Array
+      readonly published: PublishedOriginalReceipt
+    }[],
+  ) => Promise<void>
+  readonly __batchWriteMetaOwner?: unknown
+  readonly __batchWriteOriginalOwner?: unknown
+  readonly __hasBoundContentStore?: boolean
+}
+
+const canBatchLoadSessions = (
+  store: Pick<SessionStorePort, 'loadSession'> & {
+    readonly loadSessionsBatch?: SessionStorePort['loadSessionsBatch']
+    readonly __batchLoadOwner?: unknown
+  },
+): store is Pick<SessionStorePort, 'loadSession'> & { readonly loadSessionsBatch: NonNullable<SessionStorePort['loadSessionsBatch']> } =>
+  typeof store.loadSessionsBatch === 'function' && store.__batchLoadOwner === store.loadSession
+
+const canBatchSaveSessions = (
+  store: Pick<SessionStorePort, 'saveSession'> & {
+    readonly saveSessionsBatch?: SessionStorePort['saveSessionsBatch']
+    readonly __batchSaveOwner?: unknown
+  },
+): store is Pick<SessionStorePort, 'saveSession'> & { readonly saveSessionsBatch: NonNullable<SessionStorePort['saveSessionsBatch']> } =>
+  typeof store.saveSessionsBatch === 'function' && store.__batchSaveOwner === store.saveSession
+
+const canBatchWriteAttachments = (
+  ports: Pick<AttachmentPorts, 'writeMeta' | 'writeOriginal'> | undefined,
+): ports is BatchCapableAttachmentPorts & {
+  readonly writeMetaBatch: NonNullable<BatchCapableAttachmentPorts['writeMetaBatch']>
+  readonly prepublishOriginals: NonNullable<BatchCapableAttachmentPorts['prepublishOriginals']>
+  readonly writePublishedOriginalsBatch: NonNullable<BatchCapableAttachmentPorts['writePublishedOriginalsBatch']>
+} => {
+  if (ports === undefined) return false
+  const ext = ports as BatchCapableAttachmentPorts
+  return (
+    typeof ext.writeMetaBatch === 'function' &&
+    typeof ext.prepublishOriginals === 'function' &&
+    typeof ext.writePublishedOriginalsBatch === 'function' &&
+    ext.__batchWriteMetaOwner === ports.writeMeta &&
+    ext.__batchWriteOriginalOwner === ports.writeOriginal
+  )
+}
+
 export type AppendStore = {
   readonly existingSessions?: (ids: readonly string[]) => Promise<ReadonlySet<string>>
   readonly existingAttachments?: (ids: readonly string[]) => Promise<ReadonlySet<string>>
   readonly hasSession: (id: string) => Promise<boolean>
   readonly hasAttachment: (id: string) => Promise<boolean>
   readonly saveSession: SessionStorePort['saveSession']
+  readonly saveSessionsBatch?: SessionStorePort['saveSessionsBatch']
   readonly setSaveProgress?: (listener: ((processed: number, total: number) => void | Promise<void>) | undefined) => void
   readonly attachments: Pick<AttachmentPorts, 'writeMeta' | 'writeOriginal' | 'readOriginal'>
+  readonly sessionPrompts?: SessionPromptStorePort
 }
 
 type ImportWriterInput = MobileAttachmentDepsInput & {
@@ -228,8 +364,12 @@ type ImportWriterInput = MobileAttachmentDepsInput & {
 }
 
 type HistoryWriter = {
-  readonly sessionStore: Pick<SessionStorePort, 'loadSession' | 'saveSession'>
+  readonly sessionStore: Pick<SessionStorePort, 'loadSession' | 'saveSession'> & {
+    readonly loadSessionsBatch?: SessionStorePort['loadSessionsBatch']
+    readonly saveSessionsBatch?: SessionStorePort['saveSessionsBatch']
+  }
   readonly attachmentPorts?: Pick<AttachmentPorts, 'readMeta' | 'writeMeta' | 'readOriginal' | 'writeOriginal'>
+  readonly sessionPrompts?: SessionPromptStorePort
 }
 
 const readImportRow = async (driver: Pick<SqliteDriverPort, 'prepare'>, sql: string, id: string) =>
@@ -255,6 +395,7 @@ export const createAtomicHistoryImport = (input: ImportWriterInput) => {
       return work(driver, {
         sessionStore: input.wrapSessionStore?.(store, driver, scope, revision) ?? store,
         attachmentPorts: createMobileAttachmentDeps({ ...input, driver }).port,
+        sessionPrompts: createSqlSessionPromptStore(driver, input.options?.now),
       })
     })
   const hasCommitWitness = async (record: HighRiskJournalRecord): Promise<boolean> => {
@@ -291,6 +432,7 @@ export const createAtomicHistoryImport = (input: ImportWriterInput) => {
       await work({
         sessionStore: input.wrapSessionStore?.(store, driver, job.scopeId, revision) ?? store,
         attachmentPorts: createMobileAttachmentDeps({ ...input, driver, options }).port,
+        sessionPrompts: createSqlSessionPromptStore(driver, options?.now),
       }, driver)
       assertScope()
       const statement = await tx.prepare(`INSERT INTO import_jobs
@@ -298,9 +440,50 @@ export const createAtomicHistoryImport = (input: ImportWriterInput) => {
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       await statement.run([importJobId(job.txId), job.scopeId, 'committed', job.sessionCount, job.fileCount,
         job.planDigest, 'sqlite-witness-v1', job.updatedAt, 1])
-    })
+    }, { priority: 'background' })
   }
-  return { activate, hasCommitWitness, readTarget }
+  const prepublishForActivate = async (
+    items: readonly { readonly id: string; readonly sha256: string; readonly bytes: Uint8Array }[],
+    appendOnly: boolean,
+  ): Promise<{
+    readonly published: ReadonlyMap<string, PublishedOriginalReceipt>
+    readonly fault?: { readonly attachmentId: string; readonly error: unknown }
+  }> => {
+    if (items.length === 0) return { published: new Map() }
+    const options = appendOnly ? { ...input.options, preserveExistingObjects: true } : input.options
+    const tempPorts = createMobileAttachmentDeps({ ...input, options }).port as BatchCapableAttachmentPorts
+    if (typeof tempPorts.prepublishOriginals !== 'function' || tempPorts.__hasBoundContentStore !== true) {
+      return { published: new Map() }
+    }
+    let requireExistingShas: Set<string> | undefined
+    if (appendOnly) {
+      requireExistingShas = new Set<string>()
+      const uniqueShas = [...new Set(items.map((it) => it.sha256).filter((sha) => sha.length > 0))]
+      for (let offset = 0; offset < uniqueShas.length; offset += 256) {
+        const batch = uniqueShas.slice(offset, offset + 256)
+        const stmt = await input.driver.prepare(
+          `SELECT sha256, storage_path FROM file_objects WHERE sha256 IN (${batch.map(() => '?').join(', ')})`,
+        )
+        for (const row of await stmt.all(batch)) {
+          if (typeof row.sha256 === 'string' && typeof row.storage_path === 'string' && row.storage_path !== '') {
+            requireExistingShas.add(row.sha256)
+          }
+        }
+      }
+    }
+    const published = new Map<string, PublishedOriginalReceipt>()
+    for (const item of items) {
+      try {
+        const map = await tempPorts.prepublishOriginals([item], requireExistingShas)
+        const receipt = map.get(item.id)
+        if (receipt !== undefined) published.set(item.id, receipt)
+      } catch (error) {
+        return { published, fault: { attachmentId: item.id, error } }
+      }
+    }
+    return { published }
+  }
+  return { activate, hasCommitWitness, readTarget, prepublishForActivate }
 }
 
 const transactionDriver = (tx: SqliteTransactionScope): SqliteDriverPort => ({
@@ -310,15 +493,16 @@ const transactionDriver = (tx: SqliteTransactionScope): SqliteDriverPort => ({
   close: async () => { throw new Error('不能关闭导入事务连接') },
 })
 
-const readExistingImportIds = async (
+const readExistingColumnIds = async (
   driver: Pick<SqliteDriverPort, 'prepare'>,
-  table: 'sessions' | 'attachment_meta' | 'file_objects',
+  table: string,
+  column: string,
   ids: readonly string[],
 ): Promise<Set<string>> => {
-  const column = table === 'file_objects' ? 'attachment_id' : 'id'
   const found = new Set<string>()
   for (let offset = 0; offset < ids.length; offset += 256) {
     const batch = ids.slice(offset, offset + 256)
+    if (batch.length === 0) continue
     const statement = await driver.prepare(`SELECT ${column} FROM ${table} WHERE ${column} IN (${batch.map(() => '?').join(', ')})`)
     for (const row of await statement.all(batch)) {
       if (typeof row[column] === 'string') found.add(row[column])
@@ -327,13 +511,19 @@ const readExistingImportIds = async (
   return found
 }
 
+const readExistingImportIds = async (
+  driver: Pick<SqliteDriverPort, 'prepare'>,
+  table: 'sessions' | 'attachment_meta' | 'file_objects',
+  ids: readonly string[],
+): Promise<Set<string>> => readExistingColumnIds(driver, table, table === 'file_objects' ? 'attachment_id' : 'id', ids)
+
 export const createAppendImportTransaction = (input: ImportWriterInput): NonNullable<MobileHistoryDepsInput['transactAppend']> => async (work) => {
   const scopeId = input.readScopeId()
   const assertScope = () => {
     if (scopeId !== input.readScopeId()) throw new Error('导入期间账户作用域已改变')
   }
   const transaction: NonNullable<RevisionStore['isolatedTransaction']> = input.transaction ??
-    ((run) => runInTransaction(input.driver, (tx) => run(tx, 0)))
+    ((run, opts) => runInTransaction(input.driver, (tx) => run(tx, 0), opts))
   return transaction(async (tx, revision) => {
     assertScope()
     const driver = transactionDriver(tx)
@@ -359,19 +549,25 @@ export const createAppendImportTransaction = (input: ImportWriterInput): NonNull
       hasAttachment: async (id) => await has('SELECT id FROM attachment_meta WHERE id = ?', id) ||
         await has('SELECT attachment_id FROM file_objects WHERE attachment_id = ?', id),
       saveSession: (session) => writer.saveSession(session),
+      ...(canBatchSaveSessions(writer)
+        ? { saveSessionsBatch: (sessions) => writer.saveSessionsBatch(sessions) }
+        : {}),
       setSaveProgress: (listener) => {
         saveProgressListener = listener
       },
       attachments: createMobileAttachmentDeps({ ...input, driver }).port,
+      sessionPrompts: createSqlSessionPromptStore(driver, input.options?.now),
     })
     assertScope()
     return result
-  })
+  }, { priority: 'background' })
 }
 
 export type MobileHistoryDepsInput = {
   readonly sessionStore: SessionStorePort
   readonly attachmentPorts?: Pick<AttachmentPorts, 'readMeta' | 'writeMeta' | 'readOriginal' | 'writeOriginal'>
+  /** 会话级自定义系统提示词（`chat.sessionPrompt.<sessionId>`）读写端口；导出随会话保存，导入/回滚同步还原。 */
+  readonly sessionPrompts?: SessionPromptStorePort
   readonly hash: HashFn
   /** 导入前快照守卫；缺省走本地验证守卫 */
   readonly snapshotBeforeImport?: () => Promise<{ readonly verified: boolean }>
@@ -418,6 +614,7 @@ export type ImportSettlement = {
  */
 export type ImportRecoveryInput = {
   readonly sessionStore: Pick<SessionStorePort, 'saveSession' | 'deleteSession'>
+  readonly sessionPrompts?: SessionPromptStorePort
   /**
    * `deleteMeta` / `deleteOriginal` 只在**撤销「本次新增的记录」**时才用到：
    * 缺了它们，该撤销项就撤不掉 —— 那时协议保留 `applying`（如实报残留），不假装回滚成功。
@@ -463,6 +660,7 @@ const notWiredHash = async (): Promise<string> => {
 const UNDO_RANK: Readonly<Record<string, number>> = {
   // 数字越小越先执行
   'attachment-original': 0,
+  settings: 1,
   session: 1,
   'attachment-meta': 2,
 }
@@ -560,8 +758,16 @@ const createImportJournalKit = (input: ImportRecoveryInput) => {
           await deleteOriginal(entry.id)
           return
         }
+        case 'settings': {
+          if (input.sessionPrompts !== undefined && entry.id.startsWith(SESSION_PROMPT_KEY_PREFIX)) {
+            const sessionId = entry.id.slice(SESSION_PROMPT_KEY_PREFIX.length)
+            const beforePrompt = entry.existed && typeof entry.before === 'string' ? entry.before : null
+            await input.sessionPrompts.writeBatch(new Map([[sessionId, beforePrompt]]))
+            return
+          }
+          throw new Error(`导入事务不该出现 ${entry.kind} 类撤销项（导入只写会话、会话提示词与附件）`)
+        }
         case 'draft':
-        case 'settings':
         case 'app-asset':
         case 'session-memory':
         case 'record': {
@@ -632,11 +838,20 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
         sessionIds !== undefined
           ? [...sessionIds]
           : (await input.sessionStore.loadSessionSummaries()).map((summary) => summary.id)
+      const promptsById =
+        input.sessionPrompts !== undefined && ids.length > 0
+          ? await input.sessionPrompts.readBatch(ids)
+          : undefined
       const loaded: ArchiveSession[] = []
       for (const id of ids) {
         const session = await input.sessionStore.loadSession(id)
         if (session !== undefined) {
-          loaded.push(sessionToArchiveSession(session))
+          loaded.push(
+            sessionToArchiveSession(
+              session,
+              promptsById === undefined ? undefined : (promptsById.get(id) ?? ''),
+            ),
+          )
         }
       }
       return loaded
@@ -646,10 +861,17 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
         sessionIds !== undefined
           ? [...sessionIds]
           : (await input.sessionStore.loadSessionSummaries()).map((summary) => summary.id)
+      const promptsById =
+        input.sessionPrompts !== undefined && ids.length > 0
+          ? await input.sessionPrompts.readBatch(ids)
+          : undefined
       for (const id of ids) {
         const session = await input.sessionStore.loadSession(id)
         if (session !== undefined) {
-          yield sessionToArchiveSession(session)
+          yield sessionToArchiveSession(
+            session,
+            promptsById === undefined ? undefined : (promptsById.get(id) ?? ''),
+          )
         }
       }
     },
@@ -675,6 +897,7 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
     beforeApply?: (writer: HistoryWriter, driver?: SqliteDriverPort) => Promise<void>,
     plannedSessions?: ReadonlyMap<string, Session | null>,
     appendOnly = false,
+    plannedSessionPrompts?: ReadonlyMap<string, string>,
   ): Promise<ImportTransaction> => {
     const scopeId = scopeOf()
     const journal = kit.journalOf(scopeId)
@@ -748,52 +971,98 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
       txn = created
 
       try {
-        // ① 暂存：全部对象写进暂存区（主库未动；懒原件逐条读取并写入暂存文件，不在 JS 堆同时驻留多份原件）
-        const staged = await created.stageObjects([
-          ...[...stagedSessions.entries()].map(([id, session]) => ({
-            id: `session:${id}`,
-            bytes: encode(JSON.stringify(session)),
-          })),
-          ...[...stagedAttachments.entries()].map(([id, meta]) => ({
-            id: `attachment-meta:${id}`,
-            bytes: encode(JSON.stringify(meta)),
-          })),
-          ...[...stagedOriginals.entries()].map(([id, bytes]) => ({ id: `attachment-original:${id}`, bytes })),
-          ...[...stagedLazyOriginals.entries()].map(([id, lazy]) => ({
-            id: `attachment-original:${id}`,
-            byteLength: lazy.byteLength,
-            ...(lazy.sha256 === undefined ? {} : { sha256: lazy.sha256 }),
-            readBytes: lazy.readBytes,
-          })),
-        ])
+        const useFastWitnessStaging = atomicImport !== undefined && input.txnHook === undefined
         const stagedOriginalInfo = new Map<string, { readonly path: string; readonly sha256: string; readonly byteLength: number }>()
-        for (const item of staged) {
-          if (item.id.startsWith('attachment-original:')) {
-            stagedOriginalInfo.set(item.id.slice('attachment-original:'.length), {
-              path: item.path,
-              sha256: item.sha256,
-              byteLength: item.byteLength ?? item.bytes.byteLength,
-            })
+        const fastOriginalBytes = new Map<string, { readonly bytes: Uint8Array; readonly sha256: string }>()
+        let planDigest = ''
+
+        if (!useFastWitnessStaging) {
+          // ① 传统前像/故障注入路径：全部对象落盘暂存区并回读校验
+          const staged = await created.stageObjects([
+            ...[...stagedSessions.entries()].map(([id, session]) => ({
+              id: `session:${id}`,
+              bytes: encode(JSON.stringify(session)),
+            })),
+            ...[...stagedAttachments.entries()].map(([id, meta]) => ({
+              id: `attachment-meta:${id}`,
+              bytes: encode(JSON.stringify(meta)),
+            })),
+            ...[...stagedOriginals.entries()].map(([id, bytes]) => ({ id: `attachment-original:${id}`, bytes })),
+            ...[...stagedLazyOriginals.entries()].map(([id, lazy]) => ({
+              id: `attachment-original:${id}`,
+              byteLength: lazy.byteLength,
+              ...(lazy.sha256 === undefined ? {} : { sha256: lazy.sha256 }),
+              readBytes: lazy.readBytes,
+            })),
+          ])
+          for (const item of staged) {
+            if (item.id.startsWith('attachment-original:')) {
+              stagedOriginalInfo.set(item.id.slice('attachment-original:'.length), {
+                path: item.path,
+                sha256: item.sha256,
+                byteLength: item.byteLength ?? item.bytes.byteLength,
+              })
+            }
           }
+          planDigest = (
+            await input.hash(encode(JSON.stringify(staged.map((item) => `${item.id}:${item.sha256}`))))
+          ).toLowerCase()
+          await created.markStaged({ objectCount: staged.length, planDigest })
+          await created.verifyStaged(staged)
+        } else {
+          // SQLite witness 生产快速通道：单笔 SQLite 事务与 import_jobs 见证保证原子提交/回滚，
+          // 免除每个会话 JSON 写临时文件再读回重算的双倍磁盘 IO，同时完整保留 staged → applying → committed journal 契约。
+          const digestEntries: string[] = []
+          for (const [id, session] of stagedSessions.entries()) {
+            const sha = (await input.hash(encode(JSON.stringify(session)))).toLowerCase()
+            digestEntries.push(`session:${id}:${sha}`)
+          }
+          for (const [id, meta] of stagedAttachments.entries()) {
+            const sha = (await input.hash(encode(JSON.stringify(meta)))).toLowerCase()
+            digestEntries.push(`attachment-meta:${id}:${sha}`)
+          }
+          for (const [id, bytes] of stagedOriginals.entries()) {
+            const metaSha = stagedAttachments.get(id)?.sha256?.toLowerCase()
+            const sha = (await input.hash(bytes)).toLowerCase()
+            if (metaSha !== undefined && metaSha !== '' && metaSha !== sha) {
+              historyFail('historyOriginalHashMismatch', { attachmentId: id })
+            }
+            fastOriginalBytes.set(id, { bytes, sha256: sha })
+            digestEntries.push(`attachment-original:${id}:${sha}`)
+          }
+          for (const [id, lazy] of stagedLazyOriginals.entries()) {
+            const bytes = await lazy.readBytes()
+            const sha = (await input.hash(bytes)).toLowerCase()
+            if (lazy.sha256 !== undefined && lazy.sha256.toLowerCase() !== sha) {
+              historyFail('historyOriginalHashMismatch', { attachmentId: id })
+            }
+            fastOriginalBytes.set(id, { bytes, sha256: sha })
+            digestEntries.push(`attachment-original:${id}:${sha}`)
+          }
+          planDigest = (await input.hash(encode(JSON.stringify(digestEntries)))).toLowerCase()
+          await created.markStaged({ objectCount: digestEntries.length, planDigest })
         }
 
-        // ② journal `staged`
-        const planDigest = (
-          await input.hash(encode(JSON.stringify(staged.map((item) => `${item.id}:${item.sha256}`))))
-        ).toLowerCase()
-        await created.markStaged({ objectCount: staged.length, planDigest })
-
-        // ③ 校验：逐对象回读、比 sha256 与字节数（不通过就不激活）
-        await created.verifyStaged(staged)
-
         const allOriginalIds = [...new Set([...stagedOriginals.keys(), ...stagedLazyOriginals.keys()])]
+        const prepublishedResult =
+          useFastWitnessStaging && typeof atomicImport.prepublishForActivate === 'function'
+            ? await atomicImport.prepublishForActivate(
+                allOriginalIds.map((id) => {
+                  const fast = fastOriginalBytes.get(id)
+                  const bytes = fast?.bytes ?? stagedOriginals.get(id) ?? new Uint8Array(0)
+                  const sha256 = (stagedAttachments.get(id)?.sha256 ?? fast?.sha256 ?? '').toLowerCase()
+                  return { id, sha256, bytes }
+                }),
+                appendOnly,
+              )
+            : undefined
         if (atomicImport === undefined) {
           const queries: BeforeImageQuery[] = [
             ...[...stagedAttachments.keys()].map((id): BeforeImageQuery => ({ kind: 'attachment-meta', id })),
             ...[...stagedSessions.keys()].map((id): BeforeImageQuery => ({ kind: 'session', id })),
             ...allOriginalIds.map((id): BeforeImageQuery => ({ kind: 'attachment-original', id })),
           ]
-          const entries = await collectBeforeImages({
+          const baseEntries = await collectBeforeImages({
             queries,
             undo: created.undo,
             read: async (query): Promise<BeforeImageRead> => {
@@ -812,6 +1081,19 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
               throw new Error(`导入事务不采这类前像：${query.kind}`)
             },
           })
+          const promptBeforeEntries =
+            input.sessionPrompts !== undefined && stagedSessions.size > 0
+              ? await (async () => {
+                  const existingPrompts = await input.sessionPrompts!.readBatch([...stagedSessions.keys()])
+                  return [...stagedSessions.keys()].map((sessionId) => ({
+                    kind: 'settings' as const,
+                    id: sessionPromptSpec(sessionId).key,
+                    existed: existingPrompts.has(sessionId),
+                    before: existingPrompts.get(sessionId) ?? null,
+                  }))
+                })()
+              : []
+          const entries = [...baseEntries, ...promptBeforeEntries]
           await created.point('before-images')
           // A rejected check leaves the legacy journal staged, so rollback skips before-images.
           await beforeApply?.(input)
@@ -827,16 +1109,43 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
           })
         }
 
-        const apply = async ({ sessionStore, attachmentPorts }: HistoryWriter) => {
-          // Sessions reference attachment metadata. Original publication also reads the metadata digest.
-          for (const meta of stagedAttachments.values()) {
-            if (attachmentPorts === undefined) throw new Error(`附件元数据 ${meta.id} 无法写入：attachmentPorts 未接线`)
-            await attachmentPorts.writeMeta(meta)
+        const apply = async ({ sessionStore, attachmentPorts, sessionPrompts }: HistoryWriter) => {
+          const metas = [...stagedAttachments.values()]
+          if (metas.length > 0) {
+            if (attachmentPorts === undefined) throw new Error(`附件元数据 ${metas[0]?.id ?? ''} 无法写入：attachmentPorts 未接线`)
+            if (useFastWitnessStaging && canBatchWriteAttachments(attachmentPorts)) {
+              await attachmentPorts.writeMetaBatch(metas)
+            } else {
+              for (const meta of metas) {
+                await attachmentPorts.writeMeta(meta)
+              }
+            }
           }
-          for (const archiveSession of stagedSessions.values()) {
-            await sessionStore.saveSession(archiveSessionToSession(archiveSession))
+          const convertedSessions = [...stagedSessions.values()].map(archiveSessionToSession)
+          if (useFastWitnessStaging && canBatchSaveSessions(sessionStore) && convertedSessions.length > 1) {
+            await sessionStore.saveSessionsBatch(convertedSessions)
+          } else {
+            for (const session of convertedSessions) {
+              await sessionStore.saveSession(session)
+            }
+          }
+          const promptStore = sessionPrompts ?? input.sessionPrompts
+          if (promptStore !== undefined && stagedSessions.size > 0) {
+            const promptUpdates = new Map<string, string | null>()
+            for (const [id, archiveSession] of stagedSessions) {
+              promptUpdates.set(id, extractArchiveSessionSystemPrompt(archiveSession))
+            }
+            await promptStore.writeBatch(promptUpdates)
           }
           await created.point('apply-structured')
+
+          if (prepublishedResult?.fault !== undefined) {
+            const { attachmentId, error } = prepublishedResult.fault
+            if (appendOnly && error instanceof FilePortError && (error.kind === 'not_found' || error.kind === 'corrupt')) {
+              historyFail('historyImportPlanInvalid', { reason: 'original-store-unverified', attachmentId })
+            }
+            throw error
+          }
 
           const verifyOriginalDigest = async (id: string, expectedShaLower: string, expectedLength: number) => {
             const back = await attachmentPorts?.readOriginal(id)
@@ -848,59 +1157,93 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
               throw new Error(`原件 ${id} 回读 sha256 不符`)
             }
           }
-          for (const id of allOriginalIds) {
-            if (attachmentPorts === undefined) throw new Error(`附件原件 ${id} 无法写入：attachmentPorts 未接线`)
-            const info = stagedOriginalInfo.get(id)
-            const inMem = stagedOriginals.get(id)
-            const lazy = stagedLazyOriginals.get(id)
-            const bytes =
-              inMem ??
-              (info !== undefined
-                ? await input.files.readBytes(info.path)
-                : lazy !== undefined
-                  ? await lazy.readBytes()
-                  : undefined)
-            if (bytes === undefined) {
-              throw new Error(`附件原件 ${id} 暂存字节缺失`)
-            }
-            const expectedSha = info !== undefined ? info.sha256 : (await input.hash(bytes)).toLowerCase()
-            try {
-              await attachmentPorts.writeOriginal(id, bytes)
-            } catch (error) {
-              if (appendOnly && error instanceof FilePortError && (error.kind === 'not_found' || error.kind === 'corrupt')) {
-                historyFail('historyImportPlanInvalid', { reason: 'original-store-unverified', attachmentId: id })
+
+          if (
+            allOriginalIds.length > 0 &&
+            useFastWitnessStaging &&
+            canBatchWriteAttachments(attachmentPorts) &&
+            prepublishedResult !== undefined &&
+            prepublishedResult.published.size === allOriginalIds.length
+          ) {
+            await attachmentPorts.writePublishedOriginalsBatch(
+              allOriginalIds.map((id) => {
+                const fast = fastOriginalBytes.get(id)
+                const bytes = fast?.bytes ?? stagedOriginals.get(id) ?? new Uint8Array(0)
+                const published = prepublishedResult.published.get(id)!
+                const mimeType = stagedAttachments.get(id)?.mimeType ?? 'application/octet-stream'
+                return { attachmentId: id, mimeType, bytes, published }
+              }),
+            )
+          } else {
+            for (const id of allOriginalIds) {
+              if (attachmentPorts === undefined) throw new Error(`附件原件 ${id} 无法写入：attachmentPorts 未接线`)
+              const fast = fastOriginalBytes.get(id)
+              const info = stagedOriginalInfo.get(id)
+              const inMem = stagedOriginals.get(id)
+              const lazy = stagedLazyOriginals.get(id)
+              const bytes =
+                fast?.bytes ??
+                inMem ??
+                (info !== undefined
+                  ? await input.files.readBytes(info.path)
+                  : lazy !== undefined
+                    ? await lazy.readBytes()
+                    : undefined)
+              if (bytes === undefined) {
+                throw new Error(`附件原件 ${id} 暂存字节缺失`)
               }
-              throw error
+              const expectedSha = fast?.sha256 ?? (info !== undefined ? info.sha256 : (await input.hash(bytes)).toLowerCase())
+              try {
+                await attachmentPorts.writeOriginal(id, bytes)
+              } catch (error) {
+                if (appendOnly && error instanceof FilePortError && (error.kind === 'not_found' || error.kind === 'corrupt')) {
+                  historyFail('historyImportPlanInvalid', { reason: 'original-store-unverified', attachmentId: id })
+                }
+                throw error
+              }
+              await verifyOriginalDigest(id, expectedSha, bytes.byteLength)
             }
-            await verifyOriginalDigest(id, expectedSha, bytes.byteLength)
           }
           await created.point('publish-originals')
 
           const verifyProblems: string[] = []
-          for (const [id, archiveSession] of stagedSessions) {
+          if (useFastWitnessStaging && canBatchLoadSessions(sessionStore) && stagedSessions.size > 1) {
             try {
-              const back = await sessionStore.loadSession(id)
-              if (back === undefined) {
-                verifyProblems.push(`session:${id}: 写完读不回来`)
-              } else if (back.messages.length !== archiveSession.messages.length) {
-                verifyProblems.push(`session:${id}: 消息数 ${back.messages.length} ≠ ${archiveSession.messages.length}`)
+              const loadedMap = await sessionStore.loadSessionsBatch([...stagedSessions.keys()])
+              for (const [id, archiveSession] of stagedSessions) {
+                const back = loadedMap.get(id)
+                if (back === undefined) {
+                  verifyProblems.push(`session:${id}: 写完读不回来`)
+                } else if (back.messages.length !== archiveSession.messages.length) {
+                  verifyProblems.push(`session:${id}: 消息数 ${back.messages.length} ≠ ${archiveSession.messages.length}`)
+                }
               }
-            } catch (error) {
-              verifyProblems.push(`session:${id}: 回读失败（${describe(error)}）`)
+            } catch {
+              for (const [id, archiveSession] of stagedSessions) {
+                try {
+                  const back = await sessionStore.loadSession(id)
+                  if (back === undefined) {
+                    verifyProblems.push(`session:${id}: 写完读不回来`)
+                  } else if (back.messages.length !== archiveSession.messages.length) {
+                    verifyProblems.push(`session:${id}: 消息数 ${back.messages.length} ≠ ${archiveSession.messages.length}`)
+                  }
+                } catch (error) {
+                  verifyProblems.push(`session:${id}: 回读失败（${describe(error)}）`)
+                }
+              }
             }
-          }
-          for (const id of allOriginalIds) {
-            try {
-              const info = stagedOriginalInfo.get(id)
-              if (info !== undefined) {
-                await verifyOriginalDigest(id, info.sha256, info.byteLength)
-              } else {
-                const bytes = stagedOriginals.get(id)
-                if (bytes === undefined) throw new Error(`原件 ${id} 暂存缺失`)
-                await verifyOriginalDigest(id, (await input.hash(bytes)).toLowerCase(), bytes.byteLength)
+          } else {
+            for (const [id, archiveSession] of stagedSessions) {
+              try {
+                const back = await sessionStore.loadSession(id)
+                if (back === undefined) {
+                  verifyProblems.push(`session:${id}: 写完读不回来`)
+                } else if (back.messages.length !== archiveSession.messages.length) {
+                  verifyProblems.push(`session:${id}: 消息数 ${back.messages.length} ≠ ${archiveSession.messages.length}`)
+                }
+              } catch (error) {
+                verifyProblems.push(`session:${id}: 回读失败（${describe(error)}）`)
               }
-            } catch (error) {
-              verifyProblems.push(`attachment:${id}: 回读失败（${describe(error)}）`)
             }
           }
           if (verifyProblems.length > 0) throw new Error(`导入后回读核对失败：${verifyProblems.join('; ')}`)
@@ -914,19 +1257,27 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
             fileCount: allOriginalIds.length, updatedAt: now(), appendOnly }, async (writer, driver) => {
             await beforeApply?.(writer, driver)
             if (appendOnly) {
-              for (const id of stagedSessions.keys()) {
-                if (await readImportRow(driver, 'SELECT id FROM sessions WHERE id = ?', id) !== undefined ||
-                    await readImportRow(driver, 'SELECT session_id FROM messages WHERE session_id = ?', id) !== undefined ||
-                    await readImportRow(driver, 'SELECT session_id FROM message_attachments WHERE session_id = ?', id) !== undefined) {
-                  historyFail('historyImportPlanInvalid', { reason: 'target-changed', sessionId: id })
+              const stagedSessionIds = [...stagedSessions.keys()]
+              if (stagedSessionIds.length > 0) {
+                const hitS1 = await readExistingColumnIds(driver, 'sessions', 'id', stagedSessionIds)
+                const hitS2 = await readExistingColumnIds(driver, 'messages', 'session_id', stagedSessionIds)
+                const hitS3 = await readExistingColumnIds(driver, 'message_attachments', 'session_id', stagedSessionIds)
+                for (const id of stagedSessionIds) {
+                  if (hitS1.has(id) || hitS2.has(id) || hitS3.has(id)) {
+                    historyFail('historyImportPlanInvalid', { reason: 'target-changed', sessionId: id })
+                  }
                 }
               }
-              for (const id of stagedAttachments.keys()) {
-                const { meta, original } = await readAttachmentRows(driver, id)
-                if (meta !== undefined || original !== undefined ||
-                    await readImportRow(driver, 'SELECT attachment_id FROM message_attachments WHERE attachment_id = ?', id) !== undefined ||
-                    await readImportRow(driver, 'SELECT attachment_id FROM attachment_texts WHERE attachment_id = ?', id) !== undefined) {
-                  historyFail('historyImportPlanInvalid', { reason: 'target-changed', attachmentId: id })
+              const stagedAttIds = [...stagedAttachments.keys()]
+              if (stagedAttIds.length > 0) {
+                const hitA1 = await readExistingColumnIds(driver, 'attachment_meta', 'id', stagedAttIds)
+                const hitA2 = await readExistingColumnIds(driver, 'file_objects', 'attachment_id', stagedAttIds)
+                const hitA3 = await readExistingColumnIds(driver, 'message_attachments', 'attachment_id', stagedAttIds)
+                const hitA4 = await readExistingColumnIds(driver, 'attachment_texts', 'attachment_id', stagedAttIds)
+                for (const id of stagedAttIds) {
+                  if (hitA1.has(id) || hitA2.has(id) || hitA3.has(id) || hitA4.has(id)) {
+                    historyFail('historyImportPlanInvalid', { reason: 'target-changed', attachmentId: id })
+                  }
                 }
               }
             }
@@ -936,6 +1287,9 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
           })
           // A successful SQL commit is authoritative even if file journal cleanup fails.
           state = 'committed'
+          if (stagedSessions.size > 0) {
+            notifySessionPromptsChanged()
+          }
           try {
             await created.markCommitted(`已提交：会话 ${stagedSessions.size}、附件 ${stagedAttachments.size}`)
           } catch {
@@ -945,6 +1299,9 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
         }
         await created.markCommitted(`已提交：会话 ${stagedSessions.size}、附件 ${stagedAttachments.size}`)
         state = 'committed'
+        if (input.sessionPrompts !== undefined && stagedSessions.size > 0) {
+          notifySessionPromptsChanged()
+        }
       } catch (error) {
         if (witnessActivationStarted) {
           try {
@@ -985,7 +1342,16 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
           return staged
         }
         const loaded = plannedSessions === undefined ? await input.sessionStore.loadSession(sessionId) : plannedSessions.get(sessionId) ?? undefined
-        return loaded === undefined ? undefined : sessionToArchiveSession(loaded)
+        if (loaded === undefined) {
+          return undefined
+        }
+        const localPrompt =
+          plannedSessionPrompts !== undefined
+            ? (plannedSessionPrompts.get(sessionId) ?? '')
+            : input.sessionPrompts !== undefined
+              ? ((await input.sessionPrompts.readBatch([sessionId])).get(sessionId) ?? '')
+              : undefined
+        return sessionToArchiveSession(loaded, localPrompt)
       },
       putAttachment: async (meta) => {
         if (state !== 'open') {
@@ -1052,13 +1418,20 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
         historyFail('historyImportPlanInvalid', { reason: 'target-changed' })
       }
     }
-    const readTarget = async ({ sessionStore, attachmentPorts }: HistoryWriter) => {
+    const readTarget = async ({ sessionStore, attachmentPorts, sessionPrompts }: HistoryWriter) => {
       assertScope()
       const sessions = []
       const attachments = []
-      for (const id of sessionIds) {
-        const session = await sessionStore.loadSession(id)
-        sessions.push({ id, session: session ?? null })
+      if (canBatchLoadSessions(sessionStore) && sessionIds.length > 1) {
+        const batchLoaded = await sessionStore.loadSessionsBatch(sessionIds)
+        for (const id of sessionIds) {
+          sessions.push({ id, session: batchLoaded.get(id) ?? null })
+        }
+      } else {
+        for (const id of sessionIds) {
+          const session = await sessionStore.loadSession(id)
+          sessions.push({ id, session: session ?? null })
+        }
       }
       for (const id of attachmentIds) {
         const meta = await attachmentPorts?.readMeta(id)
@@ -1066,8 +1439,23 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
         const original = bytes === undefined ? null : await input.hash(bytes)
         attachments.push({ id, meta: meta ?? null, original })
       }
+      const promptStore = input.sessionPrompts === undefined ? undefined : (sessionPrompts ?? input.sessionPrompts)
+      const loadedPrompts =
+        promptStore !== undefined && sessionIds.length > 0
+          ? await promptStore.readBatch(sessionIds)
+          : undefined
+      const prompts =
+        loadedPrompts === undefined || loadedPrompts.size === 0
+          ? undefined
+          : sessionIds
+              .filter((id) => loadedPrompts.has(id))
+              .map((id) => ({ id, prompt: loadedPrompts.get(id)! }))
       assertScope()
-      return { sessions, attachments }
+      return {
+        sessions,
+        attachments,
+        ...(prompts === undefined ? {} : { prompts }),
+      }
     }
     // Missing CAS bytes are distinct from an absent mapping. Skip plans only need SQL state.
     const readAppendTarget = async (driver: SqliteDriverPort, { sessionStore, attachmentPorts }: HistoryWriter) => {
@@ -1077,9 +1465,15 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
       const existingSessions = new Set<string>()
       const writtenReferences = new Set<string>()
       const present = await readExistingImportIds(driver, 'sessions', sessionIds)
+      const presentList = sessionIds.filter((id) => present.has(id))
+      const batchLoaded =
+        canBatchLoadSessions(sessionStore) && presentList.length > 1
+          ? await sessionStore.loadSessionsBatch(presentList)
+          : undefined
       for (const id of sessionIds) {
-        // Existing rows still need full validation and comparison for the commit recheck.
-        const session = present.has(id) ? await sessionStore.loadSession(id) : undefined
+        const session = present.has(id)
+          ? (batchLoaded !== undefined ? batchLoaded.get(id) : await sessionStore.loadSession(id))
+          : undefined
         if (present.has(id) && session === undefined) {
           historyFail('historyImportPlanInvalid', { reason: 'target-changed', sessionId: id })
         }
@@ -1092,19 +1486,41 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
           for (const attachment of message.attachments) writtenReferences.add(attachment.id)
         }
       }
-      for (const id of writtenReferences) {
-        const rows = await readAttachmentRows(driver, id)
-        if (rows.meta === undefined && rows.original !== undefined) {
-          historyFail('historyImportPlanInvalid', { reason: 'original-mapping-without-metadata', attachmentId: id })
+      const writtenRefList = [...writtenReferences]
+      if (writtenRefList.length > 1) {
+        const presentMetas = await readExistingImportIds(driver, 'attachment_meta', writtenRefList)
+        const presentOriginals = await readExistingImportIds(driver, 'file_objects', writtenRefList)
+        for (const id of writtenRefList) {
+          if (!presentMetas.has(id) && !presentOriginals.has(id)) {
+            attachments.push({ id, meta: null, original: null, rows: { meta: undefined, original: undefined } })
+            continue
+          }
+          const rows = await readAttachmentRows(driver, id)
+          if (rows.meta === undefined && rows.original !== undefined) {
+            historyFail('historyImportPlanInvalid', { reason: 'original-mapping-without-metadata', attachmentId: id })
+          }
+          const meta = await attachmentPorts?.readMeta(id)
+          attachments.push({ id, meta: meta ?? null, original: null, rows })
         }
-        const meta = await attachmentPorts?.readMeta(id)
-        attachments.push({ id, meta: meta ?? null, original: null, rows })
+      } else {
+        for (const id of writtenRefList) {
+          const rows = await readAttachmentRows(driver, id)
+          if (rows.meta === undefined && rows.original !== undefined) {
+            historyFail('historyImportPlanInvalid', { reason: 'original-mapping-without-metadata', attachmentId: id })
+          }
+          const meta = await attachmentPorts?.readMeta(id)
+          attachments.push({ id, meta: meta ?? null, original: null, rows })
+        }
       }
       assertScope()
       return { sessions, attachments }
     }
     const target = readAtomicTarget === undefined ? await readTarget(input) : await readAtomicTarget(readAppendTarget)
     const plannedSessions = new Map(target.sessions.map(({ id, session }) => [id, session]))
+    const plannedSessionPrompts =
+      'prompts' in target && Array.isArray(target.prompts)
+        ? new Map(target.prompts.map(({ id, prompt }) => [id, prompt]))
+        : undefined
     const expected = JSON.stringify(target)
     const beforeApply = async (writer: HistoryWriter, driver?: SqliteDriverPort) => {
       const actual = readAtomicTarget === undefined ? await readTarget(writer) :
@@ -1127,7 +1543,12 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
           hash: input.hash,
           beginTransaction: () => {
             assertScope()
-            return beginTransaction(beforeApply, plannedSessions, readAtomicTarget !== undefined)
+            return beginTransaction(
+              beforeApply,
+              plannedSessions,
+              readAtomicTarget !== undefined,
+              plannedSessionPrompts,
+            )
           },
         }, readAtomicTarget === undefined ? protection : appendProtection)
       },
@@ -1136,7 +1557,68 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
 
   const transactAppend = input.transactAppend
   const append: FeaturePorts['history']['append'] = transactAppend === undefined ? undefined :
-    ({ document, originals, lazyOriginals, onSessionProcessed, onWorkProgress }) => transactAppend(async (store) => {
+    async ({ document, originals, lazyOriginals, onSessionProcessed, onWorkProgress }) => {
+      // 锁外预处理：在获取 SQLite 排他写事务前完成原件读取、摘要核验与 CAS 物理文件落盘（物理路径仅取决于 scopeId + sha256，
+      // 与事务内的冲突重命名 attachmentId 无关），使数据库独占写锁内实现零磁盘文件 IO、零重复哈希。
+      const outerPorts = input.attachmentPorts as BatchCapableAttachmentPorts | undefined
+      const canOuterPrepublish =
+        outerPorts !== undefined &&
+        canBatchWriteAttachments(outerPorts) &&
+        outerPorts.__hasBoundContentStore === true
+      const preloadedOriginals = new Map<string, { readonly bytes: Uint8Array; readonly sha256: string; readonly published?: PublishedOriginalReceipt }>()
+      if (canOuterPrepublish && document.sessions.length > 0) {
+        const seenSourceAtts = new Set<string>()
+        const toPrepublish: Array<{ readonly id: string; readonly sha256: string; readonly bytes: Uint8Array; readonly expectedSize: number; readonly expectedSha: string }> = []
+        for (const archive of document.sessions) {
+          for (const message of archive.messages) {
+            for (const attachment of message.attachments) {
+              if (seenSourceAtts.has(attachment.id)) continue
+              seenSourceAtts.add(attachment.id)
+              const lazy = lazyOriginals?.get(attachment.id)
+              const bytes = lazy !== undefined ? await lazy.readBytes() : originals.get(attachment.id)
+              if (bytes === undefined) continue
+              if (bytes.byteLength !== attachment.size) {
+                historyFail('historyOriginalHashMismatch', { attachmentId: attachment.id })
+              }
+              const declaredSha = attachment.sha256 ?? ''
+              toPrepublish.push({
+                id: attachment.id,
+                sha256: declaredSha,
+                bytes,
+                expectedSize: attachment.size,
+                expectedSha: declaredSha,
+              })
+            }
+          }
+        }
+        if (toPrepublish.length > 0) {
+          let publishedMap: ReadonlyMap<string, PublishedOriginalReceipt>
+          try {
+            publishedMap = await outerPorts.prepublishOriginals(
+              toPrepublish.map(({ id, sha256, bytes }) => ({ id, sha256, bytes })),
+            )
+          } catch {
+            // 若摘要与元数据不符，转换为历史导入契约要求的 historyOriginalHashMismatch
+            for (const item of toPrepublish) {
+              const actualSha = await input.hash(item.bytes)
+              if (actualSha !== item.expectedSha) {
+                historyFail('historyOriginalHashMismatch', { attachmentId: item.id })
+              }
+            }
+            throw new Error('附件原件预落盘失败')
+          }
+          for (const item of toPrepublish) {
+            const published = publishedMap.get(item.id)
+            if (published === undefined || published.sha256 !== item.expectedSha || published.byteLength !== item.expectedSize) {
+              historyFail('historyOriginalHashMismatch', { attachmentId: item.id })
+            }
+            preloadedOriginals.set(item.id, { bytes: item.bytes, sha256: published.sha256, published })
+          }
+        }
+      }
+
+      let wrotePrompts = false
+      const outcome = await transactAppend(async (store) => {
       const reserved = new Set(document.sessions.flatMap((session) =>
         session.messages.flatMap((message) => message.attachments.map(({ id }) => id))))
       const existingSessions = await store.existingSessions?.([...new Set(document.sessions.map(({ id }) => id))])
@@ -1175,6 +1657,158 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
       }
       reportProcessed()
       await reportWork(0)
+      const useBatchAppend =
+        typeof store.saveSessionsBatch === 'function' &&
+        canBatchWriteAttachments(store.attachments) &&
+        document.sessions.length > 1
+
+      if (useBatchAppend && canBatchWriteAttachments(store.attachments)) {
+        const batchMetas: AttachmentMeta[] = []
+        const batchOriginals: Array<{
+          readonly attachmentId: string
+          readonly mimeType: string
+          readonly bytes: Uint8Array
+          readonly published: PublishedOriginalReceipt
+        }> = []
+        const pendingPrepublish: Array<{
+          readonly targetId: string
+          readonly sourceId: string
+          readonly mimeType: string
+          readonly bytes: Uint8Array
+          readonly expectedSha: string
+        }> = []
+        const batchSessions: Session[] = []
+        const batchPrompts = new Map<string, string | null>()
+        const progressEvents: Array<{ readonly addedSoFar: number; readonly skippedSoFar: number; readonly workSoFar: number }> = []
+
+        for (let sessionIndex = 0; sessionIndex < document.sessions.length; sessionIndex += 1) {
+          const archive = document.sessions[sessionIndex]
+          if (archive === undefined) continue
+          const planWeight = sessionPlanWeight[sessionIndex] ?? { attachmentUnits: 0, sessionUnits: 1 }
+          const sessionStartWork = completedWork
+          const sessionEndWork = sessionStartWork + planWeight.attachmentUnits + planWeight.sessionUnits
+          if (savedSessions.has(archive.id) || (existingSessions?.has(archive.id) ?? await store.hasSession(archive.id))) {
+            skipped += 1
+            completedWork = sessionEndWork
+            progressEvents.push({ addedSoFar: added, skippedSoFar: skipped, workSoFar: completedWork })
+            continue
+          }
+          const session = archiveSessionToSession(archive)
+          for (const message of archive.messages) {
+            for (const attachment of message.attachments) {
+              if (imported.has(attachment.id)) continue
+              let id = attachment.id
+              if (existingAttachments?.has(id) ?? await store.hasAttachment(id)) {
+                const prefix = `history-${await input.hash(encode(id))}`
+                let suffix = 0
+                do {
+                  id = `${prefix}-${suffix++}`
+                } while (reserved.has(id) || await store.hasAttachment(id))
+              }
+              reserved.add(id)
+              const pre = preloadedOriginals.get(attachment.id)
+              if (pre !== undefined && pre.published !== undefined) {
+                batchMetas.push({
+                  id,
+                  name: attachment.name,
+                  mimeType: attachment.mimeType,
+                  size: attachment.size,
+                  sha256: pre.sha256,
+                })
+                batchOriginals.push({
+                  attachmentId: id,
+                  mimeType: attachment.mimeType,
+                  bytes: pre.bytes,
+                  published: pre.published,
+                })
+                attachments += 1
+              } else {
+                const lazy = lazyOriginals?.get(attachment.id)
+                const bytes = lazy !== undefined ? await lazy.readBytes() : originals.get(attachment.id)
+                const sha256 = bytes === undefined ? '' : await input.hash(bytes)
+                if (bytes !== undefined && (bytes.byteLength !== attachment.size || sha256 !== attachment.sha256)) {
+                  historyFail('historyOriginalHashMismatch', { attachmentId: attachment.id })
+                }
+                batchMetas.push({
+                  id,
+                  name: attachment.name,
+                  mimeType: attachment.mimeType,
+                  size: attachment.size,
+                  sha256,
+                })
+                if (bytes !== undefined) {
+                  pendingPrepublish.push({
+                    targetId: id,
+                    sourceId: attachment.id,
+                    mimeType: attachment.mimeType,
+                    bytes,
+                    expectedSha: sha256,
+                  })
+                  attachments += 1
+                }
+              }
+              imported.set(attachment.id, id)
+            }
+          }
+          batchSessions.push({
+            ...session,
+            messages: session.messages.map((message) => message.role === 'assistant' ? message : {
+              ...message,
+              files: message.files.map((file) => ({ ...file, id: imported.get(file.id) ?? file.id })),
+            }),
+          })
+          const archivePrompt = extractArchiveSessionSystemPrompt(archive)
+          if (archivePrompt !== null) {
+            batchPrompts.set(session.id, archivePrompt)
+          }
+          savedSessions.add(archive.id)
+          added += 1
+          completedWork = sessionEndWork
+          progressEvents.push({ addedSoFar: added, skippedSoFar: skipped, workSoFar: completedWork })
+        }
+
+        if (pendingPrepublish.length > 0) {
+          const map = await store.attachments.prepublishOriginals(
+            pendingPrepublish.map((p) => ({ id: p.targetId, sha256: p.expectedSha, bytes: p.bytes })),
+          )
+          for (const p of pendingPrepublish) {
+            const pub = map.get(p.targetId)
+            if (pub === undefined || pub.sha256 !== p.expectedSha) {
+              historyFail('historyOriginalHashMismatch', { attachmentId: p.sourceId })
+            }
+            batchOriginals.push({
+              attachmentId: p.targetId,
+              mimeType: p.mimeType,
+              bytes: p.bytes,
+              published: pub,
+            })
+          }
+        }
+
+        if (batchMetas.length > 0) {
+          await store.attachments.writeMetaBatch(batchMetas)
+        }
+        if (batchOriginals.length > 0) {
+          await store.attachments.writePublishedOriginalsBatch(batchOriginals)
+        }
+        if (batchSessions.length > 0) {
+          if (totalWork > 0) {
+            await reportWork(Math.max(1, Math.floor(totalWork * 0.5)))
+          }
+          await store.saveSessionsBatch!(batchSessions)
+          const promptWriter = store.sessionPrompts ?? input.sessionPrompts
+          if (promptWriter !== undefined && batchPrompts.size > 0) {
+            await promptWriter.writeBatch(batchPrompts)
+            wrotePrompts = true
+          }
+        }
+        for (const ev of progressEvents) {
+          onSessionProcessed?.(ev.addedSoFar + ev.skippedSoFar, document.sessions.length)
+          await reportWork(ev.workSoFar)
+        }
+        return { added, skipped, attachments }
+      }
+
       for (let sessionIndex = 0; sessionIndex < document.sessions.length; sessionIndex += 1) {
         const archive = document.sessions[sessionIndex]
         if (archive === undefined) continue
@@ -1195,8 +1829,6 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
             if (imported.has(attachment.id)) continue
             let id = attachment.id
             if (existingAttachments?.has(id) ?? await store.hasAttachment(id)) {
-              // The archive's ID may refer to different content or to an original that is missing locally.
-              // Allocate an independent reference so neither the original nor its metadata can be overwritten.
               const prefix = `history-${await input.hash(encode(id))}`
               let suffix = 0
               do {
@@ -1247,6 +1879,12 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
               files: message.files.map((file) => ({ ...file, id: imported.get(file.id) ?? file.id })),
             }),
           })
+          const archivePrompt = extractArchiveSessionSystemPrompt(archive)
+          const promptWriter = store.sessionPrompts ?? input.sessionPrompts
+          if (promptWriter !== undefined && archivePrompt !== null) {
+            await promptWriter.writeBatch(new Map([[session.id, archivePrompt]]))
+            wrotePrompts = true
+          }
         } finally {
           store.setSaveProgress?.(undefined)
         }
@@ -1258,6 +1896,11 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
       }
       return { added, skipped, attachments }
     })
+      if (wrotePrompts) {
+        notifySessionPromptsChanged()
+      }
+      return outcome
+    }
 
   return {
     export: exportPorts,

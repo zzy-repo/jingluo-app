@@ -1,4 +1,4 @@
-/** 第二波跨包收口词典片段：统一钱包补充文案、直连反馈弹层与救援页入口双语文案。 */
+/** 第二波跨包收口词典片段：统一钱包补充文案、直连反馈弹层、首启旧版继承选择与隔离恢复横幅双语文案。 */
 export const wave2UnifyZh = {
   // walletCopy 收口
   'wallet.payReturnChecking': '正在核验支付结果…（第 {attempt}/{max} 次）',
@@ -36,25 +36,49 @@ export const wave2UnifyZh = {
   'feedback.receiptLine': '反馈单号：{id}',
   'feedback.sendSuccessDismiss': '知道了',
 
-  // 聊天模型极简反馈收口
+  // 聊天模型极简反馈收口（直连 POST /api/v1/feedback + 本地 .txt 导出兜底）
   'chat.modelFeedback.actionLabel': '反馈本条回复问题',
   'chat.modelFeedback.titleReply': '反馈本条回复问题',
   'chat.modelFeedback.titleGeneral': '反馈模型问题',
-  'chat.modelFeedback.privacyBadge': '纯本机生成 · 不含聊天正文',
+  'chat.modelFeedback.privacyBadge': '仅附带脱敏诊断 · 不含聊天正文',
   'chat.modelFeedback.reassurance':
-    '将在手机本地生成一份运行状态文件（.txt），发给客服即可快速排查卡顿、中断或回答异常。文件不会自动上传，且绝不包含你的聊天内容、API 密钥或账号密码。',
-  'chat.modelFeedback.sendFile': '发送诊断文件 (.txt)',
-  'chat.modelFeedback.sendingFile': '正在生成诊断文件…',
-  'chat.modelFeedback.copyText': '复制诊断信息',
-  'chat.modelFeedback.copySuccess': '已复制脱敏诊断信息到剪贴板',
-  'chat.modelFeedback.copyFailed': '复制失败，请稍后重试',
+    '提交后将把本条回复的脱敏运行诊断直传研发团队，用于排查卡顿、中断或回答异常。绝不包含你的聊天内容、API 密钥或账号密码。',
+  'chat.modelFeedback.noteLabel': '补充说明',
+  'chat.modelFeedback.notePlaceholder': '可选：简述遇到的问题（如卡住、截断、答非所问），不填也可直接发送…',
+  'chat.modelFeedback.sendFile': '发送诊断报告',
+  'chat.modelFeedback.sendingFile': '正在发送诊断报告…',
+  'chat.modelFeedback.exportLocalFile': '导出本地诊断文件 (.txt)',
+  'chat.modelFeedback.exportingLocalFile': '正在导出诊断文件…',
+  'chat.modelFeedback.submitFailed': '发送失败：{detail}',
+  'chat.modelFeedback.submitFailedFallback': '服务端暂未确认收到，请检查网络后重试，或点击下方导出本地诊断文件。',
+  'chat.modelFeedback.sendSuccessTitle': '发送成功',
+  'chat.modelFeedback.sendSuccessBody': '感谢你的反馈，本条回复的脱敏诊断已提交至研发团队。',
+  'chat.modelFeedback.receiptLine': '反馈单号：{id}',
+  'chat.modelFeedback.sendSuccessDismiss': '知道了',
   'chat.modelFeedback.exportDownloaded': '已生成并下载诊断文件 (.txt)',
   'chat.modelFeedback.exportShared': '已调起系统分享诊断文件',
-  'chat.modelFeedback.exportCanceled': '已取消分享，你仍可重新发送或复制诊断信息',
-  'chat.modelFeedback.exportUnavailable': '当前环境不支持导出或分享文件，请点击「复制诊断信息」',
-  'chat.modelFeedback.exportFailed': '生成诊断文件失败：{detail}',
+  'chat.modelFeedback.exportCanceled': '已取消分享，你仍可重新发送或导出本地诊断文件',
+  'chat.modelFeedback.exportUnavailable': '当前环境不支持导出或分享文件，请直接点击「发送诊断报告」',
+  'chat.modelFeedback.exportFailed': '导出诊断文件失败：{detail}',
   'chat.modelFeedback.metaModel': '模型 {model}',
   'chat.modelFeedback.metaRequestId': '请求 {id}',
+
+  // 首启旧版记录继承选择、防切出提示、空间不足透明恢复与首页/侧边栏隔离横幅
+  'legacy.inheritChoiceTitle': '是否继承旧版聊天记录？',
+  'legacy.inheritChoiceBody': '如果你是从旧版覆盖更新而来，点击继承将自动检测并迁移本机历史对话；全新安装或无需旧记录可直接开始使用。',
+  'legacy.inheritConfirmAction': '继承旧版记录',
+  'legacy.inheritSkipAction': '不继承，直接使用',
+  'legacy.keepForegroundHint': '正在继承旧版记录，请保持当前界面常亮，切勿切出或关闭应用',
+  'legacy.spaceBlockedTitle': '手机剩余存储空间不足',
+  'legacy.spaceBlockedDetail': '当前可用约 {availableMb} MB，安全继承至少需要 {requiredMb} MB。旧记录与已暂存进度均已保留，清理空间后点击继续即可断点续传。',
+  'legacy.spaceBlockedGeneric': '手机剩余存储空间不足，暂时无法完成旧记录继承。旧记录与已暂存进度均已保留，清理空间后点击继续即可断点续传。',
+  'legacy.spaceRetryAction': '已清理空间，继续继承',
+  'legacy.spaceSkipAction': '暂不继承，先进入使用',
+  'legacy.isolatedBannerTitle': '当前处于临时安全对话空间',
+  'legacy.isolatedBannerBody': '本机旧版记录完好未删（请勿卸载应用），当前新对话会在恢复后自动合并。',
+  'legacy.isolatedBannerAutoReportedBody': '暂未读取到本机旧版记录，已自动向后台提交诊断反馈；当前可正常使用，新对话会在恢复后自动合并。',
+  'legacy.absentAutoReportedBanner': '未在本机检测到旧版记录，已自动提交诊断反馈并为你开启新对话。',
+  'legacy.isolatedBannerRetryAction': '重新检测',
 } as const
 
 export const wave2UnifyEn = {
@@ -98,23 +122,49 @@ export const wave2UnifyEn = {
   'feedback.receiptLine': 'Reference ID: {id}',
   'feedback.sendSuccessDismiss': 'Got it',
 
-  // Chat model minimal feedback
+  // Chat model minimal feedback (direct POST /api/v1/feedback + local .txt export fallback)
   'chat.modelFeedback.actionLabel': 'Report issue with this reply',
   'chat.modelFeedback.titleReply': 'Report Reply Issue',
   'chat.modelFeedback.titleGeneral': 'Report Model Issue',
-  'chat.modelFeedback.privacyBadge': 'Generated locally · No chat text',
+  'chat.modelFeedback.privacyBadge': 'Sanitized diagnostics only · No chat text',
   'chat.modelFeedback.reassurance':
-    'Generates a local status file (.txt) on your device so support can trace stalls, interruptions, or reply errors. Files are never uploaded automatically and never contain your chat content, API keys, or account passwords.',
-  'chat.modelFeedback.sendFile': 'Send Diagnostic File (.txt)',
-  'chat.modelFeedback.sendingFile': 'Generating diagnostic file…',
-  'chat.modelFeedback.copyText': 'Copy Diagnostic Info',
-  'chat.modelFeedback.copySuccess': 'Sanitized diagnostic info copied to clipboard',
-  'chat.modelFeedback.copyFailed': 'Copy failed, please retry',
+    'Sends sanitized runtime diagnostics for this reply directly to the team to trace stalls, interruptions, or reply errors. Never includes your chat content, API keys, or account passwords.',
+  'chat.modelFeedback.noteLabel': 'Description',
+  'chat.modelFeedback.notePlaceholder': 'Optional: briefly describe the issue (e.g. stalled, truncated, off-topic)…',
+  'chat.modelFeedback.sendFile': 'Send Diagnostic Report',
+  'chat.modelFeedback.sendingFile': 'Sending diagnostic report…',
+  'chat.modelFeedback.exportLocalFile': 'Export Local Diagnostic File (.txt)',
+  'chat.modelFeedback.exportingLocalFile': 'Exporting diagnostic file…',
+  'chat.modelFeedback.submitFailed': 'Submission failed: {detail}',
+  'chat.modelFeedback.submitFailedFallback':
+    'Server did not confirm receipt. Please check your connection and retry, or export the local diagnostic file below.',
+  'chat.modelFeedback.sendSuccessTitle': 'Sent successfully',
+  'chat.modelFeedback.sendSuccessBody':
+    'Thank you for your feedback. Sanitized diagnostics for this reply have been submitted.',
+  'chat.modelFeedback.receiptLine': 'Reference ID: {id}',
+  'chat.modelFeedback.sendSuccessDismiss': 'Got it',
   'chat.modelFeedback.exportDownloaded': 'Diagnostic file (.txt) downloaded',
   'chat.modelFeedback.exportShared': 'Opened share sheet for diagnostic file',
-  'chat.modelFeedback.exportCanceled': 'Share canceled. You can retry or copy the diagnostic info.',
-  'chat.modelFeedback.exportUnavailable': 'File sharing is unavailable here. Please use Copy Diagnostic Info.',
-  'chat.modelFeedback.exportFailed': 'Could not create diagnostic file: {detail}',
+  'chat.modelFeedback.exportCanceled': 'Share canceled. You can retry or send the diagnostic report directly.',
+  'chat.modelFeedback.exportUnavailable': 'File sharing is unavailable here. Please use Send Diagnostic Report.',
+  'chat.modelFeedback.exportFailed': 'Could not export diagnostic file: {detail}',
   'chat.modelFeedback.metaModel': 'Model {model}',
   'chat.modelFeedback.metaRequestId': 'Req {id}',
+
+  // First-run legacy import choice, foreground hint, transparent space prompt & workspace banner
+  'legacy.inheritChoiceTitle': 'Import chats from an earlier version?',
+  'legacy.inheritChoiceBody': 'If you updated over an earlier version, tap Import to scan and restore your local chat history, or skip to start fresh immediately.',
+  'legacy.inheritConfirmAction': 'Import previous chats',
+  'legacy.inheritSkipAction': 'Skip and start fresh',
+  'legacy.keepForegroundHint': 'Importing previous chats. Please keep this screen awake and do not switch apps.',
+  'legacy.spaceBlockedTitle': 'Not enough storage space',
+  'legacy.spaceBlockedDetail': 'About {availableMb} MB is free, and at least {requiredMb} MB is required. Your previous chats and staged progress are preserved—free up space and tap Resume.',
+  'legacy.spaceBlockedGeneric': 'Not enough free storage space to finish importing. Your previous chats and staged progress are preserved—free up space and tap Resume.',
+  'legacy.spaceRetryAction': 'Resume import',
+  'legacy.spaceSkipAction': 'Use app without importing',
+  'legacy.isolatedBannerTitle': 'Using temporary safe workspace',
+  'legacy.isolatedBannerBody': 'Your previous local chats are intact (do not uninstall). New chats here will merge automatically after recovery.',
+  'legacy.isolatedBannerAutoReportedBody': 'Could not read previous local chats yet—a diagnostic report was sent automatically. You can chat normally and new chats will merge after recovery.',
+  'legacy.absentAutoReportedBanner': 'No previous local chats were found on this device. A diagnostic report was sent automatically and you are ready to chat.',
+  'legacy.isolatedBannerRetryAction': 'Retry scan',
 } satisfies Record<keyof typeof wave2UnifyZh, string>

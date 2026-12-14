@@ -26,9 +26,19 @@ export class FilePortError extends Error {
   }
 }
 
+export interface FilePortReader {
+  /** Known byte length when the host reports it; omitted when unknown. */
+  readonly size?: number
+  /** Read up to maxBytes sequential bytes; returns empty Uint8Array at EOF. */
+  read(maxBytes: number): Promise<Uint8Array>
+  close(): Promise<void>
+}
+
 export interface FilePort {
   /** 不存在抛 not_found；内容不是字节抛 corrupt */
   readBytes(path: string): Promise<Uint8Array>
+  /** Optional bounded-memory sequential reader for streaming large files. */
+  openReader?(path: string): Promise<FilePortReader>
   /** Optional bounded-memory digest of a logical file, without writing a copy. */
   hashFile?(path: string): Promise<{ byteLength: number; sha256: string }>
   writeBytes(path: string, bytes: Uint8Array): Promise<void>

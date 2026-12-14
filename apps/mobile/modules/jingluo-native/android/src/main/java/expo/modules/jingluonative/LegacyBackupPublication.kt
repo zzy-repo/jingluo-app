@@ -154,15 +154,51 @@ internal object LegacyBackupPublication {
         check(inspectFile(staging, version, true) is Map<*, *>)
         RandomAccessFile(staging, "rw").use { it.fd.sync() }
         check(absent(file))
-        Os.link(staging.path, file.path)
+        try {
+            Os.link(staging.path, file.path)
+        } catch (error: ErrnoException) {
+            val linkUnsupported =
+                error.errno == OsConstants.EPERM ||
+                    error.errno == OsConstants.EACCES ||
+                    error.errno == OsConstants.EOPNOTSUPP ||
+                    error.errno == OsConstants.EXDEV
+            if (!linkUnsupported) throw error
+            // Never overwrite a racing live database: only fall back to atomic same-dir rename when target is still absent.
+            check(absent(file))
+            check(staging.renameTo(file))
+        }
         syncDirectory(file.parentFile!!)
     }
 
     private fun syncDirectory(directory: File) {
-        val fd = Os.open(directory.path, OsConstants.O_RDONLY, 0)
+        val fd = try {
+            Os.open(directory.path, OsConstants.O_RDONLY, 0)
+        } catch (error: ErrnoException) {
+            if (
+                error.errno == OsConstants.EACCES ||
+                error.errno == OsConstants.EPERM ||
+                error.errno == OsConstants.EINVAL ||
+                error.errno == OsConstants.EOPNOTSUPP
+            ) {
+                return
+            }
+            throw error
+        }
         try {
             check(OsConstants.S_ISDIR(Os.fstat(fd).st_mode))
-            Os.fsync(fd)
+            try {
+                Os.fsync(fd)
+            } catch (error: ErrnoException) {
+                if (
+                    error.errno != OsConstants.EINVAL &&
+                    error.errno != OsConstants.EACCES &&
+                    error.errno != OsConstants.EPERM &&
+                    error.errno != OsConstants.EOPNOTSUPP &&
+                    error.errno != OsConstants.EROFS
+                ) {
+                    throw error
+                }
+            }
         } finally { Os.close(fd) }
     }
 

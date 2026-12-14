@@ -34,6 +34,8 @@ export type TargetExistingRecord = {
  */
 export type TargetReadBackPort = {
   readonly loadSession: (id: string) => Promise<unknown | undefined>
+  /** 可选的批量会话读路径（语义与逐条 `loadSession` 一致，单条损坏时调用方回退逐条定位）。 */
+  readonly loadSessionsBatch?: (ids: readonly string[]) => Promise<ReadonlyMap<string, unknown>>
   /** 会话摘要列表（可选）：有就顺带核对标题/时间戳这条读路径。 */
   readonly loadSessionSummaries?: () => Promise<readonly unknown[]>
   /** 附件原件字节（走 `repository.loadFile` 的 Blob → 字节）；不存在返回 undefined。 */

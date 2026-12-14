@@ -1,12 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentRef, type ReactNode } from 'react'
-import { Gesture, GestureDetector, GestureHandlerRootView } from 'react-native-gesture-handler'
+import { Gesture, GestureDetector } from 'react-native-gesture-handler'
 import Reanimated, { runOnJS, useAnimatedStyle, useReducedMotion, useSharedValue, withSpring } from 'react-native-reanimated'
 import {
-  AccessibilityInfo,
   Animated,
   Easing,
   Image,
-  Modal as RNModal,
   PanResponder,
   Pressable,
   ScrollView,
@@ -30,7 +28,7 @@ import {
   liquidGlassInsetRimShadow,
   pickTokens,
   useGlassAmbientBackdrop,
-  useGlassModalBackdropEffect,
+  useGlassRouteBackdropEffect,
   useTokens,
   liquidGlassRimStyle,
   useGlassControlSheen,
@@ -39,6 +37,7 @@ import {
 import { useSettings } from '../../../../../src/services/settings.js'
 import { blurStyleOf, GradientArt, isPresetBackgroundStyle } from './ChatBackgroundLayer.js'
 import { ChatKeyboardViewport, useChatKeyboardVisible } from './ChatKeyboardViewport.js'
+import { bindWebEscapeClose, dismissKeyboard, subscribeToDrawerHardwareBack } from './chatPlatformAdapter.js'
 import { uncoveredBottomInset } from './chatKeyboardInset.js'
 
 const metrics = pickTokens('light')
@@ -743,29 +742,38 @@ export function ChatSettingsSheet(props: ChatSettingsSheetProps): ReactNode {
   const keyboardOpen = useChatKeyboardVisible()
   const panelBottomPadding = PANEL_BOTTOM_INSET_MIN + uncoveredBottomInset(keyboardOpen, props.bottomInset ?? 0)
 
+  const reducedMotion = useReducedMotion() === true
   const progress = useRef(new Animated.Value(0)).current
   const [mounted, setMounted] = useState(props.visible)
-  useGlassModalBackdropEffect(mounted)
+  useGlassRouteBackdropEffect(props.visible)
   const drawerMs = tokens.motion.drawerMs
+  const dialogExitMs = tokens.motion.dialogExitMs
   const drawerEase = tokens.motion.easeDrawerBezier
   useEffect(() => {
     const easing = Easing.bezier(drawerEase[0], drawerEase[1], drawerEase[2], drawerEase[3])
     if (props.visible) {
       if (!mounted) { setMounted(true); return }
-      let cancelled = false
-      const play = (duration: number): void => {
-        Animated.timing(progress, { toValue: 1, duration, easing, useNativeDriver: true }).start()
-      }
-      AccessibilityInfo.isReduceMotionEnabled()
-        .then((reduced) => { if (!cancelled) play(reduced ? tokens.motion.reducedMs : drawerMs) })
-        .catch(() => { if (!cancelled) play(drawerMs) })
-      return () => { cancelled = true; progress.stopAnimation() }
+      const animation = Animated.timing(progress, {
+        toValue: 1,
+        duration: reducedMotion ? tokens.motion.reducedMs : drawerMs,
+        easing,
+        useNativeDriver: true,
+        isInteraction: false,
+      })
+      animation.start()
+      return () => animation.stop()
     }
     if (!mounted) return
-    const animation = Animated.timing(progress, { toValue: 0, duration: drawerMs, easing, useNativeDriver: true })
+    const animation = Animated.timing(progress, {
+      toValue: 0,
+      duration: reducedMotion ? tokens.motion.reducedMs : dialogExitMs,
+      easing,
+      useNativeDriver: true,
+      isInteraction: false,
+    })
     animation.start(({ finished }) => { if (finished) setMounted(false) })
     return () => animation.stop()
-  }, [props.visible, mounted, progress, drawerMs, drawerEase, tokens.motion.reducedMs])
+  }, [props.visible, mounted, progress, drawerMs, dialogExitMs, drawerEase, reducedMotion, tokens.motion.reducedMs])
 
   const dragY = useRef(new Animated.Value(0)).current
   const scrollOffsetYRef = useRef(0)
@@ -828,6 +836,7 @@ export function ChatSettingsSheet(props: ChatSettingsSheetProps): ReactNode {
 
   const close = (): void => {
     if (promptBusy || backgroundBusy) return
+    dismissKeyboard()
     if (page === SHEET_PAGE.background) background.onDiscard?.()
     props.onClose()
   }
@@ -887,9 +896,29 @@ export function ChatSettingsSheet(props: ChatSettingsSheetProps): ReactNode {
 
   const back = (): void => {
     if (promptBusy || backgroundBusy) return
+    dismissKeyboard()
     if (page === SHEET_PAGE.background) background.onDiscard?.()
     setPage(SHEET_PAGE.list)
   }
+
+  const hardwareBackRef = useRef<() => void>(() => {})
+  hardwareBackRef.current = () => {
+    if (pageRef.current === SHEET_PAGE.list) {
+      close()
+    } else {
+      back()
+    }
+  }
+  useEffect(() => {
+    if (!props.visible) return
+    const onBack = () => hardwareBackRef.current()
+    const unsubNative = subscribeToDrawerHardwareBack(onBack)
+    const unsubWeb = bindWebEscapeClose(true, onBack)
+    return () => {
+      unsubNative?.()
+      unsubWeb?.()
+    }
+  }, [props.visible])
 
   const runBackgroundAction = (action: (() => void | Promise<boolean>) | undefined): void => {
     if (action === undefined) return
@@ -912,17 +941,23 @@ export function ChatSettingsSheet(props: ChatSettingsSheetProps): ReactNode {
   if (!mounted && !props.visible) return null
 
   return (
-    <RNModal
-      visible={mounted}
-      transparent
-      animationType="none"
-      statusBarTranslucent
-      onRequestClose={page === SHEET_PAGE.list ? props.onClose : back}
+    <View
+      testID={CHAT_SETTINGS_IDS.sheet}
+      accessibilityViewIsModal={props.visible}
+      accessibilityElementsHidden={!props.visible}
+      importantForAccessibility={props.visible ? 'yes' : 'no-hide-descendants'}
+      aria-hidden={!props.visible}
+      style={[StyleSheet.absoluteFill, styles.overlay, styles.inWindowHost]}
+      pointerEvents={props.visible ? 'auto' : 'none'}
     >
-      <GestureHandlerRootView style={styles.gestureRoot}>
-      <View testID={CHAT_SETTINGS_IDS.sheet} style={styles.overlay} pointerEvents={props.visible ? 'auto' : 'none'}>
-        <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: tokens.color.overlay, opacity: progress }]} />
-        <Pressable style={StyleSheet.absoluteFill} accessibilityRole="button" accessibilityLabel={I18N.close} disabled={promptBusy || backgroundBusy} onPress={close} />
+      <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: tokens.color.overlay, opacity: progress }]} />
+      <Pressable
+        style={StyleSheet.absoluteFill}
+        accessibilityRole="button"
+        accessibilityLabel={I18N.close}
+        accessibilityState={{ disabled: promptBusy || backgroundBusy }}
+        onPress={close}
+      />
         <ChatKeyboardViewport pointerEvents="box-none" style={styles.keyboardArea}>
           <Animated.View
             {...(page === SHEET_PAGE.list ? sheetPanResponder.panHandlers : {})}
@@ -1434,14 +1469,12 @@ export function ChatSettingsSheet(props: ChatSettingsSheetProps): ReactNode {
             </View>
           </Animated.View>
         </ChatKeyboardViewport>
-      </View>
-      </GestureHandlerRootView>
-    </RNModal>
+    </View>
   )
 }
 
 const styles = StyleSheet.create({
-  gestureRoot: { flex: 1 },
+  inWindowHost: { zIndex: 20, elevation: 20 },
   overlay: { flex: 1, justifyContent: 'flex-end' },
   keyboardArea: { width: '100%', flex: 1, justifyContent: 'flex-end', paddingTop: PANEL_TOP_GUTTER },
   panel: { flexDirection: 'column', overflow: 'hidden', borderTopLeftRadius: 28, borderTopRightRadius: 28 },

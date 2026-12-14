@@ -45,6 +45,9 @@ import { inspectApkDebugState } from './apk-manifest.mjs';
 // 也不再把 Gradle 构建类型（release/debug）当发布渠道。
 import { BUILD_TYPES, buildTypeFor, isBuildType } from '../../shared/build-types.mjs';
 
+const UPDATE_TIERS = ['normal', 'soft', 'forced'];
+const isUpdateTier = (value) => typeof value === 'string' && UPDATE_TIERS.includes(value);
+
 // ---------------------------------------------------------------- 配置
 const LISTEN_HOST = process.env.DL_LISTEN_HOST || '127.0.0.1';
 const LISTEN_PORT = Number(process.env.DL_LISTEN_PORT || 8799);
@@ -56,7 +59,7 @@ const PUBLIC_BASE = process.env.DL_PUBLIC_BASE || 'https://dl.rose7.cn';
 const AAPT2 = process.env.DL_AAPT2 || '/opt/dl-release/bin/aapt2';
 
 const REQUIRED_PACKAGE = process.env.DL_REQUIRED_PACKAGE || 'com.example.deepseekchat';
-const MAX_APK_BYTES = 50 * 1024 * 1024;          // APK 本体硬上限 50MB
+const MAX_APK_BYTES = 150 * 1024 * 1024;         // APK 本体硬上限 150MB
 const MAX_BODY_BYTES = MAX_APK_BYTES + 6 * 1024 * 1024; // 含 multipart 边界的总上限
 const RATE_LIMIT_MAX = Number(process.env.DL_RATE_LIMIT_MAX || 2);
 const RATE_LIMIT_WINDOW_MS = Number(process.env.DL_RATE_LIMIT_WINDOW_S || 60) * 1000;
@@ -488,6 +491,39 @@ async function handleRelease(req, res, ip) {
       '省略该字段则由服务端按版本号推导',
     );
   }
+  if (meta.updateTier !== undefined && !isUpdateTier(meta.updateTier)) {
+    log('reject_update_tier', { ip, meta: JSON.stringify(meta.updateTier ?? null) });
+    return failCode(
+      res, 400, 'BAD_UPDATE_TIER',
+      `updateTier 必须是 ${UPDATE_TIERS.join(' | ')} 之一，收到 ${JSON.stringify(meta.updateTier)}`,
+    );
+  }
+  if (
+    meta.minRequiredVersionCode !== undefined &&
+    meta.minRequiredVersionCode !== null &&
+    (!Number.isSafeInteger(meta.minRequiredVersionCode) || meta.minRequiredVersionCode <= 0)
+  ) {
+    log('reject_min_required_version_code', { ip, meta: JSON.stringify(meta.minRequiredVersionCode ?? null) });
+    return failCode(
+      res, 400, 'BAD_MIN_REQUIRED_VERSION_CODE',
+      `minRequiredVersionCode 必须是正整数或 null，收到 ${JSON.stringify(meta.minRequiredVersionCode)}`,
+    );
+  }
+  if (meta.updatePolicy !== undefined) {
+    const p = meta.updatePolicy;
+    const valid =
+      p &&
+      typeof p === 'object' &&
+      !Array.isArray(p) &&
+      isUpdateTier(p.mode) &&
+      (p.minSupportedVersionCode === undefined || (Number.isSafeInteger(p.minSupportedVersionCode) && p.minSupportedVersionCode > 0)) &&
+      (p.reason === undefined || typeof p.reason === 'string') &&
+      (p.expiresAt === undefined || (typeof p.expiresAt === 'string' && !Number.isNaN(Date.parse(p.expiresAt))));
+    if (!valid) {
+      log('reject_update_policy', { ip });
+      return failCode(res, 400, 'BAD_UPDATE_POLICY', 'meta.updatePolicy 格式非法');
+    }
+  }
 
   // (5) 落临时文件 + 服务端自己算 md5/sha256（不接受客户端提供的摘要）
   const stamp = `${process.pid}-${Date.now()}`;
@@ -613,6 +649,12 @@ async function handleRelease(req, res, ip) {
     buildType,
     breaking: typeof meta.breaking === 'boolean' ? meta.breaking : false,
   };
+  if (meta.updateTier !== undefined) {
+    record.updateTier = meta.updateTier;
+  }
+  if (meta.updatePolicy !== undefined) {
+    record.updatePolicy = meta.updatePolicy;
+  }
   // 变体无法可信判定时**不写**该字段（不默认 standard），App 侧据此不做自动更新
   if (artifactVariant) {
     record.artifactVariant = artifactVariant;
@@ -625,6 +667,11 @@ async function handleRelease(req, res, ip) {
     return Number.isFinite(d) && d !== 0 ? d : 0;
   });
   const next = { ...data, latest: versionName, releases: nextReleases };
+  if (meta.minRequiredVersionCode === null) {
+    delete next.minRequiredVersionCode;
+  } else if (meta.minRequiredVersionCode !== undefined) {
+    next.minRequiredVersionCode = meta.minRequiredVersionCode;
+  }
 
   // (9b) 整份清单校验：新条目合法不代表清单干净（历史条目可能早就写着 buildType:"release"）。
   // 有非法值 → fail-closed：本次上传整体拒收，APK 与 releases.json 都不动。

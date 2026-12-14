@@ -1370,6 +1370,7 @@ export type BackupRestoreOutcome =
   | {
       readonly kind: 'refused'
       readonly code: string
+      readonly detailCode?: string
       readonly reason: string
       readonly retryable: boolean
       readonly decision: FirstRunBootDecision
@@ -1416,15 +1417,21 @@ export const runBackupRestoreBoot = async (input: {
     return {
       kind: 'refused',
       code: 'backup-restore-failed',
+      detailCode: 'backup-restore-threw',
       reason: BACKUP_RESTORE_FAILED_MESSAGE,
       retryable: true,
       decision,
     }
   }
   if (result.status !== 'restored' || result.capturedAt !== capturedAt) {
+    const detailCode =
+      result.status === 'failed' && result.reason.trim().length > 0
+        ? result.reason.trim()
+        : 'backup-captured-at-mismatch'
     return {
       kind: 'refused',
       code: 'backup-restore-failed',
+      detailCode,
       reason: BACKUP_RESTORE_FAILED_MESSAGE,
       retryable: true,
       decision,

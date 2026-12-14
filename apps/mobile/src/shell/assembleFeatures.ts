@@ -326,6 +326,9 @@ export const assembleFeatureContainers = (ports: FeaturePorts) => {
     restorePoint: (id: Parameters<typeof restoreRecoveryPoint>[0]) =>
       restoreRecoveryPoint(id, { port: ports.dataProtection.restore, catalog: ports.dataProtection.catalog }),
     status: () => getProtectionStatus({ catalog: ports.dataProtection.catalog, ...ports.dataProtection.status }),
+    ...(ports.dataProtection.subscribeProgress === undefined
+      ? {}
+      : { subscribeProgress: ports.dataProtection.subscribeProgress }),
   }
 
   return {

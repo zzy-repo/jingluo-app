@@ -41,13 +41,15 @@ import type {
   ParseProgressReadOptions,
 } from '../../features/attachments/types.js'
 import { assertSupportedSchemaVersion, tableSchemaVersion } from '../../../packages/infrastructure/src/storage/sqlite/dbSchema.js'
-import type { SqlParams, SqlRow, SqliteDriverPort } from '../../../packages/infrastructure/src/storage/sqlite/driver.js'
+import { chunksOf, prepareCached, runMultiRowInsert, SQL_BIND_BATCH_LIMIT } from '../../../packages/infrastructure/src/storage/sqlite/batchStatements.js'
+import type { SqlParams, SqlRow, SqlValue, SqliteDriverPort } from '../../../packages/infrastructure/src/storage/sqlite/driver.js'
 import {
+  LEGACY_BYTES_PLACEHOLDER,
   publishFileObject,
   readFileObjectBytes,
   writeFileObjectRow,
 } from '../../../packages/infrastructure/src/storage/sqlite/repository.js'
-import type { ContentStoreBinding } from '../../../packages/infrastructure/src/storage/sqlite/repository.js'
+import type { ContentStoreBinding, PublishedFileObject } from '../../../packages/infrastructure/src/storage/sqlite/repository.js'
 
 /**
  * 进度行的 `parser_version`：`parse-progress@<parserVersion>`。
@@ -305,7 +307,7 @@ export const createSqliteAttachmentRepository = (
           requireExisting: mappings.some(({ storage_path }) => typeof storage_path === 'string' && storage_path !== ''),
         }
       }
-      const published = await publishFileObject(bytes, options.hasher, objects, `附件 ${attachmentId} 的原件`, publication)
+      const published = await publishFileObject(bytes, options.hasher, objects, `附件 ${attachmentId} 的原件`, publication, sha256)
       if (objects !== undefined && published.sha256 !== sha256) {
         throw new Error(
           `writeOriginal：${attachmentId} 的原件摘要 ${published.sha256} 与 payload 登记的 ${sha256} 不符（元数据与字节对不上，拒绝登记）`,
@@ -465,6 +467,166 @@ export const createSqliteAttachmentRepository = (
     await insert.run(params)
   }
 
+  const writeMetaBatch = async (metas: readonly AttachmentMeta[]): Promise<void> => {
+    if (metas.length === 0) {
+      return
+    }
+    if (metas.length === 1) {
+      await writeMeta(metas[0] as AttachmentMeta)
+      return
+    }
+    const deduped = new Map<string, AttachmentMeta>()
+    for (const meta of metas) {
+      deduped.set(meta.id, meta)
+    }
+    const ids = [...deduped.keys()]
+    const existingIds = new Set<string>()
+    for (const chunk of chunksOf(ids, SQL_BIND_BATCH_LIMIT)) {
+      const placeholders = chunk.map(() => '?').join(', ')
+      const stmt = await prepareCached(driver, `SELECT id FROM attachment_meta WHERE id IN (${placeholders})`)
+      for (const row of await stmt.all(chunk)) {
+        if (typeof row.id === 'string') {
+          existingIds.add(row.id)
+        }
+      }
+    }
+    const insertRows: SqlValue[][] = []
+    let updateStmt: Awaited<ReturnType<typeof driver.prepare>> | null = null
+    for (const meta of deduped.values()) {
+      if (!existingIds.has(meta.id)) {
+        insertRows.push([
+          meta.id,
+          meta.name,
+          meta.size,
+          isImageMime(meta.mimeType),
+          meta.mimeType,
+          null,
+          metaVersion,
+          encodeMetaPayload(meta),
+        ])
+      } else {
+        updateStmt ??= await prepareCached(
+          driver,
+          `UPDATE attachment_meta
+              SET name = ?, size = ?, is_image = ?, mime_type = ?, schema_version = ?, payload = ?
+            WHERE id = ?`,
+        )
+        await updateStmt.run([
+          meta.name,
+          meta.size,
+          isImageMime(meta.mimeType),
+          meta.mimeType,
+          metaVersion,
+          encodeMetaPayload(meta),
+          meta.id,
+        ])
+      }
+    }
+    if (insertRows.length > 0) {
+      await runMultiRowInsert(
+        driver,
+        'INSERT INTO attachment_meta (id, name, size, is_image, mime_type, server_id, schema_version, payload) VALUES',
+        8,
+        insertRows,
+      )
+    }
+  }
+
+  const prepublishOriginals = async (
+    items: readonly { readonly id: string; readonly sha256: string; readonly bytes: Uint8Array }[],
+    requireExistingShas?: ReadonlySet<string>,
+  ): Promise<Map<string, PublishedFileObject>> => {
+    const out = new Map<string, PublishedFileObject>()
+    if (items.length === 0) {
+      return out
+    }
+    const bySha = new Map<string, PublishedFileObject>()
+    for (const item of items) {
+      if (item.sha256 === '') {
+        throw new Error(`writeOriginal：${item.id} 的 payload 里没有 sha256，无法登记原件摘要`)
+      }
+      if (objects !== undefined) {
+        const cached = bySha.get(item.sha256)
+        if (cached !== undefined && cached.byteLength === item.bytes.byteLength) {
+          out.set(item.id, cached)
+          continue
+        }
+      }
+      const publication =
+        options.preserveExistingObjects === true
+          ? { preserveExisting: true as const, requireExisting: requireExistingShas?.has(item.sha256) === true }
+          : undefined
+      const published = await publishFileObject(item.bytes, options.hasher, objects, `附件 ${item.id} 的原件`, publication, item.sha256)
+      if (objects !== undefined && published.sha256 !== item.sha256) {
+        throw new Error(
+          `writeOriginal：${item.id} 的原件摘要 ${published.sha256} 与 payload 登记的 ${item.sha256} 不符（元数据与字节对不上，拒绝登记）`,
+        )
+      }
+      const finalPublished = objects === undefined ? { ...published, sha256: item.sha256 } : published
+      if (objects !== undefined) {
+        bySha.set(item.sha256, finalPublished)
+      }
+      out.set(item.id, finalPublished)
+    }
+    return out
+  }
+
+  const writePublishedOriginalsBatch = async (
+    items: readonly {
+      readonly attachmentId: string
+      readonly mimeType: string
+      readonly bytes: Uint8Array
+      readonly published: PublishedFileObject
+    }[],
+  ): Promise<void> => {
+    if (items.length === 0) {
+      return
+    }
+    const ids = items.map((item) => item.attachmentId)
+    const existingIds = new Set<string>()
+    for (const chunk of chunksOf(ids, SQL_BIND_BATCH_LIMIT)) {
+      const placeholders = chunk.map(() => '?').join(', ')
+      const stmt = await prepareCached(driver, `SELECT attachment_id FROM file_objects WHERE attachment_id IN (${placeholders})`)
+      for (const row of await stmt.all(chunk)) {
+        if (typeof row.attachment_id === 'string') {
+          existingIds.add(row.attachment_id)
+        }
+      }
+    }
+    const createdAt = now()
+    const insertRows: SqlValue[][] = []
+    for (const item of items) {
+      const bytesValue = item.published.storagePath === null ? item.bytes : LEGACY_BYTES_PLACEHOLDER
+      if (!existingIds.has(item.attachmentId)) {
+        insertRows.push([
+          item.attachmentId,
+          item.published.sha256,
+          item.published.byteLength,
+          item.mimeType,
+          bytesValue,
+          item.published.storagePath,
+          createdAt,
+        ])
+      } else {
+        await writeFileObjectRow(driver, {
+          attachmentId: item.attachmentId,
+          mimeType: item.mimeType,
+          bytes: item.bytes,
+          published: item.published,
+          createdAt,
+        })
+      }
+    }
+    if (insertRows.length > 0) {
+      await runMultiRowInsert(
+        driver,
+        'INSERT INTO file_objects (attachment_id, sha256, byte_length, mime_type, bytes, storage_path, created_at) VALUES',
+        7,
+        insertRows,
+      )
+    }
+  }
+
   const ports: AttachmentPorts = {
     readMeta,
     writeMeta,
@@ -477,6 +639,14 @@ export const createSqliteAttachmentRepository = (
     readServerId,
     saveServerId,
   }
+  Object.defineProperties(ports, {
+    writeMetaBatch: { value: writeMetaBatch, enumerable: false },
+    prepublishOriginals: { value: prepublishOriginals, enumerable: false },
+    writePublishedOriginalsBatch: { value: writePublishedOriginalsBatch, enumerable: false },
+    __batchWriteMetaOwner: { value: writeMeta, enumerable: false },
+    __batchWriteOriginalOwner: { value: writeOriginal, enumerable: false },
+    __hasBoundContentStore: { value: objects !== undefined, enumerable: false },
+  })
 
   /**
    * 解析文本缓存：键 `<sha256>@<parserVersion>`，行落在 `attachment_texts`

@@ -2,7 +2,7 @@
 import { useFocusEffect, useIsFocused, useLocalSearchParams, useRouter, type Href } from 'expo-router'
 import type { ComponentRef, ReactNode } from 'react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Platform, Pressable, StyleSheet, View, useWindowDimensions } from 'react-native'
+import { AppState, Platform, Pressable, StyleSheet, View, useWindowDimensions } from 'react-native'
 import { GestureDetector } from 'react-native-gesture-handler'
 import Animated from 'react-native-reanimated'
 import {
@@ -29,12 +29,16 @@ import { ChatRouteBlurTarget, RootModalGlassProvider } from '../src/shell/adapte
 import { useChatKeyboardVisible } from '../src/presentation/chat/ChatKeyboardViewport.js'
 import { ChatReadAloudButton } from '../src/presentation/chat/ChatReadAloudButton.js'
 import { ChatSettingsSheet } from '../src/presentation/chat/ChatSettingsSheet.js'
+import { AttachmentPanelDismissRegion } from '../src/presentation/chat/attachmentPanelOutsideDismiss.js'
 import { ChatWorkbench, type ChatErrorFeedbackContext, type ChatWorkbenchLabels } from '../src/presentation/chat/ChatWorkbench.js'
+import type { MessageTokenUsageEntryProps } from '../src/presentation/chat/MessageTokenUsageEntry.js'
+import { normalizeUsageCurrency } from '../src/shell/adapters/recordedUsage.js'
 import { ModelFeedbackSheet } from '../src/presentation/chat/ModelFeedbackSheet.js'
 import { copyChatTextWithoutPort } from '../src/presentation/chat/chatClipboard.js'
 import type { RoundDiagnosticChannel } from '../src/presentation/chat/roundDiagnosticMeta.js'
 import { ComposerModelPicker } from '../src/presentation/chat/ComposerModelPicker.js'
 import { CreativeBranchSource } from '../src/presentation/chat/CreativeBranchSource.js'
+import { LegacyRecoveryBanner } from '../src/presentation/chat/LegacyRecoveryBanner.js'
 import { createChatDrawerPorts, type ComposerModelCatalog } from '../src/presentation/chat/chatDrawerPorts.js'
 import { getCachedSessionSummary } from '../src/presentation/chat/chatSessionCache.js'
 import { realSessionId } from '../src/presentation/chat/chatDrawerViewModel.js'
@@ -48,6 +52,7 @@ import {
 } from '../src/presentation/chat/chatScreenPortsContext.js'
 import { resolveChatWindowLayout } from '../src/presentation/chat/chatWindowLayout.js'
 import { updateRequiredVerdict } from '../src/presentation/chat/sendGuard.js'
+import { requestForcedUpdatePrompt } from '../src/shell/forcedUpdatePrompt.js'
 import { pickSessionBackgroundImage } from '../src/presentation/chat/sessionBackgroundPickAdapter.js'
 import { useChatAnnouncements } from '../src/presentation/chat/useChatAnnouncements.js'
 import { useChatAttachments } from '../src/presentation/chat/useChatAttachments.js'
@@ -114,7 +119,7 @@ export default function ChatWorkbenchRoute(): ReactNode {
     }, () => undefined)
   }, [composerModels])
   useFocusEffect(useCallback(() => {
-    refreshComposerCatalog(false)
+    refreshComposerCatalog(true)
     let alive = true
     void shellPorts?.readResponsesImageCapability?.().then(
       (capable) => { if (alive) setImageCapable(capable) },
@@ -122,6 +127,20 @@ export default function ChatWorkbenchRoute(): ReactNode {
     )
     return () => { alive = false; composerCatalogRevision.current += 1 }
   }, [refreshComposerCatalog, shellPorts]))
+
+  // App 从后台切回前台时立即同步服务器最新模型列表，确保上下架变更快速可见
+  useEffect(() => {
+    if (typeof AppState?.addEventListener !== 'function') return undefined
+    let lastState = AppState.currentState
+    const sub = AppState.addEventListener('change', (nextState) => {
+      const becameActive = nextState === 'active' && lastState !== 'active'
+      lastState = nextState
+      if (becameActive) {
+        refreshComposerCatalog(true)
+      }
+    })
+    return () => sub.remove()
+  }, [refreshComposerCatalog])
 
   const readOnlyRef = useRef(runtime.readOnly)
   readOnlyRef.current = runtime.readOnly
@@ -132,14 +151,22 @@ export default function ChatWorkbenchRoute(): ReactNode {
         : {
             ...basePorts,
             onSessionMissing: (missingId: string) => sessionMissingRef.current(missingId),
-            ...(basePorts.sendGuard === undefined
-              ? {}
-              : {
-                  sendGuard: {
-                    check: async () =>
-                      readOnlyRef.current ? updateRequiredVerdict() : await basePorts.sendGuard!.check(),
-                  },
-                }),
+            sendGuard: {
+              check: async () => {
+                if (readOnlyRef.current) {
+                  requestForcedUpdatePrompt()
+                  return updateRequiredVerdict()
+                }
+                return basePorts.sendGuard === undefined ? { ok: true } : await basePorts.sendGuard.check()
+              },
+            },
+            beforeMutate: () => {
+              if (!readOnlyRef.current) {
+                return { ok: true }
+              }
+              requestForcedUpdatePrompt()
+              return updateRequiredVerdict()
+            },
             log: (event: string, detail: Readonly<Record<string, unknown>>) => {
               console.warn(`[chat] ${event}`, detail)
             },
@@ -353,11 +380,18 @@ export default function ChatWorkbenchRoute(): ReactNode {
   }, [])
   const [unsupportedImageModalOpen, setUnsupportedImageModalOpen] = useState(false)
   const [attachmentPanelOpen, setAttachmentPanelOpen] = useState(false)
+  const closeAttachmentPanel = useCallback(() => {
+    setAttachmentPanelOpen(false)
+  }, [])
   const attachments = useChatAttachments({
     rich,
     ports: shellPorts,
-    submit: () => actions.submit(),
+    submit: () => {
+      setAttachmentPanelOpen(false)
+      actions.submit()
+    },
     submitEdit: () => {
+      setAttachmentPanelOpen(false)
       if (view.editing.messageId !== null) {
         actions.commitEdit(view.editing.messageId, view.editing.draft)
       }
@@ -378,9 +412,12 @@ export default function ChatWorkbenchRoute(): ReactNode {
   const activeAttachmentTray = editingActive ? attachments.editTray : attachments.tray
   useEffect(() => {
     setAttachmentPanelOpen(false)
-  }, [view.editing.messageId])
+  }, [view.editing.messageId, activeSessionId])
   useEffect(() => {
-    if (!screenFocused) return
+    if (drawer.open || settingsOpen) setAttachmentPanelOpen(false)
+  }, [drawer.open, settingsOpen])
+  useEffect(() => {
+    if (!screenFocused || settingsOpen) return
     if (!drawerOverlayOpen && !attachmentPanelOpen && !editingActive) return
     return subscribeToDrawerHardwareBack(() => {
       if (drawerRenamingActive) { sessions.cancelRename(); return }
@@ -389,9 +426,40 @@ export default function ChatWorkbenchRoute(): ReactNode {
       if (attachmentPanelOpen) { setAttachmentPanelOpen(false); return }
       if (editingActive) actions.cancelEdit()
     })
-  }, [screenFocused, drawerRenamingActive, drawerSelectingActive, drawerOverlayOpen, attachmentPanelOpen, editingActive, sessions, drawer, actions])
+  }, [screenFocused, settingsOpen, drawerRenamingActive, drawerSelectingActive, drawerOverlayOpen, attachmentPanelOpen, editingActive, sessions, drawer, actions])
 
   const selectedModelDetails = composerCatalog?.modelDetails?.get(composerCatalog.current)
+  const replyModelById = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const msg of view.session?.messages ?? []) {
+      if (msg.role === 'assistant' && typeof msg.model === 'string' && msg.model.trim() !== '') {
+        map.set(msg.id, msg.model.trim())
+      }
+    }
+    return map
+  }, [view.session?.messages])
+  const usagePricingFor = useCallback(
+    (messageId: string): MessageTokenUsageEntryProps['pricing'] => {
+      const model = replyModelById.get(messageId)
+      if (!model) return undefined
+      const details = composerCatalog?.modelDetails?.get(model)
+      const pricing = details?.pricing
+      if (pricing?.unit !== 'per_1m_tokens' || pricing.input === undefined || pricing.output === undefined) {
+        return undefined
+      }
+      const currency = normalizeUsageCurrency(pricing.currency ?? 'CNY')
+      if (currency === null) return undefined
+      return {
+        inputPricePerMillion: pricing.input,
+        outputPricePerMillion: pricing.output,
+        tierLabel: details?.displayName?.trim() || model,
+        currency,
+        ...(pricing.cacheRead === undefined ? {} : { cacheReadPricePerMillion: pricing.cacheRead }),
+        ...(pricing.cacheWrite === undefined ? {} : { cacheWritePricePerMillion: pricing.cacheWrite }),
+      }
+    },
+    [replyModelById, composerCatalog?.modelDetails],
+  )
   const modelImageKnownUnsupported =
     (selectedModelDetails?.supportsImageInput === false && imageCapable !== true) || imageCapable === false
   const attachmentPanel = useMemo<ChatComposerAttachmentPanelProps>(
@@ -404,7 +472,7 @@ export default function ChatWorkbenchRoute(): ReactNode {
           return next
         })
       },
-      onClose: () => setAttachmentPanelOpen(false),
+      onClose: closeAttachmentPanel,
       onPickFromLibrary: () => {
         if (modelImageKnownUnsupported) {
           setAttachmentPanelOpen(false)
@@ -417,7 +485,7 @@ export default function ChatWorkbenchRoute(): ReactNode {
       busy: false,
       notice: null,
     }),
-    [activeAttachmentTray, attachmentPanelOpen, composerCatalog, modelImageKnownUnsupported, refreshComposerCatalog],
+    [activeAttachmentTray, attachmentPanelOpen, closeAttachmentPanel, composerCatalog, modelImageKnownUnsupported, refreshComposerCatalog],
   )
   const richProps = useChatRichContent({
     rich,
@@ -444,11 +512,8 @@ export default function ChatWorkbenchRoute(): ReactNode {
     caveat: translateUntrusted('contentCaveat'),
     thinking: translateUntrusted('thinkingSwitch'),
     search: translateUntrusted('search'),
-    placeholder: translateUntrusted('chatInputPlaceholderChat'),
-    modeFast: translateUntrusted('modeFast'),
-    modeExpert: translateUntrusted('modeExpert'),
-    modeSwitchLabel: translateUntrusted('modeSwitchLabel'),
-  }), [localLabelsRest, hasRichActions, attachUnavailableLabel, locale])
+    placeholder: runtime.updateGate.forced ? '请更新至最新版本后继续对话' : translateUntrusted('chatInputPlaceholderChat'),
+  }), [localLabelsRest, hasRichActions, attachUnavailableLabel, locale, runtime.updateGate.forced])
 
   const thinkingDisplay = useSettings((state) => state.thinkingDisplay)
   const extrasNoticeHandlers = useMemo(() => ({
@@ -533,6 +598,9 @@ export default function ChatWorkbenchRoute(): ReactNode {
         onStartNewChat={startNewChat}
         onTitleDoubleTap={requestScrollToFirstMessage}
       />
+      {!persistentSidebar && !drawer.mounted ? (
+        <LegacyRecoveryBanner surface="home" recovery={runtime.legacyRecovery} bootFailure={runtime.bootFailure} onRetryBoot={runtime.retryBoot} />
+      ) : null}
       {view.branchOrigin && view.branchOrigin.sessionId !== knownSessionId && shellPorts ? (
         <CreativeBranchSource
           key={view.branchOrigin.sessionId}
@@ -548,8 +616,13 @@ export default function ChatWorkbenchRoute(): ReactNode {
   return (
     <RootModalGlassProvider>
     <ChatRouteBlurTarget style={styles.page}>
-    <View collapsable={false} style={[styles.page, { backgroundColor: !persistentSidebar && drawer.mounted ? (tokens.scheme === 'dark' ? '#0f1116' : '#fdfefe') : tokens.color.bg }]}>
+    <AttachmentPanelDismissRegion
+      visible={attachmentPanelOpen}
+      onDismiss={closeAttachmentPanel}
+      style={[styles.page, { backgroundColor: !persistentSidebar && drawer.mounted ? (tokens.scheme === 'dark' ? '#0f1116' : '#fdfefe') : tokens.color.bg }]}
+    >
       <ChatDrawer
+        legacyRecovery={runtime.legacyRecovery}
         historyScope={runtime.container ?? undefined}
         open={sidebarMounted || overlayDrawerOpen}
         mounted={sidebarMounted || (!persistentSidebar && drawer.mounted)}
@@ -618,12 +691,13 @@ export default function ChatWorkbenchRoute(): ReactNode {
             </>
           )}
           <ChatWorkbench
-            backdropSlot={isLiquidGlass ? backdropElement : undefined}
+            backdropSlot={isLiquidGlass && backdrop.kind !== 'none' ? backdropElement : undefined}
             headerSlot={isLiquidGlass ? headerWithBranchElement : undefined}
             core={core}
             liveReplyOptions={liveReplyOptions}
             enterKeyMode={enterKeyMode}
             readRecordedUsage={runtime.container?.ports.readRecordedUsage}
+            usagePricingFor={usagePricingFor}
             managedBillingChannel={composerCatalog?.managed === true}
             onTelemetry={ports?.telemetry?.record}
             modelPicker={composerModels ? <ComposerModelPicker port={composerModels} chinese={locale === 'zh-CN'} initialCatalog={composerCatalog} channelKey={composerCatalog?.channelFingerprint} onCatalog={updateComposerCatalog} openRequest={modelPickerRequest} /> : undefined}
@@ -653,6 +727,20 @@ export default function ChatWorkbenchRoute(): ReactNode {
             onOpenSettingsData={() => go('/settings/data')}
             onOpenWallet={() => go('/wallet')}
             onOpenFeedback={(context) => setFeedbackContext(context)}
+            forcedUpdate={
+              runtime.updateGate.forced
+                ? {
+                    badgeLabel: '版本需升级',
+                    versionLabel: runtime.updateGate.requiredVersionName,
+                    title: '当前版本需要更新后使用',
+                    subtitle:
+                      runtime.updateGate.reason ??
+                      '升级至最新版本即可恢复对话；当前仍可浏览历史记录或去设置导出备份',
+                    actionLabel: '立即更新',
+                    onPressUpdate: requestForcedUpdatePrompt,
+                  }
+                : null
+            }
             {...richProps}
           />
         </View>
@@ -685,37 +773,6 @@ export default function ChatWorkbenchRoute(): ReactNode {
         </GestureDetector>
       )}
 
-      <ChatSettingsSheet
-        visible={settingsOpen}
-        hasSession={activeSessionId !== null && activeSessionId !== 'new'}
-        onClose={() => setSettingsOpen(false)}
-        bottomInset={insets.bottom}
-        prompt={{
-          draft: prompt.draft,
-          saved: prompt.saved,
-          onChange: prompt.setDraft,
-          busy: prompt.busy,
-          failed: prompt.failed,
-          onSave: prompt.save,
-          onCancel: prompt.cancel,
-        }}
-        background={{
-          style: background.draft.style,
-          opacity: background.draft.opacity,
-          blur: background.draft.blur,
-          imageUri: background.previewImageUri,
-          busy: background.busy,
-          failed: background.status === 'failed',
-          onSelectStyle: background.setStyle,
-          onOpacityChange: background.setOpacity,
-          onBlurChange: background.setBlur,
-          ...(background.upload === undefined ? {} : { onUpload: () => void background.upload?.() }),
-          onSave: background.save,
-          onReset: background.reset,
-          onDiscard: background.revertDraft,
-        }}
-      />
-
       <ChatDrawerDialogs
         deleting={sessions.deletingIds !== null}
         confirmDelete={sessions.confirmDelete}
@@ -734,6 +791,8 @@ export default function ChatWorkbenchRoute(): ReactNode {
         fallbackModel={channelDiagnosticHint?.model ?? composerCatalog?.current ?? null}
         connectivity={view.connectivity}
         platform={Platform.OS === 'ios' ? 'ios' : Platform.OS === 'android' ? 'android' : 'web'}
+        previewPort={runtime.container?.ports.feedbackReport?.preview ?? null}
+        submitPort={runtime.container?.ports.feedbackReport?.submit ?? null}
         onCopyText={async (text) => {
           if (runtime.container !== null) {
             await runtime.container.ports.adapters.clipboardAudio.writeText(text)
@@ -772,8 +831,39 @@ export default function ChatWorkbenchRoute(): ReactNode {
           onRequestClose={() => { announcements.closePopup(false) }}
         />
       )}
-    </View>
+    </AttachmentPanelDismissRegion>
     </ChatRouteBlurTarget>
+
+    <ChatSettingsSheet
+      visible={settingsOpen}
+      hasSession={activeSessionId !== null && activeSessionId !== 'new'}
+      onClose={() => setSettingsOpen(false)}
+      bottomInset={insets.bottom}
+      prompt={{
+        draft: prompt.draft,
+        saved: prompt.saved,
+        onChange: prompt.setDraft,
+        busy: prompt.busy,
+        failed: prompt.failed,
+        onSave: prompt.save,
+        onCancel: prompt.cancel,
+      }}
+      background={{
+        style: background.draft.style,
+        opacity: background.draft.opacity,
+        blur: background.draft.blur,
+        imageUri: background.previewImageUri,
+        busy: background.busy,
+        failed: background.status === 'failed',
+        onSelectStyle: background.setStyle,
+        onOpacityChange: background.setOpacity,
+        onBlurChange: background.setBlur,
+        ...(background.upload === undefined ? {} : { onUpload: () => void background.upload?.() }),
+        onSave: background.save,
+        onReset: background.reset,
+        onDiscard: background.revertDraft,
+      }}
+    />
     </RootModalGlassProvider>
   )
 }

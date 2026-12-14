@@ -1,10 +1,11 @@
 /** 设置弹层容器：settings / models / wallet 共用透明蒙版栈 + 仅针对底层 chat-route-root 的精准 GPU 背景模糊。 */
 import { Stack, usePathname } from 'expo-router'
-import type { ReactNode } from 'react'
+import { useEffect, type ReactNode } from 'react'
 import { StyleSheet, View } from 'react-native'
 import { useReducedMotion } from 'react-native-reanimated'
 
 import { useTokens, useUiTheme } from '@jingluo/ui-native'
+import { recordSettingsBreadcrumb } from '../../src/presentation/settings/settingsDiagnostics.js'
 import {
   MainRouteBlurTarget,
   RootModalGlassProvider,
@@ -19,7 +20,15 @@ const isMainModalPathname = (pathname: string): boolean =>
 
 function MainStackBlurBridge(): null {
   const pathname = usePathname()
-  useInWindowRouteBackdropBlur(isMainModalPathname(pathname))
+  const blurActive = isMainModalPathname(pathname)
+  useInWindowRouteBackdropBlur(blurActive)
+  useEffect(() => {
+    if (!blurActive) return undefined
+    recordSettingsBreadcrumb('settings:blur=acquire')
+    return () => {
+      recordSettingsBreadcrumb('settings:blur=release')
+    }
+  }, [blurActive])
   return null
 }
 

@@ -86,10 +86,15 @@ export const TEST_IDS = Object.freeze({
     errorBanner: testId('chat', 'errorBanner'),
     messageFeedback: testId('chat', 'messageFeedback'),
     modelFeedbackModal: testId('chat', 'modelFeedbackModal'),
+    modelFeedbackNote: testId('chat', 'modelFeedbackNote'),
     modelFeedbackSend: testId('chat', 'modelFeedbackSend'),
+    modelFeedbackExportFile: testId('chat', 'modelFeedbackExportFile'),
     modelFeedbackCopy: testId('chat', 'modelFeedbackCopy'),
     modelFeedbackClose: testId('chat', 'modelFeedbackClose'),
     modelFeedbackStatus: testId('chat', 'modelFeedbackStatus'),
+    modelFeedbackSuccessModal: testId('chat', 'modelFeedbackSuccessModal'),
+    modelFeedbackReceipt: testId('chat', 'modelFeedbackReceipt'),
+    modelFeedbackSuccessConfirm: testId('chat', 'modelFeedbackSuccessConfirm'),
   }),
   dataProtection: Object.freeze({
     screen: testId('dataProtection', 'screen'),
@@ -407,3 +412,19 @@ export const WALLET_IDS = Object.freeze({
 export const walletOrderRowId = (orderId: string): string => itemTestId('wallet', 'orderRow', orderId)
 
 export const walletCopyCardId = (orderId: string): string => itemTestId('wallet', 'copyCard', orderId)
+
+export const LEGACY_INHERIT_IDS = Object.freeze({
+  choiceCard: testId('boot', 'legacyInheritChoiceCard'),
+  confirmButton: testId('boot', 'legacyInheritConfirm'),
+  skipButton: testId('boot', 'legacyInheritSkip'),
+  foregroundHint: testId('boot', 'legacyKeepForegroundHint'),
+  spaceBlockedCard: testId('boot', 'legacySpaceBlockedCard'),
+  spaceRetryButton: testId('boot', 'legacySpaceRetry'),
+  spaceSkipButton: testId('boot', 'legacySpaceSkip'),
+  homeBanner: testId('chat', 'legacyRecoveryHomeBanner'),
+  homeRetryButton: testId('chat', 'legacyRecoveryHomeRetry'),
+  homeDismissButton: testId('chat', 'legacyRecoveryHomeDismiss'),
+  drawerBanner: testId('chat', 'legacyRecoveryDrawerBanner'),
+  drawerRetryButton: testId('chat', 'legacyRecoveryDrawerRetry'),
+  drawerDismissButton: testId('chat', 'legacyRecoveryDrawerDismiss'),
+})

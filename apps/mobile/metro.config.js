@@ -143,6 +143,9 @@ const COMPACT_PROXY_PREFIX = '/compact-api'
 const compactUpstream = endpointsJson.contextCompaction?.baseUrl ? new URL(endpointsJson.contextCompaction.baseUrl) : null
 const PROXY_PREFIXES = [endpointsJson.consume.apiV1Prefix, endpointsJson.consume.gatewayPrefix, ...(compactUpstream ? [COMPACT_PROXY_PREFIX] : [])]
 const HOP_BY_HOP = ['connection', 'keep-alive', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade']
+const DEV_PROXY_AGENT_OPTS = { keepAlive: true, keepAliveMsecs: 30_000, maxSockets: 64, maxFreeSockets: 16, timeout: 65_000 }
+const devHttpAgent = new (require('node:http').Agent)(DEV_PROXY_AGENT_OPTS)
+const devHttpsAgent = new (require('node:https').Agent)(DEV_PROXY_AGENT_OPTS)
 const pathnameOf = (url) => (typeof url !== 'string' ? '' : url.includes('?') ? url.slice(0, url.indexOf('?')) : url)
 const isTestAccountReq = (req) => testAccountUpstream !== undefined && testAccountPaths[req.method]?.has(pathnameOf(req.url)) === true
 const shouldProxy = (url) => {
@@ -168,14 +171,18 @@ const createProxyRequest = (req) => {
   headers.host = upstream.host
   delete headers.origin
   delete headers.referer
-  return transport.request({
+  const isHttps = upstream.protocol === 'https:'
+  const proxyReq = transport.request({
     protocol: upstream.protocol,
     hostname: upstream.hostname,
-    port: upstream.port === '' ? (upstream.protocol === 'https:' ? 443 : 80) : Number(upstream.port),
+    port: upstream.port === '' ? (isHttps ? 443 : 80) : Number(upstream.port),
     method: req.method,
     path: upstreamPath,
     headers,
+    agent: isHttps ? devHttpsAgent : devHttpAgent,
   })
+  proxyReq.setNoDelay(true)
+  return proxyReq
 }
 
 const consumeProxyMiddleware = (req, res) => {

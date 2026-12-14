@@ -64,7 +64,10 @@ export const enterReadOnlyMode = (input: {
   if (input.gate.tier !== 'forced') {
     return inactiveReadOnlyMode
   }
-  const fromGate = input.gate.release?.versionCode
+  const fromGate =
+    typeof input.gate.requiredVersionCode === 'number' && Number.isFinite(input.gate.requiredVersionCode)
+      ? input.gate.requiredVersionCode
+      : input.gate.release?.versionCode
   const required =
     typeof input.requiredVersionCode === 'number' && Number.isFinite(input.requiredVersionCode)
       ? input.requiredVersionCode

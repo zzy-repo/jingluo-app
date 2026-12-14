@@ -44,7 +44,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(HERE, '..', '..', '..')
 const SERVER = path.join(ROOT, 'deploy/dl-release/server.mjs')
 const MARKER = 'com.example.deepseekchat.ARTIFACT_VARIANT'
-const MAX_BODY_MB = 56
+const MAX_BODY_MB = 156
 
 /** 一份「干净」的 release 包（无 debuggable 属性、包名合法） */
 const CLEAN_APK = buildApk({ versionName: '1.4.0', versionCode: 18 })
@@ -303,7 +303,7 @@ const CONTRACT = [
   {
     id: 'U3',
     f10: ['F10-17'],
-    name: '体积：声明长度超过 56MB 总上限 → 413 PAYLOAD_TOO_LARGE（读体之前就拒）',
+    name: '体积：声明长度超过 156MB 总上限 → 413 PAYLOAD_TOO_LARGE（读体之前就拒）',
     setup: { seed: { latest: '1.4.0', releases: [record()] } },
     send: (ctx) =>
       // 用裸 socket 声明一个超限的 content-length：服务端按「声明的长度」先拒，

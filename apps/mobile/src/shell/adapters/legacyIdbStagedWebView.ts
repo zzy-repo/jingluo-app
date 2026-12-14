@@ -13,6 +13,8 @@ export function buildLegacyStagedReadHtml(
   var encoder = new TextEncoder();
   // Multiple of 3: concatenating encoded non-final binary parts needs no padding.
   var partBytes = 360 * 1024;
+  var maxSessionMsgBatchCount = 64;
+  var maxSessionMsgBatchChars = 320 * 1024;
   var seq = 0;
   var db;
   var settled = false;
@@ -35,8 +37,9 @@ export function buildLegacyStagedReadHtml(
     settled = true;
     var normalized = code === 'db-not-found' || code === 'db-would-be-created' || code === 'idb-unavailable' ||
       code === 'idb-databases-unavailable' ? code : 'read-failed';
-    note(normalized + ': ' + String(detail === undefined || detail === null ? normalized : detail));
-    post({ kind: 'legacy-idb-stage-v1', ok: false, code: code === 'db-not-found' ? 'db-not-found' : 'read-failed' });
+    var detailText = detail === undefined || detail === null ? normalized : String(detail);
+    note(normalized + ': ' + detailText);
+    post({ kind: 'legacy-idb-stage-v1', ok: false, code: code === 'db-not-found' ? 'db-not-found' : 'read-failed', detail: detailText });
   }
   if (typeof window.addEventListener === 'function') {
     window.addEventListener('error', function (event) {
@@ -95,6 +98,23 @@ export function buildLegacyStagedReadHtml(
     }
     return null;
   }
+  function isPlainObjectProto(proto) {
+    if (proto === null || proto === Object.prototype) return true;
+    var ctor = proto.constructor;
+    return typeof ctor === 'function' && ctor.name === 'Object' && Object.getPrototypeOf(proto) === null;
+  }
+  function strictReplacer(key, v) {
+    var original = this[key];
+    if (typeof v === 'function' || typeof v === 'symbol' ||
+        (typeof v === 'undefined' && (Array.isArray(this) || typeof original === 'function' || typeof original === 'symbol')) ||
+        (typeof v === 'number' && !Number.isFinite(v)) ||
+        (original && typeof original === 'object' && ((typeof Blob !== 'undefined' && original instanceof Blob) || bytesOf(original) !== null)) ||
+        (original && typeof original === 'object' && !Array.isArray(original) &&
+         !isPlainObjectProto(Object.getPrototypeOf(original)))) {
+      throw new Error('untransmittable-value');
+    }
+    return v;
+  }
   function readBlobSliceBytes(slice) {
     if (slice && typeof slice.arrayBuffer === 'function') {
       return slice.arrayBuffer().then(function (buf) { return new Uint8Array(buf); });
@@ -123,27 +143,7 @@ export function buildLegacyStagedReadHtml(
       push(unit, part++, offset + bytes.length === length, base64(bytes));
     }
   }
-  async function emitRow(name, keyPath, value) {
-    var row = Object.create(null);
-    var binaries = [];
-    var fields = Object.keys(value);
-    for (var i = 0; i < fields.length; i += 1) {
-      var field = fields[i];
-      var item = value[field];
-      if ((typeof Blob !== 'undefined' && item instanceof Blob) || bytesOf(item) !== null) binaries.push([field, item]);
-      else row[field] = item;
-    }
-    var checked = JSON.stringify({ name: name, row: row }, function (key, v) {
-      var original = this[key];
-      if (typeof v === 'undefined' || typeof v === 'function' || typeof v === 'symbol' ||
-          (typeof v === 'number' && !Number.isFinite(v)) ||
-          (original && typeof original === 'object' && ((typeof Blob !== 'undefined' && original instanceof Blob) || bytesOf(original) !== null)) ||
-          (original && typeof original === 'object' && !Array.isArray(original) &&
-           Object.getPrototypeOf(original) !== Object.prototype && Object.getPrototypeOf(original) !== null)) {
-        throw new Error('untransmittable-value');
-      }
-      return v;
-    });
+  async function prepareBinaries(name, binaries) {
     var readyBinaries = [];
     for (var p = 0; p < binaries.length; p += 1) {
       var pField = binaries[p][0];
@@ -163,6 +163,69 @@ export function buildLegacyStagedReadHtml(
         readyBinaries.push([pField, pBlob, null]);
       }
     }
+    return readyBinaries;
+  }
+  async function emitRow(name, keyPath, value) {
+    var row = Object.create(null);
+    var binaries = [];
+    var fields = Object.keys(value);
+    for (var i = 0; i < fields.length; i += 1) {
+      var field = fields[i];
+      var item = value[field];
+      if ((typeof Blob !== 'undefined' && item instanceof Blob) || bytesOf(item) !== null) binaries.push([field, item]);
+      else row[field] = item;
+    }
+    if (name === 'sessions' && Array.isArray(row.messages) && typeof row[keyPath] === 'string' && row[keyPath].length > 0 && row.messages.length > 1) {
+      var allMessages = row.messages;
+      var mIdx = 0;
+      var firstCount = 0;
+      var firstChars = 0;
+      while (mIdx < allMessages.length && firstCount < maxSessionMsgBatchCount) {
+        var mJson = JSON.stringify(allMessages[mIdx], strictReplacer);
+        if (typeof mJson !== 'string') throw new Error('untransmittable-value');
+        if (firstCount > 0 && firstChars + mJson.length > maxSessionMsgBatchChars) break;
+        firstCount += 1;
+        firstChars += mJson.length;
+        mIdx += 1;
+      }
+      var rowHead = Object.create(null);
+      var rowKeys = Object.keys(row);
+      for (var rk = 0; rk < rowKeys.length; rk += 1) {
+        var rKey = rowKeys[rk];
+        rowHead[rKey] = rKey === 'messages' ? allMessages.slice(0, firstCount) : row[rKey];
+      }
+      var firstChecked = JSON.stringify({ name: name, row: rowHead }, strictReplacer);
+      if (typeof firstChecked !== 'string') throw new Error('untransmittable-value');
+      var readySessionBinaries = await prepareBinaries(name, binaries);
+      emitJson('row', firstChecked, true);
+      firstChecked = null;
+      var sessionIdJson = JSON.stringify(row[keyPath]);
+      while (mIdx < allMessages.length) {
+        var batchParts = [];
+        var batchChars = 0;
+        while (mIdx < allMessages.length && batchParts.length < maxSessionMsgBatchCount) {
+          var nextJson = JSON.stringify(allMessages[mIdx], strictReplacer);
+          if (typeof nextJson !== 'string') throw new Error('untransmittable-value');
+          if (batchParts.length > 0 && batchChars + nextJson.length > maxSessionMsgBatchChars) break;
+          batchParts.push(nextJson);
+          batchChars += nextJson.length;
+          mIdx += 1;
+        }
+        emitJson('row', '{"name":"sessions","appendMessagesTo":' + sessionIdJson + ',"messages":[' + batchParts.join(',') + ']}', true);
+      }
+      for (var sb = 0; sb < readySessionBinaries.length; sb += 1) {
+        var sbField = readySessionBinaries[sb][0];
+        var sbBlob = readySessionBinaries[sb][1];
+        var sbFirstChunk = readySessionBinaries[sb][2];
+        var sbView = bytesOf(sbBlob);
+        emitJson('blob-meta', { name: name, field: sbField, key: String(value[keyPath]), mime: sbView ? '' : sbBlob.type, bytes: sbView ? sbView.byteLength : sbBlob.size });
+        await emitBlob('blob', sbBlob, sbFirstChunk);
+      }
+      return;
+    }
+    var checked = JSON.stringify({ name: name, row: row }, strictReplacer);
+    if (typeof checked !== 'string') throw new Error('untransmittable-value');
+    var readyBinaries = await prepareBinaries(name, binaries);
     emitJson('row', checked, true);
     for (var b = 0; b < readyBinaries.length; b += 1) {
       var bField = readyBinaries[b][0];
@@ -188,11 +251,18 @@ export function buildLegacyStagedReadHtml(
           var cursor = request.result;
           if (!cursor) { try { next(index + 1); } catch (error) { reject(error); } return; }
           var state = 'pending';
-          emitRow(name, keyPath, cursor.value).then(function () { state = 'complete'; }, function () { state = 'failed'; });
+          var rowError = null;
+          emitRow(name, keyPath, cursor.value).then(
+            function () { state = 'complete'; },
+            function (error) { rowError = error; state = 'failed'; }
+          );
           // Keep the same readonly snapshot active across async Blob / FileReader callbacks.
           function wait() {
             if (state === 'complete') { cursor.continue(); return; }
-            if (state === 'failed') { reject(new Error('row-read-failed')); return; }
+            if (state === 'failed') {
+              reject(rowError instanceof Error ? rowError : new Error(rowError ? String(rowError) : 'row-read-failed'));
+              return;
+            }
             var keepAlive = store.getKey(cursor.primaryKey);
             keepAlive.onsuccess = wait;
             keepAlive.onerror = function () { reject(new Error('cursor-keepalive-failed')); };

@@ -1,9 +1,47 @@
+import {
+  extractGatewayUpstreamLabels,
+  formatHtmlPreviewDetail,
+  isHtmlContentType,
+  isHtmlLikeStatus,
+  mapGatewayUpstreamSignal,
+  UPSTREAM_HTML_CODE,
+  type GatewayUpstreamCode,
+} from '@jingluo/contracts/gatewayErrors'
 import { OpenAIStreamError, translateOpenAIStream } from '../../../../../src/services/api/openaiAdapter.js'
 import { readMessageEvent } from '../../../../../src/services/api/parseEvent.js'
 import { readServerSentEvents, StreamIdleTimeoutError } from '../../../../../src/services/api/sse.js'
 import type { AttemptEvidence, FetchLike, ResponsesGateway, ResponsesInputItem, ResponsesRequest, RoundResult } from '../../../../../src/services/api/responses/index.js'
-export { OpenAIStreamError, readMessageEvent, readServerSentEvents, StreamIdleTimeoutError, translateOpenAIStream }
-export type { AttemptEvidence, FetchLike, ResponsesGateway, ResponsesInputItem, ResponsesRequest, RoundResult }
+export {
+  formatHtmlPreviewDetail,
+  isHtmlContentType,
+  isHtmlLikeStatus,
+  OpenAIStreamError,
+  readMessageEvent,
+  readServerSentEvents,
+  StreamIdleTimeoutError,
+  translateOpenAIStream,
+  UPSTREAM_HTML_CODE,
+}
+export type { AttemptEvidence, FetchLike, GatewayUpstreamCode, ResponsesGateway, ResponsesInputItem, ResponsesRequest, RoundResult }
+
+export const mapGatewayUpstreamCode = (
+  status: number | undefined,
+  rawCode: string | undefined,
+  message: string | undefined,
+  options?: { readonly include404ModelNotFound?: boolean },
+): GatewayUpstreamCode | undefined => mapGatewayUpstreamSignal(status, rawCode, message, options)
+
+export const readGatewayUpstreamErrorLabels = (
+  status: number | undefined,
+  raw: string,
+  options?: { readonly include404ModelNotFound?: boolean },
+): { readonly upstreamCode?: GatewayUpstreamCode; readonly message?: string } => {
+  const { upstreamCode, message } = extractGatewayUpstreamLabels(status, raw, options)
+  return {
+    ...(upstreamCode === undefined ? {} : { upstreamCode }),
+    ...(message === undefined ? {} : { message }),
+  }
+}
 
 export type TestChatProtocol = 'openai-chat' | 'claude' | 'deepseek'
 

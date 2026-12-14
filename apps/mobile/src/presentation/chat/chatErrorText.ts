@@ -304,6 +304,13 @@ const describedOf = (
   if (error.upstreamCode === 'previous_response_not_found') {
     return { description: '无法续接上一轮回复。手动重试会重新发送完整上下文，可能产生新费用。', diagnostics: diagnosticsOf() }
   }
+  if (error.upstreamCode === 'cas_miss') {
+    return {
+      description: '附件缓存已失效且未能恢复原件，请重新添加附件后再发送。',
+      upstream: upstreamOf(),
+      diagnostics: diagnosticsOf(),
+    }
+  }
 
   if (error.status === 404 && error.upstreamCode === 'model_not_found') {
     return {

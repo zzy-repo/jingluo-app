@@ -256,6 +256,8 @@ export type ReadBackVerificationTuning = {
   readonly onMetrics?: (metrics: ReadBackVerificationMetrics) => void
   /** 会话逐条读回进度回调（仅供 UI 进度条展示，抛错不影响报告）。 */
   readonly onSessionProgress?: (processedSessions: number, totalSessions: number) => void
+  /** 附件原件逐份核对进度回调（仅供 UI 进度条展示，抛错不影响报告）。 */
+  readonly onOriginalProgress?: (processedOriginals: number, totalOriginals: number) => void
 }
 
 export const DEFAULT_READBACK_CONCURRENCY = 4

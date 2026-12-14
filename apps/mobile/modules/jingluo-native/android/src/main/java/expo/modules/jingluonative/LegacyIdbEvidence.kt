@@ -19,12 +19,21 @@ object LegacyIdbEvidence {
     const val LOCATION_APP_WEBVIEW_PROCESS_SUFFIXED = "app-webview-process-suffixed"
     private const val MAX_ENTRIES_PER_LOCATION = 32
     private const val MAX_SIBLING_DIRS = 8
+    private const val MAX_DYNAMIC_PRIMARY_DIRS = 8
 
     // Default-process WebView roots across standard Android / GMS, Huawei System WebView, and Honor MagicOS WebView.
     private val PRIMARY_WEBVIEW_ROOTS = listOf("app_webview", "app_hws_webview")
     private val HONOR_PRIMARY_WEBVIEW_ROOTS = listOf("app_hihonor_webview", "app_honor_webview")
     internal val ALL_PRIMARY_WEBVIEW_ROOTS = PRIMARY_WEBVIEW_ROOTS + HONOR_PRIMARY_WEBVIEW_ROOTS
-    private val EXTRA_CUSTOM_WEBVIEW_DIRS = setOf("app_xwalkcore", "app_tbs", "app_ucmsdk")
+    internal val EXTRA_CUSTOM_WEBVIEW_DIRS = setOf("app_xwalkcore", "app_tbs", "app_ucmsdk")
+    // Vendor-customized default-process WebView roots such as app_magic_webview, app_miui_webview, app_coloros_webview, app_vivo_webview.
+    private val VENDOR_PRIMARY_WEBVIEW_REGEX = Regex("^app_[a-z0-9]+_webview$")
+
+    internal fun isDynamicPrimaryWebViewDir(name: String): Boolean {
+        if (name in ALL_PRIMARY_WEBVIEW_ROOTS) return false
+        val lower = name.lowercase(Locale.US)
+        return lower in EXTRA_CUSTOM_WEBVIEW_DIRS || VENDOR_PRIMARY_WEBVIEW_REGEX.matches(lower)
+    }
 
     fun collect(context: Context?): Map<String, Any?> {
         if (context == null) return mapOf("available" to false, "reason" to "no-react-context")
@@ -38,10 +47,26 @@ object LegacyIdbEvidence {
         }
         val packageName = app.packageName
 
+        val siblings = try { dataDir.listFiles() } catch (_: SecurityException) { null }
+        val primaryRoots = LinkedHashSet<String>(ALL_PRIMARY_WEBVIEW_ROOTS)
+        var dynamicPrimaryOverflow = false
+        if (siblings != null) {
+            var dynamicPrimaryCount = 0
+            for (sibling in siblings) {
+                if (!isDynamicPrimaryWebViewDir(sibling.name)) continue
+                if (dynamicPrimaryCount == MAX_DYNAMIC_PRIMARY_DIRS) {
+                    dynamicPrimaryOverflow = true
+                    break
+                }
+                dynamicPrimaryCount += 1
+                primaryRoots.add(sibling.name)
+            }
+        }
+
         var anyPrimaryExists = false
         var anyPrimaryUncertain = false
         var earliestPrimaryMtime = 0L
-        for (rootName in ALL_PRIMARY_WEBVIEW_ROOTS) {
+        for (rootName in primaryRoots) {
             val rootDir = File(dataDir, rootName)
             val rootIsDir: Boolean? = inspectDirectoryWithinSandbox(rootDir, canonicalDataPrefix)
             when (rootIsDir) {
@@ -64,13 +89,15 @@ object LegacyIdbEvidence {
         val webviewLastModifiedMs = if (webviewExists == true) earliestPrimaryMtime else 0L
 
         val locations = mutableListOf<Map<String, Any?>>()
-        for (rootName in ALL_PRIMARY_WEBVIEW_ROOTS) {
+        for (rootName in primaryRoots) {
             locations += locationOf(LOCATION_APP_WEBVIEW_DEFAULT, File(dataDir, "$rootName/Default/IndexedDB"), canonicalDataPrefix)
             locations += locationOf(LOCATION_APP_WEBVIEW_ROOT, File(dataDir, "$rootName/IndexedDB"), canonicalDataPrefix)
         }
+        if (dynamicPrimaryOverflow) {
+            locations += uninspected(LOCATION_APP_WEBVIEW_DEFAULT, "dynamic-primary-limit")
+        }
 
         var siblingCount = 0
-        val siblings = try { dataDir.listFiles() } catch (_: SecurityException) { null }
         if (siblings == null) {
             locations += uninspected(LOCATION_APP_WEBVIEW_PROCESS_SUFFIXED, "data-dir-unlistable")
         } else {
@@ -131,14 +158,13 @@ object LegacyIdbEvidence {
     }
 
     private fun isSecondaryWebViewDir(name: String): Boolean {
-        if (name in ALL_PRIMARY_WEBVIEW_ROOTS) return false
+        if (name in ALL_PRIMARY_WEBVIEW_ROOTS || isDynamicPrimaryWebViewDir(name)) return false
         val lower = name.lowercase(Locale.US)
         return lower.startsWith("app_webview_") ||
             lower.startsWith("app_hws_webview_") ||
             lower.startsWith("app_hihonor_webview_") ||
             lower.startsWith("app_honor_webview_") ||
-            (lower.startsWith("app_") && lower.contains("webview")) ||
-            lower in EXTRA_CUSTOM_WEBVIEW_DIRS
+            (lower.startsWith("app_") && lower.contains("webview"))
     }
 
     private fun locationOf(locationId: String, dir: File, canonicalDataPrefix: String): Map<String, Any?> {

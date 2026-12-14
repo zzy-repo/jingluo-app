@@ -5,6 +5,7 @@ import type { TargetDatabasePort, TargetDatabaseState } from '../firstRunChoice.
 import type { LegacyBackupRestorer } from './legacyBackupBootPort.js'
 import { migrateLegacySourceToMainOnNative } from './migrationBridgeSqlite.js'
 import type { SqliteDriverPort } from '@jingluo/infrastructure/storage/sqlite'
+import type { ContentStoreBinding } from '@jingluo/infrastructure/storage/sqlite/repository'
 
 export const LEGACY_FAILED_AUTO_BACKUP_KEY = 'jingluo.first-run.failed-auto-backup.v1'
 export const LEGACY_FAILED_AUTO_BACKUP_COOLDOWN_MS = 6 * 60 * 60_000
@@ -25,9 +26,17 @@ export type FailedAutoBackupRecord = {
 }
 
 const isDeterministicBackupFailure = (reason: string): boolean => {
-  if (reason === 'backup-session-count-mismatch') return true
-  if (!reason.startsWith('backup-import-')) return false
-  return reason !== 'backup-import-insufficient-space' && reason !== 'backup-import-interrupted'
+  if (reason === 'backup-session-count-mismatch' || reason === 'backup-publish-failed') {
+    return true
+  }
+  if (!reason.startsWith('backup-import-')) {
+    return false
+  }
+  return (
+    reason !== 'backup-import-insufficient-space' &&
+    reason !== 'backup-import-interrupted' &&
+    reason !== 'backup-import-unknown'
+  )
 }
 
 const readFailedAutoBackup = async (store: FailedAutoBackupStore | undefined): Promise<FailedAutoBackupRecord | null> => {
@@ -78,7 +87,9 @@ export const createNativeLegacyBackupRestore = (input: {
   native: Partial<LegacyBackupDatabasePublication> & { inspectMainDatabase?: (path: string, version: number) => Promise<unknown> }
   scopeId: string
   openStage?: (options: { directory: string; databaseName: string }) => Promise<SqliteDriverPort>
+  objects?: ContentStoreBinding
   freeBytes?: () => Promise<number>
+  fallbackUsableSpaceBytes?: () => Promise<number | null> | number | null
   onTargetPhase?: Parameters<typeof migrateLegacySourceToMainOnNative>[0]['onTargetPhase']
   onTargetProgress?: Parameters<typeof migrateLegacySourceToMainOnNative>[0]['onTargetProgress']
   failedBackupStore?: FailedAutoBackupStore
@@ -170,7 +181,9 @@ export const createNativeLegacyBackupRestore = (input: {
           await applySqliteSchema(driver, { now: Date.now })
           const migration = await migrateLegacySourceToMainOnNative({
             driver, source: backup.source, settings: { readAll: async () => ({}) }, scopeId: input.scopeId,
+            ...(input.objects === undefined ? {} : { objects: input.objects }),
             ...(input.freeBytes === undefined ? {} : { freeBytes: input.freeBytes }),
+            ...(input.fallbackUsableSpaceBytes === undefined ? {} : { fallbackUsableSpaceBytes: input.fallbackUsableSpaceBytes }),
             ...(input.onTargetPhase === undefined ? {} : { onTargetPhase: input.onTargetPhase }),
             ...(input.onTargetProgress === undefined ? {} : { onTargetProgress: input.onTargetProgress }),
           })
@@ -212,7 +225,9 @@ export const createNativeLegacyBackupRestore = (input: {
         }
         return { status: 'restored', capturedAt, sessionCount: backup.counts.sessions, omittedAfterBackup: null }
       } catch {
-        return { status: 'failed', reason: 'backup-publish-failed' }
+        const reason = 'backup-publish-failed'
+        await recordFailureIfDeterministic(capturedAt, digest, attachmentsSha256, reason)
+        return { status: 'failed', reason }
       } finally {
         if (stage !== undefined) await native.discardBackupRestoreStage(path, stage).catch(() => undefined)
       }

@@ -1,13 +1,5 @@
 /**
  * 旧版（2.0.2）自动备份直出逃生舱与隔离工作区一键重探恢复适配层。
- *
- * 设计边界：
- *  1. 位于 shell/adapters 层，由根装配通过 `ShellRuntime.legacyRecovery` 注入展示层，
- *     不在 presentation 层直接触碰原生模块或文件系统；
- *  2. 物理直出直接调用原生流式复制 `<filesDir>/backups/b-*.zip` → `<cacheDir>/legacy-backup-exports/`，
- *     绕过 WebView 与 JS 内存上限（即使 >64MB 的无压缩 STORE 备份也能零内存峰值导出分享）；
- *  3. 手动重试恢复会同时清除隔离重探退避锁（`RECOVERY_REPROBE_BACKOFF_KEY`）与旧自动备份失败冷却锁
- *     （`LEGACY_FAILED_AUTO_BACKUP_KEY`），立即触发带完整 10 分钟迁移预算的主库重探与无损合并。
  */
 import type { SecureStorePort } from '@jingluo/contracts/security'
 import type { LegacyAutoBackupSummary, ShellLegacyRecovery } from '../providers.js'
@@ -27,6 +19,18 @@ export type ShareExportedZipPort = (input: {
   readonly uri: string
   readonly fileName: string
 }) => Promise<boolean>
+
+let manualLegacyReprobePending = false
+
+export const requestManualLegacyReprobe = (): void => {
+  manualLegacyReprobePending = true
+}
+
+export const consumeManualLegacyReprobePending = (): boolean => {
+  const pending = manualLegacyReprobePending
+  manualLegacyReprobePending = false
+  return pending
+}
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -80,6 +84,7 @@ const defaultShareExportedZip: ShareExportedZipPort = async ({ uri }) => {
 
 export const createLegacyRecoverySurface = (input: {
   readonly isolatedWorkspace: boolean
+  readonly inheritMissReported?: 'absent' | 'unreadable' | null
   readonly retryBoot: () => void
   readonly controlStore: SecureStorePort
   readonly primaryStore?: SecureStorePort
@@ -135,6 +140,7 @@ export const createLegacyRecoverySurface = (input: {
   }
 
   const retryPrimaryRecovery = async (): Promise<void> => {
+    requestManualLegacyReprobe()
     await clearRecoveryReprobeCooldown(input.controlStore)
     if (input.primaryStore !== undefined) {
       try {
@@ -148,6 +154,7 @@ export const createLegacyRecoverySurface = (input: {
 
   return {
     isolatedWorkspace: input.isolatedWorkspace,
+    inheritMissReported: input.inheritMissReported ?? null,
     retryPrimaryRecovery,
     listLegacyAutoBackups,
     exportLegacyAutoBackup,

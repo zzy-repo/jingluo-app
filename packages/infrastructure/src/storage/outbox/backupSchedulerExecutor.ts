@@ -124,7 +124,7 @@ export const createBackupSchedulerExecutor = (deps: BackupExecutorDeps): BackupS
     //（「ZIP 文件存在」既不证明完整，也不证明读得回来）。
     let listed: ListBackupSetsResult
     try {
-      listed = await deps.adapter.listBackupSets({ verifyBytes: true })
+      listed = await deps.adapter.listBackupSets({ verifyBytes: true, onlyId: created.id })
     } catch (err) {
       return { ok: false, reason: 'list-failed', detail: `读回备份列表失败：${String(err).slice(0, 160)}` }
     }

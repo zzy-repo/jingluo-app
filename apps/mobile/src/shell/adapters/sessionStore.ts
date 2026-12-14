@@ -25,16 +25,22 @@ export const createMobileSessionStore = (
   options: SqliteSessionRepositoryOptions = {},
 ): SessionStorePort => {
   const repository = createSqliteSessionRepository<Session, SessionSummary>(driver, options)
-  return {
+  const loadSession: SessionStorePort['loadSession'] = (id) => repository.loadSession(id)
+  const saveSession: SessionStorePort['saveSession'] = async (session, guard) => {
+    await repository.saveSession(session, undefined, guard)
+  }
+  const store: SessionStorePort = {
     loadSessionSummaries: () => repository.loadSessionSummaries(),
     loadStartupSessionSample: repository.loadStartupSessionSample,
     loadSessionMeta: (id) => repository.loadSessionMeta(id),
     loadRecentHistoryPage: repository.loadRecentHistoryPage,
     loadInterruptedReplySessionIds: () => repository.loadInterruptedReplySessionIds(),
     searchHistory: repository.searchHistory,
-    loadSession: (id) => repository.loadSession(id),
-    saveSession: async (session, guard) => {
-      await repository.saveSession(session, undefined, guard)
+    loadSession,
+    loadSessionsBatch: (ids) => repository.loadSessionsBatch(ids),
+    saveSession,
+    saveSessionsBatch: async (sessions) => {
+      await repository.saveSessionsBatch(sessions)
     },
     saveRoundChanges: repository.saveRoundChanges,
     pinSession: (id, pinnedAt) => repository.pinSession(id, pinnedAt),
@@ -47,4 +53,9 @@ export const createMobileSessionStore = (
       await repository.deleteSession(id)
     },
   }
+  Object.defineProperties(store, {
+    __batchLoadOwner: { value: loadSession, enumerable: false },
+    __batchSaveOwner: { value: saveSession, enumerable: false },
+  })
+  return store
 }

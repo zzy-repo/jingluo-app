@@ -690,7 +690,12 @@ export const createBackupScheduler = (deps: BackupSchedulerDeps): BackupSchedule
         }
     await persist(next)
     if (!run.ok) {
-      record('backup-scheduler-run-failed', { flow: 'backup', reason: run.reason, status: 'failed' })
+      record('backup-scheduler-run-failed', {
+        flow: 'backup',
+        reason: run.reason,
+        detail: run.detail,
+        status: 'failed',
+      })
     }
     return { decision, ran: true, run, status: await snapshot(now, next) }
   }

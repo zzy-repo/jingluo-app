@@ -21,8 +21,32 @@ import type {
 } from '../../../../../src/features/models/index.js'
 import { deriveInferenceBaseUrl } from '../../../../../src/infrastructure/providers/consumeCommercialGateway.js'
 import type { SqliteDriverPort } from '@jingluo/infrastructure/storage/sqlite'
-import { createManagedModelDirectory, type ModelDetails, type NetworkPort, type ReadManagedModelDirectory } from '../../../../../src/services/net/managedModelDirectory.js'
-export { createManagedModelDirectory, type ModelDetails, type NetworkPort, type ReadManagedModelDirectory }
+import {
+  createManagedModelDirectory,
+  createModelPricingDirectory,
+  type ModelDetails,
+  type ModelPricingBadge,
+  type ModelPricingBrand,
+  type ModelPricingDirectoryResult,
+  type ModelPricingEntry,
+  type ModelPricingQuote,
+  type NetworkPort,
+  type ReadManagedModelDirectory,
+  type ReadModelPricingDirectory,
+} from '../../../../../src/services/net/managedModelDirectory.js'
+export {
+  createManagedModelDirectory,
+  createModelPricingDirectory,
+  type ModelDetails,
+  type ModelPricingBadge,
+  type ModelPricingBrand,
+  type ModelPricingDirectoryResult,
+  type ModelPricingEntry,
+  type ModelPricingQuote,
+  type NetworkPort,
+  type ReadManagedModelDirectory,
+  type ReadModelPricingDirectory,
+}
 import type { SecureStorePort } from '@jingluo/contracts/security'
 import { StorageUnavailableError } from '@jingluo/infrastructure/storage/keyValue/keyValueStore'
 import { createSqlSettingsStore, createStorageSettingsStore } from './settingsDeps.js'

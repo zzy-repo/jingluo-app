@@ -16,7 +16,7 @@
  * 与墓碑同一处、同一个库：两者都是「这条数据属于谁、还在不在」的判定材料，分开放会让
  * 「删了但归属还在 / 归属没了但墓碑还在」这种半截状态出现两次。
  */
-import type { SqliteDriverPort } from '../sqlite/driver.js'
+import { isSqliteError, type SqlValue, type SqliteDriverPort } from '../sqlite/driver.js'
 
 export const SCOPE_OWNERSHIP_TABLE = 'account_object_ownership'
 
@@ -50,10 +50,20 @@ export type ScopeOwnershipClaim = {
   readonly at: number
 }
 
+export type ScopeOwnershipBatchClaim = {
+  readonly kind: string
+  readonly objectIds: readonly string[]
+  readonly scopeId: string
+  readonly at: number
+  readonly ignoreConflicts?: boolean
+}
+
 export type ScopeOwnershipPort = {
   readonly ensureSchema: () => Promise<void>
   /** 登记归属。同一个 scope 重复登记 = 幂等；换成另一个 scope 登记 = 抛错（不改归属）。 */
   readonly claim: (input: ScopeOwnershipClaim) => Promise<{ readonly created: boolean }>
+  /** 批量登记归属（用于历史导入批量写会话，语义与逐条 `claim` 一致）。 */
+  readonly claimBatch?: (input: ScopeOwnershipBatchClaim) => Promise<void>
   /** 某对象的归属（`null` = 归属未确认）。 */
   readonly ownerOf: (kind: string, objectId: string) => Promise<string | null>
   /** 批量归属（列表过滤用；查不到的键不出现在返回的 Map 里）。 */
@@ -69,6 +79,7 @@ const requireText = (raw: unknown, what: string): string => {
 
 export const createSqliteScopeOwnership = (deps: { readonly driver: SqliteDriverPort }): ScopeOwnershipPort => {
   let schemaReady: Promise<void> | null = null
+  let multiRowUnsupported = false
   const ensureSchema = (): Promise<void> => {
     if (schemaReady === null) {
       schemaReady = (async () => {
@@ -88,6 +99,37 @@ export const createSqliteScopeOwnership = (deps: { readonly driver: SqliteDriver
     const row = await statement.get([requireText(kind, 'kind'), requireText(objectId, 'objectId')])
     const scopeId = row?.scope_id
     return typeof scopeId === 'string' && scopeId !== '' ? scopeId : null
+  }
+
+  const ownersOfBatch = async (kind: string, wanted: readonly string[]): Promise<Map<string, string>> => {
+    const found = new Map<string, string>()
+    if (wanted.length === 0) {
+      return found
+    }
+    await ensureSchema()
+    for (let offset = 0; offset < wanted.length; offset += 250) {
+      const chunk = wanted.slice(offset, offset + 250)
+      if (chunk.length === 1) {
+        const statement = await deps.driver.prepare(
+          `SELECT object_id, scope_id FROM ${SCOPE_OWNERSHIP_TABLE} WHERE object_kind = ? AND object_id = ?`,
+        )
+        const row = await statement.get([kind, chunk[0] as string])
+        if (typeof row?.object_id === 'string' && typeof row?.scope_id === 'string' && row.scope_id !== '') {
+          found.set(row.object_id, row.scope_id)
+        }
+        continue
+      }
+      const placeholders = chunk.map(() => '?').join(', ')
+      const statement = await deps.driver.prepare(
+        `SELECT object_id, scope_id FROM ${SCOPE_OWNERSHIP_TABLE} WHERE object_kind = ? AND object_id IN (${placeholders})`,
+      )
+      for (const row of await statement.all([kind, ...chunk])) {
+        if (typeof row.object_id === 'string' && typeof row.scope_id === 'string' && row.scope_id !== '') {
+          found.set(row.object_id, row.scope_id)
+        }
+      }
+    }
+    return found
   }
 
   return {
@@ -113,25 +155,75 @@ export const createSqliteScopeOwnership = (deps: { readonly driver: SqliteDriver
       await insert.run([kind, objectId, scopeId, input.at])
       return { created: true }
     },
-    ownersOf: async (kind, objectIds) => {
-      const wanted = objectIds.map((id) => requireText(id, 'objectId'))
-      const found = new Map<string, string>()
-      if (wanted.length === 0) {
-        return found
-      }
-      await ensureSchema()
-      // 逐个查而不是拼 IN (...)：参数化 SQL 是硬要求，拼接 id 列表等于把注入面重新打开。
-      const statement = await deps.driver.prepare(
-        `SELECT object_id, scope_id FROM ${SCOPE_OWNERSHIP_TABLE} WHERE object_kind = ? AND object_id = ?`,
-      )
-      for (const objectId of wanted) {
-        const row = await statement.get([requireText(kind, 'kind'), objectId])
-        const scopeId = row?.scope_id
-        if (typeof scopeId === 'string' && scopeId !== '') {
-          found.set(objectId, scopeId)
+    claimBatch: async (input) => {
+      if (input.objectIds.length === 0) return
+      const kind = requireText(input.kind, 'kind')
+      const scopeId = requireText(input.scopeId, 'scopeId')
+      const uniqueIds: string[] = []
+      const seen = new Set<string>()
+      for (const rawId of input.objectIds) {
+        const objectId = requireText(rawId, 'objectId')
+        if (!seen.has(objectId)) {
+          seen.add(objectId)
+          uniqueIds.push(objectId)
         }
       }
-      return found
+      const existing = await ownersOfBatch(kind, uniqueIds)
+      const toInsert: string[] = []
+      for (const objectId of uniqueIds) {
+        const owner = existing.get(objectId)
+        if (owner !== undefined) {
+          if (owner !== scopeId && input.ignoreConflicts !== true) {
+            throw new ScopeOwnershipError(
+              'claim-conflict',
+              `${kind}:${objectId} 已归属 ${owner}，不允许被 ${scopeId} 改写归属`,
+            )
+          }
+          continue
+        }
+        toInsert.push(objectId)
+      }
+      if (toInsert.length === 0) return
+      const runSingle = async (subset: readonly string[]) => {
+        const insert = await deps.driver.prepare(
+          `INSERT INTO ${SCOPE_OWNERSHIP_TABLE} (object_kind, object_id, scope_id, assigned_at) VALUES (?, ?, ?, ?)`,
+        )
+        for (const objectId of subset) {
+          await insert.run([kind, objectId, scopeId, input.at])
+        }
+      }
+      if (toInsert.length === 1 || multiRowUnsupported) {
+        await runSingle(toInsert)
+        return
+      }
+      const batchSize = 4000
+      for (let offset = 0; offset < toInsert.length; offset += batchSize) {
+        const chunk = toInsert.slice(offset, offset + batchSize)
+        if (chunk.length === 1 || multiRowUnsupported) {
+          await runSingle(chunk)
+          continue
+        }
+        const placeholders = chunk.map(() => '(?, ?, ?, ?)').join(', ')
+        const params: SqlValue[] = []
+        for (const objectId of chunk) {
+          params.push(kind, objectId, scopeId, input.at)
+        }
+        try {
+          const stmt = await deps.driver.prepare(
+            `INSERT INTO ${SCOPE_OWNERSHIP_TABLE} (object_kind, object_id, scope_id, assigned_at) VALUES ${placeholders}`,
+          )
+          await stmt.run(params)
+        } catch (error) {
+          if (!isSqliteError(error, 'sql-unsupported')) throw error
+          multiRowUnsupported = true
+          await runSingle(chunk)
+        }
+      }
+    },
+    ownersOf: async (kind, objectIds) => {
+      const normalizedKind = requireText(kind, 'kind')
+      const wanted = objectIds.map((id) => requireText(id, 'objectId'))
+      return ownersOfBatch(normalizedKind, wanted)
     },
   }
 }

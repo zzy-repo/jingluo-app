@@ -230,7 +230,7 @@ export const zipArchive = async (entries: readonly ArchiveEntry[]): Promise<Uint
 
 const STREAM_ZIP_SLICE_BYTES = 64 * 1024
 const STREAM_UNZIP_READ_BYTES = 256 * 1024
-const STREAM_UNZIP_INFLATE_BYTES = 32 * 1024
+const STREAM_UNZIP_INFLATE_BYTES = 256 * 1024
 
 export type StreamingZipSink = {
   writeEntry(entry: ExportStreamEntry): Promise<void>
@@ -361,21 +361,94 @@ export type UnzipArchiveSourceOptions = {
   readonly onProgress?: (progress: ArchiveWorkProgress) => void | Promise<void>
 }
 
-const CRC32_TABLE = Uint32Array.from({ length: 256 }, (_, value) => {
-  let crc = value
-  for (let bit = 0; bit < 8; bit += 1) {
-    crc = (crc >>> 1) ^ ((crc & 1) !== 0 ? 0xedb88320 : 0)
+const CRC32_TABLES: readonly Uint32Array[] = (() => {
+  const t0 = Uint32Array.from({ length: 256 }, (_, value) => {
+    let crc = value
+    for (let bit = 0; bit < 8; bit += 1) {
+      crc = (crc >>> 1) ^ ((crc & 1) !== 0 ? 0xedb88320 : 0)
+    }
+    return crc >>> 0
+  })
+  const tables: Uint32Array[] = [t0]
+  for (let k = 1; k < 8; k += 1) {
+    const prev = tables[k - 1] as Uint32Array
+    const next = new Uint32Array(256)
+    for (let i = 0; i < 256; i += 1) {
+      const p = prev[i] ?? 0
+      next[i] = ((p >>> 8) ^ (t0[p & 0xff] ?? 0)) >>> 0
+    }
+    tables.push(next)
   }
-  return crc >>> 0
-})
+  return tables
+})()
 
 const updateCrc32 = (crc: number, chunk: Uint8Array): number => {
-  let c = crc
-  for (let i = 0; i < chunk.byteLength; i += 1) {
-    const byte = chunk[i] ?? 0
-    c = (c >>> 8) ^ (CRC32_TABLE[(c ^ byte) & 0xff] ?? 0)
+  const t0 = CRC32_TABLES[0] as Uint32Array
+  const t1 = CRC32_TABLES[1] as Uint32Array
+  const t2 = CRC32_TABLES[2] as Uint32Array
+  const t3 = CRC32_TABLES[3] as Uint32Array
+  const t4 = CRC32_TABLES[4] as Uint32Array
+  const t5 = CRC32_TABLES[5] as Uint32Array
+  const t6 = CRC32_TABLES[6] as Uint32Array
+  const t7 = CRC32_TABLES[7] as Uint32Array
+  let c = crc >>> 0
+  let i = 0
+  const len = chunk.byteLength
+  const end8 = len - 7
+  while (i < end8) {
+    const lo = (c ^ ((chunk[i] ?? 0) | ((chunk[i + 1] ?? 0) << 8) | ((chunk[i + 2] ?? 0) << 16) | ((chunk[i + 3] ?? 0) << 24))) >>> 0
+    const b4 = chunk[i + 4] ?? 0
+    const b5 = chunk[i + 5] ?? 0
+    const b6 = chunk[i + 6] ?? 0
+    const b7 = chunk[i + 7] ?? 0
+    c = (
+      (t7[lo & 0xff] ?? 0) ^
+      (t6[(lo >>> 8) & 0xff] ?? 0) ^
+      (t5[(lo >>> 16) & 0xff] ?? 0) ^
+      (t4[lo >>> 24] ?? 0) ^
+      (t3[b4] ?? 0) ^
+      (t2[b5] ?? 0) ^
+      (t1[b6] ?? 0) ^
+      (t0[b7] ?? 0)
+    ) >>> 0
+    i += 8
+  }
+  while (i < len) {
+    c = ((c >>> 8) ^ (t0[(c ^ (chunk[i] ?? 0)) & 0xff] ?? 0)) >>> 0
+    i += 1
   }
   return c
+}
+
+const STREAM_READ_AHEAD_WINDOW_BYTES = 4 * 1024 * 1024
+
+const createReadAheadZipSource = (
+  raw: ZipRandomAccessSource,
+  maxOffset: number,
+  windowBytes: number = STREAM_READ_AHEAD_WINDOW_BYTES,
+): ZipRandomAccessSource => {
+  let buf: Uint8Array | null = null
+  let bufStart = 0
+  let bufEnd = 0
+  return {
+    size: raw.size,
+    readSlice: async (start: number, length: number): Promise<Uint8Array> => {
+      if (length <= 0) return new Uint8Array(0)
+      const end = start + length
+      if (buf !== null && start >= bufStart && end <= bufEnd) {
+        return buf.subarray(start - bufStart, end - bufStart)
+      }
+      if (length >= windowBytes || end > maxOffset) {
+        return raw.readSlice(start, length)
+      }
+      const fetchLen = Math.min(windowBytes, Math.max(length, maxOffset - start))
+      const chunk = await raw.readSlice(start, fetchLen)
+      buf = chunk
+      bufStart = start
+      bufEnd = start + chunk.byteLength
+      return chunk.subarray(0, Math.min(length, chunk.byteLength))
+    },
+  }
 }
 
 const isBinaryAttachmentEntryPath = (path: string): boolean =>
@@ -570,6 +643,8 @@ export const unzipArchiveSource = async (
   }
 
   const { entries: cdEntries, cdOffset } = await parseCentralDirectoryFromSource(source, limits)
+  const rawSource = source
+  const bufferedSource = createReadAheadZipSource(rawSource, cdOffset)
   const ordered = [...cdEntries].sort((a, b) => a.offset - b.offset)
   const workTotal = ordered.reduce((sum, entry) => (entry.path.endsWith('/') ? sum : sum + Math.max(1, entry.size)), 0)
   let workDone = 0
@@ -587,7 +662,7 @@ export const unzipArchiveSource = async (
     if (entry.offset + 30 > boundary) {
       throw new ArchiveZipError('corrupt', 'truncated local header')
     }
-    const localHead = await source.readSlice(entry.offset, 30)
+    const localHead = await bufferedSource.readSlice(entry.offset, 30)
     const lhView = new DataView(localHead.buffer, localHead.byteOffset, localHead.byteLength)
     const lhNameLen = lhView.getUint16(26, true)
     const lhExtraLen = lhView.getUint16(28, true)
@@ -613,7 +688,7 @@ export const unzipArchiveSource = async (
         throw new ArchiveZipError('corrupt', 'local header size/crc mismatch')
       }
     }
-    const lhMeta = await source.readSlice(entry.offset + 30, lhNameLen + lhExtraLen)
+    const lhMeta = await bufferedSource.readSlice(entry.offset + 30, lhNameLen + lhExtraLen)
     if (entry.rawName.some((byte, i) => byte !== lhMeta[i])) {
       throw new ArchiveZipError('corrupt', 'local header name mismatch')
     }
@@ -621,7 +696,7 @@ export const unzipArchiveSource = async (
       if (dataEnd + 12 > boundary) {
         throw new ArchiveZipError('corrupt', 'missing data descriptor')
       }
-      const desc = await source.readSlice(dataEnd, Math.min(16, boundary - dataEnd))
+      const desc = await bufferedSource.readSlice(dataEnd, Math.min(16, boundary - dataEnd))
       const descView = new DataView(desc.buffer, desc.byteOffset, desc.byteLength)
       const shift = descView.getUint32(0, true) === 0x08074b50 ? 4 : 0
       if (
@@ -688,7 +763,7 @@ export const unzipArchiveSource = async (
       const inflater = entry.method === 8 ? new Inflate(onPiece) : null
       for (let offset = 0; offset < entry.compressedSize; offset += STREAM_UNZIP_READ_BYTES) {
         const readLen = Math.min(STREAM_UNZIP_READ_BYTES, entry.compressedSize - offset)
-        const compressedChunk = await source.readSlice(dataStart + offset, readLen)
+        const compressedChunk = await bufferedSource.readSlice(dataStart + offset, readLen)
         if (inflater === null) {
           onPiece(compressedChunk)
           await flushSpillPieces()

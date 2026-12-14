@@ -9,6 +9,7 @@ const SETTINGS_PAGES = new Set([
   'announce',
   'appearance',
   'profile',
+  'pricing',
 ])
 
 export const resolveSettingsRedirectHref = (page: string | string[] | undefined): Href => {

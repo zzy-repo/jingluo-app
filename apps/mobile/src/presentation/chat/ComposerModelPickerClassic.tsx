@@ -9,7 +9,6 @@ import { COMPOSER_MODEL_PICKER_IDS } from '@jingluo/ui-native/testIDs'
 import { setWebAriaExpanded } from './chatWebHostAdapter.js'
 import {
   catalogChannelFingerprint,
-  shouldReuseCatalogSnapshot,
   type ModelCatalogFetchRecord,
 } from './modelPickerCache.js'
 
@@ -43,7 +42,6 @@ export function ClassicComposerModelPicker({ port, chinese = true, initialCatalo
   const lastViewport = useRef({ width, height })
   const lastSuccessRef = useRef<ModelCatalogFetchRecord | null>(null)
   const readNow = now ?? Date.now
-  const currentFingerprint = catalogChannelFingerprint(catalog, channelKey)
   useEffect(() => {
     if (lastViewport.current.width === width && lastViewport.current.height === height) return
     lastViewport.current = { width, height }
@@ -117,18 +115,10 @@ export function ClassicComposerModelPicker({ port, chinese = true, initialCatalo
   }, [applyMenuPosition, computeMenuPosition])
   useEffect(() => {
     if (!expanded) return undefined
-    if (shouldReuseCatalogSnapshot({
-      lastSuccess: lastSuccessRef.current,
-      portIdentity: port,
-      currentFingerprint,
-      failed,
-      nowMs: readNow(),
-    })) {
-      return undefined
-    }
-    readCatalog()
+    // 每次展开模型选择器都向服务器拉取最新列表（保留 onCached 先行渲染防白屏），保证服务端模型上下架立刻反映到列表
+    readCatalog(true)
     return undefined
-  }, [expanded, readCatalog, port, currentFingerprint, failed, readNow])
+  }, [expanded, readCatalog])
   useEffect(() => {
     if (openedRequest.current === openRequest) return
     openedRequest.current = openRequest
@@ -204,7 +194,6 @@ export function ClassicComposerModelPicker({ port, chinese = true, initialCatalo
               ) : null}
               {catalog?.options.map((model) => {
                 const details = catalog.modelDetails?.get(model)
-                const multiplier = model === catalog.billingBaselineModel ? 1 : catalog.billingMultipliers?.get(model)
                 const selected = model === catalog.current
                 const disabled = saving || (!catalog.choose && !selected)
                 return (
@@ -238,11 +227,6 @@ export function ClassicComposerModelPicker({ port, chinese = true, initialCatalo
                     <Text numberOfLines={1} style={{ flex: 1, color: tokens.color.text, fontSize: 14, fontWeight: selected ? '600' : '400' }}>
                       {details?.displayName?.trim() || model}
                     </Text>
-                    {multiplier === undefined ? null : (
-                      <Text style={{ color: selected ? tokens.color.brandText : tokens.color.textSecondary, fontSize: 12, fontVariant: ['tabular-nums'] }}>
-                        {`×${multiplier}`}
-                      </Text>
-                    )}
                     <View testID={selected ? COMPOSER_MODEL_PICKER_IDS.selected : undefined} style={{ width: 16, alignItems: 'center' }}>
                       {selected ? <IconCheckOutline16 size={14} color={tokens.color.brandText} /> : null}
                     </View>

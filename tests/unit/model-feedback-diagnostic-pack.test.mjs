@@ -135,6 +135,11 @@ test('完整性与LRU：done / stopped(0正文仅思考) / 仅报错横幅三种
   assert.match(stoppedPack.content, /client_request_id: unavailable/)
   assert.match(stoppedPack.content, /request_id: unavailable/)
   assert.match(stoppedPack.content, /ttft_ms: unavailable/)
+  assert.equal(stoppedPack.structured.clientRequestId, undefined, 'structured 省略 unavailable 占位')
+  assert.equal(stoppedPack.structured.requestId, undefined, 'structured 省略 unavailable 占位')
+  assert.equal(stoppedPack.structured.ttftMs, undefined, 'structured 省略 null 占位')
+  assert.equal(stoppedPack.structured.usageSummary, undefined, '无用量时不发全 unavailable 的 usageSummary')
+  assert.equal('appVersion' in stoppedPack.structured, false, 'structured 不重复外层环境字段')
 
   // 3) 无 messageId 的报错横幅：切为 [当前报错指纹]
   const bannerPack = buildModelFeedbackDiagnosticPack({
@@ -236,9 +241,14 @@ test('隐私零泄漏负向对照：私密提问/回答/思考/搜索/标题/提
   for (const secret of forbiddenSecrets) {
     assert.equal(countOccurrences(pack.content, secret), 0, `诊断正文泄漏了敏感串: ${secret}`)
     assert.equal(countOccurrences(pack.fileName, secret), 0, `文件名泄漏了敏感串: ${secret}`)
+    assert.equal(countOccurrences(JSON.stringify(pack.structured), secret), 0, `结构化诊断对象泄漏了敏感串: ${secret}`)
   }
   assert.match(pack.content, /\[REDACTED/)
   assert.match(pack.content, /channel: third-party/)
+  assert.equal(pack.structured.scope, 'reply')
+  assert.equal(pack.structured.channel, 'third-party')
+  assert.equal(pack.structured.requestId, 'req-safe-1')
+  assert.equal(pack.structured.diagnosticReportTxt, pack.content)
 })
 
 test('诚实文案扫描：新增中英文 modelFeedback 文案通过 scanMisleadingClaims 零命中', () => {
@@ -278,7 +288,17 @@ test('纯度与门禁兼容：modelFeedbackTxt / roundDiagnosticMeta 零时钟�
 
   const sheetPath = 'apps/mobile/src/presentation/chat/ModelFeedbackSheet.tsx'
   const sheetSource = readFileSync(path.join(ROOT, sheetPath), 'utf8')
+  const indexSource = readFileSync(path.join(ROOT, 'apps/mobile/app/index.tsx'), 'utf8')
+  const panelSource = readFileSync(path.join(ROOT, 'apps/mobile/src/presentation/settings/FeedbackReportPanel.tsx'), 'utf8')
   assert.deepEqual(scanTestIdSources([{ file: sheetPath, source: sheetSource }]), [])
   assert.deepEqual(scanForbiddenDomApis([{ file: sheetPath, source: sheetSource }]), [])
   assert.equal(TEST_IDS.chat.messageFeedback, 'w8.chat.messageFeedback')
+  assert.equal(TEST_IDS.chat.modelFeedbackSuccessModal, 'w8.chat.modelFeedbackSuccessModal')
+  assert.match(sheetSource, /extraDiagnostics:\s*\{\s*modelFeedback:\s*pack\.structured/)
+  assert.match(sheetSource, /TEST_IDS\.chat\.modelFeedbackSuccessModal/)
+  assert.match(sheetSource, /TEST_IDS\.chat\.modelFeedbackReceipt/)
+  assert.match(sheetSource, /TEST_IDS\.chat\.modelFeedbackExportFile/)
+  assert.match(indexSource, /previewPort=\{runtime\.container\?\.ports\.feedbackReport\?\.preview \?\? null\}/)
+  assert.match(indexSource, /submitPort=\{runtime\.container\?\.ports\.feedbackReport\?\.submit \?\? null\}/)
+  assert.match(panelSource, /issueContext:\s*sanitized/)
 })

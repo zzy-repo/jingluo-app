@@ -89,6 +89,8 @@ import type {
 } from './usePreferenceSettings.js'
 import { usePreferenceSettings } from './usePreferenceSettings.js'
 import { FeedbackSheet } from './FeedbackSheet.js'
+import { IconModelPricingOutline16, SettingsModelPricingPage } from './ModelPricingPage.js'
+export { SettingsModelPricingPage }
 import { useShareImport } from './useShareImport.js'
 import { ShareBrowserDialog } from './ShareBrowserDialog.js'
 import { DataBackupFields, readDataBackupSurface } from './DataBackupFields.js'
@@ -1076,6 +1078,16 @@ export function SettingsAccountPage(props: SettingsScreenProps): ReactNode {
             openSettingsPage('auth')
           }}
         />
+        <SettingsRow
+          testID={testId('settings', 'openModelPricing')}
+          icon={renderRowIcon(IconModelPricingOutline16, tokens)}
+          label={t('accountConsumeModelPricing')}
+          dividerBefore
+          chevron
+          onPress={() => {
+            openSettingsPage('pricing')
+          }}
+        />
       </SettingsGroup>
     </>
   )
@@ -1294,8 +1306,8 @@ const UI_THEME_OPTIONS: readonly {
   readonly labelKey: string
   readonly testIdSuffix: string
 }[] = [
-  { uiTheme: 'classic', labelKey: 'settingsUiThemeClassicOption', testIdSuffix: 'uiThemeClassic' },
   { uiTheme: 'liquid-glass', labelKey: 'settingsUiThemeLiquidGlassOption', testIdSuffix: 'uiThemeLiquidGlass' },
+  { uiTheme: 'classic', labelKey: 'settingsUiThemeClassicOption', testIdSuffix: 'uiThemeClassic' },
 ]
 
 const THEME_OPTIONS: readonly {

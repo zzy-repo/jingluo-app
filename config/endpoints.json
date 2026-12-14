@@ -1,25 +1,24 @@
 {
-  "chatBaseUrl": "https://test.nekoai.com.cn:18442",
-  "inviteBaseUrl": "https://test.nekoai.com.cn:18442",
-  "feedbackUrl": "https://test.nekoai.com.cn:18442/api/v1/feedback",
+  "chatBaseUrl": "https://api.nekoai.com.cn",
+  "inviteBaseUrl": "https://api.nekoai.com.cn",
+  "feedbackUrl": "https://api.nekoai.com.cn/api/v1/feedback",
   "legacyHosts": [
     "123.207.199.196",
     "62.106.70.167"
   ],
   "allowedHosts": [
-    "test.nekoai.com.cn",
+    "api.nekoai.com.cn",
     "apia.ecsafe.cn"
   ],
   "allowedPorts": [
-    443,
-    18442
+    443
   ],
   "download": {
     "primaryBase": "https://jingluo.nekoai.com.cn",
     "fallbackBase": "https://dl.rose7.cn"
   },
   "consume": {
-    "baseUrl": "https://test.nekoai.com.cn:18442",
+    "baseUrl": "https://api.nekoai.com.cn",
     "apiV1Prefix": "/api/v1",
     "gatewayPrefix": "/v1",
     "timeoutMs": {
@@ -52,7 +51,7 @@
   "pay": {
     "checkoutAllowedHosts": ["wzyp.cn"],
     "cardShopUrl": "https://wzyp.cn/shop/DIWOOHLR",
-    "baseUrl": "https://test.nekoai.com.cn:18442",
+    "baseUrl": "https://api.nekoai.com.cn",
     "sharedUpstream": true,
     "timeoutMs": {
       "read": 10000,

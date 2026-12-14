@@ -18,6 +18,7 @@ import {
 } from './chat-graphics-policy.mjs'
 import { parseGraphicsHostMessage, verifyLockedMermaidAsset } from './mermaid-stage.js'
 import { isMermaidAssetReady, preloadMermaidAsset } from './offline-assets-loader.js'
+import { WebViewSnapshotGuard } from '../WebViewSnapshotGuard.js'
 import { nativeSlotTestId, useNativeWebViewSlot } from './shared-worker-slot.js'
 import { useWebviewBudget } from './webview-budget-react.js'
 import { WEBVIEW_KIND } from './webview-budget.js'
@@ -439,12 +440,12 @@ export function ChatGraphic({
           onPress={() => setZoomVisible(true)}
           style={{ width: '100%', height }}
         >
-          <View pointerEvents="box-only" style={{ width: '100%', height }}>
+          <WebViewSnapshotGuard pointerEvents="box-only" style={{ width: '100%', height }}>
             <SafeWebView
               key={viewerKey}
               testID={nativeSlotTestId(`chat-graphic-viewer-${blockId}`, viewerId)}
               style={{ width: '100%', height, backgroundColor: theme === 'dark' ? '#121316' : '#FFFFFF' }}
-              androidLayerType={heightPx <= 4096 ? 'software' : 'none'}
+              androidLayerType="none"
               source={viewerSource}
               {...isolatedGraphicsProps}
               javaScriptEnabled={false}
@@ -455,7 +456,7 @@ export function ChatGraphic({
               onError={() => failViewer('GRAPHICS_VIEWER_LOAD_FAILED')}
               onRenderProcessGone={() => failViewer('GRAPHICS_VIEWER_GONE')}
             />
-          </View>
+          </WebViewSnapshotGuard>
         </Pressable>
       ) : null}
       {visible && (!ready || viewerId === null) ? (

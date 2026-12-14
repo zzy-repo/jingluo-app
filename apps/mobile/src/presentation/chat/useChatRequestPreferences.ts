@@ -1,4 +1,4 @@
-import type { ChatMode, ChatPreferences } from '@jingluo/ui-native'
+import type { ChatPreferences } from '@jingluo/ui-native'
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 
 import {
@@ -19,15 +19,12 @@ export const useChatRequestPreferences = (
     const timer = setTimeout(() => setNotice(null), NOTICE_AUTO_DISMISS_MS)
     return () => clearTimeout(timer)
   }, [notice])
-  const setMode = useCallback((mode: ChatMode) => holder.set({ mode }), [holder])
   const setSearchOn = useCallback((search: boolean) => holder.set({ search }), [holder])
   const setThinkingOn = useCallback((thinking: boolean) => holder.set({ reasoning: thinking ? 'on' : 'off' }), [holder])
   const showNotice = useCallback((text: string | null) => setNotice(text), [])
   const thinkingOn = effectiveThinking(state)
   return useMemo(
     () => ({
-      mode: state.mode,
-      setMode,
       searchOn: state.search,
       setSearchOn,
       thinkingOn,
@@ -35,6 +32,6 @@ export const useChatRequestPreferences = (
       notice,
       showNotice,
     }),
-    [state.mode, state.search, thinkingOn, notice, setMode, setSearchOn, setThinkingOn, showNotice]
+    [state.search, thinkingOn, notice, setSearchOn, setThinkingOn, showNotice]
   )
 }

@@ -32,8 +32,9 @@ import type { FeaturePorts } from '../featurePorts.js'
 
 export const FEEDBACK_SUBMIT_PATH = CONSUME_PATHS.feedback
 export const MAX_FEEDBACK_NOTE_CHARS = 500
-const FEEDBACK_LOG_MAX_UTF8_BYTES = 120 * 1024
-const FEEDBACK_BODY_MAX_UTF8_BYTES = 180 * 1024
+const FEEDBACK_LOG_MAX_UTF8_BYTES = 24 * 1024
+const FEEDBACK_BODY_MAX_UTF8_BYTES = 48 * 1024
+const FEEDBACK_MAX_TAIL_LOGS = 20
 
 const utf8ByteLength = (text: string): number => {
   if (typeof TextEncoder !== 'undefined') {
@@ -120,12 +121,157 @@ const formatBoundedDiagnosticsLog = (diagnostics: Readonly<Record<string, unknow
   return `[truncated] ${serialized.slice(-Math.max(1, sliceLen))}`
 }
 
+const buildDefaultFeedbackTitle = (
+  category: FeedbackUpload['category'],
+  version: string,
+  diagnostics: Readonly<Record<string, unknown>>,
+): string => {
+  const modelFeedback = diagnostics.modelFeedback
+  if (typeof modelFeedback === 'object' && modelFeedback !== null && !Array.isArray(modelFeedback)) {
+    const mf = modelFeedback as Record<string, unknown>
+    const model = typeof mf.model === 'string' && mf.model.trim() !== '' ? mf.model.trim() : 'unavailable'
+    const status = typeof mf.status === 'string' && mf.status.trim() !== '' ? mf.status.trim() : 'unavailable'
+    const tier = typeof mf.errorTier === 'string' && mf.errorTier.trim() !== '' ? mf.errorTier.trim() : ''
+    const tierSuffix = tier !== '' && tier !== 'none' && tier !== 'unavailable' ? ` | tier=${tier}` : ''
+    return `[model-feedback] v${version} | model=${model} | status=${status}${tierSuffix}`
+  }
+  return `[diagnostics:${category}] v${version}`
+}
+
+const selectHighSignalLogs = (logs: readonly unknown[], limit = FEEDBACK_MAX_TAIL_LOGS): unknown[] => {
+  if (logs.length <= limit) {
+    return [...logs]
+  }
+  const priorityIndexes = new Set<number>()
+  for (let i = logs.length - 1; i >= 0 && priorityIndexes.size < Math.floor(limit / 2); i -= 1) {
+    const item = logs[i]
+    if (typeof item === 'object' && item !== null) {
+      const level = (item as Record<string, unknown>).level
+      if (level === 'error' || level === 'warn') {
+        priorityIndexes.add(i)
+      }
+    }
+  }
+  for (let i = logs.length - 1; i >= 0 && priorityIndexes.size < limit; i -= 1) {
+    priorityIndexes.add(i)
+  }
+  return [...priorityIndexes]
+    .sort((a, b) => a - b)
+    .map((index) => logs[index])
+}
+
+const compactCapabilitiesForUpload = (
+  raw: unknown,
+): { readonly capabilitySummary: string; readonly degradedCapabilities?: readonly string[] } | null => {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return null
+  }
+  const degraded: string[] = []
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof value !== 'string' || value === 'available') {
+      continue
+    }
+    const safeKey = key === 'secure-credentials' ? 'secure-storage' : key
+    degraded.push(`${safeKey}:${value}`)
+  }
+  if (degraded.length === 0) {
+    return { capabilitySummary: 'all-available' }
+  }
+  return {
+    capabilitySummary: degraded.join(', '),
+    degradedCapabilities: degraded,
+  }
+}
+
+const compactDiagnosticsForUpload = (diagnostics: Readonly<Record<string, unknown>>): Record<string, unknown> => {
+  const compact: Record<string, unknown> = { ...diagnostics }
+  if (Array.isArray(compact.logs)) {
+    if (compact.logs.length > 0) {
+      compact.logsCount = compact.logs.length
+    }
+    delete compact.logs
+  }
+  if (Array.isArray(compact.recentEvents) && compact.recentEvents.length === 0) {
+    delete compact.recentEvents
+  }
+  if (compact.lastFailure === null) {
+    delete compact.lastFailure
+  }
+  if (typeof compact.versionCode === 'number' || typeof compact.versionCode === 'string') {
+    if (compact.buildNumber === undefined) {
+      compact.buildNumber = String(compact.versionCode)
+    }
+    delete compact.versionCode
+  }
+  if (typeof compact.app === 'object' && compact.app !== null && !Array.isArray(compact.app)) {
+    const appObj = { ...(compact.app as Record<string, unknown>) }
+    if (typeof appObj.versionCode === 'number' || typeof appObj.versionCode === 'string') {
+      if (appObj.buildNumber === undefined) {
+        appObj.buildNumber = String(appObj.versionCode)
+      }
+      delete appObj.versionCode
+    }
+    if (typeof appObj.version === 'string' && appObj.version !== '' && compact.appVersion === appObj.version) {
+      delete compact.appVersion
+    }
+    if (typeof appObj.platform === 'string' && appObj.platform !== '' && compact.platform === appObj.platform) {
+      delete compact.platform
+    }
+    compact.app = appObj
+  }
+  if (typeof compact.device === 'object' && compact.device !== null && !Array.isArray(compact.device)) {
+    const deviceObj = { ...(compact.device as Record<string, unknown>) }
+    if (deviceObj.webviewVersion === 'unknown') {
+      delete deviceObj.webviewVersion
+    }
+    if (typeof deviceObj.system === 'object' && deviceObj.system !== null && !Array.isArray(deviceObj.system)) {
+      const sysObj = { ...(deviceObj.system as Record<string, unknown>) }
+      delete sysObj.appVersionName
+      delete sysObj.appVersionCode
+      if (
+        typeof sysObj.androidSdk === 'number' &&
+        deviceObj.androidVersion === String(sysObj.androidSdk)
+      ) {
+        delete deviceObj.androidVersion
+      }
+      if (typeof sysObj.brand === 'string' && sysObj.manufacturer === sysObj.brand) {
+        delete sysObj.manufacturer
+      }
+      deviceObj.system = sysObj
+    }
+    compact.device = deviceObj
+  }
+  const capCompact = compactCapabilitiesForUpload(compact.capabilities)
+  if (capCompact !== null) {
+    delete compact.capabilities
+    if (compact.capabilityStatus === undefined) {
+      compact.capabilityStatus = capCompact.capabilitySummary
+    }
+    if (capCompact.degradedCapabilities !== undefined) {
+      compact.degradedCapabilities = capCompact.degradedCapabilities
+    }
+  }
+  return compact
+}
+
 export const buildFeedbackPostBody = (request: FeedbackUpload): Record<string, unknown> => {
   const version = extractVersionFromDiagnostics(request.diagnostics)
   const rawDescription = request.userContent?.description?.trim() ?? ''
   const contact = request.userContent?.contact?.trim() ?? ''
-  const content = rawDescription !== '' ? rawDescription : `[diagnostics:${request.category}] v${version}`
-  const log = formatBoundedDiagnosticsLog(request.diagnostics, FEEDBACK_LOG_MAX_UTF8_BYTES)
+  const content =
+    rawDescription !== ''
+      ? rawDescription
+      : buildDefaultFeedbackTitle(request.category, version, request.diagnostics)
+  const slimDiagnostics = compactDiagnosticsForUpload(request.diagnostics)
+  const rawLogs = Array.isArray(request.diagnostics.logs) ? request.diagnostics.logs : null
+  const logPayload: Record<string, unknown> =
+    rawLogs !== null && rawLogs.length > 0
+      ? {
+          ...slimDiagnostics,
+          logs: selectHighSignalLogs(rawLogs, FEEDBACK_MAX_TAIL_LOGS),
+        }
+      : slimDiagnostics
+  const log = formatBoundedDiagnosticsLog(logPayload, FEEDBACK_LOG_MAX_UTF8_BYTES)
 
   const fullPayload: Record<string, unknown> = {
     schemaVersion: request.schemaVersion,
@@ -135,7 +281,7 @@ export const buildFeedbackPostBody = (request: FeedbackUpload): Record<string, u
     contact,
     version,
     log,
-    diagnostics: request.diagnostics,
+    diagnostics: slimDiagnostics,
     userContent: request.userContent,
     draftFingerprint: request.draftFingerprint,
     submittedAt: request.submittedAt,
@@ -145,22 +291,13 @@ export const buildFeedbackPostBody = (request: FeedbackUpload): Record<string, u
     return fullPayload
   }
 
-  // 当结构化 diagnostics 叠加上 log 超过 180 KiB 网关预算时，瘦身结构化 diagnostics 内的超长 logs 副本，保留完整脱敏 log 文本与核心摘要。
-  const compactDiagnostics: Record<string, unknown> = { ...request.diagnostics }
-  if (Array.isArray(compactDiagnostics.logs)) {
-    compactDiagnostics.logsCount = compactDiagnostics.logs.length
-    delete compactDiagnostics.logs
-  }
-  const compactPayload: Record<string, unknown> = {
-    ...fullPayload,
-    diagnostics: compactDiagnostics,
-  }
-  if (utf8ByteLength(JSON.stringify(compactPayload)) <= FEEDBACK_BODY_MAX_UTF8_BYTES) {
-    return compactPayload
-  }
+  const remainingLogBudget = Math.max(
+    2048,
+    FEEDBACK_BODY_MAX_UTF8_BYTES - utf8ByteLength(JSON.stringify({ ...fullPayload, log: '' })) - 128,
+  )
   return {
-    ...compactPayload,
-    log: formatBoundedDiagnosticsLog(compactDiagnostics, 48 * 1024),
+    ...fullPayload,
+    log: formatBoundedDiagnosticsLog(logPayload, Math.min(FEEDBACK_LOG_MAX_UTF8_BYTES, remainingLogBudget)),
   }
 }
 
@@ -299,14 +436,21 @@ export type FeedbackContainerSubmitInput = {
   readonly allowUserContent?: boolean
 }
 
+export type FeedbackPreviewRequestOptions = {
+  readonly extraDiagnostics?: Readonly<Record<string, unknown>>
+}
+
 export type FeedbackPanelPortBridge = {
-  readonly preview: (draft: {
-    readonly description: string
-    readonly category: FeedbackCategory
-    readonly contact: string
-    readonly allowUserContent: boolean
-    readonly updatedAt: number
-  }) => Promise<FeedbackPreview>
+  readonly preview: (
+    draft: {
+      readonly description: string
+      readonly category: FeedbackCategory
+      readonly contact: string
+      readonly allowUserContent: boolean
+      readonly updatedAt: number
+    },
+    options?: FeedbackPreviewRequestOptions,
+  ) => Promise<FeedbackPreview>
   readonly submit: (
     draft: {
       readonly description: string
@@ -324,12 +468,13 @@ export const adaptFeedbackContainerForPanel = (
 ): FeedbackPanelPortBridge => {
   const cachedByPreview = new WeakMap<FeedbackPreview, FeedbackContainerPreviewResult>()
   return {
-    preview: async (draft) => {
+    preview: async (draft, options) => {
       const result = await ports.feedbackPreview({
         description: draft.description,
         category: draft.category,
         contact: draft.contact,
         allowUserContent: draft.allowUserContent,
+        ...(options?.extraDiagnostics === undefined ? {} : { extraDiagnostics: options.extraDiagnostics }),
       })
       cachedByPreview.set(result.preview, result)
       return result.preview
@@ -355,7 +500,9 @@ export const adaptFeedbackContainerForPanel = (
 }
 
 export type FeedbackContainerPorts = {
-  readonly feedbackPreview: (draft?: Partial<FeedbackDraftInput>) => Promise<FeedbackContainerPreviewResult>
+  readonly feedbackPreview: (
+    draft?: Partial<FeedbackDraftInput> & FeedbackPreviewRequestOptions,
+  ) => Promise<FeedbackContainerPreviewResult>
   readonly feedbackSubmit: (input: FeedbackContainerSubmitInput) => Promise<FeedbackSubmitOutcome>
   readonly feedbackReport: FeedbackPanelPortBridge
 }
@@ -402,22 +549,34 @@ export const createMobileFeedbackContainerPorts = (input: {
     }
   }
 
-  const diagnosticsPort: FeedbackDiagnosticsPort = {
-    collect: async () => {
-      const base = input.collectBaseSnapshot !== undefined ? await input.collectBaseSnapshot() : {}
-      const summary = buildSummary()
-      return {
-        ...base,
-        versionCode: summary.versionCode,
-        capabilities: summary.capabilities,
-        recentEvents: summary.recentEvents,
-        lastFailure: summary.lastFailure,
-      }
-    },
+const sanitizeCapabilityKeysForRedaction = (
+  capabilities: CapabilityReport,
+): Readonly<Record<string, string>> => {
+  const renamed: Record<string, string> = {}
+  for (const [key, value] of Object.entries(capabilities)) {
+    const safeKey = key === 'secure-credentials' ? 'secure-storage' : key
+    renamed[safeKey] = value
+  }
+  return renamed
+}
+
+  const collectDiagnosticsWithExtra = async (
+    extraDiagnostics?: Readonly<Record<string, unknown>>,
+  ): Promise<Record<string, unknown>> => {
+    const base = input.collectBaseSnapshot !== undefined ? await input.collectBaseSnapshot() : {}
+    const summary = buildSummary()
+    return {
+      ...base,
+      ...(extraDiagnostics === undefined ? {} : extraDiagnostics),
+      buildNumber: String(summary.versionCode),
+      capabilities: sanitizeCapabilityKeysForRedaction(summary.capabilities),
+      ...(summary.recentEvents.length === 0 ? {} : { recentEvents: summary.recentEvents }),
+      ...(summary.lastFailure === null ? {} : { lastFailure: summary.lastFailure }),
+    }
   }
 
   const containerPorts = {
-    feedbackPreview: async (draftInput: Partial<FeedbackDraftInput> = {}) => {
+    feedbackPreview: async (draftInput: Partial<FeedbackDraftInput> & FeedbackPreviewRequestOptions = {}) => {
       const note = typeof draftInput.description === 'string'
         ? redactor.redact(draftInput.description.trim().slice(0, MAX_FEEDBACK_NOTE_CHARS))
         : ''
@@ -434,7 +593,10 @@ export const createMobileFeedbackContainerPorts = (input: {
         now,
       )
       const summary = buildSummary()
-      const preview = await previewFeedback(draft, { diagnostics: diagnosticsPort, redactor, now })
+      const scopedDiagnosticsPort: FeedbackDiagnosticsPort = {
+        collect: () => collectDiagnosticsWithExtra(draftInput.extraDiagnostics),
+      }
+      const preview = await previewFeedback(draft, { diagnostics: scopedDiagnosticsPort, redactor, now })
       return { preview, summary }
     },
     feedbackSubmit: async (submitInput: FeedbackContainerSubmitInput) => {

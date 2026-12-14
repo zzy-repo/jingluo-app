@@ -78,6 +78,11 @@ export type ChatDrawerPorts = {
     read(options?: { readonly refresh?: boolean; readonly onCached?: (catalog: ComposerModelCatalog) => void }): Promise<ComposerModelCatalog>
   }
   readonly readResponsesImageCapability?: () => Promise<boolean>
+  readonly preuploadResponsesImageCas?: (draft: {
+    readonly sha256: string
+    readonly mimeType: string
+    readonly bytes: Uint8Array
+  }) => Promise<void>
 
   readonly generateSessionTitle: ((text: string) => Promise<string>) | null
 }
@@ -262,6 +267,9 @@ export const createChatDrawerPorts = (
     },
     ...(container.ports.readResponsesImageCapability === undefined ? {} : {
       readResponsesImageCapability: container.ports.readResponsesImageCapability,
+    }),
+    ...((container.ports as { preuploadResponsesImageCas?: ChatDrawerPorts['preuploadResponsesImageCas'] }).preuploadResponsesImageCas === undefined ? {} : {
+      preuploadResponsesImageCas: (container.ports as { preuploadResponsesImageCas: NonNullable<ChatDrawerPorts['preuploadResponsesImageCas']> }).preuploadResponsesImageCas,
     }),
     generateSessionTitle: generate ?? null,
   }

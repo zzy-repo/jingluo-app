@@ -60,7 +60,10 @@ export interface FeedbackReportPanelProps {
   readonly capabilityStatus: string
   readonly lastFailure?: FeedbackLastFailure | null
   readonly recentEvents?: readonly FeedbackRecentEventSummary[]
-  readonly previewPort?: ((draft: FeedbackDraftShape) => Promise<FeedbackPreviewShape>) | null
+  readonly previewPort?: ((
+    draft: FeedbackDraftShape,
+    options?: { readonly extraDiagnostics?: Readonly<Record<string, unknown>> },
+  ) => Promise<FeedbackPreviewShape>) | null
   readonly submitPort?: ((draft: FeedbackDraftShape, preview: FeedbackPreviewShape) => Promise<FeedbackSubmitResultShape>) | null
   readonly onCancel?: () => void
   readonly onSubmitted?: (receiptId: string) => void
@@ -109,6 +112,30 @@ export function FeedbackReportPanel(props: FeedbackReportPanelProps): ReactEleme
 
   const submitWired = isFeedbackSubmitWired(props.submitPort) && isFeedbackSubmitWired(props.previewPort)
 
+  const extraDiagnostics = useMemo<Readonly<Record<string, unknown>> | undefined>(() => {
+    const ctx = props.context
+    if (ctx === undefined || ctx === null) {
+      return undefined
+    }
+    const sanitized: Record<string, string> = {}
+    if (typeof ctx.requestId === 'string' && ctx.requestId.trim() !== '') {
+      sanitized.requestId = redact(ctx.requestId.trim())
+    }
+    if (typeof ctx.errorTier === 'string' && ctx.errorTier.trim() !== '') {
+      sanitized.errorTier = redact(ctx.errorTier.trim())
+    }
+    if (typeof ctx.errorCode === 'string' && ctx.errorCode.trim() !== '') {
+      sanitized.errorCode = redact(ctx.errorCode.trim())
+    }
+    if (typeof ctx.upstreamSummary === 'string' && ctx.upstreamSummary.trim() !== '') {
+      sanitized.upstreamSummary = redact(ctx.upstreamSummary.trim())
+    }
+    if (Object.keys(sanitized).length === 0) {
+      return undefined
+    }
+    return { issueContext: sanitized }
+  }, [props.context])
+
   useEffect(() => {
     setCategory('bug')
     setNote('')
@@ -121,7 +148,10 @@ export function FeedbackReportPanel(props: FeedbackReportPanelProps): ReactEleme
     }
     let active = true
     setPreviewLoading(true)
-    void props.previewPort(buildDraftFromInput('', 'bug', readNow()))
+    void props.previewPort(
+      buildDraftFromInput('', 'bug', readNow()),
+      extraDiagnostics === undefined ? undefined : { extraDiagnostics },
+    )
       .then(
         (preview) => {
           if (!active) return
@@ -138,7 +168,7 @@ export function FeedbackReportPanel(props: FeedbackReportPanelProps): ReactEleme
     return () => {
       active = false
     }
-  }, [props.context, props.bootSummary, props.previewPort, readNow])
+  }, [extraDiagnostics, props.bootSummary, props.previewPort, readNow])
 
   const preview = useMemo(
     () =>
@@ -178,7 +208,10 @@ export function FeedbackReportPanel(props: FeedbackReportPanelProps): ReactEleme
     setSubmitError(null)
     try {
       const draft = buildDraftFromInput(note, category, readNow())
-      const freshPreview = await props.previewPort(draft)
+      const freshPreview = await props.previewPort(
+        draft,
+        extraDiagnostics === undefined ? undefined : { extraDiagnostics },
+      )
       const result = await props.submitPort(draft, freshPreview)
       if (result.ok) {
         props.onSubmitted?.(result.id)
@@ -190,7 +223,7 @@ export function FeedbackReportPanel(props: FeedbackReportPanelProps): ReactEleme
     } finally {
       setSubmitting(false)
     }
-  }, [category, note, props, readNow, submitting, t])
+  }, [category, extraDiagnostics, note, props, readNow, submitting, t])
 
   const groupTitleColor = isLiquidGlass
     ? (isDark ? 'rgba(255, 255, 255, 0.48)' : 'rgba(0, 0, 0, 0.46)')

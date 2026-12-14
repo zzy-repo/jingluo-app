@@ -131,6 +131,16 @@ export const useSettingsStorageFacts = (container: unknown, enabled = true): Sto
   return facts
 }
 
+const FALLBACK_DEFAULT_MODEL_SOURCES = [
+  'deepseek',
+  'openai',
+  'anthropic',
+  'google',
+  'openrouter',
+  'siliconflow',
+  'jingluo',
+] as const
+
 export const createSettingsDangerousHandlers = (input: {
   readonly container: unknown
   readonly resetPreferences: () => void | Promise<void>
@@ -150,10 +160,21 @@ export const createSettingsDangerousHandlers = (input: {
         // 失败关闭：读不到安全存储就说失败，不假装清掉了
         throw new Error('安全存储未装配，无法清除模型 Key')
       }
-      const keys = await secureStore.keys()
-      for (const key of keys) {
-        if (key.startsWith(MODEL_CREDENTIAL_KEY_PREFIX)) {
-          await secureStore.remove(key)
+      let keys: readonly string[] | null = null
+      try {
+        keys = await secureStore.keys()
+      } catch {
+        keys = null
+      }
+      if (keys !== null) {
+        for (const key of keys) {
+          if (key.startsWith(MODEL_CREDENTIAL_KEY_PREFIX)) {
+            await secureStore.remove(key)
+          }
+        }
+      } else {
+        for (const sourceId of FALLBACK_DEFAULT_MODEL_SOURCES) {
+          await secureStore.remove(`${MODEL_CREDENTIAL_KEY_PREFIX}${sourceId}`).catch(() => undefined)
         }
       }
       const models = container?.ports?.features?.models

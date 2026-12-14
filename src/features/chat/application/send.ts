@@ -2,8 +2,16 @@ import type { Cancellation } from '../ports/chatTransport.js'
 import { planSend, type SendFile } from '../../../services/chat/pure/chatPlans.js'
 import type { AssistantMessage, Session } from '../../../services/contracts/chat.js'
 import { chatFail } from '../domain/result.js'
+import { loadSessionOrFail } from './loadSession.js'
 import type { ChatPorts } from './ports.js'
-import { runRound, type BeforeRoundSettles, type RoundOutcome } from './runRound.js'
+import {
+  executeRound,
+  isRoundBaselineDriftFailure,
+  runRound,
+  withRoundCancellation,
+  type BeforeRoundSettles,
+  type RoundOutcome,
+} from './runRound.js'
 import type { ChatResult } from '../domain/result.js'
 
 /**
@@ -32,11 +40,47 @@ export const sendRound = async (
   if (input.text.trim() === '' && input.files.length === 0) {
     return chatFail('chat-empty-message', '既没有正文也没有附件，拒绝发送')
   }
-  const plan = planSend({ session: input.session, text: input.text, files: input.files }, ports.plan)
-  return runRound(ports, plan, input.onQuestionPersisted, input.streamRoundId, input.cancellation, {
+  const roundMeta = {
     ...(input.billingRoundId === undefined ? {} : { billingRoundId: input.billingRoundId }),
     ...(input.attempt === undefined ? {} : { attempt: input.attempt }),
     ...(input.providerKind === undefined ? {} : { providerKind: input.providerKind }),
     ...(input.beforeSettles === undefined ? {} : { beforeSettles: input.beforeSettles }),
+  }
+  if (input.session === null) {
+    const plan = planSend({ session: null, text: input.text, files: input.files }, ports.plan)
+    return runRound(ports, plan, input.onQuestionPersisted, input.streamRoundId, input.cancellation, roundMeta)
+  }
+  const providedSession = input.session
+  return withRoundCancellation(ports, providedSession.id, async (cancel) => {
+    if (cancel.cancelled || input.cancellation?.cancelled) {
+      return chatFail('chat-round-stopped', '发送在准备阶段已被停止', providedSession.id)
+    }
+    const plan = planSend({ session: providedSession, text: input.text, files: input.files }, ports.plan)
+    let initialPersisted = false
+    const first = await executeRound(
+      ports,
+      plan,
+      cancel,
+      (persisted) => {
+        initialPersisted = true
+        input.onQuestionPersisted?.(persisted)
+      },
+      input.streamRoundId,
+      input.cancellation,
+      roundMeta,
+    )
+    if (initialPersisted || !isRoundBaselineDriftFailure(first) || cancel.cancelled || input.cancellation?.cancelled) {
+      return first
+    }
+    // 首次保存遇到增量结构漂移（未发网络请求、未落盘）：重读 SQLite 权威会话并基于最新树重算一次，绝不覆写库内新消息。
+    const loaded = await loadSessionOrFail(ports, providedSession.id)
+    if (!loaded.ok) {
+      return loaded.error.code === 'chat-session-not-found' ? loaded : first
+    }
+    if (cancel.cancelled || input.cancellation?.cancelled) {
+      return chatFail('chat-round-stopped', '发送在准备阶段已被停止', providedSession.id)
+    }
+    const retryPlan = planSend({ session: loaded.value, text: input.text, files: input.files }, ports.plan)
+    return executeRound(ports, retryPlan, cancel, input.onQuestionPersisted, input.streamRoundId, input.cancellation, roundMeta)
   })
 }

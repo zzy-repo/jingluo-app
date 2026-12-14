@@ -21,7 +21,9 @@ export type SessionStorePort = Partial<RecentHistoryReader> & {
   }[] | undefined>
   saveRecoveredSession?(expected: Session, recovered: Session, canWrite: () => boolean): Promise<boolean>
   loadSession(id: string): Promise<Session | undefined>
+  loadSessionsBatch?(ids: readonly string[]): Promise<ReadonlyMap<string, Session>>
   saveSession(session: Session, guard?: () => boolean): Promise<void>
+  saveSessionsBatch?(sessions: readonly Session[]): Promise<void>
   saveRoundChanges?(session: Session, replyId: string, previous?: Session, guard?: () => boolean): Promise<void>
   pinSession?(id: string, pinnedAt: number | undefined): Promise<void>
   updateSelectedChild?(sessionId: string, parentId: string | null, childId: string, activeTipId: string | null): Promise<void>

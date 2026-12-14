@@ -36,6 +36,7 @@ import {
 import { translateUntrusted, useTranslate } from './chatI18n.js'
 import type { EnterKeyMode } from '../settings/usePreferenceSettings.js'
 import { AttachmentPanel, IconPlusOutline16, type AttachmentPanelProps } from './AttachmentPanel.js'
+import { useAttachmentPanelKeepOpenProps } from './attachmentPanelOutsideDismiss.js'
 import { AttachmentTray, type AttachmentTrayProps } from './AttachmentTray.js'
 import { bindWebComposerKeyboard, dismissKeyboard, multilineInputNeedsMirror } from './chatPlatformAdapter.js'
 import type { ComposerBlockedReason } from './chatScreenModel.js'
@@ -176,6 +177,7 @@ function ToggleChip(props: {
 }
 
 function CircleIconButton(props: {
+  readonly keepAttachmentPanelOpen?: boolean
   readonly icon: ReactNode
   readonly testID?: string
   readonly accessibilityLabel: string
@@ -185,6 +187,7 @@ function CircleIconButton(props: {
 }): ReactNode {
   const tokens = useTokens()
   const scale = useRef(new Animated.Value(1)).current
+  const keepOpenProps = useAttachmentPanelKeepOpenProps(props.keepAttachmentPanelOpen === true)
   const animateScale = useCallback(
     (toValue: number) => {
       Animated.timing(scale, { toValue, duration: tokens.motion.pressMs, easing: Easing.bezier(...tokens.motion.easeIosBezier), useNativeDriver: true }).start()
@@ -193,6 +196,8 @@ function CircleIconButton(props: {
   )
   return (
     <Pressable
+      ref={keepOpenProps.ref}
+      onTouchStart={keepOpenProps.onTouchStart}
       testID={props.testID}
       accessibilityRole="button"
       accessibilityLabel={props.accessibilityLabel}
@@ -238,9 +243,14 @@ export function ClassicChatComposer(props: ChatComposerProps): ReactNode {
   }, [attachmentPanel])
   const toggleAttachmentPanel = useCallback(() => {
     if (attachmentPanel === undefined) return
-    if (!attachmentPanel.visible) dismissKeyboard()
+    if (!attachmentPanel.visible) {
+      inputRef.current?.blur()
+      dismissKeyboard()
+    }
     attachmentPanel.onToggle()
   }, [attachmentPanel])
+  const trayKeepOpenProps = useAttachmentPanelKeepOpenProps(attachmentPanelVisible)
+  const togglesKeepOpenProps = useAttachmentPanelKeepOpenProps(attachmentPanelVisible)
 
   const voiceStatus: VoiceInputStatus = props.voiceStatus ?? (props.voiceRecording === true ? 'recording' : 'idle')
   const voiceRecordingActive = !editingMode && voiceStatus === 'recording'
@@ -285,8 +295,9 @@ export function ClassicChatComposer(props: ChatComposerProps): ReactNode {
   }, [enterKeyMode, handleSubmit, props])
   useEffect(() => bindWebComposerKeyboard(inputRef.current, () => keyboardActions.current), [])
   const focusInput = useCallback(() => {
+    if (attachmentPanel?.visible === true) attachmentPanel.onClose()
     inputRef.current?.focus()
-  }, [])
+  }, [attachmentPanel])
   const attachmentPanelRef = useRef(attachmentPanel)
   attachmentPanelRef.current = attachmentPanel
   const editingMessageId = editing?.messageId ?? null
@@ -351,7 +362,7 @@ export function ClassicChatComposer(props: ChatComposerProps): ReactNode {
       <View style={[styles.cardShadow, cardShadow]}>
         <Animated.View style={[styles.card, { borderRadius: tokens.radius.card, backgroundColor: cardBackgroundColor, overflow: 'hidden', maxHeight: cardMaxHeight }]}>
           {props.attachmentTray !== undefined ? (
-            <View style={{ flexDirection: 'row', alignItems: 'flex-end', gap: tokens.space.gap, paddingTop: props.attachmentTray.drafts.length === 0 ? 0 : tokens.space.md, paddingRight: tokens.space.md, paddingBottom: 0, paddingLeft: tokens.space.md }}>
+            <View ref={trayKeepOpenProps.ref} onTouchStart={trayKeepOpenProps.onTouchStart} collapsable={false} style={{ flexDirection: 'row', alignItems: 'flex-end', gap: tokens.space.gap, paddingTop: props.attachmentTray.drafts.length === 0 ? 0 : tokens.space.md, paddingRight: tokens.space.md, paddingBottom: 0, paddingLeft: tokens.space.md }}>
               <AttachmentTray key={editing === undefined ? 'compose' : `edit:${editing.messageId}`} {...props.attachmentTray} hideAttachButton />
             </View>
           ) : null}
@@ -412,7 +423,7 @@ export function ClassicChatComposer(props: ChatComposerProps): ReactNode {
             {voiceRecordingActive ? <Spectrum getLevel={props.getVoiceLevel} /> : null}
           </Pressable>
           <View style={[styles.toolbar, { paddingVertical: tokens.space.xs, paddingHorizontal: tokens.space.xs, gap: 2 }]}>
-            <View style={[styles.toggles, { gap: isCompactToolbar ? 4 : 6 }]}>
+            <View ref={togglesKeepOpenProps.ref} onTouchStart={togglesKeepOpenProps.onTouchStart} collapsable={false} style={[styles.toggles, { gap: isCompactToolbar ? 4 : 6 }]}>
               <ToggleChip
                 testID={THINKING_CHIP_ID}
                 label={props.thinkingLabel ?? translateUntrusted('thinkingSwitch')}
@@ -469,6 +480,7 @@ export function ClassicChatComposer(props: ChatComposerProps): ReactNode {
               ) : (
                 <CircleIconButton
                   testID={CHAT_TOOL_IDS.chatToolAttachmentPanel}
+                  keepAttachmentPanelOpen={attachmentPanelVisible}
                   icon={attachmentPanelVisible ? <IconCloseOutline16 size={16} color={tokens.color.text} /> : <IconPlusOutline16 size={16} color={tokens.color.text} />}
                   accessibilityLabel={attachmentPanelVisible ? t('chat.attachment.panel.close') : t('chat.attachment.panel.open')}
                   onPress={toggleAttachmentPanel}

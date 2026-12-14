@@ -81,10 +81,10 @@ import {
   createPrivateDirBackupAdapter,
   type AtomicRenamePort,
   type BackupAdapterDeps,
-  type BackupAttachmentInput,
-  type BackupDocumentInput,
   type BackupSetInput,
+  type BackupSetStreamSource,
   type ChecksumPort,
+  type NativeBackupArchivePort,
   type PrivateDirBackupAdapter,
   type PruneResult,
   type TombstonePort,
@@ -104,7 +104,7 @@ import {
 import type { FilePort } from '@jingluo/contracts/files'
 import type { SessionStorePort } from '../../../../../src/features/sessions/index.js'
 import type { Session } from '../../../../../src/services/contracts/chat.js'
-import type { FeaturePorts } from '../featurePorts.js'
+import type { BackupProgressSnapshot, FeaturePorts } from '../featurePorts.js'
 
 /**
  * 加密端口的类型从**适配器依赖**里取（`@jingluo/infrastructure/backup/crypto` 没有在
@@ -125,6 +125,7 @@ const INTERNAL_DOC_PREFIX = '__jl_'
 export const SNAPSHOT_META_DOC = '__jl_snapshot_meta'
 export const SNAPSHOT_DRAFTS_DOC = '__jl_drafts'
 export const SNAPSHOT_SETTINGS_DOC = '__jl_settings'
+export const SNAPSHOT_SESSION_PROMPTS_DOC = '__jl_session_prompts'
 export const SNAPSHOT_APP_ASSETS_DOC = '__jl_app_assets'
 export const SNAPSHOT_MEMORIES_DOC = '__jl_memories'
 export const SNAPSHOT_ATTACHMENTS_DOC = '__jl_attachments'
@@ -209,6 +210,8 @@ export type MobileSnapshotSources = {
   readonly readAppAssets: () => Promise<readonly SnapshotAppAsset[]>
   /** 会话记忆。 */
   readonly readMemories: () => Promise<readonly unknown[]>
+  /** 每会话自定义系统提示词（`sessionId -> prompt`，全量与即时会话备份均保存）。 */
+  readonly readSessionPrompts?: () => Promise<Readonly<Record<string, string>>>
 }
 
 /**
@@ -223,6 +226,10 @@ export type MobileSnapshotWriters = {
   readonly writeSettings: (settings: unknown) => Promise<void>
   readonly writeAppAssets: (assets: readonly SnapshotAppAsset[]) => Promise<void>
   readonly writeMemories: (memories: readonly unknown[]) => Promise<void>
+  readonly writeSessionPrompts?: (
+    prompts: Readonly<Record<string, string>>,
+    targetSessionIds: readonly string[],
+  ) => Promise<void>
 }
 
 /**
@@ -267,6 +274,10 @@ export type MobileDataProtectionDepsInput = MobileDataProtectionEncryption & {
   readonly now?: () => number
   readonly rename?: AtomicRenamePort
   readonly dir?: string
+  /** 可选原生流式备份引擎（Android 后台 Dispatchers.IO 线程压缩/加密/校验） */
+  readonly nativeArchive?: NativeBackupArchivePort
+  /** 即时备份（按 scope 分区）的可选原生流式备份引擎 */
+  readonly immediateNativeArchive?: (scopeId: string) => NativeBackupArchivePort | undefined
   /** Physical, scope-pinned view; intentionally has no legacy read/delete fallback. */
   readonly immediateStorage?: (scopeId: string) => { readonly files: FilePort; readonly dir: string }
   /** Web hosts can serialize across tabs, in addition to the local queue. */
@@ -304,8 +315,13 @@ export type RecoveryNote = {
 export type MobileDataProtectionWiring = FeaturePorts['dataProtection'] & {
   readonly immediateGuard: SnapshotGuardFn
   readonly captureMigrationCheckpoint: () => Promise<{ readonly checkpointId: string }>
+  readonly verifyMigrationCheckpoint: (checkpointId: string) => Promise<boolean>
   readonly adapter: PrivateDirBackupAdapter
   readonly buildScheduledSnapshot: (scopeId: string, at: number) => Promise<BackupSetInput>
+  /** 与手动备份共用串行写入队列，防止自动备份与手动立即备份并发抢锁 / 饿死主线程。 */
+  readonly runExclusive: <T>(run: () => Promise<T>) => Promise<T>
+  /** 实时订阅当前备份进度（无备份在进行时回调 null）。 */
+  readonly subscribeProgress: (listener: (progress: BackupProgressSnapshot | null) => void) => () => void
   /** 写入侧加密实况（P0-04）。 */
   readonly encryption: MobileEncryptionState
   /** 恢复点回收（P0-07：scope 参与，跨账号一律不删）。 */
@@ -416,35 +432,59 @@ const parseBackupNumber = (id: string, index: number): number => {
  * `JSON.stringify(blob)` 会得到 `{}` —— 两者都**静默丢数据**，然后备份看起来「成功」。
  * 所以进 JSON 之前先走一遍这个校验，把「不可序列化」变成明确的缺项。
  */
+const formatJsonPath = (root: string, stack: readonly (string | number)[]): string => {
+  let path = root
+  for (let i = 0; i < stack.length; i += 1) {
+    const seg = stack[i]!
+    path += typeof seg === 'number' ? `[${seg}]` : `.${seg}`
+  }
+  return path
+}
+
 const assertJsonSafe = (value: unknown, where: string): void => {
-  if (value === null) {
-    return
-  }
-  const kind = typeof value
-  if (kind === 'string' || kind === 'number' || kind === 'boolean') {
-    if (kind === 'number' && !Number.isFinite(value as number)) {
-      throw new Error(`${where}: 非有限数字（JSON 会写成 null）`)
+  const pathStack: (string | number)[] = []
+  const visit = (node: unknown): void => {
+    if (node === null) {
+      return
     }
-    return
+    const kind = typeof node
+    if (kind === 'string' || kind === 'boolean') {
+      return
+    }
+    if (kind === 'number') {
+      if (!Number.isFinite(node as number)) {
+        throw new Error(`${formatJsonPath(where, pathStack)}: 非有限数字（JSON 会写成 null）`)
+      }
+      return
+    }
+    if (kind === 'undefined') {
+      throw new Error(`${formatJsonPath(where, pathStack)}: undefined 不可序列化`)
+    }
+    if (kind === 'bigint' || kind === 'function' || kind === 'symbol') {
+      throw new Error(`${formatJsonPath(where, pathStack)}: ${kind} 不可序列化`)
+    }
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i += 1) {
+        pathStack.push(i)
+        visit(node[i])
+        pathStack.pop()
+      }
+      return
+    }
+    const proto = Object.getPrototypeOf(node as object) as { constructor?: { name?: string } } | null
+    if (proto !== Object.prototype && proto !== null) {
+      const name = proto?.constructor?.name ?? 'unknown'
+      throw new Error(`${formatJsonPath(where, pathStack)}: 不是纯 JSON 对象（${name}）—— 二进制请走附件区，不要塞进 JSON`)
+    }
+    const record = node as Record<string, unknown>
+    for (const key in record) {
+      if (!Object.prototype.hasOwnProperty.call(record, key)) continue
+      pathStack.push(key)
+      visit(record[key])
+      pathStack.pop()
+    }
   }
-  if (kind === 'undefined') {
-    throw new Error(`${where}: undefined 不可序列化`)
-  }
-  if (kind === 'bigint' || kind === 'function' || kind === 'symbol') {
-    throw new Error(`${where}: ${kind} 不可序列化`)
-  }
-  if (Array.isArray(value)) {
-    value.forEach((item, index) => assertJsonSafe(item, `${where}[${index}]`))
-    return
-  }
-  const proto = Object.getPrototypeOf(value as object) as { constructor?: { name?: string } } | null
-  if (proto !== Object.prototype && proto !== null) {
-    const name = proto?.constructor?.name ?? 'unknown'
-    throw new Error(`${where}: 不是纯 JSON 对象（${name}）—— 二进制请走附件区，不要塞进 JSON`)
-  }
-  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-    assertJsonSafe(item, `${where}.${key}`)
-  }
+  visit(value)
 }
 
 const jsonBodyOf = (label: string, value: unknown): string => {
@@ -555,8 +595,21 @@ export const createMobileDataProtectionDeps = (
         }
 
   const checksum: ChecksumPort = { sha256Hex: (bytes) => input.sha256Hex(bytes) }
-  const rename = input.rename ?? createFilePortRename(input.files)
-  const newAdapter = (files: FilePort, dir: string | undefined, atomicRename: AtomicRenamePort) =>
+  const resolveRenameFor = (files: FilePort, preferred?: AtomicRenamePort): AtomicRenamePort => {
+    if (preferred !== undefined) return preferred
+    const maybeDurable = files as Partial<{ renameAtomic(from: string, to: string): Promise<void> }>
+    if (typeof maybeDurable.renameAtomic === 'function') {
+      return { rename: (from, to) => maybeDurable.renameAtomic!(from, to) }
+    }
+    return createFilePortRename(files)
+  }
+  const rename = resolveRenameFor(input.files, input.rename)
+  const newAdapter = (
+    files: FilePort,
+    dir: string | undefined,
+    atomicRename: AtomicRenamePort,
+    nativeArchive?: NativeBackupArchivePort,
+  ) =>
     createPrivateDirBackupAdapter({
       files,
       checksum,
@@ -564,10 +617,42 @@ export const createMobileDataProtectionDeps = (
       rename: atomicRename,
       tombstones: input.tombstones,
       ...(dir === undefined ? {} : { dir }),
+      ...(nativeArchive === undefined ? {} : { nativeArchive }),
       ...(cryptoPort === undefined ? {} : { crypto: cryptoPort }),
       ...(keyRef === undefined ? {} : { keyRef }),
     })
-  const adapter = newAdapter(input.files, input.dir, rename)
+  const adapter = newAdapter(input.files, input.dir, rename, input.nativeArchive)
+
+  // 实时备份进度订阅（120ms 节流，不阻塞采集流，仅驱动设置页反馈）
+  const progressListeners = new Set<(progress: BackupProgressSnapshot | null) => void>()
+  let activeProgress: BackupProgressSnapshot | null = null
+  let lastProgressEmitAt = 0
+  const emitBackupProgress = (next: BackupProgressSnapshot | null, force = false): void => {
+    const nowAt = Date.now()
+    if (!force && next !== null && activeProgress !== null && next.stage === activeProgress.stage && nowAt - lastProgressEmitAt < 120) {
+      return
+    }
+    activeProgress = next
+    lastProgressEmitAt = nowAt
+    for (const listener of progressListeners) {
+      try {
+        listener(next)
+      } catch {
+        // ignore UI listener errors
+      }
+    }
+  }
+  const subscribeProgress = (listener: (progress: BackupProgressSnapshot | null) => void): (() => void) => {
+    progressListeners.add(listener)
+    try {
+      listener(activeProgress)
+    } catch {
+      // ignore
+    }
+    return () => {
+      progressListeners.delete(listener)
+    }
+  }
 
   /**
    * 暂存 journal 的路径是 `<stagingRoot>/<scopeKey(scopeId)>/restore.journal.json`。
@@ -641,90 +726,153 @@ export const createMobileDataProtectionDeps = (
     }
   }
 
-  // ── 采集：一类一类来，缺项只记录不吞
-
-  type Collected = {
-    readonly sessions: readonly Session[]
-    readonly attachmentDocs: readonly SnapshotAttachmentEntry[]
-    readonly attachments: readonly BackupAttachmentInput[]
-    readonly drafts: readonly unknown[]
-    readonly settings: unknown
-    readonly appAssets: readonly SnapshotAppAssetEntry[]
-    readonly memories: readonly unknown[]
-    readonly counts: SnapshotCoverageCounts
-    readonly problems: readonly string[]
+  const readRevision = async (): Promise<string> => {
+    const value = await input.revision.read()
+    if (typeof value !== 'string' || value === '') {
+      throw new Error('revision 端口返回空值：无法判定一致性读是否稳定')
+    }
+    return value
   }
 
+  type Captured = { readonly id: string; readonly meta: SnapshotMetaBody }
+
   /**
-   * 采集一轮（不做 revision 校验，由调用方做）。
-   *
-   * 每个类别各自 try/catch，失败进 `problems` —— 顶层据此判「缺项」并失败关闭。
-   * 附件按消息里的 `files[]` 去重后逐个读元数据 + 原件字节，并逐对象算 sha256。
+   * 创建 O(1) 内存流式快照数据源：
+   *   · 逐条加载会话（每次仅 1 条，避开 Android SQLite 2 MiB CursorWindow 批量溢出与全库 JSON 堆常驻）；
+   *   · 每条会话序列化后立刻写入流式 ZIP 接收端并释放引用，仅保留标量计数与引用附件 ID；
+   *   · 逐个读取附件原件字节并立刻写入流式附件归档后释放；
+   *   · 主体写完后再核对 revision 未变且零缺项，最后追加写入小型元数据文档（meta / attachments / drafts / settings 等）。
    */
-  const collectOnce = async (
+  const createStreamingSnapshotSource = (
+    scopeId: string,
     conversationOnly: boolean,
-    options?: { readonly tolerateLegacyAttachmentGaps?: boolean },
-  ): Promise<Collected> => {
+    scheduledAt?: number,
+    options?: {
+      readonly tolerateLegacyAttachmentGaps?: boolean
+      readonly skipAttachmentBinaryPayloads?: boolean
+      readonly revisionRetries?: number
+    },
+  ): {
+    readonly stream: BackupSetStreamSource
+    readonly readMeta: () => SnapshotMetaBody | null
+    readonly readFailure: () => SnapshotCaptureError | null
+    readonly readStaleTransition: () => string | null
+  } => {
     const tolerateLegacyAttachmentGaps = options?.tolerateLegacyAttachmentGaps === true
-    const problems: string[] = []
-    const sessions: Session[] = []
-    const attachmentDocs: SnapshotAttachmentEntry[] = []
-    const attachments: BackupAttachmentInput[] = []
-    const seen = new Set<string>()
-    let attachmentBytes = 0
+    const skipAttachmentBinaryPayloads = options?.skipAttachmentBinaryPayloads === true
+    const revisionRetries = options?.revisionRetries ?? 0
+    let producedMeta: SnapshotMetaBody | null = null
+    let captureFailure: SnapshotCaptureError | null = null
+    let staleTransition: string | null = null
 
-    // ① 会话 + 消息 + 分支（一整份 Session，含 archiveExtras）
-    let summaries: readonly { id: string }[] = []
-    try {
-      summaries = await input.sessionStore.loadSessionSummaries()
-    } catch (error) {
-      problems.push(`sessions: 读不到会话清单（${describeError(error)}）`)
-    }
-    for (const summary of summaries) {
-      let session: Session | undefined
-      try {
-        session = await input.sessionStore.loadSession(summary.id)
-      } catch (error) {
-        problems.push(`sessions:${summary.id}: 读取失败（${describeError(error)}）`)
-        continue
-      }
-      if (session === undefined) {
-        problems.push(`sessions:${summary.id}: 清单里有、读不出来（并发删除或存储损坏）`)
-        continue
-      }
-      sessions.push(session)
+    const failCapture = (err: SnapshotCaptureError): never => {
+      captureFailure = err
+      throw err
     }
 
-    // ② 附件原件字节（引用闭包：消息引用什么就必须备份什么）
-    for (const session of sessions) {
-      for (const message of session.messages ?? []) {
-        if (message.role !== 'user') {
-          continue
+    const stream: BackupSetStreamSource = {
+      async produce(sink) {
+        if (typeof scopeId !== 'string' || scopeId === '') {
+          failCapture(new SnapshotCaptureError('incomplete', 'scopeId 为空：快照必须带账号归属（P0-07）'))
         }
-        for (const file of message.files ?? []) {
-          if (seen.has(file.id)) {
+        const revisionBefore = await readRevision().catch((error: unknown) =>
+          failCapture(new SnapshotCaptureError('incomplete', `采集起点读不到 revision：${describeError(error)}`)),
+        )
+
+        const problems: string[] = []
+        const sessionIds = new Set<string>()
+        let sessionCount = 0
+        let totalMessageCount = 0
+        let charsSinceYield = 0
+        let lastSessionYieldAt = Date.now()
+        const referencedFiles: { readonly id: string; readonly mimeType: string; readonly name: string }[] = []
+        const seenRefIds = new Set<string>()
+        const attachmentDocs: SnapshotAttachmentEntry[] = []
+        const seenAttachments = new Set<string>()
+        let attachmentBytes = 0
+
+        // ① 逐条加载并流式写出每个会话（单次仅持 1 条会话对象与 JSON，写完即释放）
+        let summaries: readonly { id: string }[] = []
+        try {
+          summaries = await input.sessionStore.loadSessionSummaries()
+        } catch (error) {
+          problems.push(`sessions: 读不到会话清单（${describeError(error)}）`)
+        }
+        const totalSessions = summaries.length
+        emitBackupProgress({ stage: 'sessions', completed: 0, total: totalSessions }, true)
+        for (const summary of summaries) {
+          if (scopeOf() !== scopeId) {
+            failCapture(new SnapshotCaptureError('stale', '备份期间账号已切换'))
+          }
+          let session: Session | undefined
+          try {
+            session = await input.sessionStore.loadSession(summary.id)
+          } catch (error) {
+            problems.push(`sessions:${summary.id}: 读取失败（${describeError(error)}）`)
             continue
           }
-          seen.add(file.id)
+          if (session === undefined) {
+            problems.push(`sessions:${summary.id}: 清单里有、读不出来（并发删除或存储损坏）`)
+            continue
+          }
+          sessionCount += 1
+          totalMessageCount += countMessages(session)
+          sessionIds.add(session.id)
+          if (!skipAttachmentBinaryPayloads) {
+            for (const message of session.messages ?? []) {
+              if (message.role !== 'user') continue
+              for (const file of message.files ?? []) {
+                if (!seenRefIds.has(file.id)) {
+                  seenRefIds.add(file.id)
+                  referencedFiles.push({ id: file.id, mimeType: file.mimeType, name: file.name })
+                }
+              }
+            }
+          }
+          let serialized: string
+          try {
+            serialized = bodyOf(`session:${session.id}`, session)
+          } catch (error) {
+            if (error instanceof SnapshotCaptureError) {
+              failCapture(error)
+            }
+            throw error
+          }
+          const serializedLen = serialized.length
+          await sink.writeDocument({ id: session.id, body: serialized })
+          emitBackupProgress({ stage: 'sessions', completed: sessionCount, total: totalSessions })
+          charsSinceYield += serializedLen
+          if (charsSinceYield >= 256 * 1024 || Date.now() - lastSessionYieldAt >= 16) {
+            charsSinceYield = 0
+            await new Promise((resolve) => setTimeout(resolve, 0))
+            lastSessionYieldAt = Date.now()
+          }
+        }
+
+        // ② 逐个流式写出被引用的附件原件（单个读入、校验、写流、立刻释放）
+        if (referencedFiles.length > 0) {
+          emitBackupProgress({ stage: 'attachments', completed: 0, total: referencedFiles.length }, true)
+        }
+        let processedAttachments = 0
+        for (const file of referencedFiles) {
+          if (seenAttachments.has(file.id)) continue
+          seenAttachments.add(file.id)
+          if (scopeOf() !== scopeId) {
+            failCapture(new SnapshotCaptureError('stale', '备份期间账号已切换'))
+          }
           try {
             const meta = await input.snapshot.attachments.readMeta(file.id)
             const bytes = await input.snapshot.attachments.readOriginal(file.id)
-            // No file-object row is a supported history/import state. Keep the message's
-            // reference intact; thrown reads (e.g. missing registered CAS object) still fail.
             if (conversationOnly && meta !== undefined && bytes === undefined) {
               continue
             }
             if (meta === undefined) {
-              if (tolerateLegacyAttachmentGaps) {
-                continue
-              }
+              if (tolerateLegacyAttachmentGaps) continue
               problems.push(`attachments:${file.id}: 没有元数据（无法确认原件大小与摘要）`)
               continue
             }
             if (!(bytes instanceof Uint8Array)) {
-              if (tolerateLegacyAttachmentGaps) {
-                continue
-              }
+              if (tolerateLegacyAttachmentGaps) continue
               problems.push(`attachments:${file.id}: 原件字节缺失（附件是不可重建数据，备份必须含原件）`)
               continue
             }
@@ -737,8 +885,9 @@ export const createMobileDataProtectionDeps = (
               problems.push(`attachments:${file.id}: sha256 与元数据不符（原件已被替换）`)
               continue
             }
-            const mime = meta.mimeType !== '' ? meta.mimeType : file.mimeType !== '' ? file.mimeType : 'application/octet-stream'
-            attachments.push({ id: file.id, mime, bytes })
+            const mime =
+              meta.mimeType !== '' ? meta.mimeType : file.mimeType !== '' ? file.mimeType : 'application/octet-stream'
+            await sink.writeAttachment({ id: file.id, mime, bytes })
             attachmentDocs.push({
               id: file.id,
               name: meta.name !== '' ? meta.name : file.name,
@@ -749,206 +898,205 @@ export const createMobileDataProtectionDeps = (
               origin: 'message',
             })
             attachmentBytes += bytes.length
+            processedAttachments += 1
+            emitBackupProgress({ stage: 'attachments', completed: processedAttachments, total: referencedFiles.length })
+            await new Promise((resolve) => setTimeout(resolve, 0))
           } catch (error) {
-            if (tolerateLegacyAttachmentGaps) {
-              continue
-            }
+            if (tolerateLegacyAttachmentGaps) continue
             problems.push(`attachments:${file.id}: 读取失败（${describeError(error)}）`)
           }
         }
-      }
-    }
 
-    // ③ 用户设置（含自定义指令）
-    let settings: unknown
-    let settingsCount = 0
-    try {
-      if (!conversationOnly) {
-        settings = await input.snapshot.readSettings()
-        if (settings === undefined) {
-          problems.push('settings: 读不到用户设置（含自定义指令）')
-        } else {
-          assertJsonSafe(settings, 'settings')
-          settingsCount = 1
-        }
-      }
-    } catch (error) {
-      problems.push(`settings: 不可用（${describeError(error)}）`)
-    }
-
-    // ④ 草稿
-    let drafts: readonly unknown[] = []
-    try {
-      drafts = await input.snapshot.readDrafts()
-      assertJsonSafe(drafts, 'drafts')
-    } catch (error) {
-      problems.push(`drafts: 不可用（${describeError(error)}）`)
-      drafts = []
-    }
-
-    // ⑤ 会话记忆
-    let memories: readonly unknown[] = []
-    try {
-      memories = await input.snapshot.readMemories()
-      assertJsonSafe(memories, 'memories')
-    } catch (error) {
-      problems.push(`memories: 不可用（${describeError(error)}）`)
-      memories = []
-    }
-
-    // ⑥ 用户单独素材（字节进附件区，元数据进 JSON）
-    const appAssets: SnapshotAppAssetEntry[] = []
-    try {
-      const raw = conversationOnly ? [] : await input.snapshot.readAppAssets()
-      for (const asset of raw) {
-        const id = `asset:${asset.key}`
-        if (seen.has(id)) {
-          problems.push(`app-assets:${asset.key}: 重复 key`)
-          continue
-        }
-        seen.add(id)
-        if (!(asset.bytes instanceof Uint8Array)) {
-          if (tolerateLegacyAttachmentGaps) {
-            continue
+        // ③ 用户设置（含自定义指令）
+        let settings: unknown
+        let settingsCount = 0
+        try {
+          if (!conversationOnly) {
+            settings = await input.snapshot.readSettings()
+            if (settings === undefined) {
+              problems.push('settings: 读不到用户设置（含自定义指令）')
+            } else {
+              assertJsonSafe(settings, 'settings')
+              settingsCount = 1
+            }
           }
-          problems.push(`app-assets:${asset.key}: 缺少素材字节（不可重建）`)
-          continue
+        } catch (error) {
+          problems.push(`settings: 不可用（${describeError(error)}）`)
         }
-        const sha256 = (await input.sha256Hex(asset.bytes)).toLowerCase()
-        const mime = asset.mime ?? 'application/octet-stream'
-        attachments.push({ id, mime, bytes: asset.bytes })
-        attachmentDocs.push({
-          id,
-          name: asset.key,
-          mimeType: mime,
-          size: asset.bytes.length,
-          sha256,
-          byteLength: asset.bytes.length,
-          origin: 'app-asset',
-        })
-        appAssets.push({
-          key: asset.key,
-          mime: asset.mime ?? null,
-          updatedAt: asset.updatedAt ?? null,
-          attachmentId: id,
-          sha256,
-          byteLength: asset.bytes.length,
-        })
-        attachmentBytes += asset.bytes.length
-      }
-    } catch (error) {
-      problems.push(`app-assets: 不可用（${describeError(error)}）`)
-    }
 
-    const counts: SnapshotCoverageCounts = {
-      sessions: sessions.length,
-      messages: sessions.reduce((sum, session) => sum + countMessages(session), 0),
-      drafts: drafts.length,
-      settings: settingsCount,
-      appAssets: appAssets.length,
-      memories: memories.length,
-      attachments: attachmentDocs.length,
-      attachmentBytes,
-    }
-    return { sessions, attachmentDocs, attachments, drafts, settings, appAssets, memories, counts, problems }
-  }
+        // ④ 草稿
+        let drafts: readonly unknown[] = []
+        try {
+          drafts = await input.snapshot.readDrafts()
+          assertJsonSafe(drafts, 'drafts')
+        } catch (error) {
+          problems.push(`drafts: 不可用（${describeError(error)}）`)
+          drafts = []
+        }
 
-  const readRevision = async (): Promise<string> => {
-    const value = await input.revision.read()
-    if (typeof value !== 'string' || value === '') {
-      throw new Error('revision 端口返回空值：无法判定一致性读是否稳定')
-    }
-    return value
-  }
+        // ⑤ 会话记忆与每会话系统提示词
+        let memories: readonly unknown[] = []
+        try {
+          memories = await input.snapshot.readMemories()
+          assertJsonSafe(memories, 'memories')
+        } catch (error) {
+          problems.push(`memories: 不可用（${describeError(error)}）`)
+          memories = []
+        }
 
-  type Captured = { readonly id: string; readonly meta: SnapshotMetaBody }
+        let sessionPrompts: Readonly<Record<string, string>> | undefined
+        if (input.snapshot.readSessionPrompts !== undefined && !skipAttachmentBinaryPayloads) {
+          try {
+            const rawPrompts = await input.snapshot.readSessionPrompts()
+            assertJsonSafe(rawPrompts, 'session-prompts')
+            const scopedPrompts: Record<string, string> = {}
+            for (const [sessionId, promptText] of Object.entries(rawPrompts)) {
+              if (sessionIds.has(sessionId) && typeof promptText === 'string' && promptText !== '') {
+                scopedPrompts[sessionId] = promptText
+              }
+            }
+            sessionPrompts = scopedPrompts
+          } catch (error) {
+            problems.push(`session-prompts: 不可用（${describeError(error)}）`)
+          }
+        }
 
-  /** 采集并编码恢复协议所需的文档和原件。revision 变化时重采，缺项或持续变化时失败关闭。 */
-  const buildSnapshot = async (
-    scopeId: string,
-    conversationOnly: boolean,
-    scheduledAt?: number,
-    options?: { readonly tolerateLegacyAttachmentGaps?: boolean },
-  ): Promise<{ readonly meta: SnapshotMetaBody; readonly backup: BackupSetInput }> => {
-    if (typeof scopeId !== 'string' || scopeId === '') {
-      throw new SnapshotCaptureError('incomplete', 'scopeId 为空：快照必须带账号归属（P0-07）')
-    }
-    let staleRevisions: string[] = []
-    for (let attempt = 0; attempt < maxRetries; attempt += 1) {
-      const revisionBefore = await readRevision().catch((error: unknown) => {
-        throw new SnapshotCaptureError('incomplete', `采集起点读不到 revision：${describeError(error)}`)
-      })
-      const collected = await collectOnce(conversationOnly, options)
-      const revisionAfter = await readRevision().catch((error: unknown) => {
-        throw new SnapshotCaptureError('incomplete', `采集终点读不到 revision：${describeError(error)}`)
-      })
+        // ⑥ 用户单独素材（逐个流式写入附件归档）
+        const appAssets: SnapshotAppAssetEntry[] = []
+        try {
+          const raw = conversationOnly ? [] : await input.snapshot.readAppAssets()
+          for (const asset of raw) {
+            const id = `asset:${asset.key}`
+            if (seenAttachments.has(id)) {
+              problems.push(`app-assets:${asset.key}: 重复 key`)
+              continue
+            }
+            seenAttachments.add(id)
+            if (!(asset.bytes instanceof Uint8Array)) {
+              if (tolerateLegacyAttachmentGaps) continue
+              problems.push(`app-assets:${asset.key}: 缺少素材字节（不可重建）`)
+              continue
+            }
+            const sha256 = (await input.sha256Hex(asset.bytes)).toLowerCase()
+            const mime = asset.mime ?? 'application/octet-stream'
+            await sink.writeAttachment({ id, mime, bytes: asset.bytes })
+            attachmentDocs.push({
+              id,
+              name: asset.key,
+              mimeType: mime,
+              size: asset.bytes.length,
+              sha256,
+              byteLength: asset.bytes.length,
+              origin: 'app-asset',
+            })
+            appAssets.push({
+              key: asset.key,
+              mime: asset.mime ?? null,
+              updatedAt: asset.updatedAt ?? null,
+              attachmentId: id,
+              sha256,
+              byteLength: asset.bytes.length,
+            })
+            attachmentBytes += asset.bytes.length
+          }
+        } catch (error) {
+          problems.push(`app-assets: 不可用（${describeError(error)}）`)
+        }
 
-      if (revisionBefore !== revisionAfter) {
-        // 采集期间有新写入 ⇒ 这份快照可能撕裂，重采（并把两次 revision 记下来）。
-        staleRevisions = [...staleRevisions, `${revisionBefore}→${revisionAfter}`]
-        continue
-      }
-      if (collected.problems.length > 0) {
-        throw new SnapshotCaptureError(
-          'incomplete',
-          `快照缺项 ${collected.problems.length} 处，拒绝生成不完整的备份：${collected.problems[0]}`,
-          collected.problems,
+        const revisionAfter = await readRevision().catch((error: unknown) =>
+          failCapture(new SnapshotCaptureError('incomplete', `采集终点读不到 revision：${describeError(error)}`)),
         )
-      }
+        if (revisionBefore !== revisionAfter) {
+          staleTransition = `${revisionBefore}→${revisionAfter}`
+          failCapture(
+            new SnapshotCaptureError(
+              'stale',
+              `采集期间有新写入（${staleTransition}），拒绝生成撕裂快照`,
+              [staleTransition],
+            ),
+          )
+        }
+        if (problems.length > 0) {
+          failCapture(
+            new SnapshotCaptureError(
+              'incomplete',
+              `快照缺项 ${problems.length} 处，拒绝生成不完整的备份：${problems[0]}`,
+              problems,
+            ),
+          )
+        }
+        if (scopeOf() !== scopeId) {
+          failCapture(new SnapshotCaptureError('stale', '备份期间账号已切换'))
+        }
 
-      // 墓碑并集（备份时点）：读不出来 = 无法如实记录删除事实 ⇒ 缺项（不折成空集）。
-      let deletedSessions: string[] = []
-      try {
-        deletedSessions = [...(await input.tombstones.listDeletedSessionIds())].sort()
-      } catch (error) {
-        throw new SnapshotCaptureError('incomplete', `墓碑读不出来：${describeError(error)}（不折成空集）`, [
-          `tombstones: ${describeError(error)}`,
-        ])
-      }
+        let deletedSessions: string[] = []
+        try {
+          deletedSessions = [...(await input.tombstones.listDeletedSessionIds())].sort()
+        } catch (error) {
+          failCapture(
+            new SnapshotCaptureError('incomplete', `墓碑读不出来：${describeError(error)}（不折成空集）`, [
+              `tombstones: ${describeError(error)}`,
+            ]),
+          )
+        }
 
-      const meta: SnapshotMetaBody = {
-        schema: 1,
-        scopeId,
-        revisionBefore,
-        revisionAfter,
-        revisionRetries: attempt,
-        capturedAt: scheduledAt ?? now(),
-        counts: collected.counts,
-        coverage: conversationOnly
-          ? SNAPSHOT_COVERAGE.filter((category) => category !== 'settings' && category !== 'custom-instructions' && category !== 'app-assets')
-          : SNAPSHOT_COVERAGE,
-        deletedSessions,
-      }
+        const counts: SnapshotCoverageCounts = {
+          sessions: sessionCount,
+          messages: totalMessageCount,
+          drafts: drafts.length,
+          settings: settingsCount,
+          appAssets: appAssets.length,
+          memories: memories.length,
+          attachments: attachmentDocs.length,
+          attachmentBytes,
+        }
+        const meta: SnapshotMetaBody = {
+          schema: 1,
+          scopeId,
+          revisionBefore,
+          revisionAfter,
+          revisionRetries,
+          capturedAt: scheduledAt ?? now(),
+          counts,
+          coverage: conversationOnly
+            ? SNAPSHOT_COVERAGE.filter(
+                (category) => category !== 'settings' && category !== 'custom-instructions' && category !== 'app-assets',
+              )
+            : SNAPSHOT_COVERAGE,
+          deletedSessions,
+        }
+        producedMeta = meta
 
-      const documents: BackupDocumentInput[] = [
-        { id: SNAPSHOT_META_DOC, body: bodyOf('snapshot-meta', meta) },
-        { id: SNAPSHOT_ATTACHMENTS_DOC, body: bodyOf('snapshot-attachments', collected.attachmentDocs) },
-        { id: SNAPSHOT_DRAFTS_DOC, body: bodyOf('snapshot-drafts', collected.drafts) },
-        { id: SNAPSHOT_MEMORIES_DOC, body: bodyOf('snapshot-memories', collected.memories) },
-      ]
-      if (!conversationOnly) {
-        documents.push(
-          { id: SNAPSHOT_SETTINGS_DOC, body: bodyOf('snapshot-settings', { settings: collected.settings }) },
-          { id: SNAPSHOT_APP_ASSETS_DOC, body: bodyOf('snapshot-app-assets', collected.appAssets) },
-        )
-      }
-      for (const session of collected.sessions) {
-        documents.push({ id: session.id, body: bodyOf(`session:${session.id}`, session) })
-      }
-
-      if (scopeOf() !== scopeId) {
-        throw new SnapshotCaptureError('stale', '备份期间账号已切换')
-      }
-      return {
-        meta,
-        backup: { documents, ...(collected.attachments.length === 0 ? {} : { attachments: collected.attachments }) },
-      }
+        // ⑦ 最后写入小型元数据文档（meta / attachments / drafts / memories / settings / app-assets / session-prompts）
+        await sink.writeDocument({ id: SNAPSHOT_META_DOC, body: bodyOf('snapshot-meta', meta) })
+        await sink.writeDocument({ id: SNAPSHOT_ATTACHMENTS_DOC, body: bodyOf('snapshot-attachments', attachmentDocs) })
+        await sink.writeDocument({ id: SNAPSHOT_DRAFTS_DOC, body: bodyOf('snapshot-drafts', drafts) })
+        await sink.writeDocument({ id: SNAPSHOT_MEMORIES_DOC, body: bodyOf('snapshot-memories', memories) })
+        if (sessionPrompts !== undefined) {
+          await sink.writeDocument({
+            id: SNAPSHOT_SESSION_PROMPTS_DOC,
+            body: bodyOf('snapshot-session-prompts', sessionPrompts),
+          })
+        }
+        if (!conversationOnly) {
+          await sink.writeDocument({
+            id: SNAPSHOT_SETTINGS_DOC,
+            body: bodyOf('snapshot-settings', { settings }),
+          })
+          await sink.writeDocument({
+            id: SNAPSHOT_APP_ASSETS_DOC,
+            body: bodyOf('snapshot-app-assets', appAssets),
+          })
+        }
+      },
     }
-    throw new SnapshotCaptureError(
-      'stale',
-      `采集期间持续有新写入（重采 ${maxRetries} 轮仍不稳定：${staleRevisions.join('; ')}），拒绝生成撕裂快照`,
-      staleRevisions,
-    )
+
+    return {
+      stream,
+      readMeta: () => producedMeta,
+      readFailure: () => captureFailure,
+      readStaleTransition: () => staleTransition,
+    }
   }
 
   const captureOne = async (
@@ -958,69 +1106,137 @@ export const createMobileDataProtectionDeps = (
     const storage = mode === 'immediate' ? input.immediateStorage?.(scopeId) : undefined
     const target = storage === undefined
       ? adapter
-      : newAdapter(storage.files, storage.dir, createFilePortRename(storage.files))
-    const { meta, backup } = await buildSnapshot(
-      scopeId,
-      mode === 'conversation' || mode === 'immediate',
-      undefined,
-      mode === 'migration-checkpoint' ? { tolerateLegacyAttachmentGaps: true } : undefined,
-    )
-    if (scopeOf() !== scopeId) {
-      throw new SnapshotCaptureError('stale', '备份期间账号已切换')
-    }
-    const created = await target.createBackupSet({
-      ...backup,
-      immediate: mode === 'immediate',
-      ...(mode === 'immediate' ? {
-        identity: { scopeId, generation: 1, parentBackupId: null, snapshotRevision: 0, lastDurableSequence: null },
-      } : {}),
-    })
-    if (!created.ok) {
-      throw new SnapshotCaptureError(
-        'write-failed',
-        `创建恢复点失败（${created.reason}）：${created.detail}`,
-        [created.detail],
-      )
-    }
-    if (scopeOf() !== scopeId) {
-      throw new SnapshotCaptureError('stale', '备份提交期间账号已切换')
-    }
-    if (mode === 'immediate') {
-      // Verify the new archive before retiring any older recovery point.
-      const verified = await target.restoreFromSet(created.id)
-      if (!verified.ok) {
-        throw new SnapshotCaptureError('write-failed', `新备份回读校验失败（${verified.reason}）：${verified.detail}`)
+      : newAdapter(
+          storage.files,
+          storage.dir,
+          resolveRenameFor(storage.files),
+          input.immediateNativeArchive?.(scopeId),
+        )
+    const conversationOnly = mode === 'conversation' || mode === 'immediate' || mode === 'migration-checkpoint'
+    const streamOpts =
+      mode === 'migration-checkpoint'
+        ? { tolerateLegacyAttachmentGaps: true, skipAttachmentBinaryPayloads: true }
+        : undefined
+
+    let staleRevisions: string[] = []
+    let created: Awaited<ReturnType<PrivateDirBackupAdapter['createBackupSet']>> | null = null
+    let meta: SnapshotMetaBody | null = null
+
+    try {
+      for (let attempt = 0; attempt < maxRetries; attempt += 1) {
+        if (scopeOf() !== scopeId) {
+          throw new SnapshotCaptureError('stale', '备份期间账号已切换')
+        }
+        const source = createStreamingSnapshotSource(scopeId, conversationOnly, undefined, {
+          ...streamOpts,
+          revisionRetries: attempt,
+        })
+        const result = await target.createBackupSet({
+          documents: [],
+          stream: source.stream,
+          immediate: mode === 'immediate',
+          onStage: (stage) => {
+            if (stage === 'verify') {
+              emitBackupProgress({ stage: 'verify', completed: 0, total: 1 }, true)
+            } else if (stage === 'commit') {
+              emitBackupProgress({ stage: 'commit', completed: 1, total: 1 }, true)
+            }
+          },
+          ...(mode === 'immediate'
+            ? {
+                identity: {
+                  scopeId,
+                  generation: 1,
+                  parentBackupId: null,
+                  snapshotRevision: 0,
+                  lastDurableSequence: null,
+                },
+              }
+            : {}),
+        })
+        const failure = source.readFailure()
+        if (failure !== null) {
+          const transition = source.readStaleTransition()
+          if (failure.kind === 'stale' && transition !== null) {
+            staleRevisions = [...staleRevisions, transition]
+            continue
+          }
+          throw failure
+        }
+        created = result
+        meta = source.readMeta()
+        break
       }
-      const listed = await target.listBackupSets()
-      if (!listed.ok) {
-        throw new SnapshotCaptureError('write-failed', `回收旧备份前无法读取目录：${listed.detail ?? 'unknown'}`)
+
+      if (created !== null && !created.ok) {
+        throw new SnapshotCaptureError(
+          'write-failed',
+          `创建恢复点失败（${created.reason}）：${created.detail}`,
+          [created.detail],
+        )
       }
-      const previous = listed.sets.filter((set) =>
-        set.scopeId === scopeId && /^b-immediate-\d+$/.test(set.id) && set.id !== created.id,
-      )
-      if (previous.length > 0) {
-        const retired = await target.pruneByRetention({ remove: previous.map((set) => set.id), protectIds: [created.id] })
-        for (const id of retired.removed) await dropIndexEntry(id)
-        if (retired.failed.length > 0) {
-          throw new SnapshotCaptureError('write-failed', '新备份已验证，旧备份回收未完成', retired.failed.map((entry) => entry.detail))
+      if (created === null || meta === null) {
+        throw new SnapshotCaptureError(
+          'stale',
+          `采集期间持续有新写入（重采 ${maxRetries} 轮仍不稳定：${staleRevisions.join('; ')}），拒绝生成撕裂快照`,
+          staleRevisions,
+        )
+      }
+      if (scopeOf() !== scopeId) {
+        throw new SnapshotCaptureError('stale', '备份提交期间账号已切换')
+      }
+      const createdId = created.id
+      if (mode === 'immediate') {
+        // 流式 createBackupSet 内部已在提交前完成门①+门②+门③全量读回校验；未标记 verifiedOnCreate 时才补跑二次校验
+        if (created.verifiedOnCreate !== true) {
+          emitBackupProgress({ stage: 'verify', completed: 0, total: 1 }, true)
+          const verified =
+            typeof target.verifyBackupSet === 'function'
+              ? await target.verifyBackupSet(createdId)
+              : await target.restoreFromSet(createdId)
+          if (!verified.ok) {
+            throw new SnapshotCaptureError('write-failed', `新备份回读校验失败（${verified.reason}）：${verified.detail}`)
+          }
+        }
+        const listed = await target.listBackupSets()
+        if (!listed.ok) {
+          throw new SnapshotCaptureError('write-failed', `回收旧备份前无法读取目录：${listed.detail ?? 'unknown'}`)
+        }
+        const previous = listed.sets.filter((set) =>
+          set.scopeId === scopeId && /^b-immediate-\d+$/.test(set.id) && set.id !== createdId,
+        )
+        if (previous.length > 0) {
+          const retired = await target.pruneByRetention({ remove: previous.map((set) => set.id), protectIds: [createdId] })
+          for (const id of retired.removed) await dropIndexEntry(id)
+          if (retired.failed.length > 0) {
+            throw new SnapshotCaptureError('write-failed', '新备份已验证，旧备份回收未完成', retired.failed.map((entry) => entry.detail))
+          }
         }
       }
+      lastWriteAt = created.manifest.createdAt
+      invalidateVerifiedCatalogCache()
+      await writeIndex(created.id, {
+        sessions: meta.counts.sessions,
+        messages: meta.counts.messages,
+        files: meta.counts.attachments,
+        bytes:
+          created.manifest.mainArchive.bytes + (created.manifest.attachmentsArchive?.bytes ?? 0),
+        capturedAt: meta.capturedAt,
+        encrypted: created.encrypted,
+      })
+      return { id: created.id, meta }
+    } finally {
+      emitBackupProgress(null, true)
     }
-    lastWriteAt = created.manifest.createdAt
-    await writeIndex(created.id, {
-      sessions: meta.counts.sessions,
-      messages: meta.counts.messages,
-      files: meta.counts.attachments,
-      bytes:
-        created.manifest.mainArchive.bytes + (created.manifest.attachmentsArchive?.bytes ?? 0),
-      capturedAt: meta.capturedAt,
-      encrypted: created.encrypted,
-    })
-    return { id: created.id, meta }
   }
 
   // One writer per live assembly: archive IDs, temporary cleanup and retention must not race.
   let captureTail: Promise<unknown> = Promise.resolve()
+  const runExclusive = <T>(run: () => Promise<T>): Promise<T> => {
+    const next = captureTail.then(() => run())
+    captureTail = next.catch(() => undefined)
+    return next
+  }
   const captureCurrentSnapshot = (
     mode: 'full' | 'conversation' | 'immediate' | 'migration-checkpoint' = 'full',
   ): Promise<Captured> => {
@@ -1031,11 +1247,11 @@ export const createMobileDataProtectionDeps = (
       }
       return captureOne(mode, scopeId)
     }
-    const next = captureTail.then(() => mode === 'immediate' && input.lockImmediate !== undefined
-      ? input.lockImmediate(capture)
-      : capture())
-    captureTail = next.catch(() => undefined)
-    return next
+    return runExclusive(() =>
+      mode === 'immediate' && input.lockImmediate !== undefined
+        ? input.lockImmediate(capture)
+        : capture(),
+    )
   }
 
   // ── 恢复：staging → 校验 → 激活（共用高风险事务协议 staged → applying → committed | rolled-back）
@@ -1043,6 +1259,7 @@ export const createMobileDataProtectionDeps = (
   /** 分区撤销项的固定 id（写端口是整份替换，所以前像是「那一类数据的整体」）。 */
   const DRAFTS_UNDO_ID = '__restore_drafts__'
   const SETTINGS_UNDO_ID = '__restore_settings__'
+  const SESSION_PROMPTS_UNDO_ID = '__restore_session_prompts__'
   const APP_ASSETS_UNDO_ID = '__restore_app_assets__'
   const MEMORIES_UNDO_ID = '__restore_memories__'
 
@@ -1121,6 +1338,18 @@ export const createMobileDataProtectionDeps = (
           return
         }
         case 'settings': {
+          if (entry.id === SESSION_PROMPTS_UNDO_ID) {
+            const writePrompts = requireRestoreSections('会话系统提示词').writeSessionPrompts
+            if (writePrompts === undefined) {
+              throw new Error('撤销会话系统提示词需要 restoreSections.writeSessionPrompts 写端口')
+            }
+            const payload = (entry.before ?? {}) as {
+              readonly prompts?: Readonly<Record<string, string>>
+              readonly targetSessionIds?: readonly string[]
+            }
+            await writePrompts(payload.prompts ?? {}, payload.targetSessionIds ?? [])
+            return
+          }
           await requireRestoreSections('设置').writeSettings(entry.before)
           return
         }
@@ -1194,7 +1423,11 @@ export const createMobileDataProtectionDeps = (
     ]
 
     const sectionsNeeded =
-      plan.drafts.length > 0 || plan.settingsPresent || plan.appAssets.length > 0 || plan.memories.length > 0
+      plan.drafts.length > 0 ||
+      plan.settingsPresent ||
+      plan.sessionPromptsPresent ||
+      plan.appAssets.length > 0 ||
+      plan.memories.length > 0
     if (sectionsNeeded) {
       requireRestoreSections('草稿/设置/素材/记忆')
       entries.push({
@@ -1209,6 +1442,19 @@ export const createMobileDataProtectionDeps = (
           id: SETTINGS_UNDO_ID,
           existed: true,
           before: jsonSafeOf('undo-settings', await input.snapshot.readSettings()),
+        })
+      }
+      if (plan.sessionPromptsPresent) {
+        const beforePrompts =
+          input.snapshot.readSessionPrompts === undefined ? {} : await input.snapshot.readSessionPrompts()
+        const targetSessionIds = [
+          ...new Set([...plan.sessions.map((session) => session.id), ...Object.keys(beforePrompts)]),
+        ]
+        entries.push({
+          kind: 'settings',
+          id: SESSION_PROMPTS_UNDO_ID,
+          existed: true,
+          before: jsonSafeOf('undo-session-prompts', { prompts: beforePrompts, targetSessionIds }),
         })
       }
       entries.push({
@@ -1251,6 +1497,8 @@ export const createMobileDataProtectionDeps = (
     readonly drafts: readonly unknown[]
     readonly settings: unknown
     readonly settingsPresent: boolean
+    readonly sessionPrompts: Readonly<Record<string, string>>
+    readonly sessionPromptsPresent: boolean
     readonly appAssets: readonly { key: string; mime: string | null; updatedAt: number | null; bytes: Uint8Array }[]
     readonly memories: readonly unknown[]
   }
@@ -1319,13 +1567,20 @@ export const createMobileDataProtectionDeps = (
     const txId = nextTxId()
 
     const sectionsNeeded =
-      plan.drafts.length > 0 || plan.settingsPresent || plan.appAssets.length > 0 || plan.memories.length > 0
+      plan.drafts.length > 0 ||
+      plan.settingsPresent ||
+      plan.sessionPromptsPresent ||
+      plan.appAssets.length > 0 ||
+      plan.memories.length > 0
     // 备份里有分区数据却没写端口 ⇒ 失败关闭，且此刻还没有动任何字节。
-    if (sectionsNeeded && input.restoreSections === undefined) {
+    if (
+      (sectionsNeeded && input.restoreSections === undefined) ||
+      (plan.sessionPromptsPresent && input.restoreSections?.writeSessionPrompts === undefined)
+    ) {
       return failure(
         'restore-sections',
         'sections-not-wired',
-        '备份包含草稿/设置/素材/记忆，但装配层没有注入 restoreSections 写端口：恢复会少数据，拒绝继续',
+        '备份包含草稿/设置/会话提示词/素材/记忆，但装配层没有注入完整的 restoreSections 写端口：恢复会少数据，拒绝继续',
         rollbackPointIds,
       )
     }
@@ -1469,6 +1724,15 @@ export const createMobileDataProtectionDeps = (
         }
         if (plan.settingsPresent) {
           await writers.writeSettings(plan.settings)
+        }
+        if (plan.sessionPromptsPresent) {
+          if (writers.writeSessionPrompts === undefined) {
+            throw new Error('缺少 restoreSections.writeSessionPrompts 写端口')
+          }
+          await writers.writeSessionPrompts(
+            plan.sessionPrompts,
+            plan.sessions.map((session) => session.id),
+          )
         }
         if (plan.appAssets.length > 0) {
           await writers.writeAppAssets(
@@ -1636,6 +1900,8 @@ export const createMobileDataProtectionDeps = (
     let drafts: readonly unknown[] = []
     let settings: unknown
     let settingsPresent = false
+    let sessionPrompts: Record<string, string> = {}
+    let sessionPromptsPresent = false
     let memories: readonly unknown[] = []
     let appAssets: { key: string; mime: string | null; updatedAt: number | null; bytes: Uint8Array }[] = []
 
@@ -1650,6 +1916,20 @@ export const createMobileDataProtectionDeps = (
       if (parsed !== null && typeof parsed === 'object' && 'settings' in parsed && parsed.settings !== undefined) {
         settings = parsed.settings
         settingsPresent = true
+      }
+    }
+    const sessionPromptsDoc = documents.find((item) => item.id === SNAPSHOT_SESSION_PROMPTS_DOC)
+    if (sessionPromptsDoc !== undefined) {
+      const parsed = parseJsonBody('snapshot-session-prompts', sessionPromptsDoc.body)
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const normalized: Record<string, string> = {}
+        for (const [sessionId, promptText] of Object.entries(parsed as Record<string, unknown>)) {
+          if (typeof promptText === 'string' && promptText !== '') {
+            normalized[sessionId] = promptText
+          }
+        }
+        sessionPrompts = normalized
+        sessionPromptsPresent = true
       }
     }
     const memoriesDoc = documents.find((item) => item.id === SNAPSHOT_MEMORIES_DOC)
@@ -1673,14 +1953,51 @@ export const createMobileDataProtectionDeps = (
 
     return {
       ok: true,
-      plan: { sessions, attachments: planAttachments, drafts, settings, settingsPresent, appAssets, memories },
+      plan: {
+        sessions,
+        attachments: planAttachments,
+        drafts,
+        settings,
+        settingsPresent,
+        sessionPrompts,
+        sessionPromptsPresent,
+        appAssets,
+        memories,
+      },
     }
   }
 
   // ── 目录 / 预览
+  // 同一轮备份操作中 backupNow / status / points 会在数秒内连调多次 catalog.list()：
+  // 复用 8 秒内已验过且元信息指纹（scope + 备份集合 ID 与字节数）未变的校验结果，避免对 150MB 备份连续全盘哈希 5 遍。
+  const CATALOG_VERIFY_CACHE_MS = 8_000
+  let verifiedCatalogCache: {
+    readonly scopeId: string
+    readonly fingerprint: string
+    readonly verifiedAt: number
+    readonly rows: readonly RecoveryPointRow[]
+  } | null = null
+  function invalidateVerifiedCatalogCache(): void {
+    verifiedCatalogCache = null
+  }
+  const catalogFingerprintOf = (sets: readonly { readonly id: string; readonly createdAt: number; readonly bytes: number; readonly complete: boolean }[]): string =>
+    sets.map((s) => `${s.id}:${s.createdAt}:${s.bytes}:${s.complete ? 1 : 0}`).join('|')
 
   const catalog: RecoveryPointCatalog = {
     list: async (): Promise<readonly RecoveryPointRow[]> => {
+      const currentScope = scopeOf()
+      const currentTime = now()
+      if (
+        verifiedCatalogCache !== null &&
+        verifiedCatalogCache.scopeId === currentScope &&
+        currentTime - verifiedCatalogCache.verifiedAt >= 0 &&
+        currentTime - verifiedCatalogCache.verifiedAt < CATALOG_VERIFY_CACHE_MS
+      ) {
+        const quick = await adapter.listBackupSets({ verifyBytes: false }).catch(() => null)
+        if (quick !== null && quick.ok && catalogFingerprintOf(quick.sets) === verifiedCatalogCache.fingerprint) {
+          return verifiedCatalogCache.rows
+        }
+      }
       const listed = await adapter.listBackupSets({ verifyBytes: true })
       if (!listed.ok) {
         throw new Error(listed.detail ?? '无法读取恢复点目录')
@@ -1693,7 +2010,7 @@ export const createMobileDataProtectionDeps = (
         genById.set(set.id, idx + 1)
       })
       const index = await readIndex()
-      return listed.sets.map((set, idx): RecoveryPointRow => {
+      const rows = listed.sets.map((set, idx): RecoveryPointRow => {
         const counted = index.sets[set.id]
         return {
           id: set.id,
@@ -1717,6 +2034,13 @@ export const createMobileDataProtectionDeps = (
           bytes: set.bytes,
         }
       })
+      verifiedCatalogCache = {
+        scopeId: currentScope,
+        fingerprint: catalogFingerprintOf(listed.sets),
+        verifiedAt: now(),
+        rows,
+      }
+      return rows
     },
     preview: async (id: string): Promise<RecoveryPointPreview> => {
       const restored = await adapter.restoreFromSet(id)
@@ -1777,6 +2101,18 @@ export const createMobileDataProtectionDeps = (
   const captureMigrationCheckpoint = async (): Promise<{ readonly checkpointId: string }> => {
     const captured = await captureCurrentSnapshot('migration-checkpoint')
     return { checkpointId: captured.id }
+  }
+
+  const verifyMigrationCheckpoint = async (checkpointId: string): Promise<boolean> => {
+    if (typeof checkpointId !== 'string' || checkpointId.trim() === '') {
+      return false
+    }
+    const listed = await adapter.listBackupSets({ verifyBytes: true, onlyId: checkpointId })
+    if (!listed.ok) {
+      throw new Error(listed.detail ?? '无法读取恢复点目录')
+    }
+    const point = listed.sets.find((row) => row.id === checkpointId)
+    return point !== undefined && point.complete === true
   }
 
   const restore: RestorePort = {
@@ -1876,13 +2212,22 @@ export const createMobileDataProtectionDeps = (
     const failed: { id: string; detail: string }[] = []
     for (const id of ids) {
       try {
-        const read = await adapter.restoreFromSet(id)
-        if (!read.ok) {
-          // 读不出归属（含命中墓碑、认证失败）⇒ 不删：宁可留着，也不误删别人的恢复点
-          failed.push({ id, detail: `归属无法核对（${read.reason}）：${read.detail}` })
-          continue
+        let meta: SnapshotMetaBody | undefined
+        if (typeof adapter.readDocumentFromSet === 'function') {
+          const docRead = await adapter.readDocumentFromSet(id, SNAPSHOT_META_DOC)
+          if (!docRead.ok) {
+            failed.push({ id, detail: `归属无法核对（${docRead.reason}）：${docRead.detail}` })
+            continue
+          }
+          meta = readSnapshotMeta([{ id: SNAPSHOT_META_DOC, body: docRead.body }])
+        } else {
+          const read = await adapter.restoreFromSet(id)
+          if (!read.ok) {
+            failed.push({ id, detail: `归属无法核对（${read.reason}）：${read.detail}` })
+            continue
+          }
+          meta = readSnapshotMeta(read.documents)
         }
-        const meta = readSnapshotMeta(read.documents)
         if (meta === undefined) {
           failed.push({ id, detail: '备份没有 scope 标记：归属不可判定，拒绝回收' })
           continue
@@ -1900,6 +2245,7 @@ export const createMobileDataProtectionDeps = (
       remove: deletable,
       ...(protectIds === undefined ? {} : { protectIds }),
     })
+    invalidateVerifiedCatalogCache()
     for (const id of pruned.removed) {
       await dropIndexEntry(id)
     }
@@ -1928,7 +2274,12 @@ export const createMobileDataProtectionDeps = (
 
   return {
     adapter,
-    buildScheduledSnapshot: async (scopeId, at) => (await buildSnapshot(scopeId, false, at)).backup,
+    buildScheduledSnapshot: async (scopeId, at) => ({
+      documents: [],
+      stream: createStreamingSnapshotSource(scopeId, false, at).stream,
+    }),
+    runExclusive,
+    subscribeProgress,
     encryption,
     prune,
     recoverPending,
@@ -1936,6 +2287,7 @@ export const createMobileDataProtectionDeps = (
     guard,
     immediateGuard,
     captureMigrationCheckpoint,
+    verifyMigrationCheckpoint,
     restore,
     status: {
       now,
@@ -2011,6 +2363,12 @@ export const createUnavailableBackupCrypto = (capability: BackupCryptoCapability
       throw new BackupCryptoError('unavailable', reason)
     },
     decrypt: async () => {
+      throw new BackupCryptoError('unavailable', reason)
+    },
+    openStreamEncryptor: async () => {
+      throw new BackupCryptoError('unavailable', reason)
+    },
+    openStreamDecryptor: async () => {
       throw new BackupCryptoError('unavailable', reason)
     },
   }

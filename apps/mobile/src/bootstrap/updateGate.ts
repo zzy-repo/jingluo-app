@@ -1,6 +1,6 @@
 /** Startup update-gate projection & timeout-bounded manifest fetch with stale-snapshot fail-open fallback. */
 import {
-  decideGate, decideStartupGate, fetchManifestWithTimeout, confirmForcedUpdate, MANIFEST_TIMEOUT_MS, planStartupCheck,
+  decideGate, decideStartupGate, fetchManifestWithTimeout, confirmForcedUpdate, MANIFEST_TIMEOUT_MS, planStartupCheck, releaseUrl,
 } from '../../../../src/features/updates/index.js'
 import type {
   StartupGateInput, GateDecision, ManifestFetchDeps, ManifestFetchOutcome, StartupSnapshot,
@@ -8,7 +8,7 @@ import type {
 import { readOnlyModeForGate, toShellSnapshot } from '../../../../src/features/updates/index.js'
 import type { ShellReadOnlySnapshot, ArtifactVariant, UpdateChannel, UpdateManifestPort } from '../../../../src/features/updates/index.js'
 
-export { fetchManifestWithTimeout, confirmForcedUpdate, MANIFEST_TIMEOUT_MS }
+export { fetchManifestWithTimeout, confirmForcedUpdate, MANIFEST_TIMEOUT_MS, releaseUrl }
 export type { ArtifactVariant, UpdateChannel, UpdateManifestPort, StartupSnapshot, StartupGateInput, GateDecision, ShellReadOnlySnapshot }
 
 export type StartupUpdateGateState = {

@@ -490,3 +490,154 @@ test('问题 4：Modal 与 ModalClassic 背景遮罩禁用抢焦点与浏览器�
     assert.match(src, /outlineWidth:\s*0,\s*outlineStyle:\s*'none'/)
   }
 })
+
+test('第三方与官方网关适配器：识别 INSUFFICIENT_BALANCE / 402 且不回退重复请求，聊天界面额度终态禁重试', async () => {
+  const { createThirdPartyAnthropicGateway, shouldFallbackToChatCompletions } = await loadTsModule(
+    'apps/mobile/src/shell/adapters/thirdPartyGateway.ts',
+  )
+  const officialQuota = createDeepSeekOfficialGateway({
+    baseUrl: 'https://api.deepseek.com',
+    thinking: false,
+    search: false,
+    fetchImpl: async () => ({
+      ok: false,
+      status: 403,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      body: null,
+      text: async () => JSON.stringify({ code: 'INSUFFICIENT_BALANCE', message: 'Access denied' }),
+    }),
+  })
+  const officialRes = await officialQuota.sendStatelessRound({ model: 'deepseek-chat', input: [{ role: 'user', content: 'hi' }] })
+  assert.equal(officialRes.status, 'error')
+  assert.equal(officialRes.attempts[0].error.upstreamCode, 'insufficient_quota')
+
+  const tpQuota = createThirdPartyAnthropicGateway({
+    baseUrl: 'https://relay.example.test',
+    thinking: false,
+    platform: 'android',
+    fetchImpl: async () => ({
+      ok: false,
+      status: 403,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      body: null,
+      text: async () => JSON.stringify({ error: { type: 'insufficient_quota', message: 'Quota exceeded' } }),
+    }),
+  })
+  const tpRes = await tpQuota.sendStatelessRound({ model: 'claude-sonnet-4-5', input: [{ role: 'user', content: 'hi' }] })
+  assert.equal(tpRes.status, 'error')
+  assert.equal(tpRes.attempts[0].error.upstreamCode, 'insufficient_quota')
+  assert.equal(shouldFallbackToChatCompletions(tpRes, false, false), false)
+
+  for (const rel of [
+    'apps/mobile/src/presentation/chat/ChatWorkbench.tsx',
+    'apps/mobile/src/presentation/chat/ChatWorkbenchClassic.tsx',
+  ]) {
+    const src = fs.readFileSync(path.join(ROOT, rel), 'utf8')
+    assert.match(src, /errorCard\?\.tier === 'insufficientBalance' \? false : \(failedError\?\.retryable \?\? false\)/)
+  }
+})
+
+test('第三方与官方网关非额度异常映射：200 HTML 识别、/v1/responses HTML 回退与终态禁回退', async () => {
+  const { shouldFallbackToChatCompletions } = await loadTsModule(
+    'apps/mobile/src/shell/adapters/thirdPartyGateway.ts',
+  )
+
+  const officialHtml = createDeepSeekOfficialGateway({
+    baseUrl: 'https://api.deepseek.com',
+    thinking: false,
+    search: false,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'text/html; charset=utf-8' }),
+      body: null,
+      text: async () => '<html><body>Gateway Maintenance</body></html>',
+    }),
+  })
+  const officialHtmlRes = await officialHtml.sendStatelessRound({ model: 'deepseek-chat', input: [{ role: 'user', content: 'hi' }] })
+  assert.equal(officialHtmlRes.status, 'error')
+  assert.equal(officialHtmlRes.attempts[0].error.code, 'upstream_returned_html')
+  assert.match(officialHtmlRes.attempts[0].error.detail ?? '', /Gateway Maintenance/)
+
+  const encoder = new TextEncoder()
+  const officialSseFilter = createDeepSeekOfficialGateway({
+    baseUrl: 'https://api.deepseek.com',
+    thinking: false,
+    search: false,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'text/event-stream' }),
+      text: async () => '',
+      body: new ReadableStream({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              `event: error\ndata: ${JSON.stringify({ error: { type: 'content_filter', message: 'Content safety triggered' } })}\n\n`,
+            ),
+          )
+          controller.close()
+        },
+      }),
+    }),
+  })
+  const officialSseRes = await officialSseFilter.sendStatelessRound({ model: 'deepseek-chat', input: [{ role: 'user', content: 'hi' }] })
+  assert.equal(officialSseRes.attempts[0].error.upstreamCode, 'content_filter')
+
+  for (const [status, payload, expected] of [
+    [403, { code: 'API_KEY_DISABLED', message: 'disabled' }, 'invalid_api_key'],
+    [400, { error: { code: 'content_filter', message: 'unsafe' } }, 'content_filter'],
+    [400, { error: { code: 'context_length_exceeded', message: 'too long' } }, 'context_length_exceeded'],
+  ]) {
+    const gw = createThirdPartyAnthropicGateway({
+      baseUrl: 'https://relay.example.test',
+      thinking: false,
+      platform: 'android',
+      fetchImpl: async () => ({
+        ok: false,
+        status,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        body: null,
+        text: async () => JSON.stringify(payload),
+      }),
+    })
+    const res = await gw.sendStatelessRound({ model: 'claude-sonnet-4-5', input: [{ role: 'user', content: 'hi' }] })
+    assert.equal(res.attempts[0].error.upstreamCode, expected)
+    assert.equal(shouldFallbackToChatCompletions(res, false, false), false, expected)
+  }
+
+  let chatCalled = false
+  const htmlFallbackGateway = createThirdPartyOpenAIGateway({
+    baseUrl: 'https://relay.example.test',
+    primaryGateway: {
+      async sendStatelessRound() {
+        return {
+          status: 'error',
+          mode: 'full',
+          reason: 'disabled',
+          text: '',
+          committed: false,
+          attempts: [{ attempt: 1, endpoint: 'https://relay.example.test/v1/responses', status: 200, error: { code: 'upstream_returned_html', message: '网页' } }],
+        }
+      },
+    },
+    chatCompletionsGateway: createOpenAIChatCompletionsGateway({
+      baseUrl: 'https://relay.example.test',
+      platform: 'android',
+      fetchImpl: async () => {
+        chatCalled = true
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'text/html' }),
+          body: null,
+          text: async () => '<html><body>SPA Fallback</body></html>',
+        }
+      },
+    }),
+  })
+  const fallbackRes = await htmlFallbackGateway.sendStatelessRound({ model: 'gpt-4o', input: [{ role: 'user', content: 'hi' }] })
+  assert.equal(chatCalled, true)
+  assert.equal(fallbackRes.attempts.at(-1).error.code, 'upstream_returned_html')
+  assert.match(fallbackRes.attempts.at(-1).error.detail ?? '', /SPA Fallback/)
+})

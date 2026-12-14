@@ -136,8 +136,12 @@ const readPreview = async (body: ReadableStream<Uint8Array>, limit: number): Pro
       if (done) {
         break
       }
-      parts.push(value)
-      total += value.length
+      if (value === undefined) {
+        continue
+      }
+      const chunk = value instanceof Uint8Array ? value : new Uint8Array(value as ArrayBufferLike)
+      parts.push(chunk)
+      total += chunk.length
     }
   } catch {
     // 预览读不到不影响主错误

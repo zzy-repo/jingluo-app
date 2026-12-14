@@ -151,16 +151,6 @@ export type AttachmentPlanComposition = {
   readonly fileDetails: readonly { readonly name: string; readonly chars: number }[]
 }
 
-const isUsableDocumentCasHit = (
-  casHit: ReturnType<typeof lookupUploadedAttachmentCas>,
-  casMinChars: number,
-): casHit is NonNullable<ReturnType<typeof lookupUploadedAttachmentCas>> =>
-  casHit !== undefined &&
-  casHit.kind === 'document' &&
-  casHit.size >= casMinChars &&
-  typeof casHit.casRef === 'string' &&
-  casHit.casRef.trim() !== ''
-
 export const composeUserTextWithAttachmentPlan = async (
   input: ComposeInput,
 ): Promise<AttachmentPlanComposition> => {
@@ -177,30 +167,12 @@ export const composeUserTextWithAttachmentPlan = async (
   if (files.length === 0 || input.content.startsWith(LEGACY_ATTACHMENT_PREFIX)) {
     return { composedText: input.content, contextText: '', plan: emptyPlan, usedTokens: 0, totalParsedChars: 0, fileDetails: [] }
   }
-  const casMinChars = input.casLargeMinChars ?? DEFAULT_CAS_DOCUMENT_MIN_CHARS
   const attachments: ContextAttachment[] = []
   const fileDetails: { readonly name: string; readonly chars: number }[] = []
   let totalParsedChars = 0
   for (const file of files) {
     if (isOutboundImage(file)) continue
     const sha256 = shaOfAttachmentId(file.id)
-    if (input.reuseCas === true && input.accountScope !== undefined && input.accountScope.trim() !== '' && sha256 !== '') {
-      const casHit = lookupUploadedAttachmentCas(input.accountScope, sha256, input.casCache)
-      if (isUsableDocumentCasHit(casHit, casMinChars)) {
-        input.onCasReused?.({ attachmentId: file.id, name: file.name, sha256: casHit.sha256 })
-        const summaryText = `[CAS复用摘要 sha256:${casHit.sha256} size:${casHit.size}]`
-        attachments.push({
-          attachmentId: file.id,
-          name: file.name,
-          status: 'parsed',
-          text: summaryText,
-          sha256: casHit.sha256,
-        })
-        fileDetails.push({ name: file.name, chars: summaryText.length })
-        totalParsedChars += summaryText.length
-        continue
-      }
-    }
     let text: string | undefined
     let reason = 'no-reader'
     if (input.reader !== undefined) {
@@ -291,11 +263,34 @@ type LoadedDoc = {
   readonly text: string
 }
 
+/** 会话内已折叠历史附件消息单调锚点（LRU 上限 64 会话）：一旦早期轮次附件被折叠，后续纯文本追问不再反复展开，保护上游 KV Prefix Cache。 */
+const foldedHistoryIdsBySession = new Map<string, Set<string>>()
+const MAX_FOLD_ANCHOR_SESSIONS = 64
+
+const getSessionFoldedSet = (sessionKey: string | null): Set<string> | null => {
+  if (sessionKey === null || sessionKey === '') return null
+  let set = foldedHistoryIdsBySession.get(sessionKey)
+  if (set !== undefined) {
+    foldedHistoryIdsBySession.delete(sessionKey)
+    foldedHistoryIdsBySession.set(sessionKey, set)
+    return set
+  }
+  set = new Set<string>()
+  while (foldedHistoryIdsBySession.size >= MAX_FOLD_ANCHOR_SESSIONS) {
+    const oldest = foldedHistoryIdsBySession.keys().next().value
+    if (oldest === undefined) break
+    foldedHistoryIdsBySession.delete(oldest)
+  }
+  foldedHistoryIdsBySession.set(sessionKey, set)
+  return set
+}
+
 /**
  * 多轮会话「近优远汰（Recency-first）」附件正文编排：
  * 1. 先全额满足当前最新 `question`（优先保障最新上传的文档不因历史累计超限被裁空）；
  * 2. 将 `sessionBudgetTokens` 剩余预算从最近一轮历史倒序分给更早轮次；
- * 3. 超出历史剩余预算的更早轮次文档折叠为显式摘要，保留用户的原始提问文本。
+ * 3. 超出历史剩余预算的更早轮次文档折叠为显式摘要，保留用户的原始提问文本；
+ * 4. 传入 `sessionId` 时启用单调折叠锚点，避免后续未带新附件的追问将已折叠早期文档重新展开打废 Prefix Cache。
  */
 export const composeRecencyAttachmentTexts = async (input: {
   readonly history: readonly {
@@ -309,6 +304,7 @@ export const composeRecencyAttachmentTexts = async (input: {
     readonly files?: ComposeInput['files']
   }
   readonly reader: AttachmentTextReader | undefined
+  readonly sessionId?: string | null
   readonly budgetTokens?: number
   readonly sessionBudgetTokens?: number
   readonly onMissing?: ComposeInput['onMissing']
@@ -324,20 +320,11 @@ export const composeRecencyAttachmentTexts = async (input: {
 }> => {
   const perTurnBudget = Math.max(0, Math.floor(input.budgetTokens ?? DEFAULT_ATTACHMENT_TOKEN_BUDGET))
   const sessionBudget = Math.max(perTurnBudget, Math.floor(input.sessionBudgetTokens ?? DEFAULT_SESSION_ATTACHMENT_TOKEN_BUDGET))
-  const casMinChars = input.casLargeMinChars ?? DEFAULT_CAS_DOCUMENT_MIN_CHARS
   const readCache = new Map<string, Promise<string | { readonly errorReason: string }>>()
 
   const readFileText = (
     file: NonNullable<ComposeInput['files']>[number],
   ): Promise<string | { readonly errorReason: string }> => {
-    const sha256 = shaOfAttachmentId(file.id)
-    if (input.reuseCas === true && input.accountScope !== undefined && input.accountScope.trim() !== '' && sha256 !== '') {
-      const casHit = lookupUploadedAttachmentCas(input.accountScope, sha256, input.casCache)
-      if (isUsableDocumentCasHit(casHit, casMinChars)) {
-        input.onCasReused?.({ attachmentId: file.id, name: file.name, sha256: casHit.sha256 })
-        return Promise.resolve(`[CAS复用摘要 sha256:${casHit.sha256} size:${casHit.size}]`)
-      }
-    }
     if (input.reader === undefined) {
       return Promise.resolve({ errorReason: 'no-reader' })
     }
@@ -435,7 +422,12 @@ export const composeRecencyAttachmentTexts = async (input: {
     }
   }
 
-  // 2) 剩余预算从最近一轮历史倒序分配；超限的更早历史附件折叠为显式摘要
+  // 2) 剩余预算从最近一轮历史倒序分配；超限或命中会话单调折叠锚点的更早历史附件折叠为显式摘要
+  const foldAnchorKey =
+    typeof input.sessionId === 'string' && input.sessionId.trim() !== '' && input.history.length > 0
+      ? `${input.accountScope ?? ''}:${input.sessionId.trim()}:${input.history[0]?.id ?? ''}`
+      : null
+  const anchoredFoldedIds = getSessionFoldedSet(foldAnchorKey)
   let remainingHistoryTokens = Math.max(0, sessionBudget - questionPlan.usedTokens)
   const historyUserTexts = new Map<string, string>()
   for (let i = input.history.length - 1; i >= 0; i -= 1) {
@@ -447,7 +439,8 @@ export const composeRecencyAttachmentTexts = async (input: {
       historyUserTexts.set(msg.id, content)
       continue
     }
-    if (remainingHistoryTokens <= 0) {
+    if (remainingHistoryTokens <= 0 || anchoredFoldedIds?.has(msg.id) === true) {
+      anchoredFoldedIds?.add(msg.id)
       historyUserTexts.set(
         msg.id,
         formatFoldedHistoryAttachmentNotice(

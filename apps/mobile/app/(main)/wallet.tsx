@@ -30,6 +30,8 @@ import { runWalletPendingRedeemReconcile } from '../../src/presentation/wallet/w
 import { Modal, useTokens } from '@jingluo/ui-native'
 import { useRouter } from 'expo-router'
 import { FeedbackSheet } from '../../src/presentation/settings/FeedbackSheet.js'
+import { ForcedUpdateSessionBanner } from '../../src/presentation/chat/ForcedUpdatePrompt.js'
+import { requestForcedUpdatePrompt } from '../../src/shell/forcedUpdatePrompt.js'
 import { useShellRuntime } from '../../src/shell/providers.js'
 import { isTranslationKey, translateUntrusted } from '../../../../src/i18n/index.js'
 import { useSettings } from '../../../../src/services/settings.js'
@@ -65,6 +67,14 @@ const formatTimestamp = (ms: number | null): string => {
   )}:${pad2(date.getMinutes())}`
 }
 
+const useOptionalForcedUpdate = (): boolean => {
+  try {
+    return useShellRuntime().updateGate.forced
+  } catch {
+    return false
+  }
+}
+
 const useOptionalWalletContainer = (): WalletContainerLike | null => {
   try {
     const runtime = useShellRuntime()
@@ -88,6 +98,7 @@ export default function WalletRoute(props: WalletRouteProps = {}): ReactNode {
   const t = useWalletT()
   const tokens = useTokens()
   const container = useOptionalWalletContainer()
+  const forcedUpdate = useOptionalForcedUpdate()
   // 登录态：余额 `—` 要能区分「未登录」与「服务没接通」，这件事的权威在账号服务快照里。
   // 除此之外本页不从容器自取任何服务（余额/订单/兑换都走下面的 `createWalletRuntimeDeps`）。
   const subscribeAccount = useCallback((listener: () => void) => subscribeWalletAccount(container, listener), [container])
@@ -99,7 +110,15 @@ export default function WalletRoute(props: WalletRouteProps = {}): ReactNode {
     [container, props.deps],
   )
 
-  const [state, dispatch] = useReducer(reduceWallet, undefined, () => createWalletState())
+  const [state, dispatch] = useReducer(reduceWallet, undefined, () => {
+    const initial = deps.readInitialBalance?.()
+    return initial === null || initial === undefined
+      ? createWalletState()
+      : createWalletState({
+          balanceUsd: initial.balanceUsd,
+          balanceUpdatedAtMs: initial.balanceUpdatedAtMs,
+        })
+  })
   const view = walletScreenView(state, formatTimestamp)
   const redeemWired = isRedeemWired(deps)
 
@@ -243,13 +262,18 @@ export default function WalletRoute(props: WalletRouteProps = {}): ReactNode {
     }
   }, [deps])
 
-  // 挂载：只拉余额、订单与 /api/v1/usage 对话扣费明细，绝不触发自动兑换
+  // 挂载：余额优先抢先显示，并与订单、/api/v1/usage 对话扣费明细并发拉取，绝不触发自动兑换
   useEffect(() => {
     let cancelled = false
+    const safeDispatch: typeof dispatch = (event) => {
+      if (!cancelled) {
+        dispatch(event)
+      }
+    }
     setHistoryLoading(true)
     setHistoryErrorKey(null)
     setHistoryErrorDiag(null)
-    void runWalletStartup(dispatch, deps).then((outcome) => {
+    void runWalletStartup(safeDispatch, deps).then((outcome) => {
       if (cancelled) {
         return
       }
@@ -388,6 +412,11 @@ export default function WalletRoute(props: WalletRouteProps = {}): ReactNode {
     if (openingPay) {
       return
     }
+    if (forcedUpdate) {
+      setPayNotice('需要更新到最新版本后才能充值或购买')
+      requestForcedUpdatePrompt()
+      return
+    }
     if (readSignedIn() === false) {
       setPayNotice(null)
       setLoginGate(true)
@@ -418,12 +447,17 @@ export default function WalletRoute(props: WalletRouteProps = {}): ReactNode {
     } finally {
       setOpeningPay(false)
     }
-  }, [cancelActivePayReturnBackoff, deps, openingPay, readSignedIn, state.orders, t])
+  }, [cancelActivePayReturnBackoff, deps, forcedUpdate, openingPay, readSignedIn, state.orders, t])
 
   const onGoRedeem = useCallback(
     async (cardNo: string): Promise<boolean> => {
       const card = cardNo.trim()
       if (redeeming) {
+        return false
+      }
+      if (forcedUpdate) {
+        setPayNotice('需要更新到最新版本后才能兑换或支付')
+        requestForcedUpdatePrompt()
         return false
       }
       if (card === '') {
@@ -497,7 +531,7 @@ export default function WalletRoute(props: WalletRouteProps = {}): ReactNode {
         setRedeeming(false)
       }
     },
-    [deps, redeeming, refreshAll, t],
+    [deps, forcedUpdate, redeeming, refreshAll, t],
   )
 
   const onCopyCardOrder = useCallback(
@@ -514,6 +548,18 @@ export default function WalletRoute(props: WalletRouteProps = {}): ReactNode {
   return (
     <View style={styles.root}>
       <WalletScreen
+        headerNotice={
+          forcedUpdate ? (
+            <ForcedUpdateSessionBanner
+              state={{
+                title: '当前版本需更新后继续操作',
+                subtitle: '请升级至最新版本后再购买或兑换',
+                actionLabel: '立即更新',
+                onPressUpdate: requestForcedUpdatePrompt,
+              }}
+            />
+          ) : null
+        }
         view={view}
         redeemWired={redeemWired}
         redeemBusy={redeeming}

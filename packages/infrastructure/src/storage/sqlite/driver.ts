@@ -186,6 +186,8 @@ export type RunInTransactionOptions = {
   readonly now?: () => number
   /** OFF 时额外出一次回调（接线层可拿来上报）；观测表无论如何都会记。 */
   readonly onForeignKeysOff?: (observation: SqliteForeignKeysOffObservation) => void
+  /** 可选写队列调度优先级（后台导入传 `'background'` 以避免阻塞前台 `'urgent'` 写入）。 */
+  readonly priority?: WritePriority
 }
 
 /**
@@ -215,4 +217,4 @@ export const runInTransaction = async <T>(
       options.onForeignKeysOff?.(observation)
     }
     return work(scope, foreignKeys)
-  })
+  }, options.priority === undefined ? undefined : { priority: options.priority })

@@ -19,6 +19,7 @@ import {
   createRevisionStore,
   type RevisionStore,
   type SqliteDriverPort,
+  type SqliteTransactionScope,
 } from '@jingluo/infrastructure/storage/sqlite'
 import type {
   Checksum,
@@ -73,7 +74,11 @@ import {
   type NativeAesGcmHost,
 } from '@jingluo/infrastructure/crypto/native'
 import { createContentAddressedStore } from '@jingluo/infrastructure/filesystem/content-store'
-import { DEFAULT_BACKUP_DIR } from '@jingluo/infrastructure/backup/private-dir'
+import {
+  DEFAULT_BACKUP_DIR,
+  type AtomicRenamePort,
+  type NativeBackupArchivePort,
+} from '@jingluo/infrastructure/backup/private-dir'
 import {
   assembleMobilePorts,
   createPortRegistry,
@@ -93,8 +98,22 @@ import {
   type ModelSourceFacts,
   type ModelSourceSelection,
 } from './managedKeyPolicy.js'
-import { ResponsesContinuationSdk, ResponsesGateway } from '../../../../../src/services/api/responses/index.js'
-import { createRecordedUsageRegistry, fetchRecordedUsage, normalizeUsageCurrency, type RecordedUsageLookup } from './recordedUsage.js'
+import {
+  DEFAULT_CONTINUATION_MAX_AGE_MS,
+  ResponsesContinuationSdk,
+  ResponsesGateway,
+  type ContinuationKey,
+  type ContinuationPoint,
+} from '../../../../../src/services/api/responses/index.js'
+import {
+  createPersistedRecordedUsageStore,
+  createRecordedUsageRegistry,
+  fetchRecordedUsage,
+  normalizeUsageCurrency,
+  type PersistedRecordedUsageRecord,
+  type RecordedUsage,
+  type RecordedUsageLookup,
+} from './recordedUsage.js'
 import { createDeepSeekOfficialGateway } from './deepseekOfficialGateway.js'
 import {
   createOpenAIChatCompletionsGateway,
@@ -105,14 +124,19 @@ import { createResponsesFetch } from './responsesFetch.js'
 import { createTestGatewayProtocol, readTestGatewayProfile } from './testGatewayProtocol.js'
 import { logStreamCadence } from '../../infrastructure/streamCadence.js'
 import { createResponsesRoundPayload } from './responsesRoundRequest.js'
-import type { RoundCompletionUsageContext } from './responsesTransport.js'
+import { getPrepareControls, type RoundCompletionUsageContext } from './responsesTransport.js'
 import {
+  casPartitionScope,
   compressGzipPayload,
-  LOCAL_RESPONSES_IMAGE_ID,
+  computeCasExpiresAt,
+  createPersistedAttachmentCasCache,
   registerUploadedAttachmentCas,
+  rememberCasSourcePayload,
   supportsResponsesImages,
+  wrapFetchWithCasMissRecovery,
+  type PersistedAttachmentCasCache,
+  type UploadAttachmentCasResult,
 } from './responsesImages.js'
-import { isOutboundImage } from './responsesOutbound.js'
 import { createDefaultChatBackgroundPort, type DefaultBackgroundMedia } from './defaultChatBackground.js'
 import {
   createSqliteSessionBackgroundImageBackend,
@@ -132,6 +156,7 @@ import {
 import { createMobileAttachmentDeps, type MobileAttachmentDepsInput } from './attachmentDeps.js'
 import { createMobileTitleGenerator } from './autoTitleDeps.js'
 import {
+  DEFAULT_CHAT_MODEL,
   createCompactionAnchorTable,
   createCompactionRoundTable,
   createProductionChatDeps,
@@ -149,7 +174,13 @@ import {
   type CompactionMemoryBridge,
 } from './compactionMemoryBridge.js'
 import { swapDerivedScope } from '../accountScopeGuard.js'
-import { chatRequestPreferences, sessionPromptSpec } from './chatRequestPreferences.js'
+import {
+  SESSION_PROMPT_KEY_PREFIX,
+  SESSION_PROMPT_KEY_RANGE_END,
+  chatRequestPreferences,
+  notifySessionPromptsChanged,
+  sessionPromptSpec,
+} from './chatRequestPreferences.js'
 import {
   DEFAULT_RESTORE_STAGING_DIR,
   createMobileBackupCrypto,
@@ -171,6 +202,7 @@ import {
   createAppendImportTransaction,
   createAtomicHistoryImport,
   createMobileHistoryDeps,
+  createSqlSessionPromptStore,
   settlePendingImport as settlePendingImportAtBoot,
   type ImportSettlement,
 } from './historyDeps.js'
@@ -184,7 +216,14 @@ import {
 import { assembleFeedbackSnapshot } from './feedbackSnapshot.js'
 import { createMobileMemoryDeps } from './memoryDeps.js'
 import { createMobileMessagesDeps } from './messagesDeps.js'
-import { createManagedModelDirectory, createMobileModelsDeps, type NetworkPort, type ReadManagedModelDirectory } from './modelsDeps.js'
+import {
+  createManagedModelDirectory,
+  createMobileModelsDeps,
+  createModelPricingDirectory,
+  type NetworkPort,
+  type ReadManagedModelDirectory,
+  type ReadModelPricingDirectory,
+} from './modelsDeps.js'
 import { createMobilePurchasesBundle } from './purchasesDeps.js'
 import { createSqlBillingStorage } from './sqlBillingStorage.js'
 import { createMobileSessionStore } from './sessionStore.js'
@@ -227,6 +266,7 @@ import {
 } from '@jingluo/core/data-protection'
 import {
   createOperationLog,
+  isOperationLogRecoverableError,
   type OperationLog,
   type OperationLogStore,
 } from '@jingluo/infrastructure/storage/outbox/operationLogJournal'
@@ -464,6 +504,23 @@ export const createDefaultSqliteSlotPorts = (
   const readWitness = async (): Promise<StorageWitness> => {
     const raw = await settingsStore.read(MIGRATION_WITNESS_KEY)
     if (raw === null || raw.trim() === '') {
+      try {
+        const tbl = await driver.prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'legacy_backup_recovery_v1'",
+        )
+        if ((await tbl.get([])) !== undefined) {
+          const recStmt = await driver.prepare(
+            'SELECT captured_at FROM legacy_backup_recovery_v1 WHERE singleton = 1',
+          )
+          const rec = await recStmt.get([])
+          const capturedAt = Number(rec?.captured_at ?? 0)
+          if (Number.isSafeInteger(capturedAt) && capturedAt > 0) {
+            return { committedAt: String(capturedAt), migratedFrom: '12', hasData: true }
+          }
+        }
+      } catch {
+        // Ignore absence or transient probe errors on non-backup DBs.
+      }
       return { committedAt: '', hasData: false }
     }
     try {
@@ -748,17 +805,25 @@ export const legacyProbeReason = (state: LegacyProbeState): string | null =>
  * 签名保持异步（现有调用方 `HashFn` / `Checksum` / `chatAttachmentParser` 都按 Promise 用），
  * 纯 TS 分支是同步算完直接返回。
  */
+const FALLBACK_HEX_TABLE = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'))
+
 export const fallbackSha256Hex = async (bytes: Uint8Array): Promise<string> => {
-  // 若已激活宿主原生 JSI/BoringSSL SHA-256，直接同步计算并免去 20MB 缓冲区多余拷贝（P2）。
   const subtle = globalThis.crypto?.subtle
   if (subtle !== undefined) {
-    const own = new Uint8Array(bytes.byteLength)
-    own.set(bytes)
+    // 普通 ArrayBuffer 视图直接零拷贝送入 WebCrypto C++ 层，省去最高 20MB 的额外缓冲区复制
+    const view =
+      bytes.buffer instanceof ArrayBuffer
+        ? (bytes as Uint8Array<ArrayBuffer>)
+        : (() => {
+            const own = new Uint8Array(bytes.byteLength)
+            own.set(bytes)
+            return own
+          })()
     try {
-      const digest = await subtle.digest('SHA-256', own)
+      const digest = new Uint8Array(await subtle.digest('SHA-256', view))
       let hex = ''
-      for (const byte of new Uint8Array(digest)) {
-        hex += byte.toString(16).padStart(2, '0')
+      for (let i = 0; i < digest.byteLength; i += 1) {
+        hex += FALLBACK_HEX_TABLE[digest[i]!]
       }
       return hex
     } catch {
@@ -1158,8 +1223,12 @@ export const loadOrCreateBackupKeyRef = (secureStore: SecureStorePort): Promise<
  * 也不会出现「装配时把游客 scope 冻结进目录名」这种和内容寻址仓同源的缺陷。
  */
 export type ScopedBackupFiles = {
-  /** 交给备份适配器的文件视图：读/写/存在/删除/列举都按当前 scope 分区。 */
+  /** 交给备份适配器的文件视图：读/写/存在/删除/列举/流式读写都按当前 scope 分区。 */
   readonly files: FilePort
+  /** 若底层端口支持原生原子改名（`renameAtomic`），提供按 scope 映射的零拷贝原子改名端口。 */
+  readonly rename?: AtomicRenamePort
+  /** 若宿主注入了原生流式备份引擎，提供按当前 scope 映射逻辑路径的原生归档视图。 */
+  readonly nativeArchive?: NativeBackupArchivePort
   /** 旧的平铺备份根（= 适配器的 `dir`）。 */
   readonly legacyDir: string
   /** 某个 scope 的分区目录（`<dir>/<scopeKey>`）。 */
@@ -1173,6 +1242,7 @@ export const createScopedBackupFiles = (deps: {
   /** 备份根目录，缺省 {@link DEFAULT_BACKUP_DIR}（与适配器缺省一致）。 */
   readonly dir?: string
   readonly readScopeId: () => string
+  readonly nativeArchive?: NativeBackupArchivePort
 }): ScopedBackupFiles => {
   const legacyDir = deps.dir ?? DEFAULT_BACKUP_DIR
   const prefix = `${legacyDir}/`
@@ -1182,25 +1252,47 @@ export const createScopedBackupFiles = (deps: {
   const insideBackupDir = (path: string): string | null =>
     path.startsWith(prefix) ? path.slice(prefix.length) : null
   const scopedPathOf = (rest: string): string => `${currentScopedDir()}/${rest}`
+  const resolveReadPath = async (path: string): Promise<string> => {
+    const rest = insideBackupDir(path)
+    if (rest === null) return path
+    const scoped = scopedPathOf(rest)
+    if (await deps.files.exists(scoped)) return scoped
+    return path
+  }
+  const resolveWritePath = (path: string): string => {
+    const rest = insideBackupDir(path)
+    return rest === null ? path : scopedPathOf(rest)
+  }
+
+  const underlyingOpenNewWriter = deps.files.openNewWriter
+  const underlyingOpenReader = deps.files.openReader
+  const underlyingHashFile = deps.files.hashFile
+  const maybeDurable = deps.files as Partial<DurableFilePort>
+  const underlyingRenameAtomic = typeof maybeDurable.renameAtomic === 'function' ? maybeDurable.renameAtomic.bind(deps.files) : undefined
 
   const files: FilePort = {
     async readBytes(path) {
-      const rest = insideBackupDir(path)
-      if (rest === null) {
-        return deps.files.readBytes(path)
-      }
-      const scoped = scopedPathOf(rest)
-      if (await deps.files.exists(scoped)) {
-        return deps.files.readBytes(scoped)
-      }
-      // 回落旧的平铺路径（升级前写下的备份）。找不到就按原路径抛 not_found，不吞、不编。
-      return deps.files.readBytes(path)
+      return deps.files.readBytes(await resolveReadPath(path))
     },
+    ...(typeof underlyingOpenReader === 'function'
+      ? {
+          openReader: async (path: string) => underlyingOpenReader.call(deps.files, await resolveReadPath(path)),
+        }
+      : {}),
+    ...(typeof underlyingHashFile === 'function'
+      ? {
+          hashFile: async (path: string) => underlyingHashFile.call(deps.files, await resolveReadPath(path)),
+        }
+      : {}),
     async writeBytes(path, bytes) {
-      const rest = insideBackupDir(path)
       // 写路径**只**写新分区：回头再写旧平铺目录就等于这份隔离没做。
-      await deps.files.writeBytes(rest === null ? path : scopedPathOf(rest), bytes)
+      await deps.files.writeBytes(resolveWritePath(path), bytes)
     },
+    ...(typeof underlyingOpenNewWriter === 'function'
+      ? {
+          openNewWriter: (path: string) => underlyingOpenNewWriter.call(deps.files, resolveWritePath(path)),
+        }
+      : {}),
     async exists(path) {
       const rest = insideBackupDir(path)
       if (rest === null) {
@@ -1247,7 +1339,47 @@ export const createScopedBackupFiles = (deps: {
       return [...out].sort()
     },
   }
-  return { files, legacyDir, scopedDirOf, currentScopedDir }
+  const rename: AtomicRenamePort | undefined =
+    underlyingRenameAtomic === undefined
+      ? undefined
+      : {
+          rename: async (from: string, to: string) => {
+            await underlyingRenameAtomic(resolveWritePath(from), resolveWritePath(to))
+          },
+        }
+  const baseNativeArchive = deps.nativeArchive
+  const nativeArchive: NativeBackupArchivePort | undefined =
+    baseNativeArchive === undefined
+      ? undefined
+      : {
+          openWriter: (logicalPath, keySpec) =>
+            baseNativeArchive.openWriter(resolveWritePath(logicalPath), keySpec),
+          addTextEntry: (handle, entryName, text, storeOnly) =>
+            baseNativeArchive.addTextEntry(handle, entryName, text, storeOnly),
+          addBinaryEntry: (handle, entryName, bytes, storeOnly) =>
+            baseNativeArchive.addBinaryEntry(handle, entryName, bytes, storeOnly),
+          finalizeWriter: (handle) => baseNativeArchive.finalizeWriter(handle),
+          discardWriter: (handle) => baseNativeArchive.discardWriter(handle),
+          verifyArchive: async (input) =>
+            baseNativeArchive.verifyArchive({
+              ...input,
+              logicalPath: await resolveReadPath(input.logicalPath),
+            }),
+          ...(typeof baseNativeArchive.hashFile === 'function'
+            ? {
+                hashFile: async (logicalPath: string) =>
+                  baseNativeArchive.hashFile!(await resolveReadPath(logicalPath)),
+              }
+            : {}),
+        }
+  return {
+    files,
+    ...(rename === undefined ? {} : { rename }),
+    ...(nativeArchive === undefined ? {} : { nativeArchive }),
+    legacyDir,
+    scopedDirOf,
+    currentScopedDir,
+  }
 }
 
 /** 恢复点目录端口（`FeaturePorts['dataProtection']['catalog']`）。 */
@@ -1413,6 +1545,8 @@ export type FullMobileHostInput = {
    * 之前逐字相同）。两条路都**失败关闭**：缺方法 / 自检不过 ⇒ 装配拒绝，绝不降级明文。
    */
   readonly backupCryptoHost?: NativeAesGcmHost | null
+  /** 可选原生流式备份引擎（仅默认沙盒根路径下由 Android 原生模块注入，卸载压缩/加密/校验到 Dispatchers.IO）。 */
+  readonly nativeBackupArchive?: NativeBackupArchivePort
   /**
    * 装配层选好的加密端口（`assembleFullMobileEnvironment` 内部注入；直接调
    * `assembleFullFeaturePorts` 时不传 = WebCrypto）。存在是为了让「启动闸门自检的引擎」与
@@ -1473,6 +1607,8 @@ export type FullMobileHostInput = {
    * 不注入 = 不记录；**不记录不等于没发生**（这些动作本身照跑）。
    */
   readonly onWireEvent?: WireEventSink
+  /** 启动期文件对象迁出（BLOB → CAS）进度回调：仅在确有待迁行时回报，零待迁行时不触发。 */
+  readonly onBootFileObjectsProgress?: (progress: { readonly processedItems: number; readonly totalItems: number }) => void
   /** 调度器定时器端口（用例注入假时钟；生产缺省 `setInterval`）。 */
   readonly schedulerTimer?: SchedulerTimerPort
 }
@@ -1528,8 +1664,13 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
   readonly snapshot: SnapshotPort
   /** 当前生效的模型端点（来源 / 协议 / 鉴权 / Key / 模型名）：聊天与自动标题共用同一份 */
   readonly readResponsesImageCapability: () => Promise<boolean>
+  readonly preuploadResponsesImageCas: (draft: {
+    readonly sha256: string
+    readonly mimeType: string
+    readonly bytes: Uint8Array
+  }) => Promise<void>
   readonly isChatCompletionsPreferred: (targetBase: string) => Promise<boolean>
-  readonly resolveModelEndpoint: () => Promise<{
+  readonly resolveModelEndpoint: (includeModelDetails?: boolean) => Promise<{
     /** 渠道 id（`models.selection.sourceId`）：续接身份 + 实验 allowlist 的唯一可靠来源 */
     readonly id?: string
     readonly baseUrl: string
@@ -1538,12 +1679,19 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
     readonly apiKey: string | null
     readonly model?: string
     readonly vision?: boolean
+    readonly managed?: boolean
+    readonly reasoningControl?: {
+      readonly control?: string
+      readonly supportsDisable?: boolean
+      readonly transports?: readonly string[]
+    }
     readonly providerKind?: 'anthropic' | 'deepseek' | 'openai' | 'ours'
   }>
   /** 托管 Key 读口（内置 / 自有来源只认账号的托管 Key） */
   readonly readModelApiKey: () => Promise<string | null>
   readonly readRecordedUsage: RecordedUsageLookup
   readonly readManagedModelDirectory: ReadManagedModelDirectory
+  readonly readModelPricing: ReadModelPricingDirectory
   readonly feedbackPreview: FeedbackContainerPorts['feedbackPreview']
   readonly feedbackSubmit: FeedbackContainerPorts['feedbackSubmit']
   readonly feedbackReport: FeedbackContainerPorts['feedbackReport']
@@ -1648,6 +1796,7 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
 
   /** 账务持久化（wallet_cache / orders_cache / billing_idempotency，表由 `applySqliteSchema` 建，按 account_id 隔离） */
   const billingStorage = createSqlBillingStorage(isolatedDriver, { nowMs })
+  let casCacheRef: PersistedAttachmentCasCache | null = null
 
   const accounts = createMobileAccountsBundle({
     network: input.network,
@@ -1656,7 +1805,13 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
     clock: { nowMs },
     timeouts: consumeTimeouts,
     // 登出 / 切号：只清只读投影缓存；幂等账本刻意保留（见 `clearAccountBillingCache`）
-    onClearAccountCache: (accountId) => billingStorage.clearAccountBillingCache(accountId),
+    onClearAccountCache: async (accountId) => {
+      await billingStorage.clearAccountBillingCache(accountId)
+      if (casCacheRef !== null) {
+        casCacheRef.deleteByAccount(accountId)
+        await casCacheRef.flush().catch(() => undefined)
+      }
+    },
     // S06：切号必须真的关/开/校验 scope 句柄（缺了就装配失败关闭，见 requireScopeStorage）。
     scopeStorage: accountScopeHandles,
     requireScopeStorage: true,
@@ -1702,7 +1857,16 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
    * L2 操作日志（S07）：每个 scope 一份，落在**同一个 sqlite 库**（`settings` 表）里 ——
    * 只有同库同连接，「日志与主记录同事务」才成立（跨库做不到「一起回滚」）。
    */
-  const operationLogStore: OperationLogStore = createSqlOperationLogStore(driver, nowMs)
+  let activeJournalScope: SqliteTransactionScope | null = null
+  const operationLogStore: OperationLogStore = createSqlOperationLogStore(
+    {
+      exec: (sql) => (activeJournalScope ?? driver).exec(sql),
+      prepare: (sql) => (activeJournalScope ?? driver).prepare(sql),
+      transaction: (work) => driver.transaction(work),
+      close: () => driver.close(),
+    },
+    nowMs,
+  )
   const journals = new Map<string, OperationLog>()
   const journalFor = (scopeId: string): OperationLog => {
     const cached = journals.get(scopeId)
@@ -1712,8 +1876,17 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
     const created = createOperationLog(scopeId, {
       store: operationLogStore,
       checksum: sha256OfText,
-      // 事务 = 同一个驱动上的事务：主记录与日志一起提交、一起回滚。
-      transaction: async (run) => await driver.transaction(async () => await run()),
+      // 事务 = 同一个驱动上的事务：主记录与日志一起提交、一起回滚，并确保日志自身先写后读复用当前事务句柄。
+      transaction: async (run) =>
+        await driver.transaction(async (scope) => {
+          const previous = activeJournalScope
+          activeJournalScope = scope
+          try {
+            return await run()
+          } finally {
+            activeJournalScope = previous
+          }
+        }),
     })
     journals.set(scopeId, created)
     return created
@@ -1736,6 +1909,19 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
     now: nowMs,
   })
 
+  /** 仅读取备份调度器已覆盖的写入序号下界：用于自愈重建时确保 seq 只升不降。 */
+  const readBackupCoveredSeq = async (): Promise<number | undefined> => {
+    try {
+      const raw = await createSqlTextStore(driver, 'backup-scheduler', nowMs).read('state')
+      if (raw === undefined || raw.trim() === '') return undefined
+      const parsed = JSON.parse(raw) as { coveredWriteSeq?: unknown } | null
+      const seqValue = parsed?.coveredWriteSeq
+      return typeof seqValue === 'number' && Number.isInteger(seqValue) && seqValue >= 1 ? seqValue : undefined
+    } catch {
+      return undefined
+    }
+  }
+
   /**
    * L2 接线：`saveSession` / `renameSession` / `deleteSession` 一律走
    * `appendWithMainWrite`（主记录与日志同事务）。下游拿到的就是这个包装后的仓储，
@@ -1748,6 +1934,7 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
     journalFor,
     readScopeId,
     readRevision,
+    readMinSeq: readBackupCoveredSeq,
     newOpId: () => ids.next(),
     now: nowMs,
     isSuspended: () => journalGate.suspended,
@@ -2065,6 +2252,78 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
     readModelApiKey,
     readScope: () => accounts.service.getSnapshot().epoch,
   })
+  const readModelPricing = createModelPricingDirectory({
+    network: input.network,
+    baseUrl: input.baseUrl,
+  })
+
+  const persistedCasCache = createPersistedAttachmentCasCache({
+    read: (key) => settings.store.read(key),
+    write: (key, value) => settings.store.write(key, value),
+    now: nowMs,
+  })
+  casCacheRef = persistedCasCache
+
+  const casUploader = createManagedCasUploader({
+    fetchJson: input.network?.fetchJson,
+    readAccessToken: () => accounts.readAccessToken(),
+    refreshOnce: () => accounts.sessionProvider.refreshOnce(),
+    now: nowMs,
+    baseWriteTimeoutMs: consumeTimeouts.write,
+    createClientRequestId: () => ids.next(),
+  })
+
+  /** 选图完成进入输入托盘时后台静默 CAS 预上传：点击发送时直接命中持久/内存 casRef */
+  const preuploadResponsesImageCas = async (draft: {
+    readonly sha256: string
+    readonly mimeType: string
+    readonly bytes: Uint8Array
+  }): Promise<void> => {
+    if (draft.bytes.byteLength < 16 * 1024) return
+    const snap = accounts.service.getSnapshot()
+    if (snap.identity === null) return
+    const facts = await readModelEndpointFacts(false)
+    if (facts === null || !facts.managed) return
+    await persistedCasCache.hydrate()
+    const casUploadBase = normalizeCasUploadBase(input.baseUrl || consumeCfg.baseUrl)
+    const casScope = casPartitionScope(accounts.readAccountId() ?? readScopeId(), casUploadBase)
+    if (persistedCasCache.get(casScope, draft.sha256)?.casRef) return
+    const apiKey = await readModelApiKey().catch(() => null)
+    const sameEpoch = () => accounts.service.getSnapshot().epoch === snap.epoch
+    if (!sameEpoch()) return
+    const uploaded = await casUploader.upload(
+      casUploadBase,
+      {
+        sha256: draft.sha256,
+        mimeType: draft.mimeType,
+        size: draft.bytes.byteLength,
+        bytes: draft.bytes,
+        kind: 'image',
+      },
+      {
+        verifySameAccount: sameEpoch,
+        auth: { apiKey, authHeader: facts.auth },
+      },
+    )
+    if (uploaded !== null && sameEpoch()) {
+      const currentMs = nowMs()
+      registerUploadedAttachmentCas(casScope, {
+        sha256: draft.sha256,
+        mimeType: draft.mimeType,
+        size: draft.bytes.byteLength,
+        kind: 'image',
+        casRef: uploaded.casRef,
+        uploadedAt: currentMs,
+        expiresAt: computeCasExpiresAt(currentMs, uploaded.expiresInSec),
+      }, persistedCasCache)
+      rememberCasSourcePayload(casScope, {
+        sha256: draft.sha256,
+        mimeType: draft.mimeType,
+        kind: 'image',
+        bytes: draft.bytes,
+      })
+    }
+  }
 
   /** Resolve selection (falling back to default builtin managed source when unset) and declared capabilities. */
   const readModelEndpointFacts = async (includeModelDetails = false) => {
@@ -2385,6 +2644,8 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
     compactionRounds.drop(scopeId, sessionId)
     // 该会话的增量同步句柄一并作废：同 id 会话回来时不许沿用上一辈的服务端缓存
     contextSyncTracker.invalidate({ scopeId, sessionId })
+    continuationSessions.delete(sessionId)
+    void continuationAnchorStore.remove(sessionId)
     compactionLog('compaction.derived.dropped', { sessionId, dropped })
     return dropped
   }
@@ -2395,6 +2656,7 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
   const readCustomPromptForChat = resolveCustomPromptReader()
   type ContinuationSession = {
     identity: string
+    persistIdentity: string
     // Only for in-memory equality on token rotation; never part of a key or diagnostic.
     apiKey: string
     sdk: ResponsesContinuationSdk
@@ -2404,7 +2666,105 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
     /** 分支级上下文版本号：同一分支正常追加/重命名/重试必须恒定，严禁随 generation 每轮递增。 */
     contextVersion: number
   }
-  const recordedUsage = createRecordedUsageRegistry()
+  const persistedContinuationStorePlaceholder = createPersistedContinuationAnchorStore({
+    read: (key) => settings.store.read(key),
+    write: (key, value) => settings.store.write(key, value),
+    now: () => clock.now(),
+  })
+  const continuationAnchorStore = persistedContinuationStorePlaceholder
+  const readUsageAccountScope = (): string => accounts.readAccountId() ?? readScopeId()
+  const persistedRecordedUsageStore = createPersistedRecordedUsageStore({
+    read: (key) => settings.store.read(key),
+    write: (key, value) => settings.store.write(key, value),
+    now: () => clock.now(),
+  })
+  const resolveManagedUsageReceipt = async (query: {
+    readonly clientRequestId?: string
+    readonly requestId?: string
+    readonly baseUrl: string
+    readonly model: string
+    readonly replyStatus?: string
+    readonly streamUsage?: RoundCompletionUsageContext['streamUsage']
+    readonly apiKeyOverride?: string
+    readonly verifyScope: () => boolean
+  }): Promise<RecordedUsage | null> => {
+    const activeKey = query.apiKeyOverride ?? (await readModelApiKey())
+    if (!query.verifyScope()) return null
+    const cleanId = query.clientRequestId?.trim() ?? ''
+    if (cleanId !== '' && activeKey && activeKey.trim() !== '') {
+      const fetchUsage = createResponsesFetch({
+        network: input.network,
+        readAuthorization: () => (query.verifyScope() ? activeKey : null),
+      })
+      const usageBase = query.baseUrl.endsWith('/v1') ? query.baseUrl : `${query.baseUrl}/v1`
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 8_000)
+      try {
+        const receipt = await fetchRecordedUsage(
+          (path) =>
+            fetchUsage(`${usageBase}${path}`, {
+              method: 'GET',
+              body: '',
+              headers: { accept: 'application/json' },
+              signal: controller.signal,
+            }),
+          cleanId,
+          query.verifyScope,
+          undefined,
+          'CNY',
+          {
+            requestId: query.requestId ?? `client:${cleanId}`,
+            ...(query.replyStatus === undefined ? {} : { replyStatus: query.replyStatus }),
+            ...(query.streamUsage === undefined ? {} : { streamUsage: query.streamUsage }),
+          },
+        )
+        if (receipt) return receipt
+      } catch {
+        // 账单接口查询失败时继续回退到模型目录基础费率估算
+      } finally {
+        clearTimeout(timer)
+      }
+    }
+    if (!query.verifyScope()) return null
+    const directory = await readManagedModelDirectory()
+    if (!query.verifyScope()) return null
+    const pricing = directory.modelDetails?.get(query.model)?.pricing
+    if (pricing?.unit !== 'per_1m_tokens') return null
+    const currency = normalizeUsageCurrency(pricing.currency ?? 'CNY')
+    if (currency === null) return null
+    const rates = [pricing.input, pricing.output, pricing.cacheRead, pricing.cacheWrite].map((value) =>
+      value == null ? null : String(value),
+    )
+    if (rates.every((rate) => rate === null)) return null
+    return {
+      catalogEstimate: true,
+      currency,
+      tokenCost: null,
+      totalCost: null,
+      actualCost: null,
+      costs: [],
+      billingTokens: [],
+      tokens: [],
+      rates,
+    }
+  }
+  const recordedUsage = createRecordedUsageRegistry({
+    persistence: {
+      store: persistedRecordedUsageStore,
+      currentAccountScope: readUsageAccountScope,
+      currentEpoch: () => accounts.service.getSnapshot().epoch,
+      resolvePersisted: (record: PersistedRecordedUsageRecord) =>
+        resolveManagedUsageReceipt({
+          baseUrl: record.baseUrl,
+          model: record.model,
+          ...(record.clientRequestId === undefined ? {} : { clientRequestId: record.clientRequestId }),
+          ...(record.requestId === undefined ? {} : { requestId: record.requestId }),
+          ...(record.replyStatus === undefined ? {} : { replyStatus: record.replyStatus }),
+          ...(record.streamUsage === undefined ? {} : { streamUsage: record.streamUsage }),
+          verifyScope: () => readUsageAccountScope() === record.accountScope,
+        }),
+    },
+  })
   const continuationSessions = new Map<string, ContinuationSession>()
   const normalizeResponsesBase = (base: string): string => base.trim().replace(/\/+$/, '')
   const CHAT_COMPLETIONS_BASES_KEY = 'jingluo.models.chatCompletionsBases.v1'
@@ -2459,6 +2819,7 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
         if (meta !== undefined) logBuffer.record({ kind: 'chat_send', msg: 'Responses round timing', meta })
       },
       prepare: async (request, signal) => {
+        const controls = getPrepareControls(signal)
         const scope = readScopeId()
         const account = accounts.readAccountId()
         const epoch = accounts.service.getSnapshot().epoch
@@ -2485,6 +2846,26 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
           throw new Error('responses-endpoint-unavailable')
         }
         if (!endpoint.apiKey?.trim()) throw noApiKeyError(input.translate)
+        // 底层兜底拦截（覆盖发送 / 重新生成 / 编辑重发 / 继续生成）：托管模型若已从服务端 /v1/models 下架则直接关闭调用
+        if (endpoint.managed === true) {
+          const targetModel = (endpoint.model ?? '').trim() || DEFAULT_CHAT_MODEL
+          const liveDirectory = await readManagedModelDirectory({ maxAgeMs: 5_000 }).catch(() => undefined)
+          if (signal.aborted) throw new Error('Responses request aborted')
+          if (liveDirectory?.status === 'ready' && !liveDirectory.options.includes(targetModel)) {
+            throw Object.assign(
+              new Error(
+                liveDirectory.options.length === 0
+                  ? '当前暂无可用模型，请稍后再试。'
+                  : '当前模型已下架或不可用，请选择其他模型后重试。',
+              ),
+              {
+                kind: 'http' as const,
+                status: 404 as const,
+                upstreamCode: 'model_not_found' as const,
+              },
+            )
+          }
+        }
         const readPerSessionCustomPrompt = async (targetSessionId: string | null): Promise<string> => {
           // 按轮次所属 sessionId 直接读设置表，避免异步 prepare 期间切会话导致全局单例串台（INV-04）。
           if (targetSessionId !== null && targetSessionId.trim() !== '') {
@@ -2499,7 +2880,11 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
           }
           return readCustomPromptForChat()
         }
-        const casUploadBase = (input.baseUrl || consumeCfg.baseUrl).trim().replace(/\/+$/, '')
+        const casUploadBase = normalizeCasUploadBase(input.baseUrl || consumeCfg.baseUrl)
+        const casScope = casPartitionScope(account ?? scope, casUploadBase)
+        if (endpoint.managed === true) {
+          await persistedCasCache.hydrate()
+        }
         const uploadCasForManagedEndpoint =
           endpoint.managed === true &&
           typeof input.network?.fetchJson === 'function' &&
@@ -2510,46 +2895,19 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
                 readonly size: number
                 readonly bytes: Uint8Array
                 readonly kind: 'image' | 'document'
-              }): Promise<string | null> => {
-                const accessToken = accounts.readAccessToken()?.trim() ?? ''
-                if (accessToken === '' || !sameAccount() || signal.aborted) return null
-                const normalizedSha = casInput.sha256.toLowerCase()
-                try {
-                  const res = await input.network.fetchJson<Record<string, unknown>>(
-                    {
-                      url: `${casUploadBase}${CONSUME_PATHS.attachmentsCas}/${encodeURIComponent(normalizedSha)}`,
-                      method: 'PUT',
-                      body: casInput.bytes,
-                      timeoutMs: consumeTimeouts.write,
-                      feature: 'chat',
-                      providerKind: 'ours',
-                      clientRequestId: ids.next(),
-                      headers: {
-                        Authorization: `Bearer ${accessToken}`,
-                        'Content-Type': casInput.mimeType || 'application/octet-stream',
-                        Accept: 'application/json',
-                        'X-Attachment-Sha256': normalizedSha,
-                        'X-Attachment-Kind': casInput.kind,
-                      },
-                    },
-                    { signal },
-                  )
-                  const body = res.data as Record<string, unknown> | undefined
-                  const nested = (body?.data && typeof body.data === 'object' ? body.data : body) as
-                    | Record<string, unknown>
-                    | undefined
-                  const candidate = nested?.cas_uri ?? nested?.casRef ?? nested?.uri ?? nested?.url
-                  if (typeof candidate === 'string' && candidate.trim().startsWith('cas://')) {
-                    return candidate.trim()
-                  }
-                  return `cas://sha256/${normalizedSha}`
-                } catch {
+              }): Promise<UploadAttachmentCasResult | null> => {
+                const uploaded = await casUploader.upload(casUploadBase, casInput, {
+                  signal,
+                  verifySameAccount: sameAccount,
+                  auth: { apiKey: endpoint.apiKey, authHeader: endpoint.auth },
+                })
+                if (uploaded === null) {
                   compactionLog('responses.attachment_cas.fallback', {
                     kind: casInput.kind,
                     size: casInput.size,
                   })
-                  return null
                 }
+                return uploaded
               }
             : undefined
         const { full: payload, deltaLength } = await createResponsesRoundPayload({
@@ -2558,7 +2916,10 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
           readSessionId,
           resolveEndpoint: async () => endpoint,
           ...(compactionWiring === undefined ? {} : { compaction: compactionWiring }),
-          accountScope: scope,
+          accountScope: casScope,
+          casCache: persistedCasCache,
+          now: nowMs,
+          ...(controls === undefined ? {} : { onUploadStage: controls.onStage, onUploadProgress: controls.onProgress }),
           ...(uploadCasForManagedEndpoint === undefined ? {} : { uploadCas: uploadCasForManagedEndpoint }),
           log: compactionLog,
         })(request)
@@ -2608,10 +2969,38 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
         let active: ContinuationSession | undefined
         if (continuationAccount && sessionId && replyId && (supportsOfficialContinuation || testContinuation) && sameAccount()) {
           const identity = JSON.stringify([scope, continuationAccount, epoch, endpoint.id, baseUrl, endpoint.auth, payload.model, payload.reasoning])
+          const persistIdentity = JSON.stringify([scope, continuationAccount, endpoint.id, baseUrl, endpoint.auth, payload.model, payload.reasoning])
           active = continuationSessions.get(sessionId)
           if (active?.identity !== identity || active.apiKey !== endpoint.apiKey) {
-            active = { identity, apiKey: endpoint.apiKey, sdk: new ResponsesContinuationSdk({ enabled: true }),
-              head: [], branch: undefined, generation: 0, contextVersion: 1 }
+            const sdk = new ResponsesContinuationSdk({ enabled: true })
+            const savedAnchor = await continuationAnchorStore.read(sessionId)
+            if (
+              savedAnchor !== undefined &&
+              savedAnchor.persistIdentity === persistIdentity &&
+              sdk.hydrate(savedAnchor.key, savedAnchor.point, { now: clock.now() })
+            ) {
+              active = {
+                identity,
+                persistIdentity,
+                apiKey: endpoint.apiKey,
+                sdk,
+                head: savedAnchor.head,
+                branch: savedAnchor.branch,
+                generation: 0,
+                contextVersion: savedAnchor.contextVersion,
+              }
+            } else {
+              active = {
+                identity,
+                persistIdentity,
+                apiKey: endpoint.apiKey,
+                sdk,
+                head: [],
+                branch: undefined,
+                generation: 0,
+                contextVersion: 1,
+              }
+            }
           }
           continuationSessions.delete(sessionId)
           continuationSessions.set(sessionId, active)
@@ -2625,7 +3014,14 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
         const isBuiltinBillingEndpoint =
           endpointProviderKind === 'ours' || endpoint.managed === true || request.providerKind === 'ours'
         const resolvedProviderKind = endpointProviderKind ?? (endpoint.managed === true ? 'ours' : undefined)
-        const responsesFetch = createResponsesFetch({
+        const roundTurnId =
+          typeof request.billingRoundId === 'string' && request.billingRoundId.trim() !== ''
+            ? `${request.billingRoundId.trim()}:${request.attempt ?? 1}`
+            : active !== undefined
+              ? ids.next()
+              : undefined
+        let latestOutboundClientRequestId: string | undefined
+        const rawResponsesFetch = createResponsesFetch({
           network: input.network,
           readAuthorization: currentEndpoint,
           onBodyCadence: (summary) => logStreamCadence('response-bytes', summary),
@@ -2635,99 +3031,118 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
           ...(isBuiltinBillingEndpoint
             ? {
                 compressBody: true,
+                createClientRequestId: () => ids.next(),
+                onOutboundClientRequestId: (cid) => { latestOutboundClientRequestId = cid },
                 ...(request.billingRoundId === undefined ? {} : { billingRoundId: request.billingRoundId }),
                 ...(request.attempt === undefined ? {} : { attempt: request.attempt }),
               }
             : {}),
         })
+        const responsesFetch =
+          endpoint.managed === true
+            ? wrapFetchWithCasMissRecovery(rawResponsesFetch, {
+                accountScope: casScope,
+                casCache: persistedCasCache,
+                now: nowMs,
+                ...(uploadCasForManagedEndpoint === undefined ? {} : { uploadCas: uploadCasForManagedEndpoint }),
+                imageReader: {
+                  readMeta: attachments.port.readMeta,
+                  readOriginal: attachments.port.readOriginal,
+                },
+                onRecoveryDiagnostic: (detail) => {
+                  compactionLog('responses.attachment_cas.recovery', detail)
+                },
+              })
+            : rawResponsesFetch
         const responsesGateway = new ResponsesGateway({
           baseUrl,
           ...(active === undefined ? {} : { sdk: active.sdk }),
           fetchImpl: responsesFetch,
           stream: true,
         })
-        const registerTurnAttachmentsCas = () => {
-          if (!endpoint.managed) return
-          const allFiles = [
-            ...(question.files ?? []),
-            ...history.flatMap((msg) => (msg.role === 'user' ? msg.files ?? [] : [])),
-          ]
-          for (const file of allFiles) {
-            if (!LOCAL_RESPONSES_IMAGE_ID.test(file.id) || !isOutboundImage(file)) continue
-            const sha256 = file.id.slice(4)
-            registerUploadedAttachmentCas(scope, {
-              sha256,
-              kind: 'image',
-              mimeType: file.mimeType ?? 'image/jpeg',
-              size: typeof file.size === 'number' && Number.isFinite(file.size) ? file.size : 0,
-            })
-          }
-        }
         const queryManagedUsage = (id: string | undefined, context?: RoundCompletionUsageContext) => {
           if (!replyId) return
-          recordedUsage.register(replyId, sameAccount, async () => {
-            const fetchUsage = createResponsesFetch({
-              network: input.network,
-              readAuthorization: () => sameAccount() ? endpoint.apiKey : null,
+          const accountScope = readUsageAccountScope()
+          if (sameAccount()) {
+            void persistedRecordedUsageStore.saveDescriptor(replyId, {
+              accountScope,
+              baseUrl,
+              model: payload.model,
+              ...(id === undefined || id.trim() === '' ? {} : { clientRequestId: id }),
+              ...(context?.requestId === undefined ? {} : { requestId: context.requestId }),
+              ...(context?.replyStatus === undefined ? {} : { replyStatus: context.replyStatus }),
+              ...(context?.streamUsage === undefined ? {} : { streamUsage: context.streamUsage }),
+              updatedAt: nowMs(),
             })
-            const usageBase = baseUrl.endsWith('/v1') ? baseUrl : `${baseUrl}/v1`
-            const receipt = id === undefined ? null : await (async () => {
-              const controller = new AbortController()
-              const timer = setTimeout(() => controller.abort(), 8_000)
-              try {
-                return await fetchRecordedUsage(
-                  (path) => fetchUsage(`${usageBase}${path}`, {
-                    method: 'GET', body: '', headers: { accept: 'application/json' }, signal: controller.signal,
-                  }),
-                  id,
-                  sameAccount,
-                  undefined,
-                  'CNY',
-                  context === undefined
-                    ? undefined
-                    : {
-                        requestId: context.requestId ?? `client:${id}`,
-                        replyStatus: context.replyStatus,
-                        ...(context.streamUsage === undefined ? {} : { streamUsage: context.streamUsage }),
-                      },
-                )
-              } catch {
-                return null
-              } finally {
-                clearTimeout(timer)
-              }
-            })()
-            if (receipt || !sameAccount() || await readModelApiKey() !== endpoint.apiKey) return receipt
-            const directory = await readManagedModelDirectory()
-            if (!sameAccount() || await readModelApiKey() !== endpoint.apiKey) return null
-            const pricing = directory.modelDetails?.get(payload.model)?.pricing
-            if (pricing?.unit !== 'per_1m_tokens') return null
-            const currency = normalizeUsageCurrency(pricing.currency ?? 'CNY')
-            if (currency === null) return null
-            const rates = [pricing.input, pricing.output, pricing.cacheRead, pricing.cacheWrite].map((value) => value == null ? null : String(value))
-            if (rates.every((rate) => rate === null)) return null
-            return {
-              catalogEstimate: true,
-              currency,
-              tokenCost: null, totalCost: null, actualCost: null,
-              costs: [], billingTokens: [], tokens: [], rates,
+          }
+          recordedUsage.register(replyId, sameAccount, async () => {
+            const receipt = await resolveManagedUsageReceipt({
+              ...(id === undefined ? {} : { clientRequestId: id }),
+              ...(context?.requestId === undefined ? {} : { requestId: context.requestId }),
+              baseUrl,
+              model: payload.model,
+              ...(context?.replyStatus === undefined ? {} : { replyStatus: context.replyStatus }),
+              ...(context?.streamUsage === undefined ? {} : { streamUsage: context.streamUsage }),
+              ...(endpoint.apiKey ? { apiKeyOverride: endpoint.apiKey } : {}),
+              verifyScope: sameAccount,
+            })
+            if (receipt !== null && receipt.catalogEstimate !== true && sameAccount()) {
+              await persistedRecordedUsageStore.saveReceipt(replyId, accountScope, receipt)
             }
+            return receipt
           })
+          // 回合落定后后台静默预热一次回执并锁入本地存储，避免关掉 App 再看时接口已无流水
+          if (id !== undefined && sameAccount()) {
+            void recordedUsage.read(replyId)
+          }
         }
         const onCompleted = endpoint.managed && replyId
           ? (id: string | undefined, context?: RoundCompletionUsageContext) => {
-              registerTurnAttachmentsCas()
               queryManagedUsage(id, context)
             }
           : undefined
         const onSettled = endpoint.managed && replyId
           ? (id: string | undefined, context: RoundCompletionUsageContext) => {
               queryManagedUsage(id, context)
-              if (id !== undefined && context.replyStatus !== 'done') {
-                void recordedUsage.read(replyId)
-              }
             }
           : undefined
+        const onUserStop =
+          endpoint.managed && typeof input.network?.fetchJson === 'function'
+            ? async (stopInfo: { readonly stopReason: 'user_stop'; readonly receivedAnswerChars: number }) => {
+                const clientReqId = latestOutboundClientRequestId
+                const turnKey = roundTurnId ?? clientReqId
+                if (!turnKey || !sameAccount()) return
+                const apiKey = (await currentEndpoint().catch(() => null))?.trim() ?? ''
+                if (apiKey === '') return
+                const stopBase = baseUrl.endsWith('/v1') ? baseUrl : `${baseUrl}/v1`
+                const stopHeaders: Record<string, string> = {
+                  'Content-Type': 'application/json',
+                  Accept: 'application/json',
+                  ...(endpoint.auth === 'x-api-key'
+                    ? { 'x-api-key': apiKey }
+                    : { Authorization: `Bearer ${apiKey}` }),
+                  ...(clientReqId === undefined ? {} : { 'X-Client-Request-Id': clientReqId }),
+                }
+                await input.network
+                  .fetchJson({
+                    url: `${stopBase}/jingluo/rounds/${encodeURIComponent(turnKey)}/stop`,
+                    method: 'POST',
+                    ...(resolvedProviderKind === undefined ? {} : { providerKind: resolvedProviderKind }),
+                    feature: 'chat',
+                    compressBody: false,
+                    timeoutMs: 2_500,
+                    ...(clientReqId === undefined ? {} : { clientRequestId: clientReqId }),
+                    headers: stopHeaders,
+                    body: JSON.stringify({
+                      ...(roundTurnId === undefined ? {} : { turn_id: roundTurnId }),
+                      ...(clientReqId === undefined ? {} : { client_request_id: clientReqId }),
+                      stop_reason: stopInfo.stopReason,
+                      received_answer_chars: stopInfo.receivedAnswerChars,
+                    }),
+                  })
+                  .catch(() => undefined)
+              }
+            : undefined
         const diagnosticMeta = {
           channel: isBuiltinBillingEndpoint ? 'builtin' as const : resolvedProviderKind === 'deepseek' ? 'official' as const : 'third-party' as const,
           managedBilling: endpoint.managed === true,
@@ -2736,6 +3151,7 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
         }
         const roundUsage = {
           ...(onCompleted === undefined ? {} : { onCompleted, ...(onSettled === undefined ? {} : { onSettled }) }),
+          ...(onUserStop === undefined ? {} : { onUserStop }),
           diagnosticMeta,
         }
         const thinkingEnabled =
@@ -2794,14 +3210,17 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
           await currentEndpoint()
           return continuationSessions.get(sessionId) === chain && chain.generation === generation && sameAccount()
         }
-        const idempotencyKey =
-          typeof request.billingRoundId === 'string' && request.billingRoundId.trim() !== ''
-            ? `${request.billingRoundId.trim()}:${request.attempt ?? 1}`
-            : ids.next()
+        const idempotencyKey = roundTurnId ?? ids.next()
+        const roundKey: ContinuationKey = {
+          accountId: continuationAccount,
+          endpointId: baseUrl,
+          sessionId,
+          branchId: branch,
+        }
         return { gateway: responsesGateway, request: payload, ...roundUsage, continuation: {
           gateway: responsesGateway, isCurrent,
           round: {
-            key: { accountId: continuationAccount, endpointId: baseUrl, sessionId, branchId: branch },
+            key: roundKey,
             full: { ...payload, store: true },
             delta: followsHead && deltaLength > 0 ? payload.input.slice(payload.input.length - deltaLength) : [],
             semantics: { model: payload.model, instructions: payload.instructions, tools: payload.tools },
@@ -2812,7 +3231,19 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
           onCommitted: () => {
             chain.branch = branch
             chain.contextVersion = contextVersion
-            chain.head = [...historyIds, question.id, replyId]
+            const nextHead = [...historyIds, question.id, replyId]
+            chain.head = nextHead
+            const point = chain.sdk.inspect(roundKey)
+            if (point !== undefined) {
+              void continuationAnchorStore.save(sessionId, {
+                persistIdentity: chain.persistIdentity,
+                key: roundKey,
+                point,
+                head: nextHead,
+                branch,
+                contextVersion,
+              })
+            }
           },
         } }
       },
@@ -2892,7 +3323,9 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
     readDrafts: () =>
       queryRows('SELECT draft_key, session_id, text, attachments, updated_at, schema_version FROM drafts'),
     readSettings: async () => ({
-      rows: await queryRows('SELECT key, value, is_default, updated_at, schema_version FROM settings'),
+      rows: (await queryRows('SELECT key, value, is_default, updated_at, schema_version FROM settings')).filter(
+        (row) => !isLocalRuntimeSettingsKey(String(row.key ?? '')),
+      ),
     }),
     readAppAssets: async () => {
       const rows = await queryRows('SELECT key, bytes, mime_type, updated_at FROM app_assets')
@@ -2905,7 +3338,31 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
     },
     readMemories: () =>
       queryRows('SELECT session_id, memory_key, content, derived_summary, updated_at FROM session_memory'),
+    readSessionPrompts: async () => {
+      const stmt = await driver.prepare(
+        'SELECT key, value, is_default FROM settings WHERE key >= ? AND key < ?',
+      )
+      const rows = (await stmt.all([
+        SESSION_PROMPT_KEY_PREFIX,
+        SESSION_PROMPT_KEY_RANGE_END,
+      ])) as unknown as readonly Record<string, unknown>[]
+      const prompts: Record<string, string> = {}
+      for (const row of rows) {
+        if (Number(row.is_default ?? 0) !== 0) continue
+        const key = String(row.key ?? '')
+        if (!key.startsWith(SESSION_PROMPT_KEY_PREFIX)) continue
+        const sessionId = key.slice(SESSION_PROMPT_KEY_PREFIX.length)
+        if (sessionId === '') continue
+        const decoded = sessionPromptSpec(sessionId).codec.decode(String(row.value ?? ''))
+        if (decoded.ok && decoded.value !== '') {
+          prompts[sessionId] = decoded.value
+        }
+      }
+      return prompts
+    },
   }
+
+  const sessionPromptStore = createSqlSessionPromptStore(driver, nowMs)
 
   /**
    * 恢复侧的写端口（P0-03/P0-05 对称面）：把备份里的草稿 / 设置 / 素材 / 记忆写回**各自的真表**。
@@ -2931,14 +3388,21 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
       }
     },
     writeSettings: async (settings: unknown): Promise<void> => {
+      await writeSql('DELETE FROM settings WHERE key >= ? AND key < ?', [
+        SESSION_PROMPT_KEY_PREFIX,
+        SESSION_PROMPT_KEY_RANGE_END,
+      ])
       const body = settings as { rows?: unknown } | null
       const rows = Array.isArray(body?.rows) ? (body.rows as readonly unknown[]) : []
       for (const raw of rows) {
         const row = raw as Record<string, unknown>
+        const key = String(row.key ?? '')
+        // 旧备份里若混有本机事务日志/备份水位键，还原时跳过，避免把实时设备状态覆写回退或与本地快照失步。
+        if (isLocalRuntimeSettingsKey(key)) continue
         await writeSql(
           'INSERT OR REPLACE INTO settings (key, value, is_default, updated_at, schema_version) VALUES (?, ?, ?, ?, ?)',
           [
-            String(row.key),
+            key,
             String(row.value ?? ''),
             Number(row.is_default ?? 0),
             Number(row.updated_at ?? nowMs()),
@@ -2946,6 +3410,21 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
           ],
         )
       }
+      notifySessionPromptsChanged()
+    },
+    writeSessionPrompts: async (
+      prompts: Readonly<Record<string, string>>,
+      targetSessionIds: readonly string[],
+    ): Promise<void> => {
+      const updates = new Map<string, string | null>()
+      for (const sessionId of targetSessionIds) {
+        updates.set(sessionId, null)
+      }
+      for (const [sessionId, promptText] of Object.entries(prompts)) {
+        updates.set(sessionId, typeof promptText === 'string' && promptText !== '' ? promptText : null)
+      }
+      await sessionPromptStore.writeBatch(updates)
+      notifySessionPromptsChanged()
     },
     writeAppAssets: async (
       assets: readonly { readonly key: string; readonly mime?: string; readonly updatedAt?: number; readonly bytes?: Uint8Array }[],
@@ -3007,7 +3486,11 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
    * 的活动 scope 把 `<dir>/<name>` 映射成 `<dir>/<scopeKey>/<name>`，读的时候再回落旧的平铺路径。
    * 暂存区 / journal / 原件仓都不在 `<dir>/` 下面，原样透传。
    */
-  const backupFiles = createScopedBackupFiles({ files: input.files, readScopeId })
+  const backupFiles = createScopedBackupFiles({
+    files: input.files,
+    readScopeId,
+    ...(input.nativeBackupArchive === undefined ? {} : { nativeArchive: input.nativeBackupArchive }),
+  })
 
   /**
    * S06：原生墓碑仓。Web 的 IDB 后端只作为**旧源**参与一次迁移（只读、判重、登记与写入同事务）；
@@ -3056,6 +3539,11 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
   // 先拿仓锁，再进入 SQLite 事务或备份内部队列。恢复的隐式保护点使用下方未加锁的端口。
   const dataProtectionWiring = createMobileDataProtectionDeps({
     files: backupFiles.files,
+    ...(backupFiles.rename === undefined ? {} : { rename: backupFiles.rename }),
+    ...(backupFiles.nativeArchive === undefined ? {} : { nativeArchive: backupFiles.nativeArchive }),
+    ...(input.nativeBackupArchive === undefined
+      ? {}
+      : { immediateNativeArchive: () => input.nativeBackupArchive }),
     immediateStorage: (scopeId) => ({ files: input.files, dir: backupFiles.scopedDirOf(scopeId) }),
     dir: backupFiles.legacyDir,
     sessionStore,
@@ -3110,6 +3598,7 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
   const history = createMobileHistoryDeps({
     sessionStore,
     attachmentPorts: attachments.port,
+    sessionPrompts: sessionPromptStore,
     hash: hashBytes,
     files: input.files,
     scopeId: readScopeId,
@@ -3189,16 +3678,29 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
   const assembleSnapshot = async (): Promise<Record<string, unknown>> => {
     const buffered = await logBuffer.snapshot()
     const rawLogs = (buffered as { logs?: unknown }).logs
-    const logs = Array.isArray(rawLogs) ? (rawLogs as LogEntry[]) : []
+    const allLogs = Array.isArray(rawLogs) ? (rawLogs as LogEntry[]) : []
+    const priorityLogs = allLogs.filter((entry) => entry.level === 'error' || entry.level === 'warn').slice(-10)
+    const tailLogs = allLogs.slice(-20)
+    const seenLogs = new Set<LogEntry>()
+    const logs: LogEntry[] = []
+    for (const entry of [...priorityLogs, ...tailLogs]) {
+      if (!seenLogs.has(entry)) {
+        seenLogs.add(entry)
+        logs.push(entry)
+      }
+    }
+    const trimmedLogs = logs.slice(-20)
     const baseSnapshot = (await assembleFeedbackSnapshot(
       { storage, appVersion, versionCode, buildType: 'standard' },
-      logs,
+      trimmedLogs,
     )) as unknown as Record<string, unknown>
+    const recentEvents = recentBugDiagnostics.recentSanitizedEvents(RECENT_DIAGNOSTIC_LOG_LIMIT)
+    const lastFailure = getLastFailureDiagnostic()
     return {
       ...baseSnapshot,
       capabilities: resolvedCapabilities,
-      recentEvents: recentBugDiagnostics.recentSanitizedEvents(RECENT_DIAGNOSTIC_LOG_LIMIT),
-      lastFailure: getLastFailureDiagnostic(),
+      ...(recentEvents.length === 0 ? {} : { recentEvents }),
+      ...(lastFailure === null ? {} : { lastFailure }),
     }
   }
 
@@ -3287,19 +3789,18 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
     restore: (id) => withBackupRepository(async () => {
       const scopeId = readScopeId()
       const log = journalFor(scopeId)
-      const last = await log.durableResumePoint()
       let result: Awaited<ReturnType<FeaturePorts['dataProtection']['restore']['restore']>> | undefined
       try {
-        const outcome = await log.appendWithMainWrite(
-          {
-            opId: ids.next(),
-            scopeId,
-            objectId: `session:restore-commit:${id}`,
-            revision: await readRevision(),
-            seq: (last === null ? 0 : last.seq) + 1,
-            at: nowMs(),
-          },
-          async () => {
+        const outcome = await appendJournaledMainWrite({
+          log,
+          scopeId,
+          objectId: `session:restore-commit:${id}`,
+          readRevision,
+          readMinSeq: readBackupCoveredSeq,
+          newOpId: () => ids.next(),
+          now: nowMs,
+          onEvent: onWireEvent,
+          runMainWrite: async () => {
             journalGate.suspended = true
             try {
               const restored = await dataProtectionWiring.restore.restore(id)
@@ -3311,7 +3812,7 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
               journalGate.suspended = false
             }
           },
-        )
+        })
         onWireEvent('journal:appended', { objectId: 'restore-commit', seq: outcome.entry.seq })
       } catch (error) {
         if (!(error instanceof RestoreNotCommitted)) {
@@ -3392,6 +3893,7 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
       },
       restore: journaledRestore,
       status: dataProtectionWiring.status,
+      subscribeProgress: dataProtectionWiring.subscribeProgress,
     },
     feedback,
     history,
@@ -3466,6 +3968,7 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
     const settle = () => settlePendingImportAtBoot({
       sessionStore,
       attachmentPorts: attachments.port,
+      sessionPrompts: sessionPromptStore,
       atomicImport,
       readOnlyJournal,
       files: input.files,
@@ -3489,12 +3992,8 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
       onWireEvent('migration:protection', { checkpointId })
       return { checkpointId }
     }),
-    /** 独立校验：读回目录，要求「在、逐对象对账通过（valid）、且是 committed」。 */
-    verify: async (checkpointId: string) => {
-      const points = await dataProtectionCatalog.list()
-      const point = points.find((row) => row.id === checkpointId)
-      return point !== undefined && point.valid === true && point.state === 'committed'
-    },
+    /** 独立校验：定向读回当前保护点清单并逐字节对账（不重算历史无关备份集），要求完整且已 committed。 */
+    verify: async (checkpointId: string) => await dataProtectionWiring.verifyMigrationCheckpoint(checkpointId),
   }
 
   /** ① `applySqliteSchema` 之后、任何 session repository 读路径之前调用它。 */
@@ -3506,6 +4005,7 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
       protection: migrationProtection,
       scopeId: readScopeId(),
       now: nowMs,
+      ...(input.onBootFileObjectsProgress === undefined ? {} : { onProgress: input.onBootFileObjectsProgress }),
       ...(input.onWireEvent === undefined ? {} : { onEvent: input.onWireEvent }),
     })
 
@@ -3516,13 +4016,17 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
   /** ② 导入结清之后启动（第一 tick 要读「已确认落盘的写入序号」，那正是 L2 日志）。 */
   const startBackupSchedulerAtBoot = async (): Promise<void> => {
     const stateStore = createSqlTextStore(isolatedDriver, 'backup-scheduler', nowMs)
+    const schedulerLock = <T>(run: () => Promise<T>): Promise<T> =>
+      lockBackupRepository === undefined
+        ? dataProtectionWiring.runExclusive(run)
+        : lockBackupRepository(() => dataProtectionWiring.runExclusive(run))
     const wired = createProductionBackupScheduler({
       adapter: dataProtectionWiring.adapter,
       readScopeId,
       readRevision,
       journalFor,
       buildInput: buildScheduledBackupInput,
-      ...(lockBackupRepository === undefined ? {} : { lockBackupRepository }),
+      lockBackupRepository: schedulerLock,
       lifecycle: createHostSchedulerLifecycle(input.adapters.lifecycle),
       timer: input.schedulerTimer ?? createHostSchedulerTimer(),
       readState: async (): Promise<PersistedSchedulerState | null> => {
@@ -3571,6 +4075,8 @@ export const assembleFullFeaturePorts = (hostInput: FullMobileHostInput): {
     isChatCompletionsPreferred,
     readResponsesImageCapability,
     readManagedModelDirectory,
+    readModelPricing,
+    preuploadResponsesImageCas,
     readRecordedUsage: recordedUsage.read,
     readModelApiKey,
     feedbackPreview: feedbackContainer.feedbackPreview,
@@ -3673,6 +4179,7 @@ export type FileObjectsMigrationWiringInput = {
   readonly scopeId: string
   readonly now?: () => number
   readonly onStage?: (stage: string, detail: { readonly attachmentId: string | null }) => void
+  readonly onProgress?: (progress: { readonly processedItems: number; readonly totalItems: number }) => void
   readonly onEvent?: WireEventSink
 }
 
@@ -3744,18 +4251,33 @@ export const wireBootFileObjectsMigration = async (
         `（${pending.bytes} 字节）旧 BLOB 待迁 ⇒ 拒绝在没迁的情况下启动（否则老用户原件永远出不了主库）`,
     )
   }
+  input.onProgress?.({ processedItems: 0, totalItems: pending.rows })
   const runs: FileObjectsMigrationRun[] = []
   let remaining = pending.rows
   let migrated = 0
   let rounds = 0
   while (remaining > 0 && rounds < FILE_OBJECTS_BOOT_MAX_ROUNDS) {
+    let completedInRound = 0
+    const onStage =
+      input.onStage === undefined && input.onProgress === undefined
+        ? undefined
+        : (stage: Parameters<NonNullable<Parameters<typeof runFileObjectsMigration>[1]['onStage']>>[0], detail: { readonly attachmentId: string | null }) => {
+            input.onStage?.(stage, detail)
+            if (stage === 'reconcile-bytes') {
+              completedInRound += 1
+              input.onProgress?.({
+                processedItems: Math.min(pending.rows, migrated + completedInRound),
+                totalItems: pending.rows,
+              })
+            }
+          }
     const run = await runFileObjectsMigration(input.driver, {
       store,
       scopeId: input.scopeId,
       files,
       protection,
       ...(input.now === undefined ? {} : { now: input.now }),
-      ...(input.onStage === undefined ? {} : { onStage: input.onStage }),
+      ...(onStage === undefined ? {} : { onStage }),
     })
     if (run.legacyBytesCleared !== 0) {
       throw new WireAssemblyError(
@@ -3767,6 +4289,10 @@ export const wireBootFileObjectsMigration = async (
     migrated += run.migrated
     remaining = run.remaining
     rounds += 1
+    input.onProgress?.({
+      processedItems: Math.min(pending.rows, migrated),
+      totalItems: pending.rows,
+    })
     onEvent('migration:round', { round: rounds, migrated: run.migrated, remaining: run.remaining })
     if (run.migrated === 0) {
       // 这一批一行没动（例如 digestPolicy='halt' 停在冲突行）：不空转，把 remaining 如实带回去。
@@ -3790,6 +4316,11 @@ export const wireBootFileObjectsMigration = async (
 
 /** L2 日志在 `settings` 表里的命名空间（与迁移 journal 分开，互不覆盖）。 */
 export const OPERATION_LOG_NAMESPACE = 'oplog'
+
+/** 随设备 SQLite 运行态演进的本地键值前缀：绝不随设置快照覆盖还原。 */
+const isLocalRuntimeSettingsKey = (key: string): boolean =>
+  key.startsWith(`${MIGRATION_TEXT_KEY_PREFIX}${OPERATION_LOG_NAMESPACE}:`) ||
+  key.startsWith(`${MIGRATION_TEXT_KEY_PREFIX}backup-scheduler:`)
 
 /**
  * L2 日志的落点：**同一个 sqlite 库**（`settings` 表）。
@@ -3816,6 +4347,7 @@ export type JournaledSessionStoreInput<T extends JournaledSessionStoreShape> = {
   readonly journalFor: (scopeId: string) => OperationLog
   readonly readScopeId: () => string
   readonly readRevision: () => Promise<number>
+  readonly readMinSeq?: () => Promise<number | undefined>
   readonly newOpId: () => string
   readonly now: () => number
   /**
@@ -3828,14 +4360,71 @@ export type JournaledSessionStoreInput<T extends JournaledSessionStoreShape> = {
 }
 
 /**
+ * 统一执行「主记录 + 操作日志」单事务追加：
+ *   - 不传 `seq`，由日志在事务内部根据最新尾部序号 +1 原子分配（消除事务外预读 TOCTOU）；
+ *   - 若仍因历史日志损坏 / `seq-regress` / 缺号报错且实现支持 `repair`，单调自愈后重试一次。
+ */
+const appendJournaledMainWrite = async (input: {
+  readonly log: OperationLog
+  readonly scopeId: string
+  readonly objectId: string
+  readonly readRevision: () => Promise<number>
+  readonly readMinSeq?: () => Promise<number | undefined>
+  readonly newOpId: () => string
+  readonly now: () => number
+  readonly onEvent?: WireEventSink
+  readonly runMainWrite: () => Promise<void>
+}) => {
+  const revision = await input.readRevision()
+  const runOnce = () =>
+    input.log.appendWithMainWrite(
+      {
+        opId: input.newOpId(),
+        scopeId: input.scopeId,
+        objectId: input.objectId,
+        revision,
+        at: input.now(),
+      },
+      input.runMainWrite,
+    )
+  try {
+    return await runOnce()
+  } catch (error) {
+    if (!isOperationLogRecoverableError(error) || typeof input.log.repair !== 'function') {
+      throw error
+    }
+    const minSeq = await input.readMinSeq?.().catch(() => undefined)
+    const repaired = await input.log.repair({
+      ...(minSeq === undefined ? {} : { minSeq }),
+      opId: input.newOpId(),
+      revision,
+      at: input.now(),
+    })
+    console.warn('[operation-log] 检测到序号失步/损坏，已执行单调自愈恢复', {
+      scopeId: input.scopeId,
+      objectId: input.objectId,
+      previousLastSeq: repaired.previousLastSeq,
+      recoveredSeq: repaired.recoveredSeq,
+      detail: error instanceof Error ? error.message : String(error),
+    })
+    input.onEvent?.('journal:self-healed', {
+      objectId: input.objectId,
+      previousLastSeq: repaired.previousLastSeq,
+      recoveredSeq: repaired.recoveredSeq,
+    })
+    return await runOnce()
+  }
+}
+
+/**
  * **L2 接线**：把核心写入（`saveSession` / `renameSession` / `deleteSession`）包进
  * `appendWithMainWrite` 的**同一个事务**里。
  *
  * 顺序照 journal 的硬约束：先主记录、后日志（反过来会在崩溃时留下「日志说提交了、主记录没有」
  * 的假记录 —— 而备份的 `lastDurableSequence` 正是从日志取的）。
  *
- * `seq` 由日志自己的 `durableResumePoint()` 推出「上一条 + 1」，并把整段操作串行化：
- * 同一进程里并发两次写不会抢到同一个 seq（journal 遇到跳号会直接判失败，不是静默重合）。
+ * `seq` 在事务内由日志自身根据最新尾部 +1 分配，并把整段操作串行化：
+ * 同一进程里并发两次写不会抢到同一个 seq，跨写入源或历史残留损坏也能单调自愈。
  */
 export const createJournaledSessionStore = <T extends JournaledSessionStoreShape>(
   input: JournaledSessionStoreInput<T>,
@@ -3859,18 +4448,17 @@ export const createJournaledSessionStore = <T extends JournaledSessionStoreShape
     await serialize(async () => {
       const scopeId = input.readScopeId()
       const log = input.journalFor(scopeId)
-      const last = await log.durableResumePoint()
-      const outcome = await log.appendWithMainWrite(
-        {
-          opId: input.newOpId(),
-          scopeId,
-          objectId,
-          revision: await input.readRevision(),
-          seq: (last === null ? 0 : last.seq) + 1,
-          at: input.now(),
-        },
+      const outcome = await appendJournaledMainWrite({
+        log,
+        scopeId,
+        objectId,
+        readRevision: input.readRevision,
+        ...(input.readMinSeq === undefined ? {} : { readMinSeq: input.readMinSeq }),
+        newOpId: input.newOpId,
+        now: input.now,
+        ...(input.onEvent === undefined ? {} : { onEvent: input.onEvent }),
         runMainWrite,
-      )
+      })
       input.onEvent?.('journal:appended', { objectId, seq: outcome.entry.seq, kind: outcome.kind })
     })
   }
@@ -3878,8 +4466,26 @@ export const createJournaledSessionStore = <T extends JournaledSessionStoreShape
   const saveRoundChanges = input.store.saveRoundChanges?.bind(input.store)
   const pinSession = input.store.pinSession?.bind(input.store)
   const updateSelectedChild = input.store.updateSelectedChild?.bind(input.store)
-  return {
+  const innerCanBatchLoad =
+    typeof input.store.loadSessionsBatch === 'function' &&
+    (input.store as { __batchLoadOwner?: unknown }).__batchLoadOwner === input.store.loadSession
+  const innerCanBatchSave =
+    typeof input.store.saveSessionsBatch === 'function' &&
+    (input.store as { __batchSaveOwner?: unknown }).__batchSaveOwner === input.store.saveSession
+  const journaledStore = {
     ...input.store,
+    ...(innerCanBatchLoad ? { loadSessionsBatch: input.store.loadSessionsBatch!.bind(input.store) } : {}),
+    ...(innerCanBatchSave
+      ? {
+          saveSessionsBatch: async (sessions: Parameters<NonNullable<JournaledSessionStoreShape['saveSessionsBatch']>>[0]) => {
+            if (sessions.length === 0) return
+            const lastId = sessions[sessions.length - 1]?.id ?? 'batch'
+            await commit(`session:${lastId}`, async () => {
+              await input.store.saveSessionsBatch!(sessions)
+            })
+          },
+        }
+      : {}),
     saveRecoveredSession: async (
       expected: Parameters<JournaledSessionStoreShape['saveSession']>[0],
       recovered: Parameters<JournaledSessionStoreShape['saveSession']>[0],
@@ -3937,6 +4543,13 @@ export const createJournaledSessionStore = <T extends JournaledSessionStoreShape
         await input.store.deleteSession(id)
       }),
   } as unknown as T
+  if (innerCanBatchLoad) {
+    Object.defineProperty(journaledStore, '__batchLoadOwner', { value: journaledStore.loadSession, enumerable: false })
+  }
+  if (innerCanBatchSave) {
+    Object.defineProperty(journaledStore, '__batchSaveOwner', { value: journaledStore.saveSession, enumerable: false })
+  }
+  return journaledStore
 }
 
 // ───────────────────────────── ③ S07-L3：自动备份调度 + 执行器
@@ -4018,8 +4631,8 @@ export const createProductionBackupScheduler = (input: BackupSchedulerWiringInpu
     return point === null ? 0 : point.seq
   }
 
-  const listSets = async (verifyBytes: boolean) => {
-    const listed = await input.adapter.listBackupSets({ verifyBytes })
+  const listSets = async (verifyBytes: boolean, onlyId?: string) => {
+    const listed = await input.adapter.listBackupSets({ verifyBytes, ...(onlyId === undefined ? {} : { onlyId }) })
     if (!listed.ok) {
       throw new Error(listed.detail === undefined ? '备份列表读不出来' : listed.detail)
     }
@@ -4056,7 +4669,7 @@ export const createProductionBackupScheduler = (input: BackupSchedulerWiringInpu
       let summary: { readonly complete: boolean; readonly problems: readonly string[] } | undefined
       let problems: string[] = []
       try {
-        const sets = await listSets(true)
+        const sets = await listSets(true, manifest.id)
         summary = sets.find((set) => set.id === manifest.id)
         if (summary === undefined) {
           problems = ['object-missing: 刚写的这一代不在读回的列表里']
@@ -4205,6 +4818,242 @@ const readSqliteUserVersion = async (driver: SqliteDriverPort): Promise<number |
     return typeof value === 'number' && Number.isFinite(value) ? value : null
   } catch {
     return null
+  }
+}
+
+/** 统一规范化托管渠道 CAS 上传基址：去除首尾空白、末尾斜杠及尾部 `/v1` 后缀，确保预上传与发送阶段分片键和 PUT 路径一致。 */
+export const normalizeCasUploadBase = (baseUrl: string): string =>
+  baseUrl.trim().replace(/\/+$/, '').replace(/\/v1$/, '')
+
+export const computeCasUploadTimeoutMs = (sizeBytes: number, baseWriteTimeoutMs = 15_000): number =>
+  Math.max(baseWriteTimeoutMs, 30_000, Math.min(120_000, 20_000 + Math.ceil(Math.max(0, sizeBytes) / 16_384) * 1_000))
+
+/** 创建托管渠道 CAS 上传器：支持双轨鉴权（优先托管 API Key，JWT 遇 401 单飞刷新后重试）与自适应写超时。 */
+export const createManagedCasUploader = (deps: {
+  readonly fetchJson: NetworkPort['fetchJson'] | undefined
+  readonly readAccessToken: () => string | null
+  readonly refreshOnce: () => Promise<{ readonly status: string }>
+  readonly now: () => number
+  readonly baseWriteTimeoutMs?: number
+  readonly createClientRequestId: () => string
+}) => {
+  const unsupportedCasUntilByBase = new Map<string, number>()
+  const CAS_NEGATIVE_CACHE_TTL_MS = 10 * 60 * 1000
+  const baseWriteTimeoutMs = deps.baseWriteTimeoutMs ?? 15_000
+
+  const isUnauthorizedError = (err: unknown): boolean =>
+    (err as { readonly status?: unknown } | null)?.status === 401
+
+  const upload = async (
+    rawCasUploadBase: string,
+    casInput: {
+      readonly sha256: string
+      readonly mimeType: string
+      readonly size: number
+      readonly bytes: Uint8Array
+      readonly kind: 'image' | 'document'
+    },
+    options?: {
+      readonly signal?: AbortSignal
+      readonly verifySameAccount?: () => boolean
+      readonly auth?: { readonly apiKey?: string | null; readonly authHeader?: 'bearer' | 'x-api-key' }
+    },
+  ): Promise<{ readonly casRef: string; readonly expiresInSec?: number } | null> => {
+    if (typeof deps.fetchJson !== 'function') return null
+    const casUploadBase = normalizeCasUploadBase(rawCasUploadBase)
+    if (!casUploadBase.startsWith('https://') && !casUploadBase.startsWith('http://')) return null
+    const blockedUntil = unsupportedCasUntilByBase.get(casUploadBase)
+    if (blockedUntil !== undefined) {
+      if (deps.now() < blockedUntil) return null
+      unsupportedCasUntilByBase.delete(casUploadBase)
+    }
+    const verifySameAccount = options?.verifySameAccount
+    if ((verifySameAccount && !verifySameAccount()) || options?.signal?.aborted) return null
+    const normalizedSha = casInput.sha256.toLowerCase()
+    const timeoutMs = computeCasUploadTimeoutMs(casInput.size, baseWriteTimeoutMs)
+
+    const putOnce = async (
+      token: string,
+      headerMode: 'bearer' | 'x-api-key',
+    ): Promise<{ readonly casRef: string; readonly expiresInSec?: number }> => {
+      const res = await deps.fetchJson!<Record<string, unknown>>(
+        {
+          url: `${casUploadBase}${CONSUME_PATHS.attachmentsCas}/${encodeURIComponent(normalizedSha)}`,
+          method: 'PUT',
+          body: casInput.bytes,
+          compressBody: casInput.kind === 'document',
+          timeoutMs,
+          feature: 'chat',
+          providerKind: 'ours',
+          clientRequestId: deps.createClientRequestId(),
+          headers: {
+            ...(headerMode === 'x-api-key' ? { 'x-api-key': token } : { Authorization: `Bearer ${token}` }),
+            'Content-Type': casInput.mimeType || 'application/octet-stream',
+            Accept: 'application/json',
+            'X-Attachment-Sha256': normalizedSha,
+            'X-Attachment-Kind': casInput.kind,
+          },
+        },
+        options?.signal === undefined ? undefined : { signal: options.signal },
+      )
+      const body = res.data as Record<string, unknown> | undefined
+      const nested = (body?.data && typeof body.data === 'object' ? body.data : body) as
+        | Record<string, unknown>
+        | undefined
+      const candidate = nested?.cas_uri ?? nested?.casRef ?? nested?.uri ?? nested?.url
+      const casRef = typeof candidate === 'string' && candidate.trim().startsWith('cas://')
+        ? candidate.trim()
+        : `cas://sha256/${normalizedSha}`
+      const rawExpiresIn = nested?.expires_in ?? body?.expires_in
+      const expiresInSec =
+        typeof rawExpiresIn === 'number' && Number.isFinite(rawExpiresIn) && rawExpiresIn > 0
+          ? rawExpiresIn
+          : undefined
+      return {
+        casRef,
+        ...(expiresInSec === undefined ? {} : { expiresInSec }),
+      }
+    }
+
+    const tryWithJwtAndRefresh = async (): Promise<{ readonly casRef: string; readonly expiresInSec?: number } | null> => {
+      let jwt = deps.readAccessToken()?.trim() ?? ''
+      if (jwt === '') {
+        const refreshed = await deps.refreshOnce().catch(() => ({ status: 'error' }))
+        if ((verifySameAccount && !verifySameAccount()) || options?.signal?.aborted) return null
+        if (refreshed.status !== 'ok') return null
+        jwt = deps.readAccessToken()?.trim() ?? ''
+        if (jwt === '') return null
+      }
+      try {
+        return await putOnce(jwt, 'bearer')
+      } catch (err) {
+        if (!isUnauthorizedError(err)) throw err
+        if ((verifySameAccount && !verifySameAccount()) || options?.signal?.aborted) return null
+        const refreshed = await deps.refreshOnce().catch(() => ({ status: 'error' }))
+        if ((verifySameAccount && !verifySameAccount()) || options?.signal?.aborted) return null
+        if (refreshed.status !== 'ok') throw err
+        const nextJwt = deps.readAccessToken()?.trim() ?? ''
+        if (nextJwt === '') throw err
+        return await putOnce(nextJwt, 'bearer')
+      }
+    }
+
+    try {
+      const apiKey = options?.auth?.apiKey?.trim() ?? ''
+      if (apiKey !== '') {
+        try {
+          return await putOnce(apiKey, options?.auth?.authHeader === 'x-api-key' ? 'x-api-key' : 'bearer')
+        } catch (err) {
+          if (isUnauthorizedError(err) && (deps.readAccessToken()?.trim() ?? '') !== '') {
+            return await tryWithJwtAndRefresh()
+          }
+          throw err
+        }
+      }
+      return await tryWithJwtAndRefresh()
+    } catch (err) {
+      const status = (err as { readonly status?: unknown } | null)?.status
+      if (status === 404 || status === 405 || status === 501) {
+        unsupportedCasUntilByBase.set(casUploadBase, deps.now() + CAS_NEGATIVE_CACHE_TTL_MS)
+      }
+      return null
+    }
+  }
+
+  return { upload }
+}
+
+export type PersistedContinuationAnchor = {
+  readonly persistIdentity: string
+  readonly key: ContinuationKey
+  readonly point: ContinuationPoint
+  readonly head: readonly string[]
+  readonly branch: string
+  readonly contextVersion: number
+}
+
+export const createPersistedContinuationAnchorStore = (deps: {
+  readonly read: (key: string) => Promise<string | null>
+  readonly write: (key: string, value: string) => Promise<void>
+  readonly now: () => number
+  readonly maxAgeMs?: number
+  readonly maxEntries?: number
+  readonly storageKey?: string
+}) => {
+  const storageKey = deps.storageKey ?? 'jingluo.responses.continuationAnchors.v1'
+  const maxEntries = deps.maxEntries ?? 32
+  const maxAgeMs = deps.maxAgeMs ?? DEFAULT_CONTINUATION_MAX_AGE_MS
+  const anchors = new Map<string, PersistedContinuationAnchor>()
+  let hydratePromise: Promise<void> | null = null
+  let flushChain: Promise<void> = Promise.resolve()
+
+  const hydrate = (): Promise<void> => {
+    if (hydratePromise !== null) return hydratePromise
+    hydratePromise = (async () => {
+      try {
+        const raw = await deps.read(storageKey)
+        if (!raw) return
+        const parsed: unknown = JSON.parse(raw)
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return
+        const now = deps.now()
+        for (const [sid, entry] of Object.entries(parsed as Record<string, unknown>)) {
+          if (!sid || !entry || typeof entry !== 'object') continue
+          const rec = entry as Partial<PersistedContinuationAnchor>
+          if (
+            typeof rec.persistIdentity === 'string' &&
+            typeof rec.branch === 'string' &&
+            typeof rec.contextVersion === 'number' &&
+            Array.isArray(rec.head) &&
+            rec.key && typeof rec.key === 'object' &&
+            rec.point && typeof rec.point === 'object' &&
+            typeof rec.point.committedAt === 'number' &&
+            now - rec.point.committedAt <= maxAgeMs &&
+            !anchors.has(sid)
+          ) {
+            anchors.set(sid, rec as PersistedContinuationAnchor)
+          }
+        }
+      } catch {
+        // 持久化锚点损坏不影响在线回退全量发送
+      }
+    })()
+    return hydratePromise
+  }
+
+  const flush = (): Promise<void> => {
+    const next = flushChain.then(async () => {
+      const now = deps.now()
+      for (const [sid, rec] of anchors) {
+        if (now - rec.point.committedAt > maxAgeMs) anchors.delete(sid)
+      }
+      while (anchors.size > maxEntries) {
+        const oldest = anchors.keys().next().value
+        if (oldest === undefined) break
+        anchors.delete(oldest)
+      }
+      await deps.write(storageKey, JSON.stringify(Object.fromEntries(anchors))).catch(() => undefined)
+    })
+    flushChain = next.catch(() => undefined)
+    return next
+  }
+
+  return {
+    async read(sessionId: string): Promise<PersistedContinuationAnchor | undefined> {
+      await hydrate()
+      return anchors.get(sessionId)
+    },
+    async save(sessionId: string, anchor: PersistedContinuationAnchor): Promise<void> {
+      await hydrate()
+      anchors.delete(sessionId)
+      anchors.set(sessionId, anchor)
+      await flush()
+    },
+    async remove(sessionId: string): Promise<void> {
+      await hydrate()
+      if (anchors.delete(sessionId)) {
+        await flush()
+      }
+    },
   }
 }
 
@@ -4393,9 +5242,10 @@ export const assembleFullMobileEnvironment = async (
   const generateSessionTitle = createMobileTitleGenerator({
     network: input.network,
     baseUrl: input.baseUrl,
-    resolveEndpoint: built.resolveModelEndpoint,
+    resolveEndpoint: () => built.resolveModelEndpoint(true),
     readApiKey: built.readModelApiKey,
     isResponsesUnsupported: built.isChatCompletionsPreferred,
+    shortCircuitMaxChars: 12,
   })
 
   const sqliteSlot = input.sqliteSlot ?? createDefaultSqliteSlotPorts(driver, nowMs)
@@ -4518,8 +5368,10 @@ export const assembleFullMobileEnvironment = async (
       }),
       generateSessionTitle,
       readResponsesImageCapability: built.readResponsesImageCapability,
+      preuploadResponsesImageCas: built.preuploadResponsesImageCas,
       readManagedModelApiKey: built.readModelApiKey,
       readManagedModelDirectory: built.readManagedModelDirectory,
+      readModelPricing: built.readModelPricing,
       readRecordedUsage: built.readRecordedUsage,
       feedbackPreview: built.feedbackPreview,
       feedbackSubmit: built.feedbackSubmit,

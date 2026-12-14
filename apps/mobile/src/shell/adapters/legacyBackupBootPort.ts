@@ -21,9 +21,11 @@
  * 那会多一条「shell-adapters → 原生包」的跨包相对依赖（`MONO-CROSS-PKG-REL` 会如实记账）。
  * 这个文件只需要四个方法的结构，用本地最小形状即可，装配层把真句柄传进来时结构自然兼容。
  */
-import { sha256Hex } from '@jingluo/infrastructure/crypto/sha256'
+import * as sha256Mod from '@jingluo/infrastructure/crypto/sha256'
+const { sha256Hex } = sha256Mod
+const createSha256StreamOpt = typeof sha256Mod.createSha256Stream === 'function' ? sha256Mod.createSha256Stream : undefined
 import type { LegacyBackupPort, LegacyBackupRestorePort, LegacyBackupState } from '../firstRunChoice.js'
-import { readLegacyBackupSet } from './legacyBackupArchive.js'
+import { listLegacyBackupSets, readLegacyBackupSet } from './legacyBackupArchive.js'
 import type { LegacyBackupDirPort, LegacyBackupReadOutcome } from './legacyBackupArchive.js'
 import { createNativeLegacyBackupDirPort } from './legacyBackupArchiveNative.js'
 
@@ -35,6 +37,8 @@ export type LegacyBackupNativeMethods = {
   readChunk?(filesDir: string, name: string, offset: number, length: number): Promise<Uint8Array | ArrayBuffer | null | undefined>
   sha256(filesDir: string, name: string): Promise<string | null | undefined>
 }
+
+const HEX_SHA256 = /^[0-9a-f]{64}$/
 
 const toState = (outcome: LegacyBackupReadOutcome): LegacyBackupState => {
   if (outcome.state === 'none') {
@@ -67,7 +71,7 @@ const toState = (outcome: LegacyBackupReadOutcome): LegacyBackupState => {
  * `filesDir` 只在第一次 `inspect()` 时解析并缓存：它是异步的原生调用，而
  * `createNativeLegacyBackupDirPort` 需要同步的非空字符串。
  *
- * 解析失败会**清掉缓存**（`dir = null`），让下一次 `inspect()` 真的重试一遍 ——
+ * 解析失败会**清掉缓存**（`resolved = null`），让下一次 `inspect()` 真的重试一遍 ——
  * 而不是把一个失败的 Promise 永久缓存下去，让用户连点「重试」都只能拿到同一个错。
  */
 export type VerifiedLegacyBackup = Extract<LegacyBackupReadOutcome, { state: 'valid' }>
@@ -80,50 +84,100 @@ export const createLegacyBackupBootPort = (
   methods: LegacyBackupNativeMethods,
   restorer?: LegacyBackupRestorer,
 ): LegacyBackupPort => {
-  let dir: Promise<LegacyBackupDirPort> | null = null
+  let resolved: Promise<{ readonly filesDir: string; readonly port: LegacyBackupDirPort }> | null = null
 
-  const resolveDir = async (): Promise<LegacyBackupDirPort> => {
-    if (dir === null) {
-      dir = (async () => {
+  const resolveDir = async (): Promise<{ readonly filesDir: string; readonly port: LegacyBackupDirPort }> => {
+    if (resolved === null) {
+      resolved = (async () => {
         const filesDir = await methods.filesDir()
         if (filesDir.trim().length === 0) {
           throw new Error('原生侧给不出 filesDir（空串），无法定位 <filesDir>/backups')
         }
-        return createNativeLegacyBackupDirPort({
+        return {
           filesDir,
-          list: methods.list,
-          read: methods.read,
-          ...(typeof methods.readChunk === 'function' ? { readChunk: methods.readChunk } : {}),
-          sha256: methods.sha256,
-        })
+          port: createNativeLegacyBackupDirPort({
+            filesDir,
+            list: methods.list,
+            read: methods.read,
+            ...(typeof methods.readChunk === 'function' ? { readChunk: methods.readChunk } : {}),
+            sha256: methods.sha256,
+          }),
+        }
       })()
     }
-    return dir
+    return resolved
+  }
+
+  const verifyFileSha256 = async (
+    filesDir: string,
+    backupDir: LegacyBackupDirPort,
+    fileName: string,
+    expectedSha256: string | null | undefined,
+  ): Promise<boolean> => {
+    if (typeof expectedSha256 !== 'string' || !HEX_SHA256.test(expectedSha256)) {
+      return false
+    }
+    try {
+      const nativeDigest = await methods.sha256(filesDir, fileName)
+      if (typeof nativeDigest === 'string' && HEX_SHA256.test(nativeDigest)) {
+        return nativeDigest === expectedSha256
+      }
+    } catch {
+      // 原生摘要不可用时退回字节读取现算，绝不跳过防篡改核验。
+    }
+    const bytes = await backupDir.read(fileName)
+    return bytes !== undefined && sha256Hex(bytes) === expectedSha256
   }
 
   return {
     inspect: async () => {
       try {
-        const backupDir = await resolveDir()
-        const backup = await readLegacyBackupSet({ dir: backupDir, ...(restorer === undefined ? {} : { digest: sha256Hex }) })
+        const { filesDir, port: backupDir } = await resolveDir()
+        const backup = await readLegacyBackupSet({ dir: backupDir, ...(restorer === undefined ? {} : { digest: sha256Hex, ...(createSha256StreamOpt === undefined ? {} : { digestStream: createSha256StreamOpt }) }) })
         const state = toState(backup)
         if (backup.state !== 'valid' || restorer === undefined || restorer.canRestore?.() === false) return state
         const { setId, summary, backupTime } = backup
         return { ...state, restore: {
           describe: () => ({ source: 'legacy-backup-archive', sourceVersion: 1 }),
           restore: async ({ capturedAt }) => {
-            if (capturedAt !== backupTime.epochMs) return { status: 'failed', reason: 'backup-candidate-changed' }
-            const current = await readLegacyBackupSet({ dir: backupDir, setId, digest: sha256Hex })
-            if (current.state !== 'valid' || current.backupTime.epochMs !== capturedAt ||
-              current.summary.archiveSha256 !== summary.archiveSha256 ||
-              current.summary.attachmentsSha256 !== summary.attachmentsSha256) {
+            if (capturedAt !== backupTime.epochMs || summary.archiveName === null) {
               return { status: 'failed', reason: 'backup-candidate-changed' }
             }
-            return restorer.restore(current)
+            // 先校验清单与目录文件尺寸未变，再用原生流式 SHA-256（或回退字节哈希）核实归档字节未被替换，
+            // 通过后直接复用 inspect 已解析完毕的备份源，消除百 MB 备份包二次跨桥读取、二次解包与全量会话重解析。
+            const candidates = await listLegacyBackupSets(backupDir)
+            const latest = candidates.find((item) => item.setId === setId)
+            if (
+              latest === undefined ||
+              latest.state !== 'valid' ||
+              latest.backupTime?.epochMs !== capturedAt ||
+              latest.archiveName !== summary.archiveName ||
+              latest.attachmentsName !== summary.attachmentsName ||
+              latest.archiveSha256 !== summary.archiveSha256 ||
+              latest.attachmentsSha256 !== summary.attachmentsSha256
+            ) {
+              return { status: 'failed', reason: 'backup-candidate-changed' }
+            }
+            const archiveIntact = await verifyFileSha256(filesDir, backupDir, summary.archiveName, summary.archiveSha256)
+            if (!archiveIntact) {
+              return { status: 'failed', reason: 'backup-candidate-changed' }
+            }
+            if (summary.attachmentsName !== null) {
+              const attachmentsIntact = await verifyFileSha256(
+                filesDir,
+                backupDir,
+                summary.attachmentsName,
+                summary.attachmentsSha256,
+              )
+              if (!attachmentsIntact) {
+                return { status: 'failed', reason: 'backup-candidate-changed' }
+              }
+            }
+            return restorer.restore(backup)
           },
         } }
       } catch (error) {
-        dir = null
+        resolved = null
         return {
           status: 'unknown',
           capturedAt: null,

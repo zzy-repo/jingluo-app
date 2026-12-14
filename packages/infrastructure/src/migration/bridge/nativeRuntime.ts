@@ -84,11 +84,14 @@ export type NativeBridgeRuntimeOptions = {
     readonly phase: 'migrating' | 'applying' | 'readback'
     readonly processedItems: number
     readonly totalItems: number
+    readonly unit?: 'sessions' | 'originals'
   }) => void
   /** 是否隔离损坏附件（默认 false；移动端生产入口默认开启）。 */
   readonly quarantineCorruptAttachments?: boolean
   /** 是否在导出期对历史脏树与异构 branchOf 执行确定性自愈（默认 false；移动端生产入口默认开启）。 */
   readonly sanitizeHistoricalRecords?: boolean
+  readonly onBeforeTargetApply?: () => Promise<void> | void
+  readonly objects?: MergedApplyDeps['objects']
   readonly stagedObjects?: NonNullable<MergedApplyDeps['stagedObjects']>
   /** 互斥端口。缺省 = 进程内串行队列（启动 / 重试 / 后台共用同一入口时必须共用一个实例）。 */
   readonly lock?: MigrationLockPort
@@ -178,11 +181,13 @@ export const createNativeBridgeRuntime = async (options: NativeBridgeRuntimeOpti
   const checksum: MergeChecksum = options.checksum ?? { sha256: webCryptoSha256 }
   const lock = options.lock ?? PROCESS_WIDE_LOCK
   const mergedDeps: MergedApplyDeps = {
+    streamSessions: true,
     driver: options.driver,
     staging: options.staging,
     checksum,
     now,
     probe: options.probe,
+    ...(options.objects === undefined ? {} : { objects: options.objects }),
     ...(options.stagedObjects ? { stagedObjects: options.stagedObjects } : {}),
     ...(options.scopeId === undefined ? {} : { scopeId: options.scopeId }),
   }
@@ -219,8 +224,20 @@ export const createNativeBridgeRuntime = async (options: NativeBridgeRuntimeOpti
   const reportTargetPhase = (phase: Parameters<NonNullable<NativeBridgeRuntimeOptions['onTargetPhase']>>[0]): void => {
     try { options.onTargetPhase?.(phase) } catch { /* Display feedback must not interrupt migration. */ }
   }
-  const reportTargetProgress = (phase: 'migrating' | 'applying' | 'readback', processedItems: number, totalItems: number): void => {
-    try { options.onTargetProgress?.({ phase, processedItems, totalItems }) } catch { /* Display feedback must not interrupt migration. */ }
+  const reportTargetProgress = (
+    phase: 'migrating' | 'applying' | 'readback',
+    processedItems: number,
+    totalItems: number,
+    unit?: 'sessions' | 'originals',
+  ): void => {
+    try {
+      options.onTargetProgress?.({
+        phase,
+        processedItems,
+        totalItems,
+        ...(unit === undefined ? {} : { unit }),
+      })
+    } catch { /* Display feedback must not interrupt migration. */ }
   }
 
   const target: TargetApplier = async (input) => {
@@ -248,14 +265,21 @@ export const createNativeBridgeRuntime = async (options: NativeBridgeRuntimeOpti
         physicalObjectOf,
         ...(options.onTargetProgress === undefined
           ? {}
-          : { onSessionProgress: (processed, total) => reportTargetProgress('readback', processed, total) }),
+          : {
+              onSessionProgress: (processed, total) => reportTargetProgress('readback', processed, total),
+              onOriginalProgress: (processed, total) => reportTargetProgress('readback', processed, total, 'originals'),
+            }),
       },
       readBack: options.readBack,
       checksum: input.checksum,
       expected: {
-        // 期望覆盖**全部**未墓碑的旧会话（含被复用的）：一轮全是复用时写入集合为空，
-        // 只验写入集合等于什么都不验（连读不出会话的端口都能「通过」）。
         sessions: merged.expectedSessions,
+        ...(merged.iterateExpectedSessions === undefined
+          ? {}
+          : {
+              iterateSessions: merged.iterateExpectedSessions,
+              summaryIds: merged.expectedSummaryIds,
+            }),
         originals: merged.originals.map((original) => ({
           id: original.id,
           sha256: original.sha256,
@@ -277,7 +301,10 @@ export const createNativeBridgeRuntime = async (options: NativeBridgeRuntimeOpti
     ids: { next: options.nextId ?? (globalThis.crypto?.randomUUID?.bind(globalThis.crypto) ?? fallbackIds().next) },
     checksum,
     source: options.source,
-    ...(options.source.hashOriginal ? { hashStagedOriginal: (id: string) => options.source.hashOriginal?.(id) ?? Promise.resolve(undefined) } : {}),
+    ...(options.stagedObjects !== undefined && options.source.hashOriginal
+      ? { hashStagedOriginal: (id: string) => options.source.hashOriginal?.(id) ?? Promise.resolve(undefined) }
+      : {}),
+    sealedOriginalsExternal: options.stagedObjects !== undefined,
     settings: options.settings,
     staging: options.staging,
     disk: options.disk ?? unknownDiskSpace(),
@@ -431,7 +458,10 @@ export const createNativeBridgeRuntime = async (options: NativeBridgeRuntimeOpti
               physicalObjectOf,
               ...(options.onTargetProgress === undefined
                 ? {}
-                : { onSessionProgress: (processed, total) => reportTargetProgress('readback', processed, total) }),
+                : {
+                    onSessionProgress: (processed, total) => reportTargetProgress('readback', processed, total),
+                    onOriginalProgress: (processed, total) => reportTargetProgress('readback', processed, total, 'originals'),
+                  }),
             },
             readBack: options.readBack,
             checksum,
@@ -485,8 +515,12 @@ export const createNativeBridgeRuntime = async (options: NativeBridgeRuntimeOpti
 
       // ④ 跑一遍：复用预检快照 → staging → 对账 → 提交 → (合并 + 搬运 + 读回校验)。
       try {
+        const preflightSnapshot = plan.snapshot
+        plan = { ...plan, snapshot: undefined }
         const result = await runBridgeMigration(deps, {
-          ...(plan.snapshot === undefined ? {} : { preflightSnapshot: plan.snapshot }),
+          ...(preflightSnapshot === undefined ? {} : { preflightSnapshot }),
+          releasePreflightRecordsBeforeTarget: true,
+          ...(options.onBeforeTargetApply === undefined ? {} : { onBeforeTargetApply: options.onBeforeTargetApply }),
           ...(options.onTargetProgress === undefined
             ? {}
             : { onMigratingProgress: (done, total) => reportTargetProgress('migrating', done, total) }),

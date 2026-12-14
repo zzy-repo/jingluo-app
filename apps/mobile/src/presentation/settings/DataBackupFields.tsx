@@ -28,6 +28,7 @@ import type {
   RecoveryPointRow,
   RestoreOutcome,
 } from '../../../../../src/features/data-protection/index.js'
+import type { BackupProgressSnapshot } from '../../shell/featurePorts.js'
 import { translateUntrusted } from './settingsI18n.js'
 
 /** 设置页里这块要用的四个用例（`container.features.dataProtection` 的结构子集） */
@@ -36,6 +37,7 @@ export type DataBackupSurface = {
   readonly points: () => Promise<RecoveryPointListResult>
   readonly backup: () => Promise<BackupOutcome>
   readonly restorePoint: (id: string) => Promise<RestoreOutcome>
+  readonly subscribeProgress?: (listener: (progress: BackupProgressSnapshot | null) => void) => () => void
 }
 
 /** 从壳容器里取这块的端口；容器还没装好就返回 null（界面如实画「读不到」，不画假数据）。 */
@@ -88,6 +90,7 @@ export function DataBackupFields(props: { readonly surface: DataBackupSurface | 
   const [statusFailed, setStatusFailed] = useState(false)
   const [points, setPoints] = useState<readonly RecoveryPointRow[] | null>(null)
   const [phase, setPhase] = useState<Phase>('idle')
+  const [backupProgress, setBackupProgress] = useState<BackupProgressSnapshot | null>(null)
   const [notice, setNotice] = useState<{ readonly tone: 'ok' | 'error'; readonly text: string } | null>(null)
   const [picking, setPicking] = useState(false)
   const [pending, setPending] = useState<RecoveryPointRow | null>(null)
@@ -119,6 +122,17 @@ export function DataBackupFields(props: { readonly surface: DataBackupSurface | 
     void reload()
   }, [reload])
 
+  useEffect(() => {
+    const subscribe = props.surface?.subscribeProgress
+    if (typeof subscribe !== 'function') {
+      setBackupProgress(null)
+      return undefined
+    }
+    return subscribe((progress) => {
+      setBackupProgress(progress)
+    })
+  }, [props.surface])
+
   const committed = committedOf(points)
   const spaceBytes = committed.reduce((sum, point) => sum + point.bytes, 0)
 
@@ -132,6 +146,20 @@ export function DataBackupFields(props: { readonly surface: DataBackupSurface | 
    */
   const statusText = ((): string => {
     if (phase === 'backup') {
+      if (backupProgress !== null) {
+        if (backupProgress.stage === 'sessions' && backupProgress.total > 0) {
+          return `${t('backupStatusRunningNoPercent')} (${backupProgress.completed} / ${backupProgress.total} 个会话)`
+        }
+        if (backupProgress.stage === 'attachments' && backupProgress.total > 0) {
+          return `正在备份附件… (${backupProgress.completed} / ${backupProgress.total})`
+        }
+        if (backupProgress.stage === 'verify') {
+          return '正在校验备份…'
+        }
+        if (backupProgress.stage === 'commit') {
+          return '正在完成备份…'
+        }
+      }
       return t('backupStatusRunningNoPercent')
     }
     if (phase === 'restore') {
@@ -180,6 +208,9 @@ export function DataBackupFields(props: { readonly surface: DataBackupSurface | 
     }
     setNotice(null)
     setPhase('backup')
+    // 先让出一帧，确保按钮立刻渲染为「备份中…」、状态切为「正在备份…」，避免点击后像卡死
+    await new Promise<void>((resolve) => setTimeout(resolve, 16))
+    let refreshedPoints = false
     try {
       const outcome = await props.surface.backup()
       if (outcome.ok) {
@@ -197,6 +228,15 @@ export function DataBackupFields(props: { readonly surface: DataBackupSurface | 
             : { tone: 'ok', text: t('backupNowDone', { size: formatSize(made.bytes) }) },
         )
         setPoints(list !== null && list.ok ? list.points : null)
+        refreshedPoints = true
+        try {
+          const next = await props.surface.status()
+          setStatus(next)
+          setStatusFailed(false)
+        } catch {
+          setStatus(null)
+          setStatusFailed(true)
+        }
       } else {
         setNotice({ tone: 'error', text: outcome.detail })
       }
@@ -204,7 +244,9 @@ export function DataBackupFields(props: { readonly surface: DataBackupSurface | 
       setNotice({ tone: 'error', text: error instanceof Error ? error.message : String(error) })
     } finally {
       setPhase('idle')
-      void reload()
+      if (!refreshedPoints) {
+        void reload()
+      }
     }
   }, [busy, props.surface, reload, t])
 

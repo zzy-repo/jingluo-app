@@ -24,6 +24,7 @@ import androidx.core.content.FileProvider
 import expo.modules.kotlin.Promise
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import java.io.File
 import java.io.FileInputStream
@@ -46,7 +47,7 @@ class JingluoNativeModule : Module() {
     private companion object {
         val WIDEVINE_UUID: UUID = UUID.fromString("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed")
         const val ANDROID_ID_PLACEHOLDER = "9774d56d682e549c"
-        const val MAX_BYTES = 50L * 1024 * 1024
+        const val MAX_BYTES = 150L * 1024 * 1024
         const val PROGRESS_INTERVAL_MS = 100L
         const val VARIANT_KEY = "com.jingluo.native-module.ARTIFACT_VARIANT"
         const val PHOTO_PICKER_REQUEST_CODE = 51731
@@ -286,6 +287,90 @@ class JingluoNativeModule : Module() {
             exportLegacyBackupToCache(filesDir, name)
         }
         AsyncFunction("legacyBackupSha256") { filesDir: String, name: String -> LegacyBackupArchiveReader.sha256(filesDir, name) }
+
+        // Native streaming backup archive engine (Dispatchers.IO, JBK1 v3 wire-compatible)
+        AsyncFunction("backupArchiveOpenWriter") { logicalPath: String, keySpecJson: String?, promise: Promise ->
+            val context = appContext.reactContext?.applicationContext ?: run {
+                promise.reject("NO_CONTEXT", "NO_CONTEXT", null); return@AsyncFunction
+            }
+            appContext.backgroundCoroutineScope.launch(Dispatchers.IO) {
+                try {
+                    promise.resolve(NativeBackupArchiveEngine.openWriter(context, logicalPath, keySpecJson))
+                } catch (err: Exception) {
+                    promise.reject("BACKUP_WRITER_OPEN_FAILED", err.message ?: err.javaClass.simpleName, err)
+                }
+            }
+        }
+        AsyncFunction("backupArchiveAddTextEntry") { handle: String, entryName: String, text: String, storeOnly: Boolean, promise: Promise ->
+            appContext.backgroundCoroutineScope.launch(Dispatchers.IO) {
+                try {
+                    promise.resolve(NativeBackupArchiveEngine.addTextEntry(handle, entryName, text, storeOnly))
+                } catch (err: Exception) {
+                    promise.reject("BACKUP_WRITE_ENTRY_FAILED", err.message ?: err.javaClass.simpleName, err)
+                }
+            }
+        }
+        AsyncFunction("backupArchiveAddBinaryEntry") { handle: String, entryName: String, bytes: ByteArray, storeOnly: Boolean, promise: Promise ->
+            appContext.backgroundCoroutineScope.launch(Dispatchers.IO) {
+                try {
+                    promise.resolve(NativeBackupArchiveEngine.addBinaryEntry(handle, entryName, bytes, storeOnly))
+                } catch (err: Exception) {
+                    promise.reject("BACKUP_WRITE_ENTRY_FAILED", err.message ?: err.javaClass.simpleName, err)
+                }
+            }
+        }
+        AsyncFunction("backupArchiveFinalizeWriter") { handle: String, promise: Promise ->
+            appContext.backgroundCoroutineScope.launch(Dispatchers.IO) {
+                try {
+                    promise.resolve(NativeBackupArchiveEngine.finalizeWriter(handle))
+                } catch (err: Exception) {
+                    promise.reject("BACKUP_FINALIZE_FAILED", err.message ?: err.javaClass.simpleName, err)
+                }
+            }
+        }
+        AsyncFunction("backupArchiveDiscardWriter") { handle: String, promise: Promise ->
+            appContext.backgroundCoroutineScope.launch(Dispatchers.IO) {
+                try {
+                    promise.resolve(NativeBackupArchiveEngine.discardWriter(handle))
+                } catch (err: Exception) {
+                    promise.reject("BACKUP_DISCARD_FAILED", err.message ?: err.javaClass.simpleName, err)
+                }
+            }
+        }
+        AsyncFunction("backupArchiveVerify") { logicalPath: String, expectedBytes: Double, expectedSha256: String, expectedEntriesJson: String, label: String, keySpecJson: String?, promise: Promise ->
+            val context = appContext.reactContext?.applicationContext ?: run {
+                promise.reject("NO_CONTEXT", "NO_CONTEXT", null); return@AsyncFunction
+            }
+            appContext.backgroundCoroutineScope.launch(Dispatchers.IO) {
+                try {
+                    promise.resolve(
+                        NativeBackupArchiveEngine.verifyArchive(
+                            context = context,
+                            logicalPath = logicalPath,
+                            expectedBytes = nonNegativeLong(expectedBytes, "expectedBytes"),
+                            expectedSha256 = expectedSha256,
+                            expectedEntriesJson = expectedEntriesJson,
+                            label = label,
+                            keySpecJson = keySpecJson,
+                        ),
+                    )
+                } catch (err: Exception) {
+                    promise.reject("BACKUP_VERIFY_FAILED", err.message ?: err.javaClass.simpleName, err)
+                }
+            }
+        }
+        AsyncFunction("backupArchiveHashFile") { logicalPath: String, promise: Promise ->
+            val context = appContext.reactContext?.applicationContext ?: run {
+                promise.reject("NO_CONTEXT", "NO_CONTEXT", null); return@AsyncFunction
+            }
+            appContext.backgroundCoroutineScope.launch(Dispatchers.IO) {
+                try {
+                    promise.resolve(NativeBackupArchiveEngine.hashFile(context, logicalPath))
+                } catch (err: Exception) {
+                    promise.reject("BACKUP_HASH_FAILED", err.message ?: err.javaClass.simpleName, err)
+                }
+            }
+        }
     }
 
     private fun launchPicker(

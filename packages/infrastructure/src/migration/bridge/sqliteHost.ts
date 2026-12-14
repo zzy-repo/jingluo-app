@@ -149,6 +149,7 @@ export type SqliteNativeBridgeRuntimeOptions = SqliteBridgeHostPortsOptions & {
   readonly onTargetProgress?: NonNullable<Parameters<typeof createNativeBridgeRuntime>[0]['onTargetProgress']>
   readonly quarantineCorruptAttachments?: boolean
   readonly sanitizeHistoricalRecords?: boolean
+  readonly onBeforeTargetApply?: () => Promise<void> | void
   /**
    * 互斥端口。不给 = `nativeRuntime` 的**进程内**默认锁（只能护住单进程并发）。
    *
@@ -190,12 +191,14 @@ export const createSqliteNativeBridgeRuntime = async (
     readBack: ports.readBack,
     disk: ports.disk,
     ...(options.scopeId === undefined ? {} : { scopeId: options.scopeId }),
+    ...(options.objects === undefined ? {} : { objects: options.objects }),
     ...(options.stagedObjects ? { stagedObjects: options.stagedObjects } : {}),
     ...(options.settingsTarget === undefined ? {} : { settingsTarget: options.settingsTarget }),
     ...(options.onTargetPhase === undefined ? {} : { onTargetPhase: options.onTargetPhase }),
     ...(options.onTargetProgress === undefined ? {} : { onTargetProgress: options.onTargetProgress }),
     ...(options.quarantineCorruptAttachments === undefined ? {} : { quarantineCorruptAttachments: options.quarantineCorruptAttachments }),
     ...(options.sanitizeHistoricalRecords === undefined ? {} : { sanitizeHistoricalRecords: options.sanitizeHistoricalRecords }),
+    ...(options.onBeforeTargetApply === undefined ? {} : { onBeforeTargetApply: options.onBeforeTargetApply }),
     ...(lock === undefined ? {} : { lock }),
     ...(options.nextId === undefined ? {} : { nextId: options.nextId }),
     ...(options.now === undefined ? {} : { now: options.now }),

@@ -570,3 +570,77 @@ test('4. canonicalStableJson 与 canonicalJson(stableValueOf(v)) 全边界逐字
   assert.equal(detailedLabel.props.children, '正在准备迁移旧版记录（已整理 9 / 18 项）')
   assert.ok(detailedMigrating.position > 0.62 && detailedMigrating.position < 0.64)
 })
+
+test('5. 仅提供 hashOriginal 但未传 stagedObjects 的流式备份源，仍将原件写入 staging 且通过 CAS 迁移与读回校验', async (t) => {
+  const mainDriver = createNodeSqliteDriver()
+  t.after(() => mainDriver.close())
+  await schema.applySqliteSchema(mainDriver, { now: () => 1000 })
+
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4])
+  const pngSha = sha256HexNode(pngBytes)
+  const fileId = 'att-stream-1'
+  const sessionRow = {
+    id: 'sess-stream-1',
+    title: '流式自动备份恢复',
+    createdAt: 1000,
+    updatedAt: 2000,
+    rootMessageId: 'u-1',
+    messages: [
+      {
+        id: 'u-1',
+        role: 'user',
+        content: 'pic',
+        createdAt: 1000,
+        parentId: null,
+        selectedChildId: 'a-1',
+        files: [{ id: fileId, fileName: 'pic.png', mimeType: 'image/png', size: pngBytes.byteLength }],
+      },
+      {
+        id: 'a-1',
+        role: 'assistant',
+        createdAt: 1100,
+        parentId: 'u-1',
+        model: null,
+        thinking: false,
+        search: false,
+        prefix: false,
+        status: 'done',
+        blocks: [{ type: 'text', text: 'ok' }],
+      },
+    ],
+  }
+  const source = {
+    version: async () => 15,
+    storeNames: async () => ['sessions', 'sessionSummaries', 'files'],
+    readAll: async (table) => {
+      if (table === 'sessions') return [sessionRow]
+      if (table === 'sessionSummaries') return [{ id: sessionRow.id, title: sessionRow.title, createdAt: 1000, updatedAt: 2000, fileIds: [fileId] }]
+      if (table === 'files') return [{ id: fileId }]
+      return []
+    },
+    readOriginal: async (id) => (id === fileId ? pngBytes : undefined),
+    hashOriginal: async (id) => (id === fileId ? { sha256: pngSha, byteLength: pngBytes.byteLength } : undefined),
+    close: async () => {},
+  }
+
+  const durableFiles = createMemoryDurablePort().port
+  const contentStore = contentStoreMod.createContentAddressedStore({
+    files: durableFiles,
+    now: () => 1000,
+    hash: async (b) => sha256HexNode(b),
+  })
+  const runtime = await bridge.createSqliteNativeBridgeRuntime({
+    driver: mainDriver,
+    source,
+    settings: { readAll: async () => ({}) },
+    freeBytes: async () => 512 * 1024 * 1024,
+    scopeId: 'device-scope',
+    objects: { store: contentStore, scopeId: 'device-scope' },
+    checksum: { sha256: async (b) => sha256HexNode(b) },
+    tombstones: false,
+  })
+  const outcome = await runtime.migrate()
+  assert.equal(outcome.status, 'migrated', outcome.status === 'migrated' ? '' : outcome.message)
+  assert.equal(outcome.applied.fileObjects, 1)
+  assert.equal(outcome.readBack.ok, true)
+})

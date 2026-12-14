@@ -39,6 +39,8 @@ import {
 import type { SessionGroup } from '../../../../../src/features/sessions/index.js'
 import type { SessionSummary } from '../../../../../src/services/chat/index.js'
 import { DrawerGlassViewport } from '../../shell/adapters/glassSurfaceAdapter.js'
+import type { ShellLegacyRecovery } from '../../shell/providers.js'
+import { LegacyRecoveryBanner } from './LegacyRecoveryBanner.js'
 import { PINNED_GROUP_KEY, drawerPlaceholderKey, sessionRowTitle } from './chatDrawerViewModel.js'
 import { translateUntrusted } from './chatI18n.js'
 import { dismissKeyboard, listKeyboardDismissMode, supportsNativeDrawerSwipe, usesWebChatRenderer } from './chatPlatformAdapter.js'
@@ -474,6 +476,7 @@ export interface ChatDrawerProps {
   readonly onReorderPinned?: ((orderedPinnedIds: readonly string[]) => void) | undefined
   readonly onRename: (summary: SessionSummary) => void
   readonly onDelete: (ids: readonly string[]) => void
+  readonly legacyRecovery?: ShellLegacyRecovery | null | undefined
 }
 
 export function ChatDrawer(props: ChatDrawerProps): ReactNode {
@@ -870,6 +873,7 @@ function LiquidGlassChatDrawer(props: ChatDrawerProps): ReactNode {
           </GlassSurface>
         </View>
       ) : null}
+      <LegacyRecoveryBanner surface="drawer" recovery={props.legacyRecovery} />
     </View>
   )
 

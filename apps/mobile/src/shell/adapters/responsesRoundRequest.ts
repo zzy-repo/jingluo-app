@@ -3,7 +3,12 @@ import type { ResponsesRequest, ResponsesToolChoice } from '../../../../../src/s
 import type { ChatRoundRequest } from '../../../../../src/features/chat/ports/chatTransport.js'
 import { SAFETY_CHECK, serverTools } from '../../../../../src/services/chat/pure/requestBody.js'
 export { ANTHROPIC_VERSION, SAFETY_CHECK, serverTools }
-import type { AttachmentCasCache, AttachmentTextReader } from './chatAttachmentContext.js'
+import {
+  DEFAULT_CAS_DOCUMENT_MIN_CHARS,
+  LEGACY_ATTACHMENT_PREFIX,
+  type AttachmentCasCache,
+  type AttachmentTextReader,
+} from './chatAttachmentContext.js'
 import {
   buildContextPayload,
   type MobileChatCompactionWiring,
@@ -13,6 +18,7 @@ import { mapStatelessRoundRequest } from './responsesRoundMapping.js'
 import {
   MAX_RESPONSES_ROUND_IMAGE_BYTES,
   readResponsesImage,
+  resolveDocumentTextCasContent,
   RESPONSES_IMAGE_UNSUPPORTED,
   supportsResponsesImages,
   type LocalImageReader,
@@ -73,6 +79,9 @@ export type StatelessResponsesRoundRequestDeps = {
   /** 可选多模态 CAS 上传通道（成功返回 `cas://...` 引用，失败自动回落内联 Base64） */
   readonly uploadCas?: UploadAttachmentCas
   readonly casMinBytes?: number
+  readonly now?: () => number
+  readonly onUploadStage?: (stage: 'serialization' | 'attachment_upload', detail?: { readonly pendingBytes?: number }) => void
+  readonly onUploadProgress?: (detail?: { readonly uploadedBytes?: number }) => void
 }
 
 export const assembleResponsesContext = async (
@@ -142,6 +151,14 @@ export const createResponsesRoundPayload =
     const reader = deps.attachments?.readMeta !== undefined && deps.attachments.readOriginal !== undefined
       ? { readMeta: deps.attachments.readMeta, readOriginal: deps.attachments.readOriginal }
       : undefined
+    let pendingUploadBytesReported = 0
+    const onUploadStart = (size: number): void => {
+      pendingUploadBytesReported += size
+      deps.onUploadStage?.('attachment_upload', { pendingBytes: pendingUploadBytesReported })
+    }
+    const onUploadDone = (size: number): void => {
+      deps.onUploadProgress?.({ uploadedBytes: size })
+    }
     const casImageOptions: ReadResponsesImageOptions | undefined =
       endpoint?.managed === true && typeof deps.accountScope === 'string' && deps.accountScope.trim() !== ''
         ? {
@@ -150,18 +167,45 @@ export const createResponsesRoundPayload =
             ...(deps.casCache === undefined ? {} : { casCache: deps.casCache }),
             ...(deps.uploadCas === undefined ? {} : { uploadCas: deps.uploadCas }),
             ...(deps.casMinBytes === undefined ? {} : { casMinBytes: deps.casMinBytes }),
+            ...(deps.now === undefined ? {} : { now: deps.now }),
+            onUploadStart,
+            onUploadDone,
           }
         : undefined
     let remaining = MAX_RESPONSES_ROUND_IMAGE_BYTES
+    const IMAGE_READ_CONCURRENCY = 3
     const readImages = async (
       files: typeof currentImages,
       imageOptions?: ReadResponsesImageOptions,
     ): Promise<readonly ResponsesImageBlock[]> => {
-      const blocks: ResponsesImageBlock[] = []
-      for (const file of files) {
-        const { block, size } = await readResponsesImage(reader, file, remaining, imageOptions)
-        blocks.push(block)
+      if (files.length === 0) return []
+      if (files.length === 1) {
+        const { block, size } = await readResponsesImage(reader, files[0]!, remaining, imageOptions)
         remaining -= size
+        return [block]
+      }
+      // 多图受控并发读取与 CAS 上传（上限 3 路并发，保持原始顺序与总字节预算硬校验）
+      const budgetAtStart = remaining
+      const results = new Array<{ readonly block: ResponsesImageBlock; readonly size: number }>(files.length)
+      let cursor = 0
+      const worker = async (): Promise<void> => {
+        for (;;) {
+          const idx = cursor
+          cursor += 1
+          if (idx >= files.length) return
+          results[idx] = await readResponsesImage(reader, files[idx]!, budgetAtStart, imageOptions)
+        }
+      }
+      await Promise.all(
+        Array.from({ length: Math.min(IMAGE_READ_CONCURRENCY, files.length) }, () => worker()),
+      )
+      const blocks: ResponsesImageBlock[] = []
+      for (const item of results) {
+        remaining -= item.size
+        if (remaining < 0) {
+          throw new Error('图片总大小超出当前请求限制')
+        }
+        blocks.push(item.block)
       }
       return blocks
     }
@@ -171,12 +215,36 @@ export const createResponsesRoundPayload =
     const kept = new Set(assembled.plan.keptTurnIds)
     const history = request.context.history.filter((msg) =>
       (msg.role === 'user' || msg.role === 'assistant') && kept.has(msg.id))
+    const maybeCasDocumentMessage = async (
+      message: { readonly role: string; readonly content: string },
+    ): Promise<{ readonly role: string; readonly content: string }> => {
+      if (
+        casImageOptions === undefined ||
+        message.role !== 'user' ||
+        !message.content.startsWith(LEGACY_ATTACHMENT_PREFIX) ||
+        message.content.length < DEFAULT_CAS_DOCUMENT_MIN_CHARS
+      ) {
+        return message
+      }
+      const resolvedContent = await resolveDocumentTextCasContent(message.content, {
+        accountScope: casImageOptions.accountScope,
+        reuseCas: true,
+        ...(casImageOptions.casCache === undefined ? {} : { casCache: casImageOptions.casCache }),
+        ...(casImageOptions.uploadCas === undefined ? {} : { uploadCas: casImageOptions.uploadCas }),
+        ...(deps.now === undefined ? {} : { now: deps.now }),
+        onUploadStart,
+        onUploadDone,
+        minChars: DEFAULT_CAS_DOCUMENT_MIN_CHARS,
+      })
+      return resolvedContent === message.content ? message : { ...message, content: resolvedContent }
+    }
     const hotWindow = assembled.segments.hotWindow
     const multimodalItems = []
     // Fit the latest historical images first without changing the final message order.
     for (let index = hotWindow.length - 1; index >= 0; index -= 1) {
-      const message = hotWindow[index]
-      if (message === undefined) continue
+      const rawMessage = hotWindow[index]
+      if (rawMessage === undefined) continue
+      const message = await maybeCasDocumentMessage(rawMessage)
       const previous = history[index]
       const images = previous?.role === 'user' && message.role === 'user'
         ? previous.files?.filter(isOutboundImage) ?? []
@@ -198,7 +266,8 @@ export const createResponsesRoundPayload =
         : withImageContent(message, blocks))
     }
     multimodalItems.reverse()
-    for (const [index, message] of assembled.segments.input.entries()) {
+    for (const [index, rawMessage] of assembled.segments.input.entries()) {
+      const message = await maybeCasDocumentMessage(rawMessage)
       multimodalItems.push(withImageContent(message, index === 0 ? current : []))
     }
     const mode = request.switches.reasoning

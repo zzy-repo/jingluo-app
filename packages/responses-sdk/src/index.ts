@@ -9,6 +9,7 @@
  * Responses 的 SR 端点才 `enabled: true`，其余部署每一轮都退回原来的请求格式。
  */
 export {
+  DEFAULT_CONTINUATION_MAX_AGE_MS,
   ResponsesContinuationSdk,
   nextInputOf,
 } from './continuation.js'
@@ -27,6 +28,7 @@ export {
 
 export {
   ResponsesStreamError,
+  extractNeedFullContextPermit,
   isContinuationInvalid,
   isNeedFullContext,
   mapResponsesFrame,

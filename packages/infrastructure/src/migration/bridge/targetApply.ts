@@ -30,6 +30,7 @@ import {
   LEGACY_BYTES_PLACEHOLDER,
   publishFileObject,
   writeFileObjectRow,
+  type ContentStoreBinding,
 } from '../../storage/sqlite/repository.js'
 import { tableSchemaVersion } from '../../storage/sqlite/dbSchema.js'
 import type { SqlParams, SqlValue, SqliteDriverPort } from '../../storage/sqlite/driver.js'
@@ -108,6 +109,8 @@ export type TargetApplyDeps = {
   /** Live-library imports may reference an existing attachment, but must not rewrite it. */
   readonly preserveExisting?: boolean
   readonly onSessionApplied?: (processedSessions: number, totalSessions: number) => void
+  /** 内容寻址原件仓绑定：非封存通道（如自动备份恢复、直读迁移）直接把原件发布进 CAS 并落 storage_path。 */
+  readonly objects?: ContentStoreBinding
   /** Opt-in sealed source paths in the content store's FilePort namespace. */
   readonly stagedObjects?: {
     readonly store: Pick<import('@jingluo/contracts/files').ContentAddressedStorePort, 'putObject' | 'verifyObject'>
@@ -424,11 +427,19 @@ export const applyStagedToTarget = async (deps: TargetApplyDeps): Promise<Target
      * 附件元数据：先查再写（不用 `INSERT OR REPLACE`：别的会话可能正引用这行，
      * REPLACE 先删行会撞 `message_attachments.attachment_id ON DELETE RESTRICT`）。
      */
+    const pendingAttachmentMetaRows: (readonly SqlValue[])[] = []
+    const pendingSessionRows: (readonly SqlValue[])[] = []
+    const pendingMessageRows: (readonly SqlValue[])[] = []
+    const pendingBlockRows: (readonly SqlValue[])[] = []
+    const pendingAttachmentRefRows: (readonly SqlValue[])[] = []
+    let pendingBufferedChars = 0
+
     const writeAttachmentMeta = async (
       attachmentId: string,
       attachment: LegacyRow,
       /** 调用方已经批读好的结论（`true` = 目标库有这一行）。不给 = 就地查一次。 */
       knownExisting?: boolean,
+      bufferInsert = false,
     ): Promise<void> => {
       const name = textOf(attachment.name) ?? textOf(attachment.filename) ?? ''
       const size = integerOf(attachment.size) ?? 0
@@ -438,14 +449,29 @@ export const applyStagedToTarget = async (deps: TargetApplyDeps): Promise<Target
       const payload = jsonOf(attachment)
       const present =
         knownExisting ??
-        (await get(db, 'SELECT id FROM attachment_meta WHERE id = ?', [attachmentId])) !== undefined
+        (metaPresence.get(attachmentId) === true
+          ? true
+          : (await get(db, 'SELECT id FROM attachment_meta WHERE id = ?', [attachmentId])) !== undefined)
       if (!present) {
-        await run(
-          db,
-          `INSERT INTO attachment_meta (id, name, size, is_image, mime_type, server_id, schema_version, payload)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-          [attachmentId, name, size, isImage ? 1 : 0, mimeType, serverId, sessionVersions.attachments, payload],
-        )
+        if (bufferInsert) {
+          pendingAttachmentMetaRows.push([
+            attachmentId,
+            name,
+            size,
+            isImage ? 1 : 0,
+            mimeType,
+            serverId,
+            sessionVersions.attachments,
+            payload,
+          ])
+        } else {
+          await run(
+            db,
+            `INSERT INTO attachment_meta (id, name, size, is_image, mime_type, server_id, schema_version, payload)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            [attachmentId, name, size, isImage ? 1 : 0, mimeType, serverId, sessionVersions.attachments, payload],
+          )
+        }
         result.attachmentMeta += 1
       } else if (deps.preserveExisting !== true) {
         await run(
@@ -458,15 +484,19 @@ export const applyStagedToTarget = async (deps: TargetApplyDeps): Promise<Target
       written.attachmentIds.add(attachmentId)
     }
 
-    // 跨会话拓扑批量缓冲（首启空目标库升级 fastFreshSession=true 时启用）：
-    // 严格按 `sessions → messages → message_blocks → message_attachments` 外键拓扑序刷盘，
-    // 将数千条消息与消息块的跨桥 SQL 次数从 O(行数) 压缩为 O(行数 / 批大小)。
-    const pendingSessionRows: (readonly SqlValue[])[] = []
-    const pendingMessageRows: (readonly SqlValue[])[] = []
-    const pendingBlockRows: (readonly SqlValue[])[] = []
-    const pendingAttachmentRefRows: (readonly SqlValue[])[] = []
-
+    // 跨会话拓扑批量缓冲（确认在主库不存在的新鲜会话均启用）：
+    // 严格按 `attachment_meta → sessions → messages → message_blocks → message_attachments` 外键拓扑序刷盘。
     const flushFreshSessionBatches = async (): Promise<void> => {
+      pendingBufferedChars = 0
+      if (pendingAttachmentMetaRows.length > 0) {
+        const batch = pendingAttachmentMetaRows.splice(0, pendingAttachmentMetaRows.length)
+        await runMultiRowInsert(
+          scope,
+          'INSERT INTO attachment_meta (id, name, size, is_image, mime_type, server_id, schema_version, payload) VALUES',
+          8,
+          batch,
+        )
+      }
       if (pendingSessionRows.length > 0) {
         const batch = pendingSessionRows.splice(0, pendingSessionRows.length)
         await runMultiRowInsert(
@@ -601,6 +631,8 @@ export const applyStagedToTarget = async (deps: TargetApplyDeps): Promise<Target
       const bufferFresh = batched?.bufferFresh === true && !present
       if (!present) {
         if (bufferFresh) {
+          const msgPayloadStr = projection[11]
+          pendingBufferedChars += (content?.length ?? 0) + (typeof msgPayloadStr === 'string' ? msgPayloadStr.length : 0)
           pendingMessageRows.push([messageKey, ...projection])
         } else {
           await run(
@@ -624,7 +656,9 @@ export const applyStagedToTarget = async (deps: TargetApplyDeps): Promise<Target
 
       if (bufferFresh) {
         for (const [blockOrdinal, block] of blockRows.entries()) {
-          pendingBlockRows.push([messageKey, blockOrdinal, block.kind, sessionVersions.blocks, jsonOf(block.row)])
+          const blkPayload = jsonOf(block.row)
+          pendingBufferedChars += blkPayload.length
+          pendingBlockRows.push([messageKey, blockOrdinal, block.kind, sessionVersions.blocks, blkPayload])
           result.blocks += 1
         }
       } else if (blockRows.length > 1) {
@@ -675,7 +709,8 @@ export const applyStagedToTarget = async (deps: TargetApplyDeps): Promise<Target
         const previous = referencedMeta.get(id)
         if (previous === undefined) {
           referencedMeta.set(id, attachment)
-          await writeAttachmentMeta(id, attachment, targetInitiallyEmpty ? written.attachmentIds.has(id) : undefined)
+          const knownMetaPresent = targetInitiallyEmpty ? written.attachmentIds.has(id) : metaPresence.get(id)
+          await writeAttachmentMeta(id, attachment, knownMetaPresent, bufferFresh)
         } else if (jsonOf(previous) !== jsonOf(attachment)) {
           // 同一 id 两份不同元数据：以哪份为准都是猜，拒绝（不猜）。
           fail(
@@ -699,7 +734,7 @@ export const applyStagedToTarget = async (deps: TargetApplyDeps): Promise<Target
     }
 
     /** 会话 + 它的全部消息（含派生行）。 */
-    const writeSession = async (session: LegacyRow, ordinalIndex: number): Promise<void> => {
+    const writeSession = async (session: LegacyRow, ordinalIndex: number, confirmedAbsentInDb = false): Promise<void> => {
       const sessionId = textOf(session.id)
       if (sessionId === null || sessionId.length === 0) {
         fail('sessions', 'id', `sessions#${ordinalIndex}`, `期望非空 TEXT，实际 ${typeof session.id}`)
@@ -731,7 +766,7 @@ export const applyStagedToTarget = async (deps: TargetApplyDeps): Promise<Target
         sessionVersions.sessions,
         jsonOf(stampHistoryTip(sessionEnvelopeOf(session), messages)),
       ] as const
-      const fastFreshSession = targetInitiallyEmpty && !written.sessionIds.has(id)
+      const fastFreshSession = (targetInitiallyEmpty || confirmedAbsentInDb) && !written.sessionIds.has(id)
       const existing = fastFreshSession ? undefined : await get(db, 'SELECT id FROM sessions WHERE id = ?', [id])
       if (existing !== undefined && deps.preserveExisting === true) {
         fail('sessions', 'id', id, '目标会话已存在：取消导入以保留本机记录')
@@ -836,35 +871,119 @@ export const applyStagedToTarget = async (deps: TargetApplyDeps): Promise<Target
 
       for (const [index, message] of messages.entries()) {
         await writeMessage(id, index, message, batched)
+        if (
+          pendingMessageRows.length >= 300 ||
+          pendingBlockRows.length >= 600 ||
+          pendingBufferedChars >= 768 * 1024
+        ) {
+          await flushFreshSessionBatches()
+        }
       }
       if (
-        pendingSessionRows.length >= 23 ||
-        pendingMessageRows.length >= 190 ||
-        pendingBlockRows.length >= 510 ||
-        pendingAttachmentRefRows.length >= 256
+        pendingAttachmentMetaRows.length >= 400 ||
+        pendingSessionRows.length >= 256 ||
+        pendingMessageRows.length >= 300 ||
+        pendingBlockRows.length >= 600 ||
+        pendingAttachmentRefRows.length >= 800 ||
+        pendingBufferedChars >= 768 * 1024
       ) {
         await flushFreshSessionBatches()
       }
     }
 
-    // ① 会话与消息（拆表的核心）
+    // ① 会话与消息（拆表的核心）：流式 64 会话微批预探存在性，使非空目标库的新导入会话同样走多行批量插入通道，
+    // 同时保持 O(1) 流式内存占用。
+    const SESSION_PROBE_WINDOW = 64
+    const SESSION_WINDOW_MSG_BUDGET = 512
+    let sessionWindow: Array<{ readonly index: number; readonly row: LegacyRow }> = []
+    let sessionWindowMessages = 0
+    const processSessionWindow = async (batch: readonly { readonly index: number; readonly row: LegacyRow }[]): Promise<void> => {
+      if (batch.length === 0) return
+      let existingSessionIdsInWindow: ReadonlySet<string> = EMPTY_KEY_SET
+      if (!targetInitiallyEmpty) {
+        const candidateSessionIds: string[] = []
+        const unknownMetaIds: string[] = []
+        const seenMetaInWindow = new Set<string>()
+        for (const { row } of batch) {
+          const sid = textOf(row.id)
+          if (sid !== null && sid.length > 0 && !written.sessionIds.has(sid)) {
+            candidateSessionIds.push(sid)
+          }
+          if (Array.isArray(row.messages)) {
+            for (const msg of row.messages) {
+              if (typeof msg === 'object' && msg !== null && (msg as LegacyRow).role === 'user' && Array.isArray((msg as LegacyRow).files)) {
+                for (const f of (msg as LegacyRow).files as unknown[]) {
+                  if (typeof f === 'object' && f !== null) {
+                    const aid = textOf((f as LegacyRow).id)
+                    if (aid !== null && aid.length > 0 && !metaPresence.has(aid) && !seenMetaInWindow.has(aid)) {
+                      seenMetaInWindow.add(aid)
+                      unknownMetaIds.push(aid)
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        if (candidateSessionIds.length > 0) {
+          const inSessions = await selectExistingIds(db, 'SELECT id FROM sessions WHERE id IN ', 'id', candidateSessionIds)
+          const inMessages = await selectExistingIds(db, 'SELECT session_id FROM messages WHERE session_id IN ', 'session_id', candidateSessionIds)
+          const inRefs = await selectExistingIds(db, 'SELECT session_id FROM message_attachments WHERE session_id IN ', 'session_id', candidateSessionIds)
+          const merged = new Set<string>(inSessions)
+          for (const id of inMessages) merged.add(id)
+          for (const id of inRefs) merged.add(id)
+          existingSessionIdsInWindow = merged
+        }
+        if (unknownMetaIds.length > 0) {
+          const hitMeta = await selectExistingIds(db, 'SELECT id FROM attachment_meta WHERE id IN ', 'id', unknownMetaIds)
+          for (const aid of unknownMetaIds) {
+            metaPresence.set(aid, hitMeta.has(aid))
+          }
+        }
+      }
+      for (const { index, row } of batch) {
+        const sid = textOf(row.id)
+        const confirmedAbsent =
+          targetInitiallyEmpty || (sid !== null && sid.length > 0 && !existingSessionIdsInWindow.has(sid))
+        await writeSession(row, index, confirmedAbsent)
+        if (deps.onSessionApplied !== undefined && totalStagedSessions > 0) {
+          const processed = index + 1
+          if (processed === 1 || processed === totalStagedSessions || processed % 4 === 0) {
+            try {
+              deps.onSessionApplied(processed, totalStagedSessions)
+            } catch {
+              /* display observer */
+            }
+          }
+        }
+      }
+    }
+
     for await (const [index, session] of stagedEntries(staging, 'sessions')) {
       const row = asRow(session, 'sessions', `sessions#${index}`)
       const strayBinary = unmappedBinaryFieldOf(row)
       if (strayBinary !== null) {
         fail('sessions', strayBinary, rowIdOf(row, 'id'), '会话行里有二进制字段，主库该字段没有落点（无法无损搬运）')
       }
-      await writeSession(row, index)
-      if (deps.onSessionApplied !== undefined && totalStagedSessions > 0) {
-        const processed = index + 1
-        if (processed === 1 || processed === totalStagedSessions || processed % 4 === 0) {
-          try {
-            deps.onSessionApplied(processed, totalStagedSessions)
-          } catch {
-            /* display observer */
-          }
-        }
+      const rowMsgCount = Array.isArray(row.messages) ? row.messages.length : 0
+      if (sessionWindow.length > 0 && sessionWindowMessages + rowMsgCount > SESSION_WINDOW_MSG_BUDGET) {
+        const current = sessionWindow
+        sessionWindow = []
+        sessionWindowMessages = 0
+        await processSessionWindow(current)
       }
+      sessionWindow.push({ index, row })
+      sessionWindowMessages += rowMsgCount
+      if (sessionWindow.length >= SESSION_PROBE_WINDOW || sessionWindowMessages >= SESSION_WINDOW_MSG_BUDGET) {
+        const current = sessionWindow
+        sessionWindow = []
+        sessionWindowMessages = 0
+        await processSessionWindow(current)
+      }
+    }
+    if (sessionWindow.length > 0) {
+      await processSessionWindow(sessionWindow)
+      sessionWindow = []
     }
     await flushFreshSessionBatches()
 
@@ -897,8 +1016,9 @@ export const applyStagedToTarget = async (deps: TargetApplyDeps): Promise<Target
         // 消息里的那份元数据更权威（它带着 `name`/`serverId` 等展示字段），不覆盖。
         continue
       }
-      await writeAttachmentMeta(id, row, existingAttachmentMeta?.has(id))
+      await writeAttachmentMeta(id, row, existingAttachmentMeta?.has(id), existingAttachmentMeta !== undefined)
     }
+    await flushFreshSessionBatches()
     // 这一圈走完，`attachmentMetaIds` 里的每一个 id 在主库都**一定有**元数据行
     // （原来就有 → 不改或更新；原来没有 → 刚插入）。把结论记进小账，⑤ 就不必再问一遍。
     for (const id of attachmentMetaIds) {
@@ -912,17 +1032,17 @@ export const applyStagedToTarget = async (deps: TargetApplyDeps): Promise<Target
     // 「哪些原件 id 已有」，循环里按原顺序判 —— 报错挑中的仍是账目顺序里的第一个冲突项，
     // 报错内容（表 / 字段 / rowId）逐字不变。
     const ledgerFileIds = [...ledgerById.keys()]
-    const existingOriginalIds =
-      deps.preserveExisting === true
-        ? (targetInitiallyEmpty
-            ? EMPTY_KEY_SET
-            : await selectExistingIds(
-                db,
-                'SELECT attachment_id FROM file_objects WHERE attachment_id IN ',
-                'attachment_id',
-                ledgerFileIds,
-              ))
-        : undefined
+    const existingFileObjectIds =
+      targetInitiallyEmpty || ledgerFileIds.length === 0
+        ? EMPTY_KEY_SET
+        : await selectExistingIds(
+            db,
+            'SELECT attachment_id FROM file_objects WHERE attachment_id IN ',
+            'attachment_id',
+            ledgerFileIds,
+          )
+    const existingOriginalIds = deps.preserveExisting === true ? existingFileObjectIds : undefined
+    const pendingFileObjectRows: (readonly SqlValue[])[] = []
     for (const [fileId, record] of ledgerById) {
       const origin = textOf(record.origin)
       if (origin === 'absent') {
@@ -960,9 +1080,21 @@ export const applyStagedToTarget = async (deps: TargetApplyDeps): Promise<Target
             await stagedObjects.store.verifyObject(stagedObjects.scopeId, expectedSha, byteLength) !== 'ok') {
           fail('file_objects', 'sha256', fileId, '原件发布结果与迁移登记不一致')
         }
-        await writeFileObjectRow(db.preparer, {
-          attachmentId: fileId, mimeType, bytes: LEGACY_BYTES_PLACEHOLDER, published: receipt, createdAt: deps.now(),
-        })
+        if (!existingFileObjectIds.has(fileId)) {
+          pendingFileObjectRows.push([
+            fileId,
+            receipt.sha256,
+            receipt.byteLength,
+            mimeType,
+            LEGACY_BYTES_PLACEHOLDER,
+            receipt.storagePath,
+            deps.now(),
+          ])
+        } else {
+          await writeFileObjectRow(db.preparer, {
+            attachmentId: fileId, mimeType, bytes: LEGACY_BYTES_PLACEHOLDER, published: receipt, createdAt: deps.now(),
+          })
+        }
         result.fileObjects += 1
         continue
       }
@@ -975,18 +1107,43 @@ export const applyStagedToTarget = async (deps: TargetApplyDeps): Promise<Target
       if (digest !== expectedSha) {
         fail('file_objects', 'sha256', fileId, `staging 字节的 sha256 与导出登记不一致（${expectedSha} ≠ ${digest}）`)
       }
-      const published = await publishFileObject(bytes, undefined, undefined, `附件 ${fileId} 的原件`)
-      await writeFileObjectRow(db.preparer, {
-        attachmentId: fileId,
-        mimeType,
+      const published = await publishFileObject(
         bytes,
-        published,
-        createdAt: deps.now(),
-      })
+        deps.objects === undefined ? undefined : deps.checksum.sha256,
+        deps.objects,
+        `附件 ${fileId} 的原件`,
+        deps.objects === undefined ? undefined : { preserveExisting: true },
+        digest,
+      )
+      if (published.storagePath !== null && !existingFileObjectIds.has(fileId)) {
+        pendingFileObjectRows.push([
+          fileId,
+          published.sha256,
+          published.byteLength,
+          mimeType,
+          LEGACY_BYTES_PLACEHOLDER,
+          published.storagePath,
+          deps.now(),
+        ])
+      } else {
+        await writeFileObjectRow(db.preparer, {
+          attachmentId: fileId,
+          mimeType,
+          bytes,
+          published,
+          createdAt: deps.now(),
+        })
+      }
       result.fileObjects += 1
-      // `LEGACY_BYTES_PLACEHOLDER` 是「原件已迁到内容仓」时的占位；本路径未绑仓，
-      // 字节就在 `bytes` 列里（兼容窗口的老路径），所以这里显式引用一下常量以免被误删：
       void LEGACY_BYTES_PLACEHOLDER
+    }
+    if (pendingFileObjectRows.length > 0) {
+      await runMultiRowInsert(
+        scope,
+        'INSERT INTO file_objects (attachment_id, sha256, byte_length, mime_type, bytes, storage_path, created_at) VALUES',
+        7,
+        pendingFileObjectRows,
+      )
     }
 
     /** 主库现有附件元数据行（有就返回 id，没有返回 null）—— 复用路径下「元数据行一直在主库里」。 */

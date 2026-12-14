@@ -173,8 +173,10 @@ export interface GlassHostAdapter {
   readonly renderAmbientBackdrop?: (dark: boolean) => ReactNode | null
   /** 由平台适配器提供 100% 贴合控件单外轮廓的满幅连续玻璃光泽（零内缩圆角错位） */
   readonly renderControlSheen?: (params: GlassControlSheenParams) => ReactNode | null
-  /** 独立窗口模态对话框或底部面板打开时请求宿主对底层主视图施加渐进 GPU 背景模糊；返回清理释放函数 */
+  /** 独立窗口模态对话框打开时请求宿主对底层主视图施加渐进 GPU 背景模糊；返回清理释放函数 */
   readonly acquireModalBackdropBlur?: () => () => void
+  /** 同窗口全屏浮层（如 ChatSettingsSheet）打开时请求宿主仅模糊底层路由靶点 `chat-route-root`；返回清理释放函数 */
+  readonly acquireRouteBackdropBlur?: () => () => void
   /** 局部悬浮顶栏与底部输入舱安全避让高度 */
   readonly viewportInsets?: GlassViewportInsets
 }
@@ -336,21 +338,37 @@ export function useGlassControlSheen(
   )
 }
 
-/**
- * 供独立系统窗口重模态弹层（Modal 对话框 / 底部设置面板）声明激活态：
- * 在 Android 12+ 上由宿主引用计数平滑渐进/渐退主窗口硬件背景模糊。
- * 注意：轻量级局部下拉与锚定菜单（Select / Menu / 模型小浮层）不得调用本钩子，以免模糊用户正在查看的底层表单。
- */
-export function useGlassModalBackdropEffect(active: boolean): void {
+function useHostBackdropBlurEffect(
+  active: boolean,
+  acquireKey: 'acquireModalBackdropBlur' | 'acquireRouteBackdropBlur',
+): void {
   const host = useGlassHost()
   const isLiquid = useUiTheme() === 'liquid-glass'
   const reducedMotion = useReducedMotion() === true
   useEffect(() => {
-    if (!isLiquid || !active || reducedMotion || host?.acquireModalBackdropBlur === undefined) {
+    const acquire = host?.[acquireKey]
+    if (!isLiquid || !active || reducedMotion || acquire === undefined) {
       return
     }
-    return host.acquireModalBackdropBlur()
-  }, [active, host, isLiquid, reducedMotion])
+    return acquire()
+  }, [acquireKey, active, host, isLiquid, reducedMotion])
+}
+
+/**
+ * 供独立系统窗口重模态弹层（Modal 对话框）声明激活态：
+ * 在 Android 12+ 上由宿主引用计数平滑渐进/渐退主窗口硬件背景模糊。
+ * 注意：轻量级局部下拉与锚定菜单（Select / Menu / 模型小浮层）不得调用本钩子，以免模糊用户正在查看的底层表单。
+ */
+export function useGlassModalBackdropEffect(active: boolean): void {
+  useHostBackdropBlurEffect(active, 'acquireModalBackdropBlur')
+}
+
+/**
+ * 供同窗口顶层浮层（如 ChatSettingsSheet）声明激活态：
+ * 仅对底层 `chat-route-root` 施加渐进模糊而不模糊浮层自身，且关闭瞬间与退场动画并行解模糊。
+ */
+export function useGlassRouteBackdropEffect(active: boolean): void {
+  useHostBackdropBlurEffect(active, 'acquireRouteBackdropBlur')
 }
 
 export interface GlassSurfaceProps {

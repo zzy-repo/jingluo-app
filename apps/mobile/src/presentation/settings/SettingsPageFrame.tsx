@@ -1,7 +1,9 @@
-import { useFocusEffect, useRouter } from 'expo-router'
+import { useFocusEffect, useNavigation, useRouter } from 'expo-router'
 import { useCallback, type ReactNode } from 'react'
+import { isDomHost } from '@jingluo/ui-native'
 import { SettingsDialogShell } from '@jingluo/ui-native/settings'
 import { translateUntrusted, useTranslate } from './settingsI18n.js'
+import { dismissModalStack } from './settingsNavigation.js'
 import { useRouteAction } from './useRouteAction.js'
 import { useScreenInsets } from '../../shell/screenInsets.js'
 import { useBackNavigationPort } from '../../shell/backNavigationContext.js'
@@ -31,6 +33,7 @@ export function SettingsPageFrame({ title, children, onLocalBack, backTestID, co
   /** #125：订阅语言 —— 下面「返回 / 关闭」是 render 时读当前语言的普通调用，不订阅就停在切换前的语言 */
   useTranslate()
   const router = useRouter()
+  const navigation = useNavigation()
   const insets = useScreenInsets()
   const runRouteAction = useRouteAction()
   /** 宿主返回（Android 物理返回键 / Web 浏览器后退）经端口注入；Web 上不存在 BackHandler，见端口文件头 */
@@ -42,12 +45,23 @@ export function SettingsPageFrame({ title, children, onLocalBack, backTestID, co
       else router.replace('/settings')
     })
   }, [router, onLocalBack, runRouteAction])
-  const onClose = useCallback(() => runRouteAction(() => router.dismissTo('/')), [router, runRouteAction])
+  const onClose = useCallback(
+    () => runRouteAction(() => dismissModalStack(navigation, router)),
+    [navigation, router, runRouteAction],
+  )
   useFocusEffect(useCallback(() => {
-    if (!onLocalBack || backNavigation === null) return undefined
-    // 端口自己判定能力：拿不到宿主返回时会抛 CapabilityError，而不是静默「按了没反应」
-    return backNavigation.subscribe(onLocalBack)
-  }, [onLocalBack, backNavigation]))
+    if (backNavigation === null) return undefined
+    if (onLocalBack) {
+      // 端口自己判定能力：拿不到宿主返回时会抛 CapabilityError，而不是静默「按了没反应」
+      return backNavigation.subscribe(onLocalBack)
+    }
+    // 原生端在独立路由根页（如钱包首页、模型来源首页）统一接管物理/手势返回，
+    // 经 runRouteAction 逐级退回完整上一页（如设置→账户与消费），避免嵌套 transparentModal 一次穿透整栈。
+    if (!isDomHost()) {
+      return backNavigation.subscribe(onBack)
+    }
+    return undefined
+  }, [onLocalBack, onBack, backNavigation]))
   return (
     <SettingsDialogShell title={title} onBack={onBack} onClose={onClose}
       backTestID={backTestID} backLabel={translateUntrusted('back')} closeLabel={translateUntrusted('close')}

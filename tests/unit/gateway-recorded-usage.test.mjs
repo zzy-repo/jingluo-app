@@ -4,6 +4,7 @@ import { installTsResolve, loadTsModule } from '../helpers/dom-env.mjs'
 
 installTsResolve()
 const {
+  createPersistedRecordedUsageStore,
   createRecordedUsageRegistry,
   fetchRecordedUsage,
   formatUsageAmount,
@@ -91,4 +92,83 @@ test('reopening an estimate can recover a delayed receipt', async () => {
   registry.register('reply', () => true, async () => ++loads === 1 ? estimate : parseRecordedUsage(row))
   assert.deepEqual(await registry.read('reply'), estimate)
   assert.equal((await registry.read('reply')).actualCost, '0.00000042')
+})
+
+test('persisted usage receipts survive app restart, enforce account isolation, and lock settled receipts', async () => {
+  const disk = new Map()
+  const readDisk = async (key) => disk.get(key) ?? null
+  const writeDisk = async (key, val) => { disk.set(key, val) }
+  let activeScope = 'account-1'
+  let resolveCalls = 0
+  const formalReceipt = parseRecordedUsage(row)
+
+  // Session 1: persist settled receipt and an unqueried descriptor
+  const store1 = createPersistedRecordedUsageStore({ read: readDisk, write: writeDisk, maxEntries: 3 })
+  await store1.saveDescriptor('reply-settled', {
+    accountScope: 'account-1',
+    baseUrl: 'https://api.example.com',
+    model: 'deepseek-v4.1-flash',
+    clientRequestId: 'cid-settled',
+    updatedAt: 100,
+  })
+  await store1.saveReceipt('reply-settled', 'account-1', formalReceipt)
+  await store1.saveDescriptor('reply-deferred', {
+    accountScope: 'account-1',
+    baseUrl: 'https://api.example.com',
+    model: 'deepseek-v4.1-flash',
+    clientRequestId: 'cid-deferred',
+    updatedAt: 101,
+  })
+
+  // Simulated App Restart: brand new store & registry backed by the same disk map
+  const store2 = createPersistedRecordedUsageStore({ read: readDisk, write: writeDisk, maxEntries: 3 })
+  const registry2 = createRecordedUsageRegistry({
+    persistence: {
+      store: store2,
+      currentAccountScope: () => activeScope,
+      resolvePersisted: async (rec) => {
+        resolveCalls += 1
+        assert.equal(rec.clientRequestId, 'cid-deferred')
+        return formalReceipt
+      },
+    },
+  })
+
+  // 1. Settled receipt returns offline without any network call
+  const restored = await registry2.read('reply-settled')
+  assert.equal(restored?.actualCost, '0.00000042')
+  assert.equal(resolveCalls, 0)
+
+  // 2. Unclicked round queries by persisted clientRequestId on first open, then locks receipt on disk
+  const fetchedAfterRestart = await registry2.read('reply-deferred')
+  assert.equal(fetchedAfterRestart?.totalCost, '0.0000042')
+  assert.equal(resolveCalls, 1)
+
+  const store3 = createPersistedRecordedUsageStore({ read: readDisk, write: writeDisk, maxEntries: 3 })
+  let resolveCalls3 = 0
+  const registry3 = createRecordedUsageRegistry({
+    persistence: {
+      store: store3,
+      currentAccountScope: () => activeScope,
+      resolvePersisted: async () => { resolveCalls3 += 1; return null },
+    },
+  })
+  assert.equal((await registry3.read('reply-deferred'))?.actualCost, '0.00000042')
+  assert.equal(resolveCalls3, 0)
+
+  // 3. Cross-account / logout isolation blocks reading another account's receipts
+  activeScope = 'account-2'
+  assert.equal(await registry3.read('reply-settled'), null)
+  activeScope = 'guest'
+  assert.equal(await registry3.read('reply-deferred'), null)
+
+  // 4. Corrupted JSON gracefully degrades and LRU eviction caps entry count
+  disk.set('broken-key', '{not-valid-json')
+  const brokenStore = createPersistedRecordedUsageStore({ read: readDisk, write: writeDisk, storageKey: 'broken-key', maxEntries: 2 })
+  assert.equal(await brokenStore.get('any'), null)
+  await brokenStore.saveDescriptor('k1', { accountScope: 'a', baseUrl: 'https://x', model: 'm', updatedAt: 1 })
+  await brokenStore.saveDescriptor('k2', { accountScope: 'a', baseUrl: 'https://x', model: 'm', updatedAt: 2 })
+  await brokenStore.saveDescriptor('k3', { accountScope: 'a', baseUrl: 'https://x', model: 'm', updatedAt: 3 })
+  assert.equal(await brokenStore.get('k1'), null)
+  assert.equal((await brokenStore.get('k3'))?.model, 'm')
 })

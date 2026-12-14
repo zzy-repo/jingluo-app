@@ -35,6 +35,7 @@ export { evaluateUpdate, verifyRelease } from './policy.js'
 // 清单层的两个**类型**（产物品类 / 渠道）在这里转出：移动壳需要它们标注签名，
 // 但为了两个类型再单独伸手进 `src/services/updateManifest.js` 会在 `check:mono` 里
 // 单记一条跨包相对边（`MONO-CROSS-PKG-REL` 按说明符出现次数记账）。走桶与走源是同一条边界。
+export { releaseUrl } from '../../services/updateManifest.js'
 export type { ArtifactVariant, UpdateChannel } from '../../services/updateManifest.js'
 export * from './types.js'
 // 启动检查 + 更新闸门（上游 updateGate 的判定顺序）与强制更新的只读模式。

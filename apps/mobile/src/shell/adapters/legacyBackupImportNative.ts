@@ -1,6 +1,7 @@
 import { bridge } from '@jingluo/infrastructure/migration'
 import {
   DEFAULT_BOUNDED_READ_CHUNK_BYTES,
+  openUriRandomAccessReader,
   readAvailableDiskSpaceBytes,
   readUriBytes,
   readUriBytesChunked,
@@ -298,48 +299,90 @@ const pickBackupSet = async (
     const declaredSizes = trustedDeclaredSizes(parseDeclaredManifest(manifestBytes), setId, assets)
     const mayStage = stagingAffordable(assets, declaredSizes)
 
+    const STREAM_IMPORT_THRESHOLD_BYTES = 32 * 1024 * 1024
+    const retainedCacheUris = new Set<string>()
     let remaining = LEGACY_MANUAL_MAX_BYTES - manifestBytes.byteLength
     const files: PickedLegacyBackupFile[] = [{ name: manifest.name, bytes: manifestBytes }]
+    const openedCloseHooks: (() => Promise<void>)[] = []
+    let handedOff = false
     let serial = 0
-    for (const asset of assets) {
-      if (asset.name === manifest.name) continue
+    try {
+      for (const asset of assets) {
+        if (asset.name === manifest.name) continue
+        throwIfCancelled(options.signal)
+        const maxBytes = Math.min(remaining, LEGACY_MANUAL_MAX_BYTES)
+        const expectedSize = declaredSizes.get(asset.name) ?? asset.size
+        assertWithinBound(expectedSize, maxBytes)
+        serial += 1
+        let uri = asset.uri
+        let ownedStagedUri: string | undefined
+        if (!isLocalCopy(uri) && mayStage) {
+          const staged = await stagePrivateImportFile(uri, {
+            fileName: stagedNameOf(serial, asset.name),
+            maxBytes,
+            chunkBytes: ROLLING_CHUNK_BYTES,
+          })
+          ownedStagedUri = staged.uri
+          stageUris.push(staged.uri)
+          uri = staged.uri
+        }
+        // 超 32 MiB 的大备份且已有本地 file:// 句柄：走随机偏移流式读取，不把数百 MB ZIP 整份读进 JS 堆
+        if (isLocalCopy(uri) && typeof expectedSize === 'number' && expectedSize > STREAM_IMPORT_THRESHOLD_BYTES) {
+          const reader = openUriRandomAccessReader(uri, { maxBytes })
+          if (ownedStagedUri !== undefined) {
+            const idx = stageUris.indexOf(ownedStagedUri)
+            if (idx >= 0) stageUris.splice(idx, 1)
+          } else {
+            retainedCacheUris.add(asset.uri)
+          }
+          let closed = false
+          const closeReader = async () => {
+            if (closed) return
+            closed = true
+            await reader.close().catch(() => undefined)
+            if (ownedStagedUri !== undefined) {
+              await removePrivateImportFile(ownedStagedUri).catch(() => undefined)
+            } else {
+              await removeCacheUri(asset.uri).catch(() => undefined)
+            }
+          }
+          openedCloseHooks.push(closeReader)
+          remaining -= reader.size
+          files.push({
+            name: asset.name,
+            sizeBytes: reader.size,
+            readRange: (offset, length) => reader.readSlice(offset, length),
+            close: closeReader,
+          })
+          continue
+        }
+        let bytes: Uint8Array
+        try {
+          bytes = await readUriBytesChunked(uri, { maxBytes, chunkBytes: ROLLING_CHUNK_BYTES })
+        } finally {
+          await dropStages()
+        }
+        remaining -= bytes.byteLength
+        files.push({ name: asset.name, bytes })
+      }
       throwIfCancelled(options.signal)
-      const maxBytes = Math.min(remaining, LEGACY_MANUAL_MAX_BYTES)
-      // 清单声明的大小优先（它比 picker 的 `size` 更早、也更权威），没有就退回 picker 的
-      assertWithinBound(declaredSizes.get(asset.name) ?? asset.size, maxBytes)
-      serial += 1
-      let uri = asset.uri
-      if (!isLocalCopy(uri) && mayStage) {
-        const staged = await stagePrivateImportFile(uri, {
-          fileName: stagedNameOf(serial, asset.name),
-          maxBytes,
-          chunkBytes: ROLLING_CHUNK_BYTES,
-        })
-        stageUris.push(staged.uri)
-        uri = staged.uri
+      handedOff = true
+      return files
+    } finally {
+      if (!handedOff) {
+        await Promise.all(openedCloseHooks.map((fn) => fn().catch(() => undefined)))
+        retainedCacheUris.clear()
       }
-      let bytes: Uint8Array
-      try {
-        bytes = await readUriBytesChunked(uri, { maxBytes, chunkBytes: ROLLING_CHUNK_BYTES })
-      } finally {
-        // 读进内存之后这份副本就没有用了：立刻删，别让 190MB 的暂存副本陪到导入结束
-        await dropStages()
-      }
-      remaining -= bytes.byteLength
-      files.push({ name: asset.name, bytes })
+      await Promise.all(
+        assets
+          .filter(({ uri }) => !retainedCacheUris.has(uri))
+          .map(({ uri }) => removeCacheUri(uri).catch(() => undefined)),
+      )
     }
-    throwIfCancelled(options.signal)
-
-    // 顺序对下游无所谓（`verifyPickedLegacyBackup` 按名字建表），这里按「清单在前」返回，
-    // 与读的次序一致，出问题时日志与数组对得上。
-    return files
   } catch (error) {
-    // 原生层那条「声明长度超限」的 RangeError 在本适配器对外一律是 legacy-import-too-large。
-    // 只在**这一处**翻译：内层（读 / 暂存）不需要各自再包一层，异常栈也不会被包两次。
     throw asImportFault(error)
   } finally {
     await dropStages()
-    await Promise.all(assets.map(({ uri }) => removeCacheUri(uri).catch(() => undefined)))
   }
 }
 

@@ -127,9 +127,23 @@ export type WalletFactsSnapshot = {
   readonly usageErrorStatus?: number | null
 }
 
+export type WalletBalanceSnapshot = {
+  readonly balanceUsd: number | null
+  readonly balanceUpdatedAtMs: number | null
+}
+
+export type LoadWalletFactsOptions = {
+  /** 余额一就绪（服务端返回或失败回落缓存）即刻回调，不等待卡密订单与历史消费 */
+  readonly onBalanceReady?: (balance: WalletBalanceSnapshot) => void
+}
+
 export interface WalletRuntimeDeps {
   /** 加载钱包首屏事实：服务端余额（失败回落缓存）+ 订单列表 */
-  readonly loadWalletFacts?: () => Promise<WalletFactsSnapshot>
+  readonly loadWalletFacts?: (options?: LoadWalletFactsOptions) => Promise<WalletFactsSnapshot>
+  /** 同步读取内存中已有的余额快照（同会话再次打开秒出金额；无快照返回 null） */
+  readonly readInitialBalance?: () => WalletBalanceSnapshot | null
+  /** 异步读取本地缓存余额作为首屏占位（绝不覆盖更新的服务端余额；无缓存返回 null） */
+  readonly restoreCachedBalance?: () => Promise<WalletBalanceSnapshot>
   /** 按订单号读取内存中已拉到的卡密原文（仅用于用户手动点「复制卡密」，绝不落状态树或日志） */
   readonly readOrderCardCode?: (orderId: string) => string | null
   /** 手动兑换卡密（直接委托 `@jingluo/billing` `WalletService.redeemCard`，零明文幂等键） */
@@ -266,11 +280,45 @@ export const createWalletRuntimeDeps = (
 
   const orderCodeById = new Map<string, string>()
 
-  const autoLoadWalletFacts: (() => Promise<WalletFactsSnapshot>) | undefined =
+  const autoReadInitialBalance: WalletRuntimeDeps['readInitialBalance'] =
+    overrides.readInitialBalance ??
+    fromContainer.readInitialBalance ??
+    (typeof walletService?.getSnapshot === 'function'
+      ? () => {
+          const snap = walletService.getSnapshot()
+          const amount = snap?.balance?.amountUsd
+          if (typeof amount !== 'number' || !Number.isFinite(amount)) {
+            return null
+          }
+          return {
+            balanceUsd: amount,
+            balanceUpdatedAtMs: typeof snap.balance.asOfMs === 'number' ? snap.balance.asOfMs : null,
+          }
+        }
+      : undefined)
+
+  const autoRestoreCachedBalance: WalletRuntimeDeps['restoreCachedBalance'] =
+    overrides.restoreCachedBalance ??
+    fromContainer.restoreCachedBalance ??
+    (typeof walletService?.restoreFromCache === 'function'
+      ? async () => {
+          const cached = await walletService.restoreFromCache()
+          const amount = cached?.amountUsd
+          if (typeof amount !== 'number' || !Number.isFinite(amount)) {
+            return { balanceUsd: null, balanceUpdatedAtMs: null }
+          }
+          return {
+            balanceUsd: amount,
+            balanceUpdatedAtMs: typeof cached.asOfMs === 'number' ? cached.asOfMs : null,
+          }
+        }
+      : undefined)
+
+  const autoLoadWalletFacts: ((options?: LoadWalletFactsOptions) => Promise<WalletFactsSnapshot>) | undefined =
     overrides.loadWalletFacts ??
     fromContainer.loadWalletFacts ??
     (walletService !== undefined
-      ? async () => {
+      ? async (options?: LoadWalletFactsOptions) => {
           let balanceUsd: number | null = null
           let balanceUpdatedAtMs: number | null = null
           let errorKey: string | null = null
@@ -286,162 +334,179 @@ export const createWalletRuntimeDeps = (
           let usageErrorRequestId: string | null = null
           let usageErrorStatus: number | null = null
 
-          const balanceStartedAt = Date.now()
-          const live = await walletService.refreshBalance()
-          if (live.ok) {
-            if (live.data.amountUsd !== null && !Number.isFinite(live.data.amountUsd)) {
-              emitAnomalySafely(onBillingAnomaly, {
-                kind: 'balance_or_usage_corrupt',
-                requestId: live.requestId ?? null,
-                detail: 'balance_non_finite',
-              })
+          // 1. 余额放到最前面并独立抢先回调：拿到即渲染，不被订单或历史消费接口阻塞
+          const balanceTask = (async (): Promise<void> => {
+            const balanceStartedAt = Date.now()
+            const live = await walletService.refreshBalance()
+            if (live.ok) {
+              if (live.data.amountUsd !== null && !Number.isFinite(live.data.amountUsd)) {
+                emitAnomalySafely(onBillingAnomaly, {
+                  kind: 'balance_or_usage_corrupt',
+                  requestId: live.requestId ?? null,
+                  detail: 'balance_non_finite',
+                })
+              } else {
+                balanceUsd = live.data.amountUsd
+                balanceUpdatedAtMs = live.data.asOfMs
+                options?.onBalanceReady?.({ balanceUsd, balanceUpdatedAtMs })
+              }
             } else {
-              balanceUsd = live.data.amountUsd
-              balanceUpdatedAtMs = live.data.asOfMs
+              errorKey = live.error.i18nKey
+              errorKind = live.error.kind
+              errorRequestId = live.error.requestId ?? null
+              errorStatus = live.error.status ?? null
+              if (live.error.kind === 'badResponse') {
+                emitAnomalySafely(onBillingAnomaly, {
+                  kind: 'balance_or_usage_corrupt',
+                  requestId: live.error.requestId ?? null,
+                  httpStatus: live.error.status ?? null,
+                  detail: 'balance_bad_response',
+                })
+              }
+              const cached = await walletService.restoreFromCache()
+              if (cached.amountUsd !== null && Number.isFinite(cached.amountUsd)) {
+                balanceUsd = cached.amountUsd
+                balanceUpdatedAtMs = cached.asOfMs
+                balanceFromCache = true
+                options?.onBalanceReady?.({ balanceUsd, balanceUpdatedAtMs })
+              }
             }
-          } else {
-            errorKey = live.error.i18nKey
-            errorKind = live.error.kind
-            errorRequestId = live.error.requestId ?? null
-            errorStatus = live.error.status ?? null
-            if (live.error.kind === 'badResponse') {
-              emitAnomalySafely(onBillingAnomaly, {
-                kind: 'balance_or_usage_corrupt',
-                requestId: live.error.requestId ?? null,
-                httpStatus: live.error.status ?? null,
-                detail: 'balance_bad_response',
-              })
-            }
-            const cached = await walletService.restoreFromCache()
-            if (cached.amountUsd !== null) {
-              balanceUsd = cached.amountUsd
-              balanceUpdatedAtMs = cached.asOfMs
-              balanceFromCache = true
-            }
-          }
-          // #312 额度节点（quota.balance）：余额刷新一条。
-          // 失败如实记 error 级；回落缓存用 `fromCache` 标出来 —— 「余额是缓存里的旧值」
-          // 和「刚问过服务端」是两种现场，界面看起来很可能是同一个数字。
-          const balanceErrorKind = live.ok ? undefined : live.error.kind
-          const balanceErrorReason = balanceErrorKind === undefined ? undefined : reasonOfBillingError(balanceErrorKind)
-          logSafely(() =>
-            record(live.ok ? 'nav' : 'warning', live.ok ? 'info' : 'warn', live.ok ? 'wallet: balance refreshed' : 'wallet: balance refresh failed', {
-              ...buildMeta({
-                flow: 'quota',
-                stage: 'quota.balance',
-                attempt: 1,
-                status: live.ok ? 'ok' : 'error',
-                durationMs: Date.now() - balanceStartedAt,
-                ...(balanceFromCache ? { fromCache: true } : {}),
-                ...(balanceErrorReason === undefined ? {} : { reason: balanceErrorReason }),
-                ...(balanceErrorKind === undefined ? {} : { retryable: isRetryableBillingKind(balanceErrorKind) }),
-              }),
-              ...(balanceErrorKind === undefined ? {} : { result: balanceErrorKind }),
-            })
-          )
-
-          let orders: readonly WalletOrderInput[] = []
-          orderCodeById.clear()
-          let cardOrdersQueried = false
-          if (typeof walletService.listMyCardOrders === 'function') {
-            cardOrdersQueried = true
-            const ordersStartedAt = Date.now()
-            const cardOrdersRes = await walletService.listMyCardOrders({ page: 1, pageSize: 20 }).catch(() => null)
-            const ordersOk = cardOrdersRes !== null && cardOrdersRes.ok
-            const ordersErrorKind = cardOrdersRes !== null && !cardOrdersRes.ok ? cardOrdersRes.error.kind : undefined
-            if (cardOrdersRes === null) {
-              // 调用本身抛了（端口异常）：如实报「未知失败」，可重试
-              cardsErrorKey = 'consumeErrUnknown'
-              cardsErrorRetryable = true
-            } else if (!cardOrdersRes.ok) {
-              cardsErrorKey = cardOrdersRes.error.i18nKey
-              cardsErrorRetryable = isRetryableBillingKind(ordersErrorKind ?? cardOrdersRes.error.kind)
-            }
-            const ordersErrorReason = ordersErrorKind === undefined ? undefined : reasonOfBillingError(ordersErrorKind)
-            const ordersCount = cardOrdersRes !== null && cardOrdersRes.ok ? cardOrdersRes.data.length : undefined
-            // #312 购买记录节点（quota.orders）：条数 + 分页口径 + 耗时。
-            // 失败时**不写** `count: 0` —— 「没拉到」和「确实没有记录」是两件事，
-            // 写成 0 条就等于把网络失败讲成「你没买过」。
+            // #312 额度节点（quota.balance）：余额刷新一条。
+            // 失败如实记 error 级；回落缓存用 `fromCache` 标出来 —— 「余额是缓存里的旧值」
+            // 和「刚问过服务端」是两种现场，界面看起来很可能是同一个数字。
+            const balanceErrorKind = live.ok ? undefined : live.error.kind
+            const balanceErrorReason = balanceErrorKind === undefined ? undefined : reasonOfBillingError(balanceErrorKind)
             logSafely(() =>
-              record(ordersOk ? 'nav' : 'warning', ordersOk ? 'info' : 'warn', ordersOk ? 'wallet: card orders fetched' : 'wallet: card orders failed', {
-                limit: 20,
-                source: 'wallet-orders',
-                ...(ordersCount === undefined ? {} : { count: ordersCount }),
-                ...(ordersErrorKind === undefined ? {} : { result: ordersErrorKind }),
+              record(live.ok ? 'nav' : 'warning', live.ok ? 'info' : 'warn', live.ok ? 'wallet: balance refreshed' : 'wallet: balance refresh failed', {
                 ...buildMeta({
                   flow: 'quota',
-                  stage: 'quota.orders',
+                  stage: 'quota.balance',
                   attempt: 1,
-                  status: ordersOk ? 'ok' : 'error',
-                  durationMs: Date.now() - ordersStartedAt,
-                  ...(ordersErrorReason === undefined ? {} : { reason: ordersErrorReason }),
-                  ...(ordersErrorKind === undefined ? {} : { retryable: isRetryableBillingKind(ordersErrorKind) }),
+                  status: live.ok ? 'ok' : 'error',
+                  durationMs: Date.now() - balanceStartedAt,
+                  ...(balanceFromCache ? { fromCache: true } : {}),
+                  ...(balanceErrorReason === undefined ? {} : { reason: balanceErrorReason }),
+                  ...(balanceErrorKind === undefined ? {} : { retryable: isRetryableBillingKind(balanceErrorKind) }),
                 }),
+                ...(balanceErrorKind === undefined ? {} : { result: balanceErrorKind }),
               })
             )
-            if (cardOrdersRes !== null && cardOrdersRes.ok) {
-              orders = cardOrdersRes.data.map((order) => {
-                let cardTailText: string | null = null
-                if (typeof order.rechargeCode === 'string' && order.rechargeCode.trim() !== '') {
-                  const trimmedCode = order.rechargeCode.trim()
-                  orderCodeById.set(order.orderId, trimmedCode)
-                  cardTailText = maskCardTail4(trimmedCode)
-                }
-                return {
-                  orderId: order.orderId,
-                  status: order.status,
-                  // 钱包-05：两个金额字段都可能缺失（null）→ 界面 `—`，不是 `¥0.00`
-                  amountYuan: order.payAmountYuan ?? order.amountYuan ?? 0,
-                  amountYuanKnown: (order.payAmountYuan ?? order.amountYuan) !== null,
-                  createdAtMs: order.createdAtMs,
-                  cardTailText,
-                }
-              })
-            }
-          }
-          if (!cardOrdersQueried && purchasesService !== undefined) {
-            await purchasesService.hydrateFromStorage().catch(() => undefined)
-            await purchasesService.refreshOrders().catch(() => undefined)
-            orders = purchasesService.getOrders().map((order) => ({
-              orderId: order.orderId,
-              status: order.status,
-              // `amountYuanKnown === false` = 服务端没给金额（钱包-05）→ 交给界面渲染 `—`
-              amountYuan: order.amountYuan,
-              amountYuanKnown: order.amountYuanKnown,
-              createdAtMs: order.createdAtMs,
-            }))
-          }
+          })()
 
-          let usage: readonly WalletUsageInput[] = []
-          if (typeof walletService.listUsage === 'function') {
-            const usageRes = await walletService.listUsage({ page: 1, pageSize: 50 }).catch(() => null)
-            if (usageRes === null) {
-              usageErrorKey = 'consumeErrUnknown'
-              usageErrorKind = 'badResponse'
-            } else if (!usageRes.ok) {
-              usageErrorKey = usageRes.error.i18nKey
-              usageErrorKind = usageRes.error.kind
-              usageErrorRequestId = usageRes.error.requestId ?? null
-              usageErrorStatus = usageRes.error.status ?? null
-              if (usageRes.error.kind === 'badResponse') {
-                emitAnomalySafely(onBillingAnomaly, {
-                  kind: 'balance_or_usage_corrupt',
-                  requestId: usageRes.error.requestId ?? null,
-                  httpStatus: usageRes.error.status ?? null,
-                  detail: 'usage_bad_response',
-                })
+          // 2. 卡密/订单列表与余额并发发起，不阻塞余额渲染
+          let orders: readonly WalletOrderInput[] = []
+          const ordersTask = (async (): Promise<void> => {
+            let cardOrdersQueried = false
+            if (typeof walletService.listMyCardOrders === 'function') {
+              cardOrdersQueried = true
+              const ordersStartedAt = Date.now()
+              const cardOrdersRes = await walletService.listMyCardOrders({ page: 1, pageSize: 20 }).catch(() => null)
+              const ordersOk = cardOrdersRes !== null && cardOrdersRes.ok
+              const ordersErrorKind = cardOrdersRes !== null && !cardOrdersRes.ok ? cardOrdersRes.error.kind : undefined
+              if (cardOrdersRes === null) {
+                // 调用本身抛了（端口异常）：如实报「未知失败」，可重试
+                cardsErrorKey = 'consumeErrUnknown'
+                cardsErrorRetryable = true
+              } else if (!cardOrdersRes.ok) {
+                cardsErrorKey = cardOrdersRes.error.i18nKey
+                cardsErrorRetryable = isRetryableBillingKind(ordersErrorKind ?? cardOrdersRes.error.kind)
               }
-            } else {
-              usage = usageRes.data
-              if (usage.some((item) => item.costUsd !== null && !Number.isFinite(item.costUsd))) {
-                emitAnomalySafely(onBillingAnomaly, {
-                  kind: 'balance_or_usage_corrupt',
-                  requestId: usageRes.requestId ?? null,
-                  detail: 'usage_cost_non_finite',
+              const ordersErrorReason = ordersErrorKind === undefined ? undefined : reasonOfBillingError(ordersErrorKind)
+              const ordersCount = cardOrdersRes !== null && cardOrdersRes.ok ? cardOrdersRes.data.length : undefined
+              // #312 购买记录节点（quota.orders）：条数 + 分页口径 + 耗时。
+              // 失败时**不写** `count: 0` —— 「没拉到」和「确实没有记录」是两件事，
+              // 写成 0 条就等于把网络失败讲成「你没买过」。
+              logSafely(() =>
+                record(ordersOk ? 'nav' : 'warning', ordersOk ? 'info' : 'warn', ordersOk ? 'wallet: card orders fetched' : 'wallet: card orders failed', {
+                  limit: 20,
+                  source: 'wallet-orders',
+                  ...(ordersCount === undefined ? {} : { count: ordersCount }),
+                  ...(ordersErrorKind === undefined ? {} : { result: ordersErrorKind }),
+                  ...buildMeta({
+                    flow: 'quota',
+                    stage: 'quota.orders',
+                    attempt: 1,
+                    status: ordersOk ? 'ok' : 'error',
+                    durationMs: Date.now() - ordersStartedAt,
+                    ...(ordersErrorReason === undefined ? {} : { reason: ordersErrorReason }),
+                    ...(ordersErrorKind === undefined ? {} : { retryable: isRetryableBillingKind(ordersErrorKind) }),
+                  }),
                 })
+              )
+              if (cardOrdersRes !== null && cardOrdersRes.ok) {
+                const nextOrderCodes = new Map<string, string>()
+                orders = cardOrdersRes.data.map((order) => {
+                  let cardTailText: string | null = null
+                  if (typeof order.rechargeCode === 'string' && order.rechargeCode.trim() !== '') {
+                    const trimmedCode = order.rechargeCode.trim()
+                    nextOrderCodes.set(order.orderId, trimmedCode)
+                    cardTailText = maskCardTail4(trimmedCode)
+                  }
+                  return {
+                    orderId: order.orderId,
+                    status: order.status,
+                    // 钱包-05：两个金额字段都可能缺失（null）→ 界面 `—`，不是 `¥0.00`
+                    amountYuan: order.payAmountYuan ?? order.amountYuan ?? 0,
+                    amountYuanKnown: (order.payAmountYuan ?? order.amountYuan) !== null,
+                    createdAtMs: order.createdAtMs,
+                    cardTailText,
+                  }
+                })
+                orderCodeById.clear()
+                for (const [id, code] of nextOrderCodes) {
+                  orderCodeById.set(id, code)
+                }
               }
             }
-          }
+            if (!cardOrdersQueried && purchasesService !== undefined) {
+              await purchasesService.hydrateFromStorage().catch(() => undefined)
+              await purchasesService.refreshOrders().catch(() => undefined)
+              orders = purchasesService.getOrders().map((order) => ({
+                orderId: order.orderId,
+                status: order.status,
+                // `amountYuanKnown === false` = 服务端没给金额（钱包-05）→ 交给界面渲染 `—`
+                amountYuan: order.amountYuan,
+                amountYuanKnown: order.amountYuanKnown,
+                createdAtMs: order.createdAtMs,
+              }))
+            }
+          })()
+
+          // 3. 历史消费流水与余额并发发起，不阻塞余额渲染
+          let usage: readonly WalletUsageInput[] = []
+          const usageTask = (async (): Promise<void> => {
+            if (typeof walletService.listUsage === 'function') {
+              const usageRes = await walletService.listUsage({ page: 1, pageSize: 50 }).catch(() => null)
+              if (usageRes === null) {
+                usageErrorKey = 'consumeErrUnknown'
+                usageErrorKind = 'badResponse'
+              } else if (!usageRes.ok) {
+                usageErrorKey = usageRes.error.i18nKey
+                usageErrorKind = usageRes.error.kind
+                usageErrorRequestId = usageRes.error.requestId ?? null
+                usageErrorStatus = usageRes.error.status ?? null
+                if (usageRes.error.kind === 'badResponse') {
+                  emitAnomalySafely(onBillingAnomaly, {
+                    kind: 'balance_or_usage_corrupt',
+                    requestId: usageRes.error.requestId ?? null,
+                    httpStatus: usageRes.error.status ?? null,
+                    detail: 'usage_bad_response',
+                  })
+                }
+              } else {
+                usage = usageRes.data
+                if (usage.some((item) => item.costUsd !== null && !Number.isFinite(item.costUsd))) {
+                  emitAnomalySafely(onBillingAnomaly, {
+                    kind: 'balance_or_usage_corrupt',
+                    requestId: usageRes.requestId ?? null,
+                    detail: 'usage_cost_non_finite',
+                  })
+                }
+              }
+            }
+          })()
+
+          await Promise.all([balanceTask, ordersTask, usageTask])
 
           return {
             balanceUsd,
@@ -596,6 +661,8 @@ export const createWalletRuntimeDeps = (
     ...fromContainer,
     ...overrides,
     ...(onBillingAnomaly === undefined ? {} : { onBillingAnomaly }),
+    ...(autoReadInitialBalance === undefined ? {} : { readInitialBalance: autoReadInitialBalance }),
+    ...(autoRestoreCachedBalance === undefined ? {} : { restoreCachedBalance: autoRestoreCachedBalance }),
     ...(autoLoadWalletFacts === undefined ? {} : { loadWalletFacts: autoLoadWalletFacts }),
     readOrderCardCode: overrides.readOrderCardCode ?? fromContainer.readOrderCardCode ?? ((id: string) => orderCodeById.get(id) ?? null),
     ...(manualRedeemCard === undefined ? {} : { redeemCard: manualRedeemCard }),
@@ -631,15 +698,48 @@ export const runWalletStartup = async (
 ): Promise<RunWalletStartupOutcome> => {
   let facts: WalletFactsSnapshot = EMPTY_FACTS
   let loaded = false
+  let liveBalanceDelivered = false
+
+  // 缓存先行占位：与网络刷新并行启动，慢缓存绝不覆盖已返回的服务端余额（S6）
+  const cacheTask: Promise<void> =
+    typeof deps.restoreCachedBalance === 'function'
+      ? deps
+          .restoreCachedBalance()
+          .then((cached) => {
+            if (!liveBalanceDelivered && cached.balanceUsd !== null && Number.isFinite(cached.balanceUsd)) {
+              dispatch({
+                type: 'balance-refreshed',
+                balanceUsd: cached.balanceUsd,
+                balanceUpdatedAtMs: cached.balanceUpdatedAtMs,
+              })
+            }
+          })
+          .catch(() => undefined)
+      : Promise.resolve()
 
   if (typeof deps.loadWalletFacts === 'function') {
     try {
-      facts = await deps.loadWalletFacts()
+      facts = await deps.loadWalletFacts({
+        onBalanceReady: (balance) => {
+          liveBalanceDelivered = true
+          if (balance.balanceUsd !== null && !Number.isFinite(balance.balanceUsd)) {
+            return
+          }
+          dispatch({
+            type: 'balance-refreshed',
+            balanceUsd: balance.balanceUsd,
+            balanceUpdatedAtMs: balance.balanceUpdatedAtMs,
+          })
+        },
+      })
       loaded = true
     } catch {
       facts = { ...EMPTY_FACTS, errorKey: 'consumeErrUnknown' }
     }
   }
+
+  liveBalanceDelivered = true
+  void cacheTask
 
   let balanceUsd = facts.balanceUsd
   if (balanceUsd !== null && !Number.isFinite(balanceUsd)) {

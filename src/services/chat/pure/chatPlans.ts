@@ -47,7 +47,7 @@ const mapSendFile = ({ id, serverId, name, size, isImage, mimeType, parserVersio
 })
 
 /**
- * 按当前开关创建回复：快速/专家模式（settings.chatMode）对应 thinking，
+ * 按当前开关创建回复：深度思考开关（settings.thinking）对应 thinking，
  * 智能搜索控制 deepseek_web_search。模式一并写进回复快照，请求体由 streamReply 组装。
  */
 export const createReply = ({ clock, ids, settings, model }: PlanPorts): AssistantMessage => {

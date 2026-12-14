@@ -22,7 +22,7 @@ export const FALLBACK_RELEASE_BASE = getDlFallbackBase()
 /** 尝试顺序：先新机后旧机。 */
 export const RELEASE_BASES = [PRIMARY_RELEASE_BASE, FALLBACK_RELEASE_BASE] as const
 export const DEFAULT_RELEASE_BASE = PRIMARY_RELEASE_BASE
-export const MAX_APK_BYTES = 50 * 1024 * 1024
+export const MAX_APK_BYTES = 150 * 1024 * 1024
 export type ArtifactVariant = 'internal' | 'standard'
 /** 发布渠道（stable|prerelease）——别名指到共享枚举，别再另写字面量 */
 export type UpdateChannel = BuildType
@@ -37,14 +37,41 @@ const UPDATE_TIERS: readonly UpdateTier[] = ['normal', 'soft', 'forced']
 export const isUpdateTier = (value: unknown): value is UpdateTier =>
   typeof value === 'string' && (UPDATE_TIERS as readonly string[]).includes(value)
 
+export interface UpdatePolicy {
+  mode: UpdateTier
+  minSupportedVersionCode?: number
+  reason?: string
+  expiresAt?: string
+}
+
 const parseUpdateTier = (row: Record<string, unknown>): UpdateTier | undefined => {
+  const policyMode = object(row.updatePolicy) ? row.updatePolicy.mode : undefined
   const raw =
     row.updateTier !== undefined
       ? row.updateTier
       : row.update_tier !== undefined
         ? row.update_tier
-        : row.tier
+        : row.tier !== undefined
+          ? row.tier
+          : policyMode
   return isUpdateTier(raw) ? raw : undefined
+}
+
+const parseUpdatePolicy = (raw: unknown): UpdatePolicy | undefined => {
+  if (!object(raw) || !isUpdateTier(raw.mode)) {
+    return undefined
+  }
+  const policy: UpdatePolicy = { mode: raw.mode }
+  if (Number.isSafeInteger(raw.minSupportedVersionCode) && Number(raw.minSupportedVersionCode) > 0) {
+    policy.minSupportedVersionCode = Number(raw.minSupportedVersionCode)
+  }
+  if (typeof raw.reason === 'string' && raw.reason.trim() !== '' && raw.reason.length <= 1000) {
+    policy.reason = raw.reason.trim()
+  }
+  if (typeof raw.expiresAt === 'string' && !Number.isNaN(Date.parse(raw.expiresAt))) {
+    policy.expiresAt = raw.expiresAt
+  }
+  return policy
 }
 
 export interface UpdateRelease {
@@ -57,6 +84,7 @@ export interface UpdateRelease {
   artifactVariant?: ArtifactVariant
   sha256?: string
   updateTier?: UpdateTier
+  updatePolicy?: UpdatePolicy
 }
 /**
  * 「没有可装版本」的可解释原因（Issue #377）。
@@ -141,6 +169,7 @@ export const parseManifest = (input: unknown): UpdateRelease[] => {
     }
     releaseUrl(value.file)
     const updateTier = parseUpdateTier(value)
+    const updatePolicy = parseUpdatePolicy(value.updatePolicy)
     return {
       version: value.version,
       versionCode: Number(value.versionCode),
@@ -157,6 +186,7 @@ export const parseManifest = (input: unknown): UpdateRelease[] => {
           ? value.sha256
           : undefined,
       ...(updateTier !== undefined ? { updateTier } : {}),
+      ...(updatePolicy !== undefined ? { updatePolicy } : {}),
     }
   })
 }
@@ -234,10 +264,42 @@ export const selectUpdate = (
     : { release: undefined, incomplete, reason: reasonOf(aboveCurrent, variant, channel) }
 }
 
+const parseMinRequiredVersionCode = (input: unknown): number | undefined => {
+  if (!object(input) || input.minRequiredVersionCode === undefined) {
+    return undefined
+  }
+  const raw = input.minRequiredVersionCode
+  if (typeof raw === 'number') {
+    return Number.isSafeInteger(raw) && raw > 0 ? raw : undefined
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (/^[0-9]{1,15}$/.test(trimmed)) {
+      const parsed = Number(trimmed)
+      return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined
+    }
+  }
+  return undefined
+}
+
 export interface ManifestFetch {
   rows: UpdateRelease[]
   /** 真正回了清单的那个 base；相对 file 必须拼在它上面。 */
   base: string
+  /** 服务端可选声明的最低强制要求版本号（正整数）。 */
+  minRequiredVersionCode?: number
+}
+
+type ManifestEtagCacheEntry = { readonly etag: string; readonly body: string }
+const manifestEtagByRequester = new WeakMap<typeof fetch, Map<string, ManifestEtagCacheEntry>>()
+
+const etagMapFor = (request: typeof fetch): Map<string, ManifestEtagCacheEntry> => {
+  let map = manifestEtagByRequester.get(request)
+  if (!map) {
+    map = new Map()
+    manifestEtagByRequester.set(request, map)
+  }
+  return map
 }
 
 const fetchBody = async (
@@ -245,12 +307,42 @@ const fetchBody = async (
   signal: AbortSignal,
   request: typeof fetch
 ): Promise<string> => {
-  const response = await request(`${base}/releases.json`, {
-    signal,
-    credentials: 'omit',
-    cache: 'no-store',
-    redirect: 'error',
-  })
+  const cacheMap = etagMapFor(request)
+  const cached = cacheMap.get(base)
+  const url = `${base}/releases.json`
+  let response: Response
+  if (cached) {
+    try {
+      response = await request(url, {
+        signal,
+        credentials: 'omit',
+        cache: 'no-store',
+        redirect: 'error',
+        headers: { 'If-None-Match': cached.etag },
+      })
+    } catch (err) {
+      if (signal.aborted) {
+        throw err
+      }
+      cacheMap.delete(base)
+      response = await request(url, {
+        signal,
+        credentials: 'omit',
+        cache: 'no-store',
+        redirect: 'error',
+      })
+    }
+    if (response.status === 304) {
+      return cached.body
+    }
+  } else {
+    response = await request(url, {
+      signal,
+      credentials: 'omit',
+      cache: 'no-store',
+      redirect: 'error',
+    })
+  }
   if (!response.ok) {
     // 带上状态码的短码（#310）：404 / 502 与「连不上」对用户是两件事，界面要能分开说
     throw new Error(`MANIFEST_HTTP_${response.status}`)
@@ -258,6 +350,10 @@ const fetchBody = async (
   const body = await response.text()
   if (body.length > 2 * 1024 * 1024) {
     throw new Error('MANIFEST_TOO_LARGE')
+  }
+  const etag = response.headers?.get?.('etag')?.trim()
+  if (etag) {
+    cacheMap.set(base, { etag, body })
   }
   return body
 }
@@ -291,7 +387,14 @@ export const fetchManifest = async (
       continue
     }
     try {
-      return { rows: parseManifest(JSON.parse(body)), base }
+      const parsed: unknown = JSON.parse(body)
+      const rows = parseManifest(parsed)
+      const minRequiredVersionCode = parseMinRequiredVersionCode(parsed)
+      return {
+        rows,
+        base,
+        ...(minRequiredVersionCode !== undefined ? { minRequiredVersionCode } : {}),
+      }
     } catch (error) {
       if (signal.aborted) {
         throw error

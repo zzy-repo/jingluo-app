@@ -21,6 +21,7 @@
 import {
   fetchManifestWithTimeout,
   confirmForcedUpdate,
+  releaseUrl,
   type ArtifactVariant,
   type UpdateChannel,
   type UpdateManifestPort,
@@ -32,6 +33,15 @@ import { buildMeta, record, REASON, type LogReason } from './logging.js'
 const fetchFailureReason = (reason: 'timeout' | 'network' | 'manifest' | 'missing'): LogReason =>
   reason === 'timeout' ? REASON.timeout : reason === 'manifest' ? REASON.manifestParse : REASON.network
 
+export type ShellUpdateTargetRelease = {
+  readonly version: string
+  readonly versionCode: number
+  readonly channel: UpdateChannel
+  readonly url: string
+  readonly sha256: string
+  readonly size: number
+}
+
 /** 放进 `ShellRuntime` 的门禁结果：窄投影，界面只读它，不自己判档位。 */
 export type ShellUpdateGate = {
   /** 是否处于强制更新（已通过「档位 + 版本号比较」双重确认） */
@@ -42,8 +52,12 @@ export type ShellUpdateGate = {
   readonly requiredVersionName: string | null
   /** 更新说明（来自清单那一条）；没有为空数组 */
   readonly changes: readonly string[]
+  /** 服务端声明的强制更新说明原因（来自 `updatePolicy.reason`）。 */
+  readonly reason?: string | null
   /** 安装包字节数；没有为 `null` */
   readonly size: number | null
+  /** 可直接用于应用内下载/校验/安装的目标版本信息（清单字段完整且版本达标时可用）。 */
+  readonly targetRelease?: ShellUpdateTargetRelease | null
 }
 
 /** 「不拦」的唯一实例（冻结，可安全共享）。 */
@@ -53,6 +67,7 @@ export const NO_UPDATE_GATE: ShellUpdateGate = Object.freeze({
   requiredVersionName: null,
   changes: Object.freeze([]) as readonly string[],
   size: null,
+  targetRelease: null,
 })
 
 export type StartupUpdateCheckDeps = {
@@ -89,6 +104,24 @@ export type StartupUpdateCheckResult = {
   readonly gate: ShellUpdateGate
   /** 这次清单拉到了、判定真的做过 = true；没查成 = false */
   readonly checked: boolean
+}
+
+export const FOREGROUND_RECHECK_COOLDOWN_MS = 30_000
+
+export const shouldRecheckUpdateGateOnForeground = (input: {
+  readonly nextState: string
+  readonly previousState: string
+  readonly inFlight: boolean
+  readonly lastAttemptAt: number | null
+  readonly now: number
+}): boolean => {
+  if (input.nextState !== 'active' || input.previousState === 'active' || input.inFlight) {
+    return false
+  }
+  if (input.lastAttemptAt === null) {
+    return true
+  }
+  return input.now - input.lastAttemptAt >= FOREGROUND_RECHECK_COOLDOWN_MS
 }
 
 /**
@@ -149,13 +182,36 @@ export const checkStartupUpdateGate = async (deps: StartupUpdateCheckDeps): Prom
       return { gate: NO_UPDATE_GATE, checked }
     }
     const release = state.gate.release
+    let targetRelease: ShellUpdateTargetRelease | null = null
+    if (
+      outcome.ok &&
+      release !== undefined &&
+      release.sha256 !== undefined &&
+      release.buildType !== undefined &&
+      (verdict.requiredVersionCode === null || release.versionCode >= verdict.requiredVersionCode)
+    ) {
+      try {
+        targetRelease = {
+          version: release.version,
+          versionCode: release.versionCode,
+          channel: release.buildType,
+          url: releaseUrl(release.file, outcome.base),
+          sha256: release.sha256,
+          size: release.size,
+        }
+      } catch {
+        targetRelease = null
+      }
+    }
     return {
       gate: {
         forced: true,
         requiredVersionCode: verdict.requiredVersionCode,
         requiredVersionName: release?.version ?? null,
         changes: release?.changes ?? [],
+        reason: state.gate.forcedReason ?? null,
         size: typeof release?.size === 'number' ? release.size : null,
+        targetRelease,
       },
       checked,
     }

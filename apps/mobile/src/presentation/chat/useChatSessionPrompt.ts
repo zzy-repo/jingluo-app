@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
 
-import { chatRequestPreferences } from '../../shell/adapters/chatRequestPreferences.js'
+import {
+  chatRequestPreferences,
+  subscribeSessionPromptsChanged,
+} from '../../shell/adapters/chatRequestPreferences.js'
 
 import type { ChatDrawerPorts } from './chatDrawerPorts.js'
 
@@ -35,9 +38,16 @@ export const useChatSessionPrompt = (input: UseChatSessionPromptInput): ChatSess
   const [saved, setSaved] = useState('')
   const [busy, setBusy] = useState(false)
   const [failed, setFailed] = useState(false)
+  const [externalRefreshSeq, setExternalRefreshSeq] = useState(0)
   const pendingRef = useRef<string | null>(null)
 
-  // ── 换会话时读回该会话的提示词；新对话落库前只放内存 ──────────────────────────────
+  useEffect(() => {
+    return subscribeSessionPromptsChanged(() => {
+      setExternalRefreshSeq((seq) => seq + 1)
+    })
+  }, [])
+
+  // ── 换会话或备份导入/恢复更新提示词时读回该会话的提示词；新对话落库前只放内存 ──────────
   useEffect(() => {
     if (sessionId === null) {
       pendingRef.current = null
@@ -88,7 +98,7 @@ export const useChatSessionPrompt = (input: UseChatSessionPromptInput): ChatSess
     return () => {
       alive = false
     }
-  }, [ports, sessionId, routedSessionId, nonce])
+  }, [ports, sessionId, routedSessionId, nonce, externalRefreshSeq])
 
   const save = (): void => {
     const text = draft.trim()

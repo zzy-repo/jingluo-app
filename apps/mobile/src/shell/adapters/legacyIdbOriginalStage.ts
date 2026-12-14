@@ -6,12 +6,20 @@ import { createLegacyUnitWireStage, type LegacyUnitKind } from './legacyIdbUnitD
 
 import { LegacyStageError, legacyStageStep } from './legacyStageError.js'
 
-const MAX_ROW_BYTES = 16 * 1024 * 1024
-const MAX_OTHER_JSON_BYTES = 8 * 1024 * 1024
-const META_FLUSH_BATCH_SIZE = 128
+const DEFAULT_MAX_ROW_BYTES = 16 * 1024 * 1024
+const DEFAULT_MAX_OTHER_JSON_BYTES = 8 * 1024 * 1024
+const DEFAULT_MAX_DECODED_BYTES = 1536 * 1024 * 1024
+const META_FLUSH_BATCH_SIZE = 64
+const META_FLUSH_MAX_CHARS = 1024 * 1024
 export const LEGACY_ORIGINAL_MANIFEST_KEY = 'legacy_originals_sealed_v1'
 export type LegacySealedOriginal = Readonly<{
   store: string; key: string; field: string; mime: string; logicalPath: string; byteLength: number; sha256: string
+}>
+
+export type LegacyOriginalStageLimits = Readonly<{
+  maxRowBytes?: number
+  maxOtherJsonBytes?: number
+  maxDecodedBytes?: number
 }>
 
 /** Opt-in transport staging. The supplied SQLite staging and attempt directory must be private and disposable.
@@ -24,10 +32,14 @@ export async function stageLegacyOriginalPaths(input: {
   files: FilePort
   staging: Pick<bridge.StagingPort, 'transaction'>
   attempt: string
+  limits?: LegacyOriginalStageLimits
   progress?: Parameters<typeof readAndConsumeStagedLegacy>[4]
   signal?: AbortSignal
 }): Promise<readonly LegacySealedOriginal[]> {
   const { files, attempt, signal } = input
+  const maxRowBytes = input.limits?.maxRowBytes ?? DEFAULT_MAX_ROW_BYTES
+  const maxOtherJsonBytes = input.limits?.maxOtherJsonBytes ?? DEFAULT_MAX_OTHER_JSON_BYTES
+  const maxDecodedBytes = input.limits?.maxDecodedBytes ?? DEFAULT_MAX_DECODED_BYTES
   if (!/^[a-f0-9-]{36}$/u.test(attempt) || !files.openNewWriter || !files.hashFile) {
     throw new Error('Legacy file staging capabilities unavailable')
   }
@@ -44,10 +56,12 @@ export async function stageLegacyOriginalPaths(input: {
   try {
     await legacyStageStep('transport-commit', () => input.staging.transaction(async (tx) => {
       let pendingMeta: [string, string][] = []
+      let pendingMetaChars = 0
       const flushPendingMeta = async () => {
         if (pendingMeta.length === 0) return
         const batch = pendingMeta
         pendingMeta = []
+        pendingMetaChars = 0
         if (tx.putMetaBatch !== undefined) {
           await tx.putMetaBatch(batch)
         } else {
@@ -80,7 +94,7 @@ export async function stageLegacyOriginalPaths(input: {
               await legacyStageStep('original-write', () => writer!.write(bytes))
             }
           } else {
-            const limit = kind === 'row' ? MAX_ROW_BYTES : MAX_OTHER_JSON_BYTES
+            const limit = kind === 'row' ? maxRowBytes : maxOtherJsonBytes
             if (size > limit) throw new LegacyStageError(kind === 'row' ? 'row-budget' : 'unit-decode', new Error('Decoded record exceeds its per-unit staging budget'))
             parts.push(bytes)
           }
@@ -115,15 +129,21 @@ export async function stageLegacyOriginalPaths(input: {
               identities.add(identity)
               descriptor = { store, key, field, byteLength, mime: typeof value.mime === 'string' ? value.mime : '' }
             }
-            pendingMeta.push([`legacy-unit/${attempt}/${ordinal}`, JSON.stringify({ kind, value })])
-            if (pendingMeta.length >= META_FLUSH_BATCH_SIZE) {
+            const metaKey = `legacy-unit/${attempt}/${ordinal}`
+            const metaVal = JSON.stringify({ kind, value })
+            if (pendingMeta.length > 0 && (pendingMeta.length >= META_FLUSH_BATCH_SIZE || pendingMetaChars + metaVal.length > META_FLUSH_MAX_CHARS)) {
+              await flushPendingMeta()
+            }
+            pendingMeta.push([metaKey, metaVal])
+            pendingMetaChars += metaVal.length
+            if (pendingMeta.length >= META_FLUSH_BATCH_SIZE || pendingMetaChars >= META_FLUSH_MAX_CHARS) {
               await flushPendingMeta()
             }
           }
           parts = []
         },
-        async discard() { parts = []; pendingMeta = []; await writer?.discard(); writer = undefined },
-      }, input.digest, { maxFrameBytes: 512 * 1024, maxPartBytes: 360 * 1024, maxDecodedBytes: 600 * 1024 * 1024 }, signal)
+        async discard() { parts = []; pendingMeta = []; pendingMetaChars = 0; await writer?.discard(); writer = undefined },
+      }, input.digest, { maxFrameBytes: 512 * 1024, maxPartBytes: 360 * 1024, maxDecodedBytes }, signal)
       await readAndConsumeStagedLegacy(input.native, input.source, stage, signal, input.progress)
       signal?.throwIfAborted()
       await flushPendingMeta()

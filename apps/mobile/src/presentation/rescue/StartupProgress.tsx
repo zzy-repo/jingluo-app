@@ -19,9 +19,17 @@ const labelOf = ({ status }: StartupProgressSnapshot): string => {
     case 'applying': return startupProgressRatio(status.processedItems, status.totalItems) === undefined
       ? '正在写入旧版记录'
       : `正在写入旧版记录（已处理 ${status.processedItems} / ${status.totalItems} 条会话）`
-    case 'readback': return startupProgressRatio(status.processedItems, status.totalItems) === undefined
-      ? '正在核对已迁移的数据'
-      : `正在核对已迁移的数据（已核对 ${status.processedItems} / ${status.totalItems} 条会话）`
+    case 'readback': {
+      const hasRatio = startupProgressRatio(status.processedItems, status.totalItems) !== undefined
+      if (status.unit === 'originals') {
+        return hasRatio
+          ? `正在核对已迁移的附件文件（已核对 ${status.processedItems} / ${status.totalItems} 份）`
+          : '正在核对已迁移的附件文件'
+      }
+      return hasRatio
+        ? `正在核对已迁移的数据（已核对 ${status.processedItems} / ${status.totalItems} 条会话）`
+        : '正在核对已迁移的数据'
+    }
     case 'verifying': return '正在核验迁移凭据'
     case 'preparing': return '正在核对本机记录是否可用'
     case 'ready': return '已完成检查'

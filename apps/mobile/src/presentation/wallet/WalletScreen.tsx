@@ -376,6 +376,7 @@ export interface WalletScreenProps {
   readonly onDiagnosticAction?: (diag: WalletDiagnosticPayload) => void
   /** 外部是否注入了反馈打开回调（决定按钮文案显示「反馈问题」还是「复制诊断码」） */
   readonly hasFeedbackCallback?: boolean
+  readonly headerNotice?: ReactNode
 }
 
 const WalletSheetScrollView = (props: {
@@ -460,6 +461,7 @@ export const WalletScreen = (props: WalletScreenProps): ReactNode => {
      */
     <SettingsPageFrame contentKey={page} contentDirection={page === 'home' ? -1 : 1} title={t(titleKey)} onLocalBack={page === 'home' ? undefined : backToHome}>
     <WalletSheetScrollView page={page} testID={WALLET_IDS.screen}>
+      {props.headerNotice}
       {page === 'home' ? <>
 
       {/* ── 页首一行：余额卡 + 付款入口（`.walletHead:783`；卡片本体来自设置面板 `.card`） ── */}

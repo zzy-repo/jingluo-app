@@ -582,3 +582,70 @@ test('4.2 createWalletRuntimeDeps 已接入 listMyCardOrders 时，0 条订单�
   assert.equal(refreshOrdersCalls, 0, 'listMyCardOrders 已请求 JWT 订单接口后不得回退再调 refreshOrders')
   assert.deepEqual(facts.orders, [])
 })
+
+test('4.3 钱包首屏余额抢先渲染：卡密订单与消费流水挂起时，余额返回后立即更新且三个接口并发启动', async () => {
+  const h = makeWalletHarness()
+  const started = []
+  let resolveOrders
+  let resolveUsage
+  let resolveCache
+  const ordersGate = new Promise((r) => { resolveOrders = r })
+  const usageGate = new Promise((r) => { resolveUsage = r })
+  const cacheGate = new Promise((r) => { resolveCache = r })
+
+  const deps = wallet.createWalletRuntimeDeps({
+    features: {
+      wallet: {
+        service: {
+          getSnapshot: () => ({ balance: { amountUsd: 18.88, source: 'cache', asOfMs: 100, stale: true }, redeeming: false, lastRedeem: null }),
+          restoreFromCache: async () => {
+            started.push('cache')
+            return cacheGate
+          },
+          refreshBalance: async () => {
+            started.push('balance')
+            return { ok: true, data: { amountUsd: 31.49, source: 'server', asOfMs: 2000, stale: false } }
+          },
+          listMyCardOrders: async () => {
+            started.push('orders')
+            return ordersGate
+          },
+          listUsage: async () => {
+            started.push('usage')
+            return usageGate
+          },
+          redeemCard: async () => ({ ok: true, data: { status: 'credited', addedUsd: 1, newBalanceUsd: 32.49 } }),
+        },
+      },
+    },
+  })
+
+  // 内存快照可同步立即可读
+  assert.deepEqual(deps.readInitialBalance(), { balanceUsd: 18.88, balanceUpdatedAtMs: 100 })
+
+  const startupPromise = wallet.runWalletStartup(h.dispatch, deps)
+
+  // 等待微任务让 refreshBalance 返回，此时 orders 与 usage 仍未返回
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(started.includes('balance'), true)
+  assert.equal(started.includes('orders'), true, 'orders 必须与 balance 并发启动，而非等 balance 结束')
+  assert.equal(started.includes('usage'), true, 'usage 必须与 balance 并发启动，而非等 orders 结束')
+  assert.equal(h.state.balanceUsd, 31.49, '余额返回后必须立即 dispatch，不能死等 orders/usage')
+  assert.equal(h.view.balance.amountText, '¥31.49')
+
+  // 慢缓存晚于服务端余额返回时，绝不可回退覆盖最新服务端余额
+  resolveCache({ amountUsd: 12.0, source: 'cache', asOfMs: 50, stale: true })
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(h.state.balanceUsd, 31.49, '慢缓存绝不可覆盖已返回的服务端余额')
+
+  // 放行 orders 与 usage，整体启动收敛
+  resolveOrders({ ok: true, data: [{ orderId: 'ord-slow-1', status: 'paid', payAmountYuan: 20, amountYuan: 20, createdAtMs: 1500, rechargeCode: 'ABCD-1234' }] })
+  resolveUsage({ ok: true, data: [{ id: 'u-1', model: 'deepseek-v4.1-flash', costUsd: 0.0005, createdAtMs: 1600 }] })
+
+  const outcome = await startupPromise
+  assert.equal(outcome.loaded, true)
+  assert.equal(outcome.balanceUsd, 31.49)
+  assert.equal(h.state.orders.length, 1)
+  assert.equal(h.state.usage.length, 1)
+  assert.equal(deps.readOrderCardCode('ord-slow-1'), 'ABCD-1234')
+})

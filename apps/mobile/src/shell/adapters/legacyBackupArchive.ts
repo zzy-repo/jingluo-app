@@ -174,6 +174,10 @@ export type LegacyBackupDirPort = {
   list(): Promise<readonly LegacyBackupFileEntry[]>
   /** 读整份文件；不存在返回 `undefined`（**不抛**，与旧壳 `NOT_FOUND` 同一语义）。 */
   read(name: string): Promise<Uint8Array | undefined>
+  /** 可选：按字节偏移切片读取超大 STORE 备份包，免除将 500MB+ 归档整份装入 JS 堆。 */
+  readRange?(name: string, offset: number, length: number): Promise<Uint8Array | undefined>
+  /** 可选：释放目录端口关联的临时句柄。 */
+  close?(): Promise<void>
 }
 
 /** 防「归档炸弹 / 恶意包」的硬上限。调用方可覆盖；本文件不把任何阈值写进判定语义。 */
@@ -189,8 +193,8 @@ export type LegacyBackupLimits = {
 }
 
 export const LEGACY_BACKUP_DEFAULT_LIMITS: LegacyBackupLimits = Object.freeze({
-  maxEntries: 20000,
-  maxEntryBytes: 256 * 1024 * 1024,
+  maxEntries: 100000,
+  maxEntryBytes: 512 * 1024 * 1024,
   maxTotalBytes: 2 * 1024 * 1024 * 1024,
   maxManifestBytes: 4 * 1024 * 1024,
 })
@@ -460,6 +464,42 @@ const crc32 = (bytes: Uint8Array): number => {
     at += 1
   }
   return (crc ^ 0xffffffff) >>> 0
+}
+
+const crc32Update = (state: number, bytes: Uint8Array): number => {
+  const total = bytes.length
+  if (total === 0) return state >>> 0
+  const t0 = CRC_TABLES[0] as Uint32Array
+  const t1 = CRC_TABLES[1] as Uint32Array
+  const t2 = CRC_TABLES[2] as Uint32Array
+  const t3 = CRC_TABLES[3] as Uint32Array
+  const t4 = CRC_TABLES[4] as Uint32Array
+  const t5 = CRC_TABLES[5] as Uint32Array
+  const t6 = CRC_TABLES[6] as Uint32Array
+  const t7 = CRC_TABLES[7] as Uint32Array
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  let crc = state >>> 0
+  let at = 0
+  while (at + 8 <= total) {
+    const low = (view.getUint32(at, true) ^ crc) >>> 0
+    const high = view.getUint32(at + 4, true)
+    crc =
+      ((t7[low & 0xff] as number) ^
+        (t6[(low >>> 8) & 0xff] as number) ^
+        (t5[(low >>> 16) & 0xff] as number) ^
+        (t4[low >>> 24] as number) ^
+        (t3[high & 0xff] as number) ^
+        (t2[(high >>> 8) & 0xff] as number) ^
+        (t1[(high >>> 16) & 0xff] as number) ^
+        (t0[high >>> 24] as number)) >>>
+      0
+    at += 8
+  }
+  while (at < total) {
+    crc = (crc >>> 8) ^ (t0[(crc ^ (bytes[at] as number)) & 0xff] as number)
+    at += 1
+  }
+  return crc >>> 0
 }
 
 /** 路径校验：与 `archive/zipReader.ts` 的 Zip Slip 防线同一口径（反斜杠 / NUL / 盘符 / `..` 段全拒）。 */
@@ -1311,18 +1351,44 @@ type LocalConversion =
       readonly skips: readonly LegacyBackupSkip[]
     }
 
-/** 分支指针损坏时的兜底：取最深的一条消息，沿父链回溯出的链就是默认展示分支。 */
+/** 分支指针损坏时的兜底：取最深的一条消息，沿父链回溯出的链就是默认展示分支（O(N) 深度记忆化）。 */
 const deepest = (messages: readonly LegacyRow[], byId: ReadonlyMap<number, LegacyRow>): LegacyRow => {
   let best = messages[messages.length - 1] as LegacyRow
   let bestDepth = -1
+  const maxSteps = messages.length
+  const memoDepth = new Map<LegacyRow, number>()
+  const trail: LegacyRow[] = []
   for (const message of messages) {
+    trail.length = 0
     let depth = 0
     let current: LegacyRow | undefined = message
+    let capped = false
     while (typeof current?.parentId === 'string') {
+      const cached = memoDepth.get(current)
+      if (cached !== undefined) {
+        depth += cached
+        if (depth > maxSteps) {
+          depth = maxSteps + 1
+          capped = true
+        }
+        break
+      }
+      trail.push(current)
       depth += 1
       current = byId.get(Number(current.parentId))
-      if (depth > messages.length) {
+      if (depth > maxSteps) {
+        capped = true
         break
+      }
+    }
+    if (current !== undefined && typeof current.parentId !== 'string' && !memoDepth.has(current)) {
+      memoDepth.set(current, 0)
+    }
+    if (!capped) {
+      let suffixDepth = depth - trail.length
+      for (let i = trail.length - 1; i >= 0; i -= 1) {
+        suffixDepth += 1
+        memoDepth.set(trail[i] as LegacyRow, suffixDepth)
       }
     }
     if (depth >= bestDepth) {
@@ -1555,11 +1621,21 @@ const summaryRowOf = (session: ArchiveSession, sessionRow: LegacyRow): LegacyRow
 // ───────────────────────── 打开一份备份（完整校验 + 转成旧库源） ─────────────────────────
 
 /** 归档解析出来的中间结果。 */
+type LazyBinaryDescriptor = {
+  readonly archiveName: string
+  readonly dataStart: number
+  readonly byteLength: number
+  readonly sha256?: string
+  readonly readBytes: () => Promise<Uint8Array | undefined>
+}
+
 type ArchiveContent = {
   readonly sessions: readonly LegacyRow[]
   readonly summaries: readonly LegacyRow[]
   readonly messages: number
   readonly files: ReadonlyMap<string, Uint8Array>
+  readonly lazyFiles?: ReadonlyMap<string, LazyBinaryDescriptor>
+  readonly closeDir?: () => Promise<void>
   readonly attachments: readonly LegacyRow[]
   readonly attachmentTexts: readonly LegacyRow[]
   readonly sessionIndex: readonly LegacyRow[]
@@ -1761,12 +1837,401 @@ const readAttachmentsEntries = (
  * 不传 `setId` 时取**最新一份合格备份**（按可信时间倒序）；一份合格的都没有但目录里有清单 →
  * `corrupt`；一份清单都没有 → `none`。
  */
+
+const STREAMING_BACKUP_THRESHOLD_BYTES = 32 * 1024 * 1024
+const STREAMING_BACKUP_CHUNK_BYTES = 4 * 1024 * 1024
+
+type ZipStreamEntry = {
+  readonly path: string
+  readonly archiveName: string
+  readonly dataStart: number
+  readonly size: number
+  readonly sha256?: string
+}
+
+const readRangeExact = async (
+  readRange: (name: string, offset: number, length: number) => Promise<Uint8Array | undefined>,
+  name: string,
+  offset: number,
+  length: number,
+): Promise<Uint8Array> => {
+  if (length === 0) return new Uint8Array(0)
+  const out = new Uint8Array(length)
+  let pos = 0
+  while (pos < length) {
+    const want = Math.min(STREAMING_BACKUP_CHUNK_BYTES, length - pos)
+    const slice = await readRange(name, offset + pos, want)
+    if (slice === undefined || slice.byteLength === 0 || slice.byteLength > length - pos) {
+      throw new LegacyBackupArchiveError('archive-unreadable', `归档 ${name} 分片读取提前结束或越界`)
+    }
+    out.set(slice, pos)
+    pos += slice.byteLength
+  }
+  return out
+}
+
+const verifyFileSha256Streaming = async (
+  readRange: (name: string, offset: number, length: number) => Promise<Uint8Array | undefined>,
+  name: string,
+  totalBytes: number,
+  expectedSha256: string | null | undefined,
+  digestStream: () => { update(bytes: Uint8Array): void; digest(): string },
+): Promise<void> => {
+  const stream = digestStream()
+  let offset = 0
+  while (offset < totalBytes) {
+    const want = Math.min(STREAMING_BACKUP_CHUNK_BYTES, totalBytes - offset)
+    const chunk = await readRange(name, offset, want)
+    if (chunk === undefined || chunk.byteLength === 0 || offset + chunk.byteLength > totalBytes) {
+      throw new LegacyBackupArchiveError('archive-missing', `归档 ${name} 读不出来`)
+    }
+    stream.update(chunk)
+    offset += chunk.byteLength
+  }
+  if (stream.digest() !== expectedSha256) {
+    throw new LegacyBackupArchiveError('archive-mismatch', '归档字节的 SHA-256 与清单不一致')
+  }
+}
+
+const scanStoreZipByRange = async (
+  readRange: (name: string, offset: number, length: number) => Promise<Uint8Array | undefined>,
+  archiveName: string,
+  fileSize: number,
+  limits: LegacyBackupLimits,
+  isBinaryEntry: (path: string) => boolean,
+  digestStream?: () => { update(bytes: Uint8Array): void; digest(): string },
+): Promise<readonly (ZipEntry | ZipStreamEntry)[]> => {
+  if (fileSize < 22) {
+    throw new LegacyBackupArchiveError('archive-unreadable', `ZIP 太短（${fileSize} 字节），必然被截断`)
+  }
+  const tailLen = Math.min(fileSize, 22 + ZIP64_U16)
+  const tailStart = fileSize - tailLen
+  const tail = await readRangeExact(readRange, archiveName, tailStart, tailLen)
+  const tailView = new DataView(tail.buffer, tail.byteOffset, tail.byteLength)
+  let eocdInTail = -1
+  for (let at = tail.length - 22; at >= 0; at -= 1) {
+    if (tailView.getUint32(at, true) === ZIP_EOCD_SIGNATURE && at + 22 + tailView.getUint16(at + 20, true) === tail.length) {
+      eocdInTail = at
+      break
+    }
+  }
+  if (eocdInTail < 0) {
+    throw new LegacyBackupArchiveError('archive-unreadable', '找不到 ZIP 中央目录结尾（EOCD）：文件被截断或不是 ZIP')
+  }
+  const eocd = tailStart + eocdInTail
+  const diskEntries = tailView.getUint16(eocdInTail + 8, true)
+  const count = tailView.getUint16(eocdInTail + 10, true)
+  const directoryBytes = tailView.getUint32(eocdInTail + 12, true)
+  const directoryOffset = tailView.getUint32(eocdInTail + 16, true)
+  if (tailView.getUint16(eocdInTail + 4, true) !== 0 || tailView.getUint16(eocdInTail + 6, true) !== 0 || diskEntries !== count) {
+    throw new LegacyBackupArchiveError('archive-unreadable', 'ZIP 分卷 / 条目数自相矛盾')
+  }
+  if (count === ZIP64_U16 || directoryBytes === ZIP64_U32 || directoryOffset === ZIP64_U32) {
+    throw new LegacyBackupArchiveError('archive-unreadable', 'ZIP64 字段不在本格式支持范围（导出器也不产出）')
+  }
+  if (directoryOffset + directoryBytes !== eocd) {
+    throw new LegacyBackupArchiveError('archive-unreadable', '中央目录与 EOCD 位置对不上：文件被改写或截断')
+  }
+  if (count > limits.maxEntries) {
+    throw new LegacyBackupArchiveError('archive-unreadable', `条目数 ${count} 超过上限 ${limits.maxEntries}`)
+  }
+
+  const cdBytes = await readRangeExact(readRange, archiveName, directoryOffset, directoryBytes)
+  const cdView = new DataView(cdBytes.buffer, cdBytes.byteOffset, cdBytes.byteLength)
+  const entries: (ZipEntry | ZipStreamEntry)[] = []
+  const seen = new Set<string>()
+  let total = 0
+  let cursor = 0
+
+  for (let index = 0; index < count; index += 1) {
+    const at = cursor
+    if (at + 46 > directoryBytes) {
+      throw new LegacyBackupArchiveError('archive-unreadable', '中央目录条目越界')
+    }
+    if (cdView.getUint32(at, true) !== ZIP_CENTRAL_SIGNATURE) {
+      throw new LegacyBackupArchiveError('archive-unreadable', `第 ${index + 1} 个中央目录条目签名错误`)
+    }
+    const flags = cdView.getUint16(at + 8, true)
+    const method = cdView.getUint16(at + 10, true)
+    const expectedCrc = cdView.getUint32(at + 16, true)
+    const compressedSize = cdView.getUint32(at + 20, true)
+    const size = cdView.getUint32(at + 24, true)
+    const nameLength = cdView.getUint16(at + 28, true)
+    const extraLength = cdView.getUint16(at + 30, true)
+    const commentLength = cdView.getUint16(at + 32, true)
+    const localOffset = cdView.getUint32(at + 42, true)
+    const next = cursor + 46 + nameLength + extraLength + commentLength
+    if (next > directoryBytes) {
+      throw new LegacyBackupArchiveError('archive-unreadable', '中央目录条目长度越界')
+    }
+    if ((flags & 0x1) !== 0) {
+      throw new LegacyBackupArchiveError('archive-unreadable', 'ZIP 条目被加密：旧壳从不加密备份')
+    }
+    if (method !== 0) {
+      throw new LegacyBackupArchiveError('archive-unsupported-compression', `条目使用压缩方式 ${method}：旧壳导出器只写 STORE(0)`)
+    }
+    if (compressedSize !== size) {
+      throw new LegacyBackupArchiveError('archive-unreadable', 'STORE 条目的压缩前 / 后长度不一致')
+    }
+    if (size > limits.maxEntryBytes) {
+      throw new LegacyBackupArchiveError('archive-unreadable', `单条目 ${size} 字节超过上限 ${limits.maxEntryBytes}`)
+    }
+    total += size
+    if (total > limits.maxTotalBytes) {
+      throw new LegacyBackupArchiveError('archive-unreadable', `累计解出 ${total} 字节超过上限 ${limits.maxTotalBytes}`)
+    }
+    let path = ''
+    try {
+      path = safeEntryPath(decodeText(cdBytes.subarray(at + 46, at + 46 + nameLength)))
+    } catch {
+      throw new LegacyBackupArchiveError('archive-unreadable', '条目名不是合法 UTF-8 或路径越界')
+    }
+    if (seen.has(path)) {
+      throw new LegacyBackupArchiveError('archive-unreadable', `归档里出现同名条目：${path}`)
+    }
+    seen.add(path)
+    cursor = next
+    if (path.endsWith('/')) continue
+    if (localOffset + 30 > directoryOffset) {
+      throw new LegacyBackupArchiveError('archive-unreadable', `条目 ${path} 的本地头越界`)
+    }
+    const localHead = await readRangeExact(readRange, archiveName, localOffset, 30)
+    const lhView = new DataView(localHead.buffer, localHead.byteOffset, localHead.byteLength)
+    if (lhView.getUint32(0, true) !== ZIP_LOCAL_SIGNATURE) {
+      throw new LegacyBackupArchiveError('archive-unreadable', `条目 ${path} 的本地头签名错误`)
+    }
+    const localNameLength = lhView.getUint16(26, true)
+    const localExtraLength = lhView.getUint16(28, true)
+    const dataStart = localOffset + 30 + localNameLength + localExtraLength
+    const dataEnd = dataStart + compressedSize
+    if (dataEnd > directoryOffset) {
+      throw new LegacyBackupArchiveError('archive-unreadable', `条目 ${path} 的数据区越界（截断）`)
+    }
+    const localNameBytes = await readRangeExact(readRange, archiveName, localOffset + 30, localNameLength)
+    let localName = ''
+    try {
+      localName = safeEntryPath(decodeText(localNameBytes))
+    } catch {
+      throw new LegacyBackupArchiveError('archive-unreadable', `条目 ${path} 的本地头名字不合法`)
+    }
+    if (localName !== path) {
+      throw new LegacyBackupArchiveError('archive-unreadable', `条目 ${path} 与本地头名字 ${localName} 不一致`)
+    }
+
+    if (!isBinaryEntry(path)) {
+      const data = await readRangeExact(readRange, archiveName, dataStart, size)
+      if (crc32(data) !== expectedCrc) {
+        throw new LegacyBackupArchiveError('archive-unreadable', `条目 ${path} 的 CRC 校验不通过（内容损坏）`)
+      }
+      entries.push({ path, bytes: data })
+    } else {
+      let crcState = 0xffffffff
+      const entrySha = digestStream ? digestStream() : undefined
+      let pos = 0
+      while (pos < size) {
+        const want = Math.min(STREAMING_BACKUP_CHUNK_BYTES, size - pos)
+        const slice = await readRangeExact(readRange, archiveName, dataStart + pos, want)
+        crcState = crc32Update(crcState, slice)
+        entrySha?.update(slice)
+        pos += slice.byteLength
+      }
+      const finalCrc = size === 0 ? 0 : ((crcState ^ 0xffffffff) >>> 0)
+      if (finalCrc !== expectedCrc) {
+        throw new LegacyBackupArchiveError('archive-unreadable', `条目 ${path} 的 CRC 校验不通过（内容损坏）`)
+      }
+      entries.push({
+        path,
+        archiveName,
+        dataStart,
+        size,
+        ...(entrySha === undefined ? {} : { sha256: entrySha.digest() }),
+      })
+    }
+  }
+  if (cursor !== directoryBytes) {
+    throw new LegacyBackupArchiveError('archive-unreadable', '中央目录声明长度与实际读完的长度不一致')
+  }
+  return entries
+}
+
+const readArchiveContentFromStreamed = (
+  readRange: (name: string, offset: number, length: number) => Promise<Uint8Array | undefined>,
+  closeDir: (() => Promise<void>) | undefined,
+  archiveEntries: readonly (ZipEntry | ZipStreamEntry)[],
+  attachmentsEntries: readonly (ZipEntry | ZipStreamEntry)[],
+  limits: LegacyBackupLimits,
+  declared: { readonly sessions: number | null },
+): ArchiveContent => {
+  const isEager = (e: ZipEntry | ZipStreamEntry): e is ZipEntry => 'bytes' in e
+  const first = archiveEntries[0]
+  if (first === undefined || first.path !== LEGACY_BACKUP_ARCHIVE_MANIFEST_PATH || !isEager(first)) {
+    throw new LegacyBackupArchiveError(
+      'archive-manifest-invalid',
+      `主归档第一个条目必须是 ${LEGACY_BACKUP_ARCHIVE_MANIFEST_PATH}，实际是 ${first?.path ?? '（空归档）'}`,
+    )
+  }
+  let archiveManifest: unknown
+  try {
+    archiveManifest = JSON.parse(decodeText(first.bytes))
+  } catch {
+    throw new LegacyBackupArchiveError('archive-manifest-invalid', '归档清单不是合法 JSON')
+  }
+  if (!isRecord(archiveManifest)) {
+    throw new LegacyBackupArchiveError('archive-manifest-invalid', '归档清单不是对象')
+  }
+  const exportFormatVersion = archiveManifest.export_format_version
+  if (typeof exportFormatVersion !== 'number' || !Number.isInteger(exportFormatVersion) || exportFormatVersion <= 0) {
+    throw new LegacyBackupArchiveError('archive-manifest-invalid', 'export_format_version 不是正整数')
+  }
+  const warnings: string[] = []
+  if (exportFormatVersion !== LEGACY_BACKUP_CURRENT_EXPORT_FORMAT_VERSION) {
+    warnings.push(`export-format-version:${exportFormatVersion}`)
+  }
+
+  const byPath = new Map(archiveEntries.map((entry) => [entry.path, entry]))
+  const sessions: LegacyRow[] = []
+  const summaries: LegacyRow[] = []
+  const skips: LegacyBackupSkip[] = []
+  const wantedImages = new Map<string, string>()
+  let messageCount = 0
+
+  for (const entry of archiveEntries) {
+    if (!isSessionPath(entry.path) || !isEager(entry)) continue
+    const sessionId = entry.path.slice(LEGACY_BACKUP_ARCHIVE_SESSION_DIR.length, -'.json'.length)
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(decodeText(entry.bytes))
+    } catch {
+      throw new LegacyBackupArchiveError('session-unreadable', `${sessionId}: 会话 JSON 不是合法 JSON`)
+    }
+    const session = parseArchiveSession(sessionId, parsed)
+    const converted = toLocalSession(session)
+    skips.push(...converted.skips)
+    if (!converted.ok) {
+      throw new LegacyBackupArchiveError('session-unreadable', `${sessionId}: ${converted.detail}`)
+    }
+    sessions.push(converted.session)
+    summaries.push(summaryRowOf(session, converted.session))
+    const built = converted.session.messages
+    messageCount += Array.isArray(built) ? built.length : 0
+    for (const [path, fileId] of converted.images) {
+      wantedImages.set(path, fileId)
+    }
+  }
+
+  const lazyFiles = new Map<string, LazyBinaryDescriptor>()
+  const makeDescriptor = (entry: ZipEntry | ZipStreamEntry): LazyBinaryDescriptor => {
+    if (isEager(entry)) {
+      const buf = entry.bytes
+      return {
+        archiveName: '',
+        dataStart: 0,
+        byteLength: buf.byteLength,
+        readBytes: async () => buf,
+      }
+    }
+    return {
+      archiveName: entry.archiveName,
+      dataStart: entry.dataStart,
+      byteLength: entry.size,
+      ...(entry.sha256 === undefined ? {} : { sha256: entry.sha256 }),
+      readBytes: () => readRangeExact(readRange, entry.archiveName, entry.dataStart, entry.size),
+    }
+  }
+
+  for (const [path, fileId] of wantedImages) {
+    const entry = byPath.get(path)
+    if (entry === undefined) {
+      throw new LegacyBackupArchiveError('session-unreadable', `会话引用的图片条目 ${path} 不在归档里`)
+    }
+    const len = isEager(entry) ? entry.bytes.length : entry.size
+    if (len > limits.maxEntryBytes) {
+      throw new LegacyBackupArchiveError('session-unreadable', `图片条目 ${path} 超过单条目上限`)
+    }
+    lazyFiles.set(fileId, makeDescriptor(entry))
+  }
+
+  let sessionIndex: LegacyRow[] = []
+  const indexEntry = byPath.get(LEGACY_BACKUP_ARCHIVE_INDEX_PATH)
+  if (indexEntry !== undefined && isEager(indexEntry)) {
+    try {
+      const parsed: unknown = JSON.parse(decodeText(indexEntry.bytes))
+      sessionIndex = Array.isArray(parsed) ? parsed.filter(isRecord) : []
+    } catch {
+      warnings.push('session-index-unreadable')
+    }
+  } else {
+    warnings.push('session-index-missing')
+  }
+  if (declared.sessions !== null && declared.sessions !== sessions.length) {
+    warnings.push(`session-count-mismatch:declared=${declared.sessions}:found=${sessions.length}`)
+  }
+
+  let attRows: readonly LegacyRow[] = []
+  let attTexts: readonly LegacyRow[] = []
+  for (const entry of attachmentsEntries) {
+    if (entry.path === LEGACY_BACKUP_ATTACHMENTS_META_PATH && isEager(entry)) {
+      let parsed: unknown
+      try { parsed = JSON.parse(decodeText(entry.bytes)) } catch {
+        throw new LegacyBackupArchiveError('attachments-unreadable', 'attachments.json 不是合法 JSON')
+      }
+      if (!Array.isArray(parsed)) throw new LegacyBackupArchiveError('attachments-unreadable', 'attachments.json 不是数组')
+      attRows = parsed.filter(isRecord).map((row, index) => {
+        const id = textOf(row.id)
+        const localPath = textOf(row.localPath)
+        if (id === undefined || localPath === undefined || localPath.length === 0) {
+          throw new LegacyBackupArchiveError('attachments-unreadable', `attachments.json 第 ${index + 1} 行缺 id / localPath`)
+        }
+        return row
+      })
+      continue
+    }
+    if (entry.path === LEGACY_BACKUP_ATTACHMENTS_TEXTS_PATH && isEager(entry)) {
+      let parsed: unknown
+      try { parsed = JSON.parse(decodeText(entry.bytes)) } catch {
+        throw new LegacyBackupArchiveError('attachments-unreadable', 'texts.json 不是合法 JSON')
+      }
+      if (!Array.isArray(parsed)) throw new LegacyBackupArchiveError('attachments-unreadable', 'texts.json 不是数组')
+      attTexts = parsed.filter(isRecord)
+      continue
+    }
+    if (entry.path.endsWith(LEGACY_BACKUP_ATTACHMENT_BLOB_SUFFIX)) {
+      const key = entry.path.slice(0, -LEGACY_BACKUP_ATTACHMENT_BLOB_SUFFIX.length)
+      if (key.length === 0) throw new LegacyBackupArchiveError('attachments-unreadable', '附件包里有空的 .bin 条目名')
+      const len = isEager(entry) ? entry.bytes.length : entry.size
+      if (len > limits.maxEntryBytes) throw new LegacyBackupArchiveError('attachments-unreadable', `原件 ${key} 超过单条目上限`)
+      const prev = lazyFiles.get(key)
+      if (prev !== undefined && prev.byteLength !== len) {
+        throw new LegacyBackupArchiveError('attachments-unreadable', `原件 ${key} 在两处出现且字节数不同`)
+      }
+      lazyFiles.set(key, makeDescriptor(entry))
+    }
+  }
+
+  return {
+    sessions,
+    summaries,
+    messages: messageCount,
+    files: new Map(),
+    lazyFiles,
+    ...(closeDir === undefined ? {} : { closeDir }),
+    attachments: attRows,
+    attachmentTexts: attTexts,
+    sessionIndex,
+    skips,
+    warnings,
+  }
+}
+
 export const readLegacyBackupSet = async (input: {
   readonly dir: LegacyBackupDirPort
   readonly setId?: string
   readonly limits?: Partial<LegacyBackupLimits>
   /** When provided, verify the exact byte buffers being parsed, not a second read of the files. */
   readonly digest?: (bytes: Uint8Array) => string
+  /** 流式 SHA-256 构造器（处理 >32MiB 超大备份包时按 4MiB 切片流式校验，零百兆连续内存占用）。 */
+  readonly digestStream?: () => { update(bytes: Uint8Array): void; digest(): string }
+  readonly preferStreamingRangeRead?: boolean
 }): Promise<LegacyBackupReadOutcome> => {
   const limits: LegacyBackupLimits = { ...LEGACY_BACKUP_DEFAULT_LIMITS, ...input.limits }
   const candidates = await listLegacyBackupSets(input.dir, limits)
@@ -1809,55 +2274,123 @@ export const readLegacyBackupSet = async (input: {
       candidates,
     }
   }
-  const archiveBytes = await input.dir.read(archiveName)
-  if (archiveBytes === undefined) {
-    return {
-      state: 'corrupt',
-      setId: target.setId,
-      reason: 'archive-missing',
-      detail: `主归档 ${archiveName} 读不出来`,
-      backupTime: target.backupTime,
-      candidates,
-    }
-  }
-  const attachmentsBytes =
-    target.attachmentsName === null ? undefined : await input.dir.read(target.attachmentsName)
-  if (target.attachmentsName !== null && attachmentsBytes === undefined) {
-    return {
-      state: 'corrupt',
-      setId: target.setId,
-      reason: 'archive-missing',
-      detail: `附件包 ${target.attachmentsName} 读不出来`,
-      backupTime: target.backupTime,
-      candidates,
-    }
-  }
+  const dirEntries = await input.dir.list()
+  const archiveSizeOnDisk = dirEntries.find((e) => e.name === archiveName)?.sizeBytes ?? target.archiveBytes ?? 0
+  const attachmentsSizeOnDisk =
+    target.attachmentsName === null
+      ? 0
+      : (dirEntries.find((e) => e.name === target.attachmentsName)?.sizeBytes ?? 0)
+  const useStreamingRange =
+    typeof input.dir.readRange === 'function' &&
+    (input.preferStreamingRangeRead === true ||
+      archiveSizeOnDisk > STREAMING_BACKUP_THRESHOLD_BYTES ||
+      attachmentsSizeOnDisk > STREAMING_BACKUP_THRESHOLD_BYTES) &&
+    (input.digest === undefined || typeof input.digestStream === 'function')
 
   let content: ArchiveContent
-  try {
-    if (input.digest !== undefined && (
-      input.digest(archiveBytes) !== target.archiveSha256 ||
-      (attachmentsBytes !== undefined && input.digest(attachmentsBytes) !== target.attachmentsSha256)
-    )) {
-      throw new LegacyBackupArchiveError('archive-mismatch', '归档字节的 SHA-256 与清单不一致')
+  if (useStreamingRange) {
+    const readRange = input.dir.readRange!.bind(input.dir)
+    const closeDir = input.dir.close?.bind(input.dir)
+    try {
+      if (input.digest !== undefined && input.digestStream !== undefined) {
+        await verifyFileSha256Streaming(readRange, archiveName, archiveSizeOnDisk, target.archiveSha256, input.digestStream)
+        if (target.attachmentsName !== null) {
+          await verifyFileSha256Streaming(readRange, target.attachmentsName, attachmentsSizeOnDisk, target.attachmentsSha256, input.digestStream)
+        }
+      }
+      const isMainBinary = (p: string) =>
+        p !== LEGACY_BACKUP_ARCHIVE_MANIFEST_PATH &&
+        p !== LEGACY_BACKUP_ARCHIVE_INDEX_PATH &&
+        !isSessionPath(p)
+      const isAttBinary = (p: string) =>
+        p !== LEGACY_BACKUP_ATTACHMENTS_META_PATH &&
+        p !== LEGACY_BACKUP_ATTACHMENTS_TEXTS_PATH
+      const archiveEntries = await scanStoreZipByRange(
+        readRange,
+        archiveName,
+        archiveSizeOnDisk,
+        limits,
+        isMainBinary,
+        input.digestStream,
+      )
+      const attachmentsEntries =
+        target.attachmentsName === null
+          ? []
+          : await scanStoreZipByRange(
+              readRange,
+              target.attachmentsName,
+              attachmentsSizeOnDisk,
+              limits,
+              isAttBinary,
+              input.digestStream,
+            )
+      content = readArchiveContentFromStreamed(readRange, closeDir, archiveEntries, attachmentsEntries, limits, {
+        sessions: target.declaredSessions,
+      })
+    } catch (error) {
+      await closeDir?.().catch(() => undefined)
+      const failure =
+        error instanceof LegacyBackupArchiveError
+          ? error
+          : new LegacyBackupArchiveError('archive-unreadable', error instanceof Error ? error.message : String(error))
+      return {
+        state: 'corrupt',
+        setId: target.setId,
+        reason: failure.reason,
+        detail: failure.detail,
+        backupTime: target.backupTime,
+        candidates,
+      }
     }
-    const archiveEntries = readStoreZip(archiveBytes, limits)
-    const attachmentsEntries = attachmentsBytes === undefined ? [] : readStoreZip(attachmentsBytes, limits)
-    content = readArchiveContent(archiveEntries, attachmentsEntries, limits, {
-      sessions: target.declaredSessions,
-    })
-  } catch (error) {
-    const failure =
-      error instanceof LegacyBackupArchiveError
-        ? error
-        : new LegacyBackupArchiveError('archive-unreadable', error instanceof Error ? error.message : String(error))
-    return {
-      state: 'corrupt',
-      setId: target.setId,
-      reason: failure.reason,
-      detail: failure.detail,
-      backupTime: target.backupTime,
-      candidates,
+  } else {
+    const archiveBytes = await input.dir.read(archiveName)
+    if (archiveBytes === undefined) {
+      return {
+        state: 'corrupt',
+        setId: target.setId,
+        reason: 'archive-missing',
+        detail: `主归档 ${archiveName} 读不出来`,
+        backupTime: target.backupTime,
+        candidates,
+      }
+    }
+    const attachmentsBytes =
+      target.attachmentsName === null ? undefined : await input.dir.read(target.attachmentsName)
+    if (target.attachmentsName !== null && attachmentsBytes === undefined) {
+      return {
+        state: 'corrupt',
+        setId: target.setId,
+        reason: 'archive-missing',
+        detail: `附件包 ${target.attachmentsName} 读不出来`,
+        backupTime: target.backupTime,
+        candidates,
+      }
+    }
+    try {
+      if (input.digest !== undefined && (
+        input.digest(archiveBytes) !== target.archiveSha256 ||
+        (attachmentsBytes !== undefined && input.digest(attachmentsBytes) !== target.attachmentsSha256)
+      )) {
+        throw new LegacyBackupArchiveError('archive-mismatch', '归档字节的 SHA-256 与清单不一致')
+      }
+      const archiveEntries = readStoreZip(archiveBytes, limits)
+      const attachmentsEntries = attachmentsBytes === undefined ? [] : readStoreZip(attachmentsBytes, limits)
+      content = readArchiveContent(archiveEntries, attachmentsEntries, limits, {
+        sessions: target.declaredSessions,
+      })
+    } catch (error) {
+      const failure =
+        error instanceof LegacyBackupArchiveError
+          ? error
+          : new LegacyBackupArchiveError('archive-unreadable', error instanceof Error ? error.message : String(error))
+      return {
+        state: 'corrupt',
+        setId: target.setId,
+        reason: failure.reason,
+        detail: failure.detail,
+        backupTime: target.backupTime,
+        candidates,
+      }
     }
   }
 
@@ -1871,7 +2404,7 @@ export const readLegacyBackupSet = async (input: {
     counts: {
       sessions: content.sessions.length,
       messages: content.messages,
-      files: content.files.size,
+      files: content.lazyFiles !== undefined ? content.lazyFiles.size : content.files.size,
       attachments: content.attachments.length,
       attachmentTexts: content.attachmentTexts.length,
     },
@@ -1913,12 +2446,14 @@ export const createLegacyBackupSource = (input: {
   readonly content: ArchiveContent
 }): LegacyBackupSource => {
   const { content } = input
-  const filesRows: readonly LegacyRow[] = [...content.files].map(([id, bytes]) => ({
-    id,
-    // 旧 `files` 表的值就是 `{ id, blob }`（旧 `db.ts:62-65` 的 `StoredFile`）；
-    // 这里给 `Uint8Array`，桥的 `originalBytes` 三种形状都认（`bridge/bytes.ts:31-50`）。
-    blob: bytes,
-  }))
+  const lazyFiles = content.lazyFiles
+  const filesRows: readonly LegacyRow[] =
+    lazyFiles !== undefined
+      ? [...lazyFiles.keys()].map((id) => ({ id }))
+      : [...content.files].map(([id, bytes]) => ({
+          id,
+          blob: bytes,
+        }))
   const tables = new Map<string, readonly LegacyRow[]>([
     ['sessions', content.sessions],
     ['sessionSummaries', content.summaries],
@@ -1931,7 +2466,7 @@ export const createLegacyBackupSource = (input: {
     tables.set('attachmentTexts', content.attachmentTexts)
   }
   const storeNames = [...tables.keys()]
-  return {
+  const source: LegacyBackupSource = {
     setId: input.setId,
     backupTime: input.backupTime,
     sessionIndex: content.sessionIndex,
@@ -1940,14 +2475,30 @@ export const createLegacyBackupSource = (input: {
     readAll: async (store) => {
       const rows = tables.get(store)
       if (rows === undefined) {
-        // 与 `webviewIdbExtractor.ts:805-812` 同口径：**不按 0 条处理**，缺表就拒绝。
         throw new LegacyBackupArchiveError('archive-unreadable', `备份归档没有这张表：${store}（不按 0 条处理）`)
       }
       return rows
     },
-    readOriginal: async (fileId) => content.files.get(fileId),
+    readOriginal: async (fileId) => {
+      if (lazyFiles !== undefined) {
+        const desc = lazyFiles.get(fileId)
+        return desc === undefined ? undefined : desc.readBytes()
+      }
+      return content.files.get(fileId)
+    },
     close: async () => {
-      // 全部内容已在内存里，没有打开的句柄；保留方法是给装配层的统一形状。
+      await content.closeDir?.()
     },
   }
+  if (lazyFiles !== undefined) {
+    Object.defineProperty(source, 'hashOriginal', {
+      enumerable: false,
+      value: async (fileId: string): Promise<{ sha256: string; byteLength: number } | undefined> => {
+        const desc = lazyFiles.get(fileId)
+        if (desc === undefined || desc.sha256 === undefined) return undefined
+        return { sha256: desc.sha256, byteLength: desc.byteLength }
+      },
+    })
+  }
+  return source
 }

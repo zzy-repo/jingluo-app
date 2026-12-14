@@ -50,6 +50,7 @@ import {
 import { translateUntrusted, useTranslate } from './chatI18n.js'
 import type { EnterKeyMode } from '../settings/usePreferenceSettings.js'
 import { AttachmentPanel, IconPlusOutline16, type AttachmentPanelProps } from './AttachmentPanel.js'
+import { useAttachmentPanelKeepOpenProps } from './attachmentPanelOutsideDismiss.js'
 import { AttachmentTray, type AttachmentTrayProps } from './AttachmentTray.js'
 import { bindWebComposerKeyboard, dismissKeyboard, multilineInputNeedsMirror } from './chatPlatformAdapter.js'
 import type { ComposerBlockedReason } from './chatScreenModel.js'
@@ -245,6 +246,7 @@ function ToggleChip(props: {
 function CircleIconButton(props: {
   readonly compact?: boolean
   readonly active?: boolean
+  readonly keepAttachmentPanelOpen?: boolean
   readonly icon: ReactNode
   readonly testID?: string
   readonly accessibilityLabel: string
@@ -256,6 +258,7 @@ function CircleIconButton(props: {
   const isDark = tokens.scheme === 'dark'
   const reducedMotion = useReducedMotion() === true
   const scale = useSharedValue(1)
+  const keepOpenProps = useAttachmentPanelKeepOpenProps(props.keepAttachmentPanelOpen === true)
   const animatedStyle = useAnimatedStyle(() => {
     'worklet'
     return {
@@ -268,6 +271,8 @@ function CircleIconButton(props: {
   const orbSheen = useGlassControlSheen(isDark, isActive ? 'tinted' : 'clear')
   return (
     <Pressable
+      ref={keepOpenProps.ref}
+      onTouchStart={keepOpenProps.onTouchStart}
       testID={props.testID}
       accessibilityRole="button"
       accessibilityLabel={props.accessibilityLabel}
@@ -421,9 +426,14 @@ function LiquidGlassChatComposer(props: ChatComposerProps): ReactNode {
   }, [attachmentPanel])
   const toggleAttachmentPanel = useCallback(() => {
     if (attachmentPanel === undefined) return
-    if (!attachmentPanel.visible) dismissKeyboard()
+    if (!attachmentPanel.visible) {
+      inputRef.current?.blur()
+      dismissKeyboard()
+    }
     attachmentPanel.onToggle()
   }, [attachmentPanel])
+  const trayKeepOpenProps = useAttachmentPanelKeepOpenProps(attachmentPanelVisible)
+  const togglesKeepOpenProps = useAttachmentPanelKeepOpenProps(attachmentPanelVisible)
 
   const voiceStatus: VoiceInputStatus = props.voiceStatus ?? (props.voiceRecording === true ? 'recording' : 'idle')
   const voiceRecordingActive = voiceStatus === 'recording'
@@ -473,8 +483,9 @@ function LiquidGlassChatComposer(props: ChatComposerProps): ReactNode {
   }, [enterKeyMode, handleSubmit, props])
   useEffect(() => bindWebComposerKeyboard(inputRef.current, () => keyboardActions.current), [])
   const focusInput = useCallback(() => {
+    if (attachmentPanel?.visible === true) attachmentPanel.onClose()
     inputRef.current?.focus()
-  }, [])
+  }, [attachmentPanel])
   const attachmentPanelRef = useRef(attachmentPanel)
   attachmentPanelRef.current = attachmentPanel
   const editingMessageId = editing?.messageId ?? null
@@ -576,7 +587,7 @@ function LiquidGlassChatComposer(props: ChatComposerProps): ReactNode {
             pointerEvents="none"
           />
           {props.attachmentTray !== undefined ? (
-            <View style={{ flexDirection: 'row', alignItems: 'flex-end', gap: tokens.space.gap, paddingTop: props.attachmentTray.drafts.length === 0 ? 0 : tokens.space.md, paddingRight: tokens.space.md, paddingBottom: 0, paddingLeft: tokens.space.md }}>
+            <View ref={trayKeepOpenProps.ref} onTouchStart={trayKeepOpenProps.onTouchStart} collapsable={false} style={{ flexDirection: 'row', alignItems: 'flex-end', gap: tokens.space.gap, paddingTop: props.attachmentTray.drafts.length === 0 ? 0 : tokens.space.md, paddingRight: tokens.space.md, paddingBottom: 0, paddingLeft: tokens.space.md }}>
               <AttachmentTray key={editing === undefined ? 'compose' : `edit:${editing.messageId}`} {...props.attachmentTray} hideAttachButton />
             </View>
           ) : null}
@@ -637,7 +648,7 @@ function LiquidGlassChatComposer(props: ChatComposerProps): ReactNode {
             {voiceRecordingActive ? <Spectrum getLevel={props.getVoiceLevel} /> : null}
           </Pressable>
           <View style={[styles.toolbar, { paddingVertical: 7, paddingHorizontal: isCompactToolbar ? 8 : 11, gap: isCompactToolbar ? 4 : 6 }]}>
-            <View style={[styles.toggles, { gap: isCompactToolbar ? 5 : 8 }]}>
+            <View ref={togglesKeepOpenProps.ref} onTouchStart={togglesKeepOpenProps.onTouchStart} collapsable={false} style={[styles.toggles, { gap: isCompactToolbar ? 5 : 8 }]}>
               <ToggleChip
                 testID={THINKING_CHIP_ID}
                 label={props.thinkingLabel ?? translateUntrusted('thinkingSwitch')}
@@ -697,6 +708,7 @@ function LiquidGlassChatComposer(props: ChatComposerProps): ReactNode {
               ) : (
                 <CircleIconButton
                   testID={CHAT_TOOL_IDS.chatToolAttachmentPanel}
+                  keepAttachmentPanelOpen={attachmentPanelVisible}
                   compact={isCompactToolbar}
                   active={attachmentPanelVisible}
                   icon={attachmentPanelVisible ? <IconCloseOutline16 size={16} color={tokens.color.text} /> : <IconPlusOutline16 size={16} color={tokens.color.text} />}

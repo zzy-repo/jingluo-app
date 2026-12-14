@@ -82,6 +82,8 @@ export type ResponsesFetchDeps = {
   readonly billingRoundId?: string
   readonly attempt?: number
   readonly compressBody?: boolean
+  readonly createClientRequestId?: () => string
+  readonly onOutboundClientRequestId?: (clientRequestId: string) => void
 }
 
 export const createResponsesFetch = (deps: ResponsesFetchDeps): FetchLike => async (url, init) => {
@@ -96,6 +98,28 @@ export const createResponsesFetch = (deps: ResponsesFetchDeps): FetchLike => asy
     else headers.authorization = `Bearer ${trimmed}`
   }
 
+  let outboundClientRequestId: string | undefined
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === 'x-client-request-id' && v.trim() !== '') {
+      outboundClientRequestId = v.trim()
+      break
+    }
+  }
+  if (outboundClientRequestId === undefined && init.method !== 'GET' && typeof deps.createClientRequestId === 'function') {
+    const generated = deps.createClientRequestId().trim()
+    if (generated !== '') {
+      outboundClientRequestId = generated
+      headers['X-Client-Request-Id'] = generated
+    }
+  }
+  if (outboundClientRequestId !== undefined) {
+    try {
+      deps.onOutboundClientRequestId?.(outboundClientRequestId)
+    } catch {
+      // Observer must never fail outbound fetch.
+    }
+  }
+
   let response
   try {
     const request: NetworkRequest = {
@@ -103,6 +127,7 @@ export const createResponsesFetch = (deps: ResponsesFetchDeps): FetchLike => asy
       method: init.method as NetworkRequest['method'],
       headers,
       ...(init.method === 'GET' ? {} : { body: init.body }),
+      ...(outboundClientRequestId === undefined ? {} : { clientRequestId: outboundClientRequestId }),
       ...(deps.providerKind === undefined ? {} : { providerKind: deps.providerKind }),
       ...(deps.feature === undefined ? {} : { feature: deps.feature }),
       ...(deps.billingRoundId === undefined ? {} : { billingRoundId: deps.billingRoundId }),

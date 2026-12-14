@@ -1,16 +1,16 @@
-# 鲸落（Jingluo）Web 版 Caddy 自动 HTTPS 同源部署配置
+# 鲸落（Jingluo）Web 版 Caddy 自动 HTTPS 同源部署配置（v2.1.0+）
 chat.example.com {
     encode zstd gzip
 
     handle /api/v1/* {
-        reverse_proxy https://test.nekoai.com.cn:18442 {
-            header_up Host test.nekoai.com.cn:18442
+        reverse_proxy https://api.nekoai.com.cn {
+            header_up Host api.nekoai.com.cn
         }
     }
 
     handle /v1/* {
-        reverse_proxy https://test.nekoai.com.cn:18442 {
-            header_up Host test.nekoai.com.cn:18442
+        reverse_proxy https://api.nekoai.com.cn {
+            header_up Host api.nekoai.com.cn
             flush_interval -1
         }
     }

@@ -1,8 +1,11 @@
 import type { SecureStorePort } from '@jingluo/contracts/security'
+import { sha256Hex } from '@jingluo/infrastructure/crypto/sha256'
 import type { SqliteDriverPort } from '@jingluo/infrastructure/storage/sqlite'
 import { applySqliteSchema, TABLE_SCHEMAS } from '@jingluo/infrastructure/storage/sqlite/dbSchema'
 import {
   createSqliteSessionRepository,
+  readFileObjectBytes,
+  writeFileObjectRow,
   type ContentStoreBinding,
 } from '@jingluo/infrastructure/storage/sqlite/repository'
 
@@ -27,9 +30,23 @@ export const RECOVERY_WORKSPACE_DB = 'jingluo-isolated-recovery-v1.db'
 export const RECOVERY_WORKSPACE_DIRECTORY = 'jingluo-isolated-recovery-v1'
 const ACTIVE_KEY = 'jingluo.isolated-recovery-v1.selected'
 const ESTABLISHED_KEY = 'jingluo.isolated-recovery-v1.established'
+export const RECOVERY_WORKSPACE_RECONCILED_KEY = 'jingluo.isolated-recovery-v1.reconciled'
 export const RECOVERY_REPROBE_BACKOFF_KEY = 'jingluo.isolated-recovery-v1.reprobe-backoff'
 export const RECOVERY_WORKSPACE_CREDENTIAL_PREFIX = 'jingluo.isolated.recovery.credentials'
 export const RECOVERY_WORKSPACE_CONTROL_PREFIX = 'jingluo.isolated.recovery.control'
+
+const RECOVERABLE_STATIC_CREDENTIAL_KEYS: readonly string[] = [
+  'jingluo.models.credential.builtin',
+  'jingluo.models.credential.thirdparty',
+  'jingluo.models.credential.deepseek-official',
+  'jingluo.models.credential.ours',
+  'jingluo.models.credential.deepseek',
+  'jingluo.models.credential.openai',
+  'jingluo.models.credential.anthropic',
+  'jingluo.backup.keyRef.v1',
+  'jingluo.install.lastBuild',
+  'jingluo.acct.v1.index',
+] as const
 
 /** Base cooldown (30 min) after falling into isolated recovery on the same build; scales 4x per retry up to 24h. */
 export const RECOVERY_REPROBE_BASE_COOLDOWN_MS = 30 * 60_000
@@ -114,26 +131,58 @@ export const clearRecoveryReprobeCooldown = async (store: SecureStorePort): Prom
 
 const extractFailureCode = (error: unknown): string | undefined => {
   const code = (error as { readonly code?: unknown } | null | undefined)?.code
-  return typeof code === 'string' && code.length > 0 ? code : undefined
+  if (typeof code === 'string' && code.length > 0) return code
+  const kind = (error as { readonly kind?: unknown } | null | undefined)?.kind
+  if (typeof kind === 'string' && kind.length > 0) return `secure-store-${kind}`
+  return undefined
 }
 
-export const readRecoveryWorkspaceSelected = async (store: SecureStorePort): Promise<boolean> =>
-  (await store.get(ACTIVE_KEY)) === 'yes'
+export const readRecoveryWorkspaceSelected = async (store: SecureStorePort): Promise<boolean> => {
+  try {
+    return (await store.get(ACTIVE_KEY)) === 'yes'
+  } catch {
+    return false
+  }
+}
 
-export const hasRecoveryWorkspace = async (store: SecureStorePort): Promise<boolean> =>
-  (await store.get(ESTABLISHED_KEY)) === 'yes'
+export const hasRecoveryWorkspace = async (store: SecureStorePort): Promise<boolean> => {
+  try {
+    return (await store.get(ESTABLISHED_KEY)) === 'yes'
+  } catch {
+    return false
+  }
+}
 
 export const selectRecoveryWorkspace = async (store: SecureStorePort, enabled: boolean): Promise<void> => {
   if (enabled) {
     await store.set(ESTABLISHED_KEY, 'yes')
     await store.set(ACTIVE_KEY, 'yes')
-  } else {
+    await store.remove(RECOVERY_WORKSPACE_RECONCILED_KEY).catch(() => undefined)
+    return
+  }
+  try {
     await store.remove(ACTIVE_KEY)
-    try {
-      await store.remove(RECOVERY_REPROBE_BACKOFF_KEY)
-    } catch {
-      // Advisory cleanup only.
-    }
+    await store.remove(RECOVERY_REPROBE_BACKOFF_KEY).catch(() => undefined)
+  } catch {
+    // Keystore unavailability after Phone Clone / container migration must never block primary workspace recovery.
+  }
+}
+
+export const needsRecoveryWorkspaceReconcile = async (store: SecureStorePort): Promise<boolean> => {
+  if (!(await hasRecoveryWorkspace(store))) return false
+  if (await readRecoveryWorkspaceSelected(store)) return true
+  try {
+    return (await store.get(RECOVERY_WORKSPACE_RECONCILED_KEY)) !== 'yes'
+  } catch {
+    return true
+  }
+}
+
+export const markRecoveryWorkspaceReconciled = async (store: SecureStorePort): Promise<void> => {
+  try {
+    await store.set(RECOVERY_WORKSPACE_RECONCILED_KEY, 'yes')
+  } catch {
+    // Advisory short-circuit marker only; primary startup must never fail if Keystore rejects it.
   }
 }
 
@@ -146,6 +195,10 @@ export const canUseRecoveryWorkspaceFor = (code: string): boolean =>
   /^sqlite-(?:open|pragma|verify|schema|revision)-failed$/u.test(code) ||
   code === 'file-objects-migration-failed' ||
   code === 'pending-import-settle-failed' ||
+  code === 'isolated-merge-failed' ||
+  code === 'environment-assembly-failed' ||
+  code === 'port-assembly-failed' ||
+  /^secure-store-(?:unavailable|corrupt|denied)$/u.test(code) ||
   /^native-bridge-(?:marker-missing|source-missing|verify-failed)$/u.test(code) ||
   code === 'native-staged-object-store-missing' ||
   /^startup-(?:session-list-unreadable|session-unreadable|migrated-sessions-missing|data-unreadable)$/u.test(code)
@@ -188,13 +241,7 @@ export const openSelectedWorkspace = async <T>(ports: {
 }): Promise<{ readonly value: T; readonly isolated: boolean }> => {
   const now = ports.reprobePrimary?.now ?? Date.now
   const currentBuildId = ports.reprobePrimary?.buildId ?? ''
-  let previouslySelected = false
-  try {
-    previouslySelected = await readRecoveryWorkspaceSelected(ports.control)
-  } catch {
-    // Do not block primary workspace probing if control slot cipher was invalidated after Phone Clone.
-    previouslySelected = false
-  }
+  const previouslySelected = await readRecoveryWorkspaceSelected(ports.control)
   if (!previouslySelected) {
     let initialFailureCode: string | undefined
     try {
@@ -300,6 +347,89 @@ const tableExists = async (driver: SqliteDriverPort, tableName: string): Promise
   }
 }
 
+const sanitizeCredentialSegment = (raw: string): string => raw.replace(/[^A-Za-z0-9._-]/g, '.')
+
+const VALID_SECURE_KEY = /^[A-Za-z0-9._-]+$/
+
+/**
+ * Resiliently discover candidate credential keys in the isolated SecureStore without EVER failing
+ * if `isolatedCredentials.keys()` throws `SecureStoreError('unavailable')` (e.g. unindexed `expo-secure-store`).
+ * Combines:
+ *   1. `isolatedCredentials.keys()` (when supported / indexed);
+ *   2. Static well-known credential keys across releases;
+ *   3. Dynamic custom model `sourceId` entries stored in the isolated SQLite `settings` table;
+ *   4. Dynamic `jingluo.acct.v1.session.<id>` & `jingluo.acct.v1.modelkey.<id>` slots expanded from `jingluo.acct.v1.index`.
+ */
+const discoverRecoverableCredentialKeys = async (
+  isolatedCredentials: SecureStorePort,
+  isolatedDriver: SqliteDriverPort,
+): Promise<readonly string[]> => {
+  const candidates = new Set<string>()
+
+  try {
+    const enumerated = await isolatedCredentials.keys()
+    for (const k of enumerated) {
+      if (typeof k === 'string' && VALID_SECURE_KEY.test(k) && k !== '__jingluo_key_index_v1__') {
+        candidates.add(k)
+      }
+    }
+  } catch {
+    // Unindexed expo-secure-store throws `SecureStoreError('unavailable')`; fall back to deterministic probing below.
+  }
+
+  for (const staticKey of RECOVERABLE_STATIC_CREDENTIAL_KEYS) {
+    candidates.add(staticKey)
+  }
+
+  // Extract any custom model sourceId referenced in isolated SQLite settings.
+  if (await tableExists(isolatedDriver, 'settings')) {
+    try {
+      const stmt = await isolatedDriver.prepare(
+        "SELECT value FROM settings WHERE key LIKE '%model%' OR key LIKE '%source%' LIMIT 32",
+      )
+      const rows = await stmt.all([])
+      for (const row of rows) {
+        if (typeof row.value !== 'string' || row.value.length === 0) continue
+        try {
+          const parsed: unknown = JSON.parse(row.value)
+          if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+            const sourceId = (parsed as { readonly sourceId?: unknown }).sourceId
+            if (typeof sourceId === 'string' && sourceId.trim().length > 0) {
+              const candidate = `jingluo.models.credential.${sanitizeCredentialSegment(sourceId.trim())}`
+              if (VALID_SECURE_KEY.test(candidate)) candidates.add(candidate)
+            }
+          }
+        } catch {
+          // Non-JSON setting value; ignore.
+        }
+      }
+    } catch {
+      // Best-effort custom source discovery only.
+    }
+  }
+
+  // Expand account session & modelKey slots from `jingluo.acct.v1.index` if present in isolated credentials.
+  try {
+    const rawAcctIndex = await isolatedCredentials.get('jingluo.acct.v1.index')
+    if (typeof rawAcctIndex === 'string' && rawAcctIndex.trim() !== '') {
+      const parsed: unknown = JSON.parse(rawAcctIndex)
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (typeof item !== 'string' || item.trim() === '') continue
+          const safeId = sanitizeCredentialSegment(item.trim())
+          if (safeId.length === 0) continue
+          candidates.add(`jingluo.acct.v1.session.${safeId}`)
+          candidates.add(`jingluo.acct.v1.modelkey.${safeId}`)
+        }
+      }
+    }
+  } catch {
+    // Ignore missing or unreadable account index slot.
+  }
+
+  return [...candidates].sort()
+}
+
 export type IsolatedWorkspaceMergeInput = {
   readonly primaryDriver: SqliteDriverPort
   readonly isolatedDriver: SqliteDriverPort
@@ -317,6 +447,7 @@ export type IsolatedWorkspaceMergeReport = {
   readonly forkedConflictingSessions: number
   readonly mergedAttachments: number
   readonly mergedCredentialKeys: number
+  readonly failedSessions?: number
 }
 
 /**
@@ -332,158 +463,248 @@ export const mergeIsolatedWorkspaceIntoPrimary = async (
   let forkedConflictingSessions = 0
   let mergedAttachments = 0
   let mergedCredentialKeys = 0
+  let failedSessions = 0
+  const clock = input.now ?? Date.now
+  const hashBytes = input.hasher ?? (async (bytes: Uint8Array) => sha256Hex(bytes))
 
   if (await tableExists(input.isolatedDriver, 'sessions')) {
-    const isolatedRepo = createSqliteSessionRepository(input.isolatedDriver, {
-      ...(input.isolatedObjects === undefined ? {} : { objects: input.isolatedObjects }),
-      ...(input.hasher === undefined ? {} : { hasher: input.hasher }),
-      ...(input.now === undefined ? {} : { now: input.now }),
-    })
-    const primaryRepo = createSqliteSessionRepository(input.primaryDriver, {
-      ...(input.primaryObjects === undefined ? {} : { objects: input.primaryObjects }),
-      ...(input.hasher === undefined ? {} : { hasher: input.hasher }),
-      ...(input.now === undefined ? {} : { now: input.now }),
-    })
-
     const listStmt = await input.isolatedDriver.prepare('SELECT id FROM sessions ORDER BY created_at ASC, id ASC')
     const isolatedRows = await listStmt.all([])
+    if (isolatedRows.length > 0) {
+      const isolatedRepo = createSqliteSessionRepository(input.isolatedDriver, {
+        ...(input.isolatedObjects === undefined ? {} : { objects: input.isolatedObjects }),
+        ...(input.hasher === undefined ? {} : { hasher: input.hasher }),
+        ...(input.now === undefined ? {} : { now: input.now }),
+      })
+      const primaryRepo = createSqliteSessionRepository(input.primaryDriver, {
+        ...(input.primaryObjects === undefined ? {} : { objects: input.primaryObjects }),
+        ...(input.hasher === undefined ? {} : { hasher: input.hasher }),
+        ...(input.now === undefined ? {} : { now: input.now }),
+      })
     const hasIsolatedTexts = await tableExists(input.isolatedDriver, 'attachment_texts')
     const hasPrimaryTexts = await tableExists(input.primaryDriver, 'attachment_texts')
     const hasIsolatedMemory = await tableExists(input.isolatedDriver, 'session_memory')
     const hasPrimaryMemory = await tableExists(input.primaryDriver, 'session_memory')
+    const hasPrimaryFileObjects = await tableExists(input.primaryDriver, 'file_objects')
+    const hasIsolatedFileObjects = await tableExists(input.isolatedDriver, 'file_objects')
+    const checkPrimaryFileStmt = hasPrimaryFileObjects
+      ? await input.primaryDriver.prepare('SELECT attachment_id FROM file_objects WHERE attachment_id = ?')
+      : null
 
     for (const row of isolatedRows) {
       const sourceId = typeof row.id === 'string' ? row.id : ''
       if (sourceId.length === 0) continue
-      const loaded = await isolatedRepo.loadSession(sourceId)
-      if (loaded === undefined) continue
+      try {
+        const loaded = await isolatedRepo.loadSession(sourceId)
+        if (loaded === undefined) continue
 
-      let targetId = sourceId
-      let targetSession: Record<string, unknown> = { ...(loaded as Record<string, unknown>), id: targetId }
-      const existingPrimary = await primaryRepo.loadSession(sourceId)
-      let forked = false
+        let targetId = sourceId
+        let targetSession: Record<string, unknown> = { ...(loaded as Record<string, unknown>), id: targetId }
+        const existingPrimary = await primaryRepo.loadSession(sourceId)
+        let forked = false
 
-      if (existingPrimary !== undefined) {
-        if (stableSerialize(existingPrimary) === stableSerialize(targetSession)) {
-          skippedIdenticalSessions += 1
-          continue
-        }
-        let suffix = 1
-        let alreadyForkedIdentical = false
-        for (;;) {
-          const candidateId = suffix === 1 ? `${sourceId}-recovered` : `${sourceId}-recovered-${suffix}`
-          const candidateSession = { ...(loaded as Record<string, unknown>), id: candidateId }
-          const existingCandidate = await primaryRepo.loadSession(candidateId)
-          if (existingCandidate === undefined) {
-            targetId = candidateId
-            targetSession = candidateSession
-            forked = true
-            break
+        if (existingPrimary !== undefined) {
+          if (stableSerialize(existingPrimary) === stableSerialize(targetSession)) {
+            skippedIdenticalSessions += 1
+            continue
           }
-          if (stableSerialize(existingCandidate) === stableSerialize(candidateSession)) {
-            alreadyForkedIdentical = true
-            break
+          let suffix = 1
+          let alreadyForkedIdentical = false
+          for (;;) {
+            const candidateId = suffix === 1 ? `${sourceId}-recovered` : `${sourceId}-recovered-${suffix}`
+            const candidateSession = { ...(loaded as Record<string, unknown>), id: candidateId }
+            const existingCandidate = await primaryRepo.loadSession(candidateId)
+            if (existingCandidate === undefined) {
+              targetId = candidateId
+              targetSession = candidateSession
+              forked = true
+              break
+            }
+            if (stableSerialize(existingCandidate) === stableSerialize(candidateSession)) {
+              alreadyForkedIdentical = true
+              break
+            }
+            suffix += 1
           }
-          suffix += 1
+          if (alreadyForkedIdentical) {
+            skippedIdenticalSessions += 1
+            continue
+          }
         }
-        if (alreadyForkedIdentical) {
-          skippedIdenticalSessions += 1
-          continue
+
+        // 先按原始 Uint8Array 读取待搬运附件原件，彻底绕过 React Native 不支持的
+        // `new Blob([Uint8Array])` 与 `Blob.prototype.arrayBuffer()`（见 sqliteTargetPorts.ts）。
+        const attachmentIds = collectSessionAttachmentIds(targetSession)
+        const pendingFiles: { readonly id: string; readonly bytes: Uint8Array; readonly mimeType: string }[] = []
+        if (hasPrimaryFileObjects && hasIsolatedFileObjects && checkPrimaryFileStmt !== null) {
+          for (const attId of attachmentIds) {
+            try {
+              const existingRow = await checkPrimaryFileStmt.get([attId])
+              if (existingRow !== undefined) continue
+              const isolatedFile = await readFileObjectBytes(input.isolatedDriver, input.isolatedObjects, attId)
+              if (isolatedFile !== undefined) {
+                pendingFiles.push({
+                  id: attId,
+                  bytes: isolatedFile.bytes,
+                  mimeType: isolatedFile.mimeType || 'application/octet-stream',
+                })
+              }
+            } catch {
+              // 单份损坏或缺失的原件绝不阻断会话正文与其余附件合并回主库。
+            }
+          }
         }
-      }
 
-      const attachmentIds = collectSessionAttachmentIds(targetSession)
-      const filesToSave: { id: string; blob: Blob; mimeType?: string }[] = []
-      for (const attId of attachmentIds) {
-        const existingFile = await primaryRepo.loadFile(attId)
-        if (existingFile !== undefined) continue
-        const isolatedFile = await isolatedRepo.loadFile(attId)
-        if (isolatedFile !== undefined) {
-          filesToSave.push({
-            id: attId,
-            blob: isolatedFile,
-            ...(isolatedFile.type ? { mimeType: isolatedFile.type } : {}),
-          })
+        // 先落盘会话与 attachment_meta（满足 file_objects 外键 REFERENCES attachment_meta(id)）。
+        await primaryRepo.saveSession(targetSession as { id: string }, [])
+
+        for (const file of pendingFiles) {
+          try {
+            const published =
+              input.primaryObjects !== undefined
+                ? await (async () => {
+                    const receipt = await input.primaryObjects!.store.putObject(
+                      input.primaryObjects!.scopeId,
+                      file.bytes,
+                    )
+                    return {
+                      sha256: receipt.sha256,
+                      byteLength: receipt.byteLength,
+                      storagePath: receipt.storagePath,
+                      deduplicated: receipt.deduplicated,
+                    }
+                  })()
+                : {
+                    sha256: await hashBytes(file.bytes),
+                    byteLength: file.bytes.byteLength,
+                    storagePath: null,
+                    deduplicated: false,
+                  }
+            await writeFileObjectRow(input.primaryDriver, {
+              attachmentId: file.id,
+              mimeType: file.mimeType,
+              bytes: file.bytes,
+              published,
+              createdAt: clock(),
+            })
+            mergedAttachments += 1
+          } catch {
+            // 单份原件落盘异常不回滚已恢复的会话正文与其余原件。
+          }
         }
-      }
 
-      await primaryRepo.saveSession(targetSession as { id: string }, filesToSave)
-      mergedAttachments += filesToSave.length
-      if (forked) {
-        forkedConflictingSessions += 1
-      } else {
-        mergedSessions += 1
-      }
+        if (forked) {
+          forkedConflictingSessions += 1
+        } else {
+          mergedSessions += 1
+        }
 
-      if (hasIsolatedTexts && hasPrimaryTexts && attachmentIds.length > 0) {
-        const readTexts = await input.isolatedDriver.prepare(
-          'SELECT attachment_id, parser_version, status, char_count, content, updated_at, schema_version FROM attachment_texts WHERE attachment_id = ?',
-        )
-        const checkText = await input.primaryDriver.prepare(
-          'SELECT attachment_id FROM attachment_texts WHERE attachment_id = ? AND parser_version = ?',
-        )
-        const insertText = await input.primaryDriver.prepare(
-          'INSERT INTO attachment_texts (attachment_id, parser_version, status, char_count, content, updated_at, schema_version) VALUES (?, ?, ?, ?, ?, ?, ?)',
-        )
-        for (const attId of attachmentIds) {
-          const textRows = await readTexts.all([attId])
-          for (const tr of textRows) {
-            if (typeof tr.parser_version !== 'string') continue
-            const present = await checkText.get([attId, tr.parser_version])
+        if (hasIsolatedTexts && hasPrimaryTexts && attachmentIds.length > 0) {
+          const readTexts = await input.isolatedDriver.prepare(
+            'SELECT attachment_id, parser_version, status, char_count, content, updated_at, schema_version FROM attachment_texts WHERE attachment_id = ?',
+          )
+          const checkText = await input.primaryDriver.prepare(
+            'SELECT attachment_id FROM attachment_texts WHERE attachment_id = ? AND parser_version = ?',
+          )
+          const insertText = await input.primaryDriver.prepare(
+            'INSERT INTO attachment_texts (attachment_id, parser_version, status, char_count, content, updated_at, schema_version) VALUES (?, ?, ?, ?, ?, ?, ?)',
+          )
+          for (const attId of attachmentIds) {
+            const textRows = await readTexts.all([attId])
+            for (const tr of textRows) {
+              if (typeof tr.parser_version !== 'string') continue
+              const present = await checkText.get([attId, tr.parser_version])
+              if (present === undefined) {
+                await insertText.run([
+                  attId,
+                  tr.parser_version,
+                  tr.status ?? 'ok',
+                  tr.char_count ?? 0,
+                  tr.content ?? null,
+                  tr.updated_at ?? 0,
+                  tr.schema_version ?? 1,
+                ])
+              }
+            }
+          }
+        }
+
+        if (hasIsolatedMemory && hasPrimaryMemory) {
+          const readMem = await input.isolatedDriver.prepare(
+            'SELECT memory_key, content, derived_summary, vector, updated_at, schema_version FROM session_memory WHERE session_id = ?',
+          )
+          const checkMem = await input.primaryDriver.prepare(
+            'SELECT memory_key FROM session_memory WHERE session_id = ? AND memory_key = ?',
+          )
+          const insertMem = await input.primaryDriver.prepare(
+            'INSERT INTO session_memory (session_id, memory_key, content, derived_summary, vector, updated_at, schema_version) VALUES (?, ?, ?, ?, ?, ?, ?)',
+          )
+          const memRows = await readMem.all([sourceId])
+          for (const mr of memRows) {
+            if (typeof mr.memory_key !== 'string') continue
+            const present = await checkMem.get([targetId, mr.memory_key])
             if (present === undefined) {
-              await insertText.run([
-                attId,
-                tr.parser_version,
-                tr.status ?? 'ok',
-                tr.char_count ?? 0,
-                tr.content ?? null,
-                tr.updated_at ?? 0,
-                tr.schema_version ?? 1,
+              await insertMem.run([
+                targetId,
+                mr.memory_key,
+                mr.content ?? '',
+                mr.derived_summary ?? null,
+                mr.vector ?? null,
+                mr.updated_at ?? 0,
+                mr.schema_version ?? 1,
               ])
             }
           }
         }
+      } catch {
+        // 单条隔离会话异常绝不中止整批合并，确保其余全部会话与凭证无损合回主库。
+        failedSessions += 1
       }
-
-      if (hasIsolatedMemory && hasPrimaryMemory) {
-        const readMem = await input.isolatedDriver.prepare(
-          'SELECT memory_key, content, derived_summary, vector, updated_at, schema_version FROM session_memory WHERE session_id = ?',
-        )
-        const checkMem = await input.primaryDriver.prepare(
-          'SELECT memory_key FROM session_memory WHERE session_id = ? AND memory_key = ?',
-        )
-        const insertMem = await input.primaryDriver.prepare(
-          'INSERT INTO session_memory (session_id, memory_key, content, derived_summary, vector, updated_at, schema_version) VALUES (?, ?, ?, ?, ?, ?, ?)',
-        )
-        const memRows = await readMem.all([sourceId])
-        for (const mr of memRows) {
-          if (typeof mr.memory_key !== 'string') continue
-          const present = await checkMem.get([targetId, mr.memory_key])
-          if (present === undefined) {
-            await insertMem.run([
-              targetId,
-              mr.memory_key,
-              mr.content ?? '',
-              mr.derived_summary ?? null,
-              mr.vector ?? null,
-              mr.updated_at ?? 0,
-              mr.schema_version ?? 1,
-            ])
-          }
-        }
       }
     }
   }
 
   if (input.isolatedCredentials !== undefined && input.primaryCredentials !== undefined) {
-    const isolatedKeys = await input.isolatedCredentials.keys()
-    for (const key of isolatedKeys) {
-      const existingVal = await input.primaryCredentials.get(key)
-      if (existingVal !== null) continue
-      const isolatedVal = await input.isolatedCredentials.get(key)
-      if (isolatedVal !== null) {
+    const candidateKeys = await discoverRecoverableCredentialKeys(
+      input.isolatedCredentials,
+      input.isolatedDriver,
+    )
+    // Merge individual keys before merging `jingluo.acct.v1.index`, and if primary already holds an account index,
+    // union missing isolated account IDs into it so neither account session is orphaned.
+    for (const key of candidateKeys) {
+      try {
+        const isolatedVal = await input.isolatedCredentials.get(key)
+        if (isolatedVal === null) continue
+        const existingVal = await input.primaryCredentials.get(key)
+        if (existingVal !== null) {
+          if (key === 'jingluo.acct.v1.index') {
+            try {
+              const primaryIds: unknown = JSON.parse(existingVal)
+              const isolatedIds: unknown = JSON.parse(isolatedVal)
+              if (Array.isArray(primaryIds) && Array.isArray(isolatedIds)) {
+                const mergedIds = [...primaryIds.filter((x): x is string => typeof x === 'string')]
+                let added = false
+                for (const id of isolatedIds) {
+                  if (typeof id === 'string' && id.length > 0 && !mergedIds.includes(id)) {
+                    mergedIds.unshift(id)
+                    added = true
+                  }
+                }
+                if (added) {
+                  await input.primaryCredentials.set(key, JSON.stringify(mergedIds))
+                  mergedCredentialKeys += 1
+                }
+              }
+            } catch {
+              // Keep primary account index untouched if malformed.
+            }
+          }
+          continue
+        }
         await input.primaryCredentials.set(key, isolatedVal)
         mergedCredentialKeys += 1
+      } catch {
+        // A single unreadable or hardware-locked credential slot must NEVER abort session recovery.
       }
     }
   }
@@ -494,5 +715,6 @@ export const mergeIsolatedWorkspaceIntoPrimary = async (
     forkedConflictingSessions,
     mergedAttachments,
     mergedCredentialKeys,
+    ...(failedSessions > 0 ? { failedSessions } : {}),
   }
 }

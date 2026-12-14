@@ -257,7 +257,7 @@ test('移动端帮助与反馈 createMobileFeedbackContainerPorts 直连 POST /a
   assert.equal(requests[0].method, 'POST')
   assert.equal(requests[0].headers['X-Client-Request-Id'], 'req-fb-fixed-01')
   assert.equal(requests[0].headers.Authorization, 'Bearer jwt-access-token-123')
-  assert.ok(Buffer.byteLength(requests[0].body, 'utf8') <= 180 * 1024, 'POST 请求体必须控制在 180 KiB 以内')
+  assert.ok(Buffer.byteLength(requests[0].body, 'utf8') <= 48 * 1024, 'POST 请求体必须控制在 48 KiB 以内')
 
   const body1 = JSON.parse(requests[0].body)
   assert.equal(body1.type, 'bug')
@@ -266,6 +266,12 @@ test('移动端帮助与反馈 createMobileFeedbackContainerPorts 直连 POST /a
   assert.equal(body1.content, '[diagnostics:bug] v2.0.3')
   assert.equal(typeof body1.log, 'string')
   assert.ok(body1.log.includes('entry-119'), '裁剪超长日志时必须保留最新的尾部错误记录')
+  assert.equal(body1.diagnostics.logs, undefined, '结构化 diagnostics 不得重复嵌套全量 logs 数组')
+  assert.equal(body1.diagnostics.logsCount, 120)
+  assert.equal(body1.diagnostics.buildNumber, '55')
+  assert.equal(body1.diagnostics.versionCode, undefined, '不得再输出易被网关脱敏成 [GW_REDACTED] 的 versionCode 键')
+  assert.equal(body1.diagnostics.capabilityStatus, 'all-available')
+  assert.equal(body1.diagnostics.capabilities, undefined)
 
   // 2) 用户切换「功能建议」并填写说明：自动脱敏说明中的密钥并原样送达 content 与 userContent
   nextResponseData = { id: 'fb-repo-8802' }
@@ -283,4 +289,182 @@ test('移动端帮助与反馈 createMobileFeedbackContainerPorts 直连 POST /a
   assert.equal(body2.type, 'feature')
   assert.equal(body2.content.includes('sk-live-secret999888777666555'), false, '提交正文不得泄漏原始 sk- 密钥')
   assert.ok(body2.content.includes('希望能支持分组折叠'))
+
+  // 3) 对话内单条回复诊断包通过 extraDiagnostics 直连 POST /api/v1/feedback：自动生成 model-feedback 标题、保留 usageSummary 与 .txt 诊断正文且零泄漏
+  const { buildModelFeedbackDiagnosticPack } = await loadTsModule('apps/mobile/src/presentation/chat/modelFeedbackTxt.ts')
+  const pack = buildModelFeedbackDiagnosticPack({
+    exportedAt: '2026-12-13 16:35:00',
+    fileStamp: '20261213-163500',
+    appVersion: '2.0.3',
+    appVersionCode: 56,
+    platform: 'android',
+    connectivity: 'online',
+    channel: 'builtin',
+    managedBilling: true,
+    message: {
+      id: 'reply-901',
+      role: 'assistant',
+      createdAt: 1797150900000,
+      model: 'deepseek-reasoner',
+      thinking: true,
+      search: false,
+      prefix: false,
+      status: 'error',
+      usage: {
+        input_tokens: 320,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 120,
+        output_tokens: 18,
+      },
+      blocks: [
+        { type: 'thinking', thinking: '绝密思考内容不应出现', startedAt: 100, endedAt: 1300 },
+        { type: 'text', text: '绝密回答正文不应出现' },
+      ],
+      error: {
+        kind: 'http',
+        status: 502,
+        code: 'stream_interrupted',
+        message: 'upstream reset via sk-live-secret1234567890abcdef',
+      },
+    },
+    roundMeta: {
+      messageId: 'reply-901',
+      clientRequestId: 'creq-901',
+      requestId: 'req-901',
+      billingRoundId: 'br-901',
+      attempt: 1,
+      channel: 'builtin',
+      managedBilling: true,
+      model: 'deepseek-reasoner',
+      ttftMs: 420,
+      durationMs: 3100,
+    },
+    recentEvents: [],
+    redactText: (text) => text,
+  })
+  nextResponseData = { data: { id: 'fb_20261213_chat01' } }
+  const chatDraftEmpty = {
+    description: '',
+    category: 'bug',
+    contact: '',
+    allowUserContent: false,
+    updatedAt: 1_765_500_000_200,
+  }
+  const preview3 = await containerPorts.feedbackReport.preview(chatDraftEmpty, {
+    extraDiagnostics: { modelFeedback: pack.structured },
+  })
+  const submit3 = await containerPorts.feedbackReport.submit(chatDraftEmpty, preview3)
+  assert.deepEqual(submit3, { ok: true, id: 'fb_20261213_chat01' })
+  const body3 = JSON.parse(requests[2].body)
+  assert.match(body3.content, /^\[model-feedback\] v2\.0\.3 \| model=deepseek-reasoner \| status=error/)
+  assert.equal(body3.diagnostics.modelFeedback.requestId, 'req-901')
+  assert.equal(body3.diagnostics.modelFeedback.usageSummary, 'in=320 out=18 cache_read=120 cache_write=0')
+  assert.match(body3.diagnostics.modelFeedback.diagnosticReportTxt, /message_id: reply-901/)
+  assert.match(body3.log, /jingluo-diag-20261213-163500\.txt/)
+  assert.equal(requests[2].body.includes('绝密思考内容不应出现'), false)
+  assert.equal(requests[2].body.includes('绝密回答正文不应出现'), false)
+  assert.equal(requests[2].body.includes('sk-live-secret1234567890abcdef'), false)
+})
+
+test('反馈载荷瘦身：过滤 info 噪音、折叠同分钟重复事件、规避 [GW_REDACTED] 键名并仅列出异常能力', async () => {
+  const { recentBugDiagnostics, RECENT_DIAGNOSTIC_LOG_LIMIT } = await loadTsModule(
+    'apps/mobile/src/shell/recentBugDiagnostics.ts',
+  )
+  const { startupFeedbackDiagnostics } = await loadTsModule(
+    'apps/mobile/src/shell/startupFeedbackDiagnostics.ts',
+  )
+
+  assert.equal(RECENT_DIAGNOSTIC_LOG_LIMIT, 12)
+  const diagStore = new Map()
+  await startupFeedbackDiagnostics.attach({
+    get: async (k) => diagStore.get(k) ?? null,
+    set: async (k, v) => {
+      diagStore.set(k, v)
+    },
+    remove: async (k) => {
+      diagStore.delete(k)
+    },
+  })
+  await startupFeedbackDiagnostics.record({
+    outcome: 'blocked',
+    stage: 'assemble',
+    subStage: 'isolated-merge',
+    failureCode: 'isolated-merge-failed',
+    retry: false,
+    isolated: false,
+    buildVersion: '2.0.3',
+    buildNumber: '56',
+  })
+  await startupFeedbackDiagnostics.record({
+    outcome: 'blocked',
+    stage: 'assemble',
+    subStage: 'isolated-merge',
+    failureCode: 'isolated-merge-failed',
+    retry: true,
+    isolated: false,
+    buildVersion: '2.0.3',
+    buildNumber: '56',
+  })
+  recentBugDiagnostics.record('chatAssemblyUnavailable')
+
+  const tBase = Date.now()
+  shellLogging.record('chat_first_token', 'info', 'chat first token observed')
+  shellLogging.record('nav', 'info', 'action:chat_send:send-message')
+  shellLogging.record('state_snapshot', 'info', 'chat.round.settled')
+  shellLogging.record('error', 'error', 'app.boot.outcome')
+  shellLogging.record('error', 'error', 'app.boot.unavailable:isolated-merge-failed')
+  shellLogging.record('error', 'error', 'app.boot.unavailable:isolated-merge-failed')
+
+  const events = recentBugDiagnostics.recentSanitizedEvents()
+  assert.ok(events.length <= 12)
+  assert.equal(events.some((e) => e.kind === 'chat_first_token' || e.kind === 'nav'), false, '低价值 info 流水应被过滤')
+  assert.equal(events.some((e) => e.message === 'chatAssemblyUnavailable'), false, '已有具体 startup 故障码时剔除次生回声')
+  assert.equal(events.some((e) => e.message === 'app.boot.outcome'), false, '剔除空壳重复 app.boot.outcome')
+  assert.equal(events.some((e) => 'code' in e && e.code !== undefined), false, '不输出易被网关抹成 [GW_REDACTED] 的 code 字段')
+  assert.ok(
+    events.some((e) => e.source === 'startup' && e.message.includes('assemble:isolated-merge-failed sub=isolated-merge (x2)')),
+    '同分钟重复 startup 事件应折叠计数',
+  )
+  assert.ok(
+    events.some((e) => e.source === 'telemetry' && e.message.includes('app.boot.unavailable:isolated-merge-failed (x2)')),
+    '同分钟重复 error 遥测应折叠计数',
+  )
+
+  const body = feedbackDeps.buildFeedbackPostBody({
+    schemaVersion: 1,
+    category: 'bug',
+    diagnostics: {
+      app: { version: '2.0.3', versionCode: 56, platform: 'android' },
+      appVersion: '2.0.3',
+      platform: 'android',
+      device: {
+        model: 'DNP-AN00',
+        androidVersion: '37',
+        webviewVersion: 'unknown',
+        system: { appVersionName: '2.0.3', appVersionCode: 56, androidSdk: 37, brand: 'HONOR', manufacturer: 'HONOR' },
+      },
+      capabilities: {
+        speech: 'available',
+        'sqlite-main-store': 'unavailable',
+        'secure-credentials': 'unavailable',
+      },
+      lastFailure: null,
+      recentEvents: [],
+    },
+    userContent: { description: '测试精简', contact: '' },
+    draftFingerprint: 'fp-1',
+    submittedAt: tBase,
+  })
+  assert.equal(body.diagnostics.appVersion, undefined)
+  assert.equal(body.diagnostics.platform, undefined)
+  assert.equal(body.diagnostics.app.buildNumber, '56')
+  assert.equal(body.diagnostics.app.versionCode, undefined)
+  assert.equal(body.diagnostics.device.webviewVersion, undefined)
+  assert.equal(body.diagnostics.device.androidVersion, undefined)
+  assert.equal(body.diagnostics.device.system.manufacturer, undefined)
+  assert.equal(body.diagnostics.device.system.appVersionName, undefined)
+  assert.deepEqual(body.diagnostics.degradedCapabilities, ['sqlite-main-store:unavailable', 'secure-storage:unavailable'])
+  assert.equal(body.diagnostics.capabilities, undefined)
+  assert.equal(body.diagnostics.lastFailure, undefined)
+  assert.equal(body.diagnostics.recentEvents, undefined)
 })

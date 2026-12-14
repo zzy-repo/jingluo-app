@@ -1,7 +1,8 @@
 import { stageLegacyJson, type LegacyJsonStage } from './legacyIdbJsonStage.js'
 import { buildLegacyStagedReadHtml } from './legacyIdbStagedWebView.js'
+import { LegacyInsufficientSpaceError, LegacyStageError, legacyStageStep } from './legacyStageError.js'
 
-export const LEGACY_STAGED_WIRE_LIMITS = { frameBytes: 512 * 1024, totalBytes: 1024 * 1024 * 1024, frameCount: 4096 } as const
+export const LEGACY_STAGED_WIRE_LIMITS = { frameBytes: 512 * 1024, totalBytes: 2 * 1024 * 1024 * 1024, frameCount: 32768 } as const
 export const LEGACY_STAGED_OPEN_TIMEOUT_MS = 10 * 60_000
 
 /** Native-only protocol consumer. The production array consumer must not opt in to this path. */
@@ -21,16 +22,48 @@ export interface LegacyNativeStagePort {
 const validHandle = (value: unknown): value is string =>
   typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(value)
 
+const safeReceiptCode = (value: unknown): string | undefined =>
+  typeof value === 'string' && /^[a-z0-9-]+$/iu.test(value) ? value : undefined
+
 /** A legacy array response cannot masquerade as a sealed native stage. */
 export function parseLegacyNativeStageReceipt(raw: unknown): LegacyNativeStagedHandle {
   if (typeof raw !== 'string' || raw.length > 4096) throw new Error('Invalid legacy staging receipt')
   const item: unknown = JSON.parse(raw)
-  if (typeof item !== 'object' || item === null ||
+  if (typeof item === 'object' && item !== null && 'ok' in item && item.ok === false) {
+    const rec = item as Record<string, unknown>
+    if (rec.code === 'insufficient-space') {
+      const observed = typeof rec.observedBytes === 'number' && Number.isFinite(rec.observedBytes) ? rec.observedBytes : 0
+      const limit = typeof rec.limitBytes === 'number' && Number.isFinite(rec.limitBytes) ? rec.limitBytes : 16 * 1024 * 1024
+      const detail = typeof rec.detail === 'string' && rec.detail.length > 0 ? rec.detail : undefined
+      throw new LegacyInsufficientSpaceError(observed, limit, detail)
+    }
+    const code = safeReceiptCode(rec.code)
+    throw new Error(code === undefined ? 'Invalid legacy staging receipt' : `Invalid legacy staging receipt (${code})`)
+  }
+  if (typeof item !== 'object' || item !== null === false ||
       !('ok' in item) || item.ok !== true || !('stageHandle' in item) || !validHandle(item.stageHandle) ||
       !('stageDigest' in item) || typeof item.stageDigest !== 'string' || !/^[a-f0-9]{64}$/u.test(item.stageDigest) ||
       !('batches' in item) || typeof item.batches !== 'number' || !Number.isSafeInteger(item.batches) || item.batches < 1 ||
       !('bytes' in item) || typeof item.bytes !== 'number' || !Number.isSafeInteger(item.bytes) || item.bytes < 1 ||
       !('messages' in item) || !Array.isArray(item.messages) || item.messages.length !== 0) {
+    if (typeof item === 'object' && item !== null && 'messages' in item && Array.isArray(item.messages) && item.messages.length === 1) {
+      const first = item.messages[0]
+      if (typeof first === 'string') {
+        try {
+          const parsedFirst: unknown = JSON.parse(first)
+          if (typeof parsedFirst === 'object' && parsedFirst !== null && 'ok' in parsedFirst && parsedFirst.ok === false) {
+            const pageCode = safeReceiptCode((parsedFirst as Record<string, unknown>).code)
+            if (pageCode !== undefined) {
+              throw new Error(`Invalid legacy staging receipt (page:${pageCode})`)
+            }
+          }
+        } catch (nested) {
+          if (nested instanceof Error && nested.message.startsWith('Invalid legacy staging receipt (page:')) {
+            throw nested
+          }
+        }
+      }
+    }
     throw new Error('Invalid legacy staging receipt')
   }
   const protocol = 'stageProtocol' in item ? item.stageProtocol : undefined
@@ -38,8 +71,6 @@ export function parseLegacyNativeStageReceipt(raw: unknown): LegacyNativeStagedH
   return { stageHandle: item.stageHandle, stageDigest: item.stageDigest, batches: item.batches, bytes: item.bytes,
     ...(protocol === undefined ? {} : { stageProtocol: protocol }) }
 }
-
-import { LegacyStageError, legacyStageStep } from './legacyStageError.js'
 
 export type LegacyTransferProgress = Readonly<
   { phase: 'spool'; processedBytes: number; totalBytes?: never } |

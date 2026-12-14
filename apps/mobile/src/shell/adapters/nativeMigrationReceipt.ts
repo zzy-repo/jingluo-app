@@ -126,6 +126,27 @@ export const withSqliteBackedMigrationMarker = (options: {
   clear: () => options.marker.clear(),
 })
 
+/**
+ * Inspect an already-populated `jingluo-main.db` (`status === 'has-sessions'`) to verify that it
+ * has NO `bridge_journal` or `bridge_stg_meta` migration tables left from an unfinished or tampered
+ * legacy bridge attempt. When `true`, the sessions in `jingluo-main.db` were established directly
+ * (normal usage, manual backup import, or isolated workspace merge), so routine cold starts can
+ * safely open the primary database without spawning a hidden WebView to re-probe legacy IndexedDB.
+ */
+export const canBypassLegacyWebViewRecheckForPopulatedDb = async (
+  driver: SqliteDriverPort,
+): Promise<boolean> => {
+  try {
+    const checkTables = await driver.prepare(
+      "SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name IN ('bridge_journal', 'bridge_stg_meta')",
+    )
+    const row = await checkTables.get([])
+    return Number(row?.n ?? 0) === 0
+  } catch {
+    return false
+  }
+}
+
 export const commitVerifiedNativeMigrationReceipt = async (
   driver: SqliteDriverPort,
   expected: ExpectedAttempt,

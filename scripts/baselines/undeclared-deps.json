@@ -8,17 +8,6 @@
   "entries": [
     {
       "rule": "UNDECL-PKG",
-      "member": "@jingluo/mobile",
-      "package": "fflate",
-      "file": "apps/mobile/src/presentation/settings/archiveZip.ts",
-      "line": 15,
-      "count": 1,
-      "reason": "设置页归档导出用 fflate 压缩，属 UI 主线屏幕层；收口动作是 apps/mobile 的 dependencies 补 fflate（版本与根已声明的 0.8.3 对齐），改 package.json 需要一次 install 验证，归 UI 主线的安装批次。",
-      "owner": "ui-mainline",
-      "issue": "#19"
-    },
-    {
-      "rule": "UNDECL-PKG",
       "member": "@jingluo/ui-native",
       "package": "react-native-reanimated",
       "file": "packages/ui-native/src/chat/ReplyArea.tsx",

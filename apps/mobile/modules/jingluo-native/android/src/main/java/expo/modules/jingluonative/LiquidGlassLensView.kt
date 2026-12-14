@@ -691,7 +691,7 @@ class LiquidGlassLensView(
         radiusPx: Float,
     ) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
-        if (target.activeCaptureDepth > 0) return
+        if (target.activeCaptureDepth > 0 || LiquidGlassRegistry.isOffscreenCapturing()) return
 
         val blurPxScaled = (blurRadiusDp * density * CAPTURE_SCALE).coerceAtLeast(0.8f)
         val refractionPxScaled = refractionDp * density * CAPTURE_SCALE
@@ -725,11 +725,13 @@ class LiquidGlassLensView(
                     rec.drawRenderNode(sharedSnapshot)
                 } else {
                     target.activeCaptureDepth += 1
+                    LiquidGlassRegistry.beginOffscreenCapture()
                     try {
                         rec.scale(CAPTURE_SCALE, CAPTURE_SCALE)
                         rec.translate((outsetScaled / CAPTURE_SCALE) - dxInTarget, (outsetScaled / CAPTURE_SCALE) - dyInTarget)
                         target.draw(rec)
                     } finally {
+                        LiquidGlassRegistry.endOffscreenCapture()
                         target.activeCaptureDepth = max(0, target.activeCaptureDepth - 1)
                     }
                 }

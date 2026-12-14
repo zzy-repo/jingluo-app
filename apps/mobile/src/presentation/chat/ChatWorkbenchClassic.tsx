@@ -1,6 +1,6 @@
 import type { ReactElement, ReactNode } from 'react'
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from 'react'
-import { Animated, LayoutAnimation, Platform, StyleSheet, Text, View, useWindowDimensions } from 'react-native'
+import { ActivityIndicator, Animated, LayoutAnimation, Platform, Pressable, StyleSheet, Text, View, useWindowDimensions } from 'react-native'
 import { GestureDetector } from 'react-native-gesture-handler'
 import { useReducedMotion } from 'react-native-reanimated'
 import { FlashList, type FlashListRef, type ListRenderItemInfo } from '@shopify/flash-list'
@@ -11,7 +11,6 @@ import {
   AssistantSourceSummary,
   AssistantWait,
   ChatBubble,
-  ChatModeSwitch,
   CopyActionButton,
   IconButton,
   IconEditOutline16,
@@ -25,7 +24,6 @@ import {
   useChatPreferences,
   useTokens,
   type ChatBubbleProps,
-  type ChatMode,
   type ChatPreferences,
   type ErrorStateAction,
   type ErrorStateUpstream,
@@ -43,6 +41,7 @@ import type { AttachmentTrayProps } from './AttachmentTray.js'
 import { BranchFromHereDialog, BranchFromHereEntry, type BranchCreationResult } from './BranchFromHereDialog.js'
 import { BranchSwitcher } from './BranchSwitcher.js'
 import { ChatCompactionBarHost } from './ChatCompactionBarHost.js'
+import { AttachmentPanelDismissRegion } from './attachmentPanelOutsideDismiss.js'
 import { ChatComposer, type ChatComposerAttachmentPanelProps, type ChatComposerProps } from './ChatComposer.js'
 import { ChatKeyboardViewport } from './ChatKeyboardViewport.js'
 import { ContextTrimNotice, type ContextTrimNoticeProps } from './ContextTrimNotice.js'
@@ -52,6 +51,11 @@ import {
   MessageTokenUsageTrigger,
   type MessageTokenUsageEntryProps,
 } from './MessageTokenUsageEntry.js'
+import {
+  ForcedUpdateEmptyCard,
+  ForcedUpdateSessionBanner,
+  type ForcedUpdateUiState,
+} from './ForcedUpdatePrompt.js'
 import { RichMessageBody, type RichCopyPayload } from './RichMessageBody.js'
 import { SessionLoadingIndicator } from './SessionLoadingIndicator.js'
 import { ChatErrorLine, StructuredErrorBanner, type ChatWorkbenchStructuredError } from './StructuredErrorBanner.js'
@@ -78,7 +82,7 @@ import { V1_UI_COPY } from './v1UiCopy.js'
 import { isWhaleFallRendererEnabled } from './whalefall/rendererFeatureFlag.js'
 
 const WHALEFALL_VIEWABILITY_CONFIG = {
-  itemVisiblePercentThreshold: 1,
+  viewAreaCoveragePercentThreshold: 0.1,
   minimumViewTime: 0,
 } as const
 const metrics = pickTokens('light')
@@ -124,9 +128,6 @@ export interface ChatWorkbenchLabels {
   readonly tokenUsageClose?: string
   readonly greeting?: string
   readonly caveat?: string
-  readonly modeFast?: string
-  readonly modeExpert?: string
-  readonly modeSwitchLabel?: string
   readonly thinking?: string
   readonly search?: string
   readonly attachLabel?: string
@@ -141,6 +142,10 @@ export interface ChatWorkbenchLabels {
   readonly continueGenerating?: string
   readonly cancelEdit?: string
   readonly editInput?: string
+  readonly loadOlderMessages?: string
+  readonly loadOlderMessagesRemaining?: string
+  readonly loadingOlderMessages?: string
+  readonly loadOlderMessagesRetry?: string
 }
 
 export interface ChatWorkbenchBranchDialogProps {
@@ -218,6 +223,7 @@ export interface ChatWorkbenchProps {
   readonly enhancementMode?: ContextEnhancementMode
   readonly contextTrim?: ContextTrimNoticeProps | null
   readonly structuredError?: ChatWorkbenchStructuredError | null
+  readonly forcedUpdate?: ForcedUpdateUiState | null
 }
 
 export type { ChatWorkbenchStructuredError } from './StructuredErrorBanner.js'
@@ -271,12 +277,6 @@ const CAVEAT_BOTTOM_PADDING = CAVEAT_PADDING_VERTICAL
 const INPUT_COLUMN_MAX_WIDTH = 840 - 64
 const INPUT_COLUMN_MAX_WIDTH_NARROW = 712 - 64
 const INPUT_COLUMN_VIEWPORT_GUTTER = 16
-
-const MODE_OPTION_IDS: Readonly<Record<ChatMode, string>> = Object.freeze({
-  fast: testId('chat', 'modeFast'),
-  expert: testId('chat', 'modeExpert'),
-})
-const modeOptionTestID = (mode: ChatMode): string => MODE_OPTION_IDS[mode]
 
 const COPY_ID = testId('chat', 'messageCopy')
 const EDIT_ID = testId('chat', 'messageEdit')
@@ -386,17 +386,33 @@ const statusLabelOf = (item: MessageItemView, labels: ChatWorkbenchLabels): stri
 }
 
 interface ViewabilityStore {
-  readonly setViewableIds: (next: ReadonlySet<string>) => void
+  readonly setViewableIds: (next: ReadonlySet<string>, observed?: ReadonlySet<string>) => void
   readonly isRowVisible: (messageId: string, fallbackVisible: boolean) => boolean
   readonly subscribe: (listener: () => void) => () => void
 }
 
 const createViewabilityStore = (): ViewabilityStore => {
   let ids: ReadonlySet<string> = new Set()
+  const seen = new Set<string>()
   const listeners = new Set<() => void>()
   return {
-    setViewableIds(next) {
-      if (ids.size === next.size) {
+    setViewableIds(next, observed) {
+      let seenChanged = false
+      for (const id of next) {
+        if (!seen.has(id)) {
+          seen.add(id)
+          seenChanged = true
+        }
+      }
+      if (observed !== undefined) {
+        for (const id of observed) {
+          if (!seen.has(id)) {
+            seen.add(id)
+            seenChanged = true
+          }
+        }
+      }
+      if (!seenChanged && ids.size === next.size) {
         let same = true
         for (const id of next) {
           if (!ids.has(id)) {
@@ -409,7 +425,7 @@ const createViewabilityStore = (): ViewabilityStore => {
       ids = next
       for (const listener of Array.from(listeners)) listener()
     },
-    isRowVisible: (messageId, fallbackVisible) => fallbackVisible || ids.size === 0 || ids.has(messageId),
+    isRowVisible: (messageId, fallbackVisible) => (!seen.has(messageId) ? fallbackVisible : ids.has(messageId)),
     subscribe(listener) {
       listeners.add(listener)
       return () => {
@@ -441,7 +457,7 @@ const WhaleFallBodySlot = memo(function WhaleFallBodySlot(props: {
       sessionId={props.sessionId}
       text={props.text}
       streaming={props.streaming}
-      visible={visible}
+      visible={props.streaming || visible}
       initialContentWidth={props.initialContentWidth}
       onCopy={props.onCopy}
       onDownloadCode={props.onDownloadCode}
@@ -561,11 +577,28 @@ export function ClassicChatWorkbench(props: ChatWorkbenchProps): ReactNode {
   const editingIdRef = useRef<string | null>(editingId)
   editingIdRef.current = editingId
   const usageSheetController = useMemo(() => createMessageTokenUsageSheetController(), [])
+  const usagePricingForRef = useRef(props.usagePricingFor)
+  usagePricingForRef.current = props.usagePricingFor
   const openUsageSheet = useCallback(
-    (target: MessageTokenUsageEntryProps) => usageSheetController.open(target),
+    (target: MessageTokenUsageEntryProps) => {
+      const resolvedPricing = target.pricing ?? usagePricingForRef.current?.(target.messageId)
+      usageSheetController.open(
+        resolvedPricing === undefined ? target : { ...target, pricing: resolvedPricing },
+      )
+    },
     [usageSheetController],
   )
-  const { historyStart, visibleMessages, loadOlderHistory, revealAllHistory, revealingAll } = useChatHistoryWindow(
+  const {
+    historyStart,
+    visibleMessages,
+    loadOlderHistory,
+    revealAllHistory,
+    revealingAll,
+    hasMoreHistory,
+    loadingOlder,
+    olderLoadError,
+    hiddenOlderCount,
+  } = useChatHistoryWindow(
     view.messages,
     props.historySessionId,
     props.loadOlderHistoryPage,
@@ -615,6 +648,7 @@ export function ClassicChatWorkbench(props: ChatWorkbenchProps): ReactNode {
   }
   const draggingRef = useRef(false)
   const momentumRef = useRef(false)
+  const lastScrollOffsetRef = useRef<number | null>(null)
   const scrollNativeEnd = useCallback(() => {
     const scroller = listRef.current?.getNativeScrollRef() as
       | { readonly scrollToEnd?: (params?: { readonly animated?: boolean }) => void }
@@ -874,7 +908,7 @@ export function ClassicChatWorkbench(props: ChatWorkbenchProps): ReactNode {
   )
   const errorBelongsToMessage = failedMessageId !== null && (failedError !== null || structuredError !== null)
   const errorCard = failedError === null ? null : humanizeChatError(failedError)
-  const errorRetryable = failedError?.retryable ?? false
+  const errorRetryable = errorCard?.tier === 'insufficientBalance' ? false : (failedError?.retryable ?? false)
   let activeErrorMessageId: string | null = failedMessageId
   const errorActions = (card: ChatErrorText | null): readonly ErrorStateAction[] => {
     const targetMessageId = activeErrorMessageId ?? failedMessageId ?? null
@@ -940,7 +974,6 @@ export function ClassicChatWorkbench(props: ChatWorkbenchProps): ReactNode {
     width >= WELCOME_DESKTOP_MIN_WIDTH
       ? { maxWidth: width <= WELCOME_NARROW_MAX_WIDTH ? WELCOME_MAX_WIDTH_NARROW : WELCOME_MAX_WIDTH, paddingHorizontal: metrics.space.xxl, paddingBottom: 64 }
       : { paddingHorizontal: metrics.space.lg, paddingBottom: 0, paddingTop: metrics.space.sm }
-  const greetingGap = width >= WELCOME_DESKTOP_MIN_WIDTH ? tokens.space.lg : tokens.space.tight
   const greeting = labels.greeting ?? labels.empty
   const caveat = labels.caveat ?? labels.emptyHint
   const copyLabel = labels.copyMessage ?? translateUntrusted('copy')
@@ -955,14 +988,29 @@ export function ClassicChatWorkbench(props: ChatWorkbenchProps): ReactNode {
   const useWhaleFall = useRichBody && isWhaleFallRendererEnabled()
   const viewabilityStore = useMemo(() => createViewabilityStore(), [])
   const handleViewableItemsChanged = useCallback(
-    ({ viewableItems }: { readonly viewableItems: readonly { readonly item?: MessageItemView | null }[] }) => {
+    ({
+      viewableItems,
+      changed,
+    }: {
+      readonly viewableItems: readonly { readonly item?: MessageItemView | null }[]
+      readonly changed?: readonly { readonly item?: MessageItemView | null }[]
+    }) => {
       const next = new Set<string>()
+      const observed = new Set<string>()
       for (const entry of viewableItems) {
         if (entry.item?.id !== undefined) {
           next.add(entry.item.id)
+          observed.add(entry.item.id)
         }
       }
-      viewabilityStore.setViewableIds(next)
+      if (changed !== undefined) {
+        for (const entry of changed) {
+          if (entry.item?.id !== undefined) {
+            observed.add(entry.item.id)
+          }
+        }
+      }
+      viewabilityStore.setViewableIds(next, observed)
     },
     [viewabilityStore],
   )
@@ -1188,8 +1236,8 @@ export function ClassicChatWorkbench(props: ChatWorkbenchProps): ReactNode {
     const extras = item.role === 'assistant' && props.replyExtras !== undefined ? props.replyExtras(item.id) : null
     const fallbackVisible =
       item.id === view.streamingMessageId ||
-      view.messages.length <= 4 ||
-      (view.scroll.pinnedToBottom && info.index >= view.messages.length - 2)
+      visibleMessages.length <= 4 ||
+      info.index >= visibleMessages.length - 2
     return (
       <MemoHistoryRow
         item={item}
@@ -1297,7 +1345,7 @@ export function ClassicChatWorkbench(props: ChatWorkbenchProps): ReactNode {
                     fallbackVisible:
                       item.id === view.streamingMessageId ||
                       view.messages.length <= 4 ||
-                      (view.scroll.pinnedToBottom && info.index >= view.messages.length - 2),
+                      info.index >= view.messages.length - 2,
                   })
                 : undefined
             }
@@ -1480,6 +1528,11 @@ export function ClassicChatWorkbench(props: ChatWorkbenchProps): ReactNode {
   }
 
   return (
+    <AttachmentPanelDismissRegion
+      visible={props.attachmentPanel?.visible === true}
+      onDismiss={props.attachmentPanel?.onClose}
+      style={styles.wrap}
+    >
     <ChatKeyboardViewport
       testID={TEST_IDS.chat.screen}
       keyboardVerticalOffset={props.insets.top}
@@ -1495,6 +1548,7 @@ export function ClassicChatWorkbench(props: ChatWorkbenchProps): ReactNode {
                 actionLabel: sendBlock.actionLabel,
                 onAction: () => {
                   switch (sendBlock.action) {
+                    case 'modelPicker': (props.onOpenModelPicker ?? props.onOpenModels)?.(); break
                     case 'models': (props.onOpenModels ?? props.onOpenSettingsAccount)?.(); break
                     case 'settings': (props.onOpenSettingsData ?? props.onOpenSettingsAccount)?.(); break
                     case 'wallet': (props.onOpenWallet ?? props.onOpenSettingsAccount)?.(); break
@@ -1505,6 +1559,7 @@ export function ClassicChatWorkbench(props: ChatWorkbenchProps): ReactNode {
               })}
         />
       )}
+      {!isEmpty && props.forcedUpdate != null ? <ForcedUpdateSessionBanner state={props.forcedUpdate} /> : null}
       {contextTrim === null ? null : <ContextTrimNotice droppedRounds={contextTrim.droppedRounds} reason={contextTrim.reason} />}
       {enhancementMode === 'window-only' ? null : <ChatCompactionBarHost ports={props.compaction ?? null} />}
 
@@ -1533,12 +1588,52 @@ export function ClassicChatWorkbench(props: ChatWorkbenchProps): ReactNode {
             notifyBottomSettled()
           }}
           onStartReached={() => { if (!scrollingToFirstRef.current) void loadOlderHistory() }}
-          onStartReachedThreshold={0.15}
+          onStartReachedThreshold={0.25}
           keyExtractor={(item: MessageItemView) => view.messageRenderKeys?.get(item.id) ?? item.id}
           renderItem={renderItem}
           onContentSizeChange={handleListContentSizeChange}
           extraData={rowExtraData}
           maintainVisibleContentPosition={anchorOptions}
+          ListHeaderComponent={
+            !isEmpty && hasMoreHistory ? (() => {
+              const olderHistoryLabel =
+                loadingOlder || revealingAll
+                  ? (labels.loadingOlderMessages ?? translateUntrusted('mobileChat.workbench.label.loadingOlderMessages'))
+                  : olderLoadError
+                    ? (labels.loadOlderMessagesRetry ?? translateUntrusted('mobileChat.workbench.label.loadOlderMessagesRetry'))
+                    : hiddenOlderCount !== null && hiddenOlderCount > 0
+                      ? (labels.loadOlderMessagesRemaining ?? translateUntrusted('mobileChat.workbench.label.loadOlderMessagesRemaining')).replace('{count}', String(hiddenOlderCount))
+                      : (labels.loadOlderMessages ?? translateUntrusted('mobileChat.workbench.label.loadOlderMessages'))
+              return (
+                <View style={styles.historyHeader}>
+                  <Pressable
+                    testID={testId('chat', 'loadOlderHistory')}
+                    accessibilityRole="button"
+                    accessibilityLabel={olderHistoryLabel}
+                    disabled={loadingOlder || revealingAll}
+                    onPress={() => {
+                      void loadOlderHistory()
+                    }}
+                    style={({ pressed }) => [
+                      styles.historyHeaderPill,
+                      {
+                        backgroundColor: tokens.color.bgElevated,
+                        borderColor: tokens.color.borderSoft,
+                        opacity: pressed ? 0.72 : 1,
+                      },
+                    ]}
+                  >
+                    {loadingOlder || revealingAll ? (
+                      <ActivityIndicator size="small" color={tokens.color.textSecondary} />
+                    ) : null}
+                    <Text style={[styles.historyHeaderText, { color: olderLoadError ? tokens.color.danger : tokens.color.textSecondary }]}>
+                      {olderHistoryLabel}
+                    </Text>
+                  </Pressable>
+                </View>
+              )
+            })() : null
+          }
           ListFooterComponent={
             !errorBelongsToMessage && (structuredError !== null || errorCard !== null) ? (
               <View style={[styles.errorFooter, { paddingHorizontal: messageRowPadding }]}>{renderChatError()}</View>
@@ -1547,21 +1642,15 @@ export function ClassicChatWorkbench(props: ChatWorkbenchProps): ReactNode {
           ListEmptyComponent={
             isEmpty ? (
               <View testID={CHAT_WORKBENCH_IDS.emptyState} style={[styles.welcome, welcomeFrame]}>
-                <View style={styles.welcomeHero}>
-                  <Text style={[greetingType, styles.greeting, { color: tokens.color.text, marginBottom: greetingGap }]}>
-                    {greeting}
-                  </Text>
-                  <View style={styles.modeSwitchBlock}>
-                    <ChatModeSwitch
-                      value={prefs.mode}
-                      onChange={prefs.setMode}
-                      fastLabel={labels.modeFast ?? translateUntrusted('modeFast')}
-                      expertLabel={labels.modeExpert ?? translateUntrusted('modeExpert')}
-                      accessibilityLabel={labels.modeSwitchLabel}
-                      optionTestID={modeOptionTestID}
-                    />
+                {props.forcedUpdate != null ? (
+                  <ForcedUpdateEmptyCard state={props.forcedUpdate} />
+                ) : (
+                  <View style={styles.welcomeHero}>
+                    <Text style={[greetingType, styles.greeting, { color: tokens.color.text }]}>
+                      {greeting}
+                    </Text>
                   </View>
-                </View>
+                )}
               </View>
             ) : null
           }
@@ -1574,9 +1663,13 @@ export function ClassicChatWorkbench(props: ChatWorkbenchProps): ReactNode {
             draggingRef.current = true
             keyboardFollow.cancel()
             messageFollow.cancel()
+            if (props.attachmentPanel?.visible === true) props.attachmentPanel.onClose()
           }}
           onScrollEndDrag={() => {
             draggingRef.current = false
+            if (!scrollingToFirstRef.current && hasMoreHistory && lastScrollOffsetRef.current !== null && lastScrollOffsetRef.current <= 120) {
+              void loadOlderHistory()
+            }
           }}
           onMomentumScrollBegin={() => {
             momentumRef.current = true
@@ -1584,11 +1677,15 @@ export function ClassicChatWorkbench(props: ChatWorkbenchProps): ReactNode {
           onMomentumScrollEnd={() => {
             draggingRef.current = false
             momentumRef.current = false
+            if (!scrollingToFirstRef.current && hasMoreHistory && lastScrollOffsetRef.current !== null && lastScrollOffsetRef.current <= 120) {
+              void loadOlderHistory()
+            }
           }}
           scrollEventThrottle={16}
           onScroll={(event) => {
             const offsetY = event.nativeEvent.contentOffset.y
-            if (!scrollingToFirstRef.current && offsetY <= 80) void loadOlderHistory()
+            lastScrollOffsetRef.current = offsetY
+            if (!scrollingToFirstRef.current && offsetY <= 120) void loadOlderHistory()
             if (!messageFollow.shouldDispatchScroll(offsetY)) return
             props.actions.scroll({
               offsetY,
@@ -1650,6 +1747,7 @@ export function ClassicChatWorkbench(props: ChatWorkbenchProps): ReactNode {
       )}
       <MessageTokenUsageSheetHost controller={usageSheetController} />
     </ChatKeyboardViewport>
+    </AttachmentPanelDismissRegion>
   )
 }
 
@@ -1662,9 +1760,11 @@ const styles = StyleSheet.create({
   inlineEditRowFirst: { paddingTop: 26 },
   composerAnchor: { position: 'relative', zIndex: 10, flexShrink: 0, width: '100%', alignSelf: 'center', flexDirection: 'column', alignItems: 'center' },
   errorFooter: { marginTop: metrics.space.sm },
+  historyHeader: { alignItems: 'center', justifyContent: 'center', paddingTop: 4, paddingBottom: 12 },
+  historyHeaderPill: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, paddingHorizontal: 14, paddingVertical: 6, borderRadius: 999, borderWidth: StyleSheet.hairlineWidth },
+  historyHeaderText: { fontSize: 12.5, lineHeight: 18, fontWeight: '500' },
   welcome: { flex: 1, width: '100%', alignSelf: 'center', alignItems: 'center', justifyContent: 'center' },
   greeting: { textAlign: 'center' },
-  modeSwitchBlock: { marginBottom: metrics.space.roomy, alignSelf: 'center' },
   caveat: { flexShrink: 0, width: '100%', paddingTop: CAVEAT_PADDING_VERTICAL, paddingHorizontal: INPUT_COLUMN_VIEWPORT_GUTTER },
   caveatText: { textAlign: 'center' },
   meta: { paddingBottom: metrics.space.xs },

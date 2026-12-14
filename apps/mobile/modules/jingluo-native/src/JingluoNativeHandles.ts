@@ -35,6 +35,20 @@ type JingluoNativeRuntime = {
   readonly legacyBackupReadChunk?: (filesDir: string, name: string, offset: number, length: number) => Promise<unknown>
   readonly legacyBackupExportToCache?: (filesDir: string, name: string) => Promise<unknown>
   readonly legacyBackupSha256?: (filesDir: string, name: string) => Promise<unknown>
+  readonly backupArchiveOpenWriter?: (logicalPath: string, keySpecJson: string | null) => Promise<unknown>
+  readonly backupArchiveAddTextEntry?: (handle: string, entryName: string, text: string, storeOnly: boolean) => Promise<unknown>
+  readonly backupArchiveAddBinaryEntry?: (handle: string, entryName: string, bytes: Uint8Array, storeOnly: boolean) => Promise<unknown>
+  readonly backupArchiveFinalizeWriter?: (handle: string) => Promise<unknown>
+  readonly backupArchiveDiscardWriter?: (handle: string) => Promise<unknown>
+  readonly backupArchiveVerify?: (
+    logicalPath: string,
+    expectedBytes: number,
+    expectedSha256: string,
+    expectedEntriesJson: string,
+    label: string,
+    keySpecJson: string | null,
+  ) => Promise<unknown>
+  readonly backupArchiveHashFile?: (logicalPath: string) => Promise<unknown>
 }
 
 export const JINGLUO_NATIVE_MODULE_NAME = 'JingluoNative'
@@ -93,6 +107,47 @@ export type JingluoLegacyBackupHandle = {
   sha256(filesDir: string, name: string): Promise<string | null | undefined>
 }
 
+export type JingluoBackupArchiveKeySpec = {
+  readonly passphrase: string
+  readonly saltHex: string
+  readonly keyVersion: number
+  readonly kdfVersion: number
+  readonly iterations: number
+  readonly createdAt?: number
+  readonly chunkPlaintextBytes?: number
+}
+
+export type JingluoBackupArchiveVerifyEntry = {
+  readonly entry: string
+  readonly bytes: number
+  readonly sha256: string
+}
+
+export type JingluoBackupArchiveVerifyOutcome =
+  | { readonly ok: true }
+  | {
+      readonly ok: false
+      readonly reason: 'missing-archive' | 'checksum-mismatch' | 'auth-failed' | 'unsupported-legacy'
+      readonly detail: string
+    }
+
+export type JingluoBackupArchiveHandle = {
+  openWriter(logicalPath: string, keySpec: JingluoBackupArchiveKeySpec | null): Promise<string>
+  addTextEntry(handle: string, entryName: string, text: string, storeOnly: boolean): Promise<{ readonly bytes: number; readonly sha256: string }>
+  addBinaryEntry(handle: string, entryName: string, bytes: Uint8Array, storeOnly: boolean): Promise<{ readonly bytes: number; readonly sha256: string }>
+  finalizeWriter(handle: string): Promise<{ readonly bytes: number; readonly sha256: string }>
+  discardWriter(handle: string): Promise<void>
+  verifyArchive(input: {
+    readonly logicalPath: string
+    readonly expectedBytes: number
+    readonly expectedSha256: string
+    readonly expectedEntries: readonly JingluoBackupArchiveVerifyEntry[]
+    readonly label: string
+    readonly keySpec: JingluoBackupArchiveKeySpec | null
+  }): Promise<JingluoBackupArchiveVerifyOutcome>
+  hashFile(logicalPath: string): Promise<{ readonly byteLength: number; readonly sha256: string }>
+}
+
 export type JingluoNativeHandles = {
   readonly networkHint?: () => unknown
   readonly deviceIdentity: JingluoDeviceIdentityHandle | null
@@ -101,6 +156,7 @@ export type JingluoNativeHandles = {
   readonly photoPicker?: JingluoPhotoPickerHandle
   readonly legacyIdb?: JingluoLegacyIdbHandle
   readonly legacyBackup?: JingluoLegacyBackupHandle
+  readonly backupArchive?: JingluoBackupArchiveHandle
   readonly legacyUsableSpaceBytes?: () => Promise<number | null>
   readonly inspectMainDatabase?: (path: string, schemaVersion: number) => Promise<unknown>
   readonly inspectBackupRestoreTarget?: (path: string, schemaVersion: number) => Promise<unknown>
@@ -354,9 +410,99 @@ export const loadJingluoNativeHandles = (runtime?: unknown): JingluoNativeHandle
       }
     : undefined
 
+  const {
+    backupArchiveOpenWriter,
+    backupArchiveAddTextEntry,
+    backupArchiveAddBinaryEntry,
+    backupArchiveFinalizeWriter,
+    backupArchiveDiscardWriter,
+    backupArchiveVerify,
+    backupArchiveHashFile,
+  } = native
+
+  const toWriteReceipt = (raw: unknown): { readonly bytes: number; readonly sha256: string } => {
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new Error('BACKUP_ARCHIVE_MALFORMED_RECEIPT')
+    }
+    const r = raw as Record<string, unknown>
+    const bytes = r['bytes']
+    const sha256 = r['sha256']
+    if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0 || typeof sha256 !== 'string' || sha256.length !== 64) {
+      throw new Error('BACKUP_ARCHIVE_MALFORMED_RECEIPT')
+    }
+    return { bytes: Math.floor(bytes), sha256: sha256.toLowerCase() }
+  }
+
+  const backupArchive: JingluoBackupArchiveHandle | undefined =
+    typeof backupArchiveOpenWriter === 'function' &&
+    typeof backupArchiveAddTextEntry === 'function' &&
+    typeof backupArchiveAddBinaryEntry === 'function' &&
+    typeof backupArchiveFinalizeWriter === 'function' &&
+    typeof backupArchiveDiscardWriter === 'function' &&
+    typeof backupArchiveVerify === 'function' &&
+    typeof backupArchiveHashFile === 'function'
+      ? {
+          openWriter: async (logicalPath, keySpec) => {
+            const handle = await backupArchiveOpenWriter.call(native, logicalPath, keySpec === null ? null : JSON.stringify(keySpec))
+            if (typeof handle !== 'string' || handle.length === 0) {
+              throw new Error('BACKUP_ARCHIVE_INVALID_HANDLE')
+            }
+            return handle
+          },
+          addTextEntry: async (handle, entryName, text, storeOnly) =>
+            toWriteReceipt(await backupArchiveAddTextEntry.call(native, handle, entryName, text, storeOnly)),
+          addBinaryEntry: async (handle, entryName, bytes, storeOnly) =>
+            toWriteReceipt(await backupArchiveAddBinaryEntry.call(native, handle, entryName, bytes, storeOnly)),
+          finalizeWriter: async (handle) =>
+            toWriteReceipt(await backupArchiveFinalizeWriter.call(native, handle)),
+          discardWriter: async (handle) => {
+            await backupArchiveDiscardWriter.call(native, handle)
+          },
+          verifyArchive: async (input) => {
+            const raw = await backupArchiveVerify.call(
+              native,
+              input.logicalPath,
+              input.expectedBytes,
+              input.expectedSha256,
+              JSON.stringify(input.expectedEntries),
+              input.label,
+              input.keySpec === null ? null : JSON.stringify(input.keySpec),
+            )
+            if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+              return { ok: false, reason: 'checksum-mismatch', detail: '原生校验返回格式异常' }
+            }
+            const r = raw as Record<string, unknown>
+            if (r['ok'] === true) return { ok: true }
+            const reasonRaw = r['reason']
+            const reason =
+              reasonRaw === 'missing-archive' ||
+              reasonRaw === 'auth-failed' ||
+              reasonRaw === 'unsupported-legacy'
+                ? reasonRaw
+                : 'checksum-mismatch'
+            const detail = typeof r['detail'] === 'string' && r['detail'].length > 0 ? r['detail'] : '原生归档校验失败'
+            return { ok: false, reason, detail }
+          },
+          hashFile: async (logicalPath) => {
+            const raw = await backupArchiveHashFile.call(native, logicalPath)
+            if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+              throw new Error('BACKUP_HASH_MALFORMED_RESULT')
+            }
+            const r = raw as Record<string, unknown>
+            const byteLength = r['byteLength']
+            const sha256 = r['sha256']
+            if (typeof byteLength !== 'number' || !Number.isFinite(byteLength) || byteLength < 0 || typeof sha256 !== 'string' || sha256.length !== 64) {
+              throw new Error('BACKUP_HASH_MALFORMED_RESULT')
+            }
+            return { byteLength: Math.floor(byteLength), sha256: sha256.toLowerCase() }
+          },
+        }
+      : undefined
+
   return {
     deviceIdentity, checkout, appUpdate, ...optionalBinds(native),
     ...(photoPicker ? { photoPicker } : {}), ...(legacyIdb ? { legacyIdb } : {}), ...(legacyBackup ? { legacyBackup } : {}),
+    ...(backupArchive ? { backupArchive } : {}),
     ...(usableSpace ? { legacyUsableSpaceBytes: usableSpace } : {}),
   }
 }

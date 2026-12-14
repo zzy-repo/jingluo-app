@@ -2,9 +2,9 @@ import type { bridge } from '@jingluo/infrastructure/migration'
 import { readAndConsumeStagedLegacy } from './legacyIdbNativeStage.js'
 import { createLegacyUnitWireStage, type LegacyUnitKind } from './legacyIdbUnitDecoder.js'
 
-const MAX_BYTES = 16 * 1024 * 1024
-const MAX_JSON_BYTES = 2 * 1024 * 1024
-const MAX_UNITS = 4096
+const MAX_BYTES = 1536 * 1024 * 1024
+const MAX_JSON_BYTES = 64 * 1024 * 1024
+const MAX_UNITS = 262_144
 const asRecord = (value: unknown): Record<string, unknown> => {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('Invalid legacy unit record')
   return value as Record<string, unknown>
@@ -30,6 +30,7 @@ export async function dryRunLegacyStagedConsumer(input: {
       let expectedBlobBytes: number | undefined
       let declaredStores: Set<string> | undefined
       const stores = new Set<string>()
+      const seenSessionIds = new Set<string>()
       let activeStore: string | undefined
       const wire = createLegacyUnitWireStage({
         async begin(nextKind) {
@@ -80,8 +81,17 @@ export async function dryRunLegacyStagedConsumer(input: {
               activeStore = value.name
             } else if (kind === 'row') {
               if (activeStore === undefined || value.name !== activeStore) throw new Error('Legacy row outside its store')
-              asRecord(value.row)
-              stats.rows += 1
+              if (typeof value.appendMessagesTo === 'string') {
+                if (activeStore !== 'sessions' || !seenSessionIds.has(value.appendMessagesTo) || !Array.isArray(value.messages)) {
+                  throw new Error('Invalid legacy session message continuation')
+                }
+              } else {
+                const rowRec = asRecord(value.row)
+                if (activeStore === 'sessions' && typeof rowRec.id === 'string' && rowRec.id.length > 0) {
+                  seenSessionIds.add(rowRec.id)
+                }
+                stats.rows += 1
+              }
             } else if (kind === 'setting') {
               if (typeof value.key !== 'string' || typeof value.value !== 'string') throw new Error('Invalid legacy setting')
               stats.settings += 1

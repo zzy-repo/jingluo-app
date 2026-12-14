@@ -28,12 +28,13 @@ export const createStartupChatHandoff = ({ requestedSessionId, session }: Verifi
   }
 }
 
-/** Verify repository readability; skip deserializing unrelated full trees when booting to a new chat with a sample probe. */
+/** Verify repository readability; skip deserializing 100MB full trees when booting to home/new chat. */
 export const verifyStartupSessionReadiness = async (
   sessions: Pick<RootContainer['features']['sessions'], 'list' | 'open'>,
   initialSessionId: string | null,
   expectedSessionIds: readonly string[] = [],
   loadStartupSessionSample?: (requestedId?: string) => Promise<readonly { id: string }[]>,
+  probeSessionReadable?: (sessionId: string) => Promise<boolean>,
 ): Promise<VerifiedStartupChat> => {
   const requestedId = initialSessionId === null || initialSessionId === 'new' ? undefined : initialSessionId
   const summaries = await (async () => {
@@ -65,6 +66,14 @@ export const verifyStartupSessionReadiness = async (
   if (candidates.length > 0) {
     let anyReadable = false
     for (const candidateId of candidates) {
+      if (probeSessionReadable !== undefined) {
+        const ok = await probeSessionReadable(candidateId).catch(() => false)
+        if (ok) {
+          anyReadable = true
+          break
+        }
+        continue
+      }
       const opened = await sessions.open(candidateId).catch(() => ({ ok: false as const }))
       if (opened.ok) {
         anyReadable = true

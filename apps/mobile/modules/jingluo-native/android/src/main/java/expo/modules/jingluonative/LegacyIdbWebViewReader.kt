@@ -47,6 +47,7 @@ object LegacyIdbWebViewReader {
     const val CODE_HEADER_TOO_LARGE = "header-too-large"
     const val CODE_BATCH_COUNT_CAP = "batch-count-cap"
     const val CODE_ACCUMULATED_CAP = "accumulated-cap"
+    const val CODE_INSUFFICIENT_SPACE = "insufficient-space"
     const val CODE_PROTOCOL = "protocol"
     const val CODE_CONCURRENT_READ = "concurrent-read"
     const val CODE_BAD_OPTIONS = "bad-options"
@@ -152,10 +153,21 @@ object LegacyIdbWebViewReader {
             try {
                 synchronized(stageLock) {
                     check(leasedStage == null)
-                    require(maxBatchBytes <= 512 * 1024L && maxBatchCount <= 4096L && maxAccumulatedBytes <= 1024L * 1024 * 1024)
+                    require(maxBatchBytes <= 512 * 1024L && maxBatchCount <= 32768L && maxAccumulatedBytes <= 2L * 1024 * 1024 * 1024)
                     LegacyIdbNativeStage.create(context.cacheDir)
                 }
-            } catch (_: Exception) { busy.set(false); return failFast(CODE_PROTOCOL, "旧库暂存当前不可用") }
+            } catch (_: Exception) {
+                val usable = context.cacheDir.usableSpace.coerceAtLeast(0L)
+                busy.set(false)
+                if (usable < LegacyIdbNativeStage.MIN_STAGE_FREE_BYTES) {
+                    val spaceFailure = JSONObject(envelope(false, CODE_INSUFFICIENT_SPACE, "手机剩余空间不足，无法创建旧库暂存缓冲区", emptyList(), 0L, false, origin, 0L, dbName, locationId))
+                        .put("observedBytes", usable)
+                        .put("limitBytes", LegacyIdbNativeStage.MIN_STAGE_FREE_BYTES)
+                        .toString()
+                    return onResult(spaceFailure)
+                }
+                return failFast(CODE_PROTOCOL, "旧库暂存当前不可用")
+            }
         } else null
         if (stage != null) activeSpoolBytes = 0L
         val session = Session(context, activityProvider, html, origin, dbName, locationId, timeoutMs,
@@ -241,6 +253,12 @@ object LegacyIdbWebViewReader {
             }
         }
 
+        private fun insufficientSpaceFailure(availableBytes: Long, requiredBytes: Long, detail: String): String =
+            JSONObject(failure(CODE_INSUFFICIENT_SPACE, detail))
+                .put("observedBytes", availableBytes)
+                .put("limitBytes", requiredBytes)
+                .toString()
+
         private fun attemptCrossEngineMirrorOr(onUnavailable: () -> Unit) {
             if (finished.get() || mirrorAttempted) {
                 onUnavailable()
@@ -249,9 +267,18 @@ object LegacyIdbWebViewReader {
             mirrorAttempted = true
             handler.post {
                 if (finished.get()) return@post
-                val prepared = runCatching {
+                val prepared = try {
                     LegacyIdbCrossEngineMirror.tryPrepare(context, origin, locationId)
-                }.getOrNull()
+                } catch (spaceError: LegacyIdbCrossEngineMirror.InsufficientMirrorSpaceException) {
+                    finish(insufficientSpaceFailure(
+                        spaceError.availableBytes,
+                        spaceError.requiredBytes,
+                        "手机剩余空间不足，无法建立跨内核旧库只读镜像（可用 ${spaceError.availableBytes} 字节，至少需要 ${spaceError.requiredBytes} 字节）"
+                    ))
+                    return@post
+                } catch (_: Throwable) {
+                    null
+                }
                 if (prepared == null) {
                     onUnavailable()
                     return@post
@@ -475,7 +502,15 @@ object LegacyIdbWebViewReader {
                 stagedCount++; bytes += size; activeSpoolBytes = bytes
                 renewStagedDeadline()
                 return if (!streaming && stagedCount == expectedTotal) sealed(stage, expectedTotal, false) else true to null
-            } catch (_: Exception) { return false to failure(CODE_PROTOCOL, "旧库暂存批次不完整或写入失败") }
+            } catch (spaceError: LegacyIdbNativeStage.InsufficientStageSpaceException) {
+                return false to insufficientSpaceFailure(
+                    spaceError.availableBytes,
+                    spaceError.requiredBytes,
+                    "手机剩余存储空间不足，无法继续暂存旧库数据（可用 ${spaceError.availableBytes} 字节，至少需要 ${spaceError.requiredBytes} 字节）"
+                )
+            } catch (_: Exception) {
+                return false to failure(CODE_PROTOCOL, "旧库暂存批次不完整或写入失败")
+            }
         }
 
         private fun sealed(stage: LegacyIdbNativeStage, count: Int, streaming: Boolean): Pair<Boolean, String?> {

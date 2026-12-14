@@ -19,6 +19,7 @@ import { itemTestId } from '@jingluo/ui-native'
 import { toPlatformElement } from '@whalefall/renderer/native'
 
 import { CodeBlockFallback } from './CodeBlockFallback.js'
+import { WebViewSnapshotGuard } from './WebViewSnapshotGuard.js'
 import { FullscreenZoomModal } from './FullscreenZoomModal.js'
 import { computeContainBox, computeScaledBox, TABLE_INLINE_MIN_SCALE } from './fitLayoutMath.mjs'
 import { MATH_ROUTE, createMathBridge } from './math-mermaid/index.js'
@@ -289,12 +290,13 @@ function MathStaticWebView({
       allowFileAccess: false,
       domStorageEnabled: false,
     }),
+    androidLayerType: 'none',
     testID: leaseTestID,
     onError: () => setFailed(true),
     onRenderProcessGone: () => setFailed(true),
   })
   return React.createElement(
-    View,
+    WebViewSnapshotGuard,
     { style: built?.containerStyle },
     React.createElement(
       View,
@@ -340,11 +342,15 @@ function LeasedRichWebView({
       : platformFallback?.() ?? null
   }
   return mounted
-    ? React.createElement(WebView, {
-        ...props,
-        key: ticket ?? undefined,
-        testID: ticket === null ? props.testID : nativeSlotTestId(props.testID ?? 'rich-webview', ticket),
-      })
+    ? React.createElement(
+        WebViewSnapshotGuard,
+        { key: ticket ?? undefined, style: props.style },
+        React.createElement(WebView, {
+          ...props,
+          androidLayerType: 'none',
+          testID: ticket === null ? props.testID : nativeSlotTestId(props.testID ?? 'rich-webview', ticket),
+        }),
+      )
     : platformFallback?.() ?? null
 }
 

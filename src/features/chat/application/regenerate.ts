@@ -3,7 +3,13 @@ import type { AssistantMessage, Session } from '../../../services/contracts/chat
 import { chatFail, type ChatResult } from '../domain/result.js'
 import { loadSessionOrFail } from './loadSession.js'
 import type { ChatPorts } from './ports.js'
-import { executeRound, withRoundCancellation, type BeforeRoundSettles, type RoundOutcome } from './runRound.js'
+import {
+  executeRound,
+  isRoundBaselineDriftFailure,
+  withRoundCancellation,
+  type BeforeRoundSettles,
+  type RoundOutcome,
+} from './runRound.js'
 
 /**
  * 用例：重新生成某个回答（`messageId` 缺省 = 当前路径最后一条）。
@@ -27,9 +33,10 @@ export const regenerateRound = (
   }
 ): Promise<ChatResult<RoundOutcome>> =>
   withRoundCancellation(ports, input.sessionId, async (cancel) => {
+    const usedProvidedSession = input.session !== undefined && input.session.id === input.sessionId
     let baseSession: Session
-    if (input.session !== undefined && input.session.id === input.sessionId) {
-      baseSession = input.session
+    if (usedProvidedSession) {
+      baseSession = input.session!
     } else {
       const loaded = await loadSessionOrFail(ports, input.sessionId)
       if (!loaded.ok) {
@@ -40,7 +47,17 @@ export const regenerateRound = (
     if (cancel.cancelled) {
       return chatFail('chat-round-stopped', '重新生成在准备阶段已被停止', input.sessionId)
     }
-    const plan = planRegenerate(baseSession, input.messageId, ports.plan)
+    let plan = planRegenerate(baseSession, input.messageId, ports.plan)
+    if (!plan && usedProvidedSession) {
+      const loaded = await loadSessionOrFail(ports, input.sessionId)
+      if (!loaded.ok) {
+        return loaded
+      }
+      if (cancel.cancelled) {
+        return chatFail('chat-round-stopped', '重新生成在准备阶段已被停止', input.sessionId)
+      }
+      plan = planRegenerate(loaded.value, input.messageId, ports.plan)
+    }
     if (!plan) {
       return chatFail(
         'chat-round-not-allowed',
@@ -48,10 +65,42 @@ export const regenerateRound = (
         input.sessionId
       )
     }
-    return executeRound(ports, plan, cancel, input.onInitialPersisted, input.streamRoundId, undefined, {
+    const roundMeta = {
       ...(input.billingRoundId === undefined ? {} : { billingRoundId: input.billingRoundId }),
       ...(input.attempt === undefined ? {} : { attempt: input.attempt }),
       ...(input.providerKind === undefined ? {} : { providerKind: input.providerKind }),
       ...(input.beforeSettles === undefined ? {} : { beforeSettles: input.beforeSettles }),
-    })
+    }
+    let initialPersisted = false
+    const first = await executeRound(
+      ports,
+      plan,
+      cancel,
+      (persisted) => {
+        initialPersisted = true
+        input.onInitialPersisted?.(persisted)
+      },
+      input.streamRoundId,
+      undefined,
+      roundMeta,
+    )
+    if (initialPersisted || !isRoundBaselineDriftFailure(first) || cancel.cancelled) {
+      return first
+    }
+    const loaded = await loadSessionOrFail(ports, input.sessionId)
+    if (!loaded.ok) {
+      return loaded.error.code === 'chat-session-not-found' ? loaded : first
+    }
+    if (cancel.cancelled) {
+      return chatFail('chat-round-stopped', '重新生成在准备阶段已被停止', input.sessionId)
+    }
+    const retryPlan = planRegenerate(loaded.value, input.messageId, ports.plan)
+    if (!retryPlan) {
+      return chatFail(
+        'chat-round-not-allowed',
+        `消息 ${input.messageId ?? '(末条)'} 不是可重新生成的回答`,
+        input.sessionId
+      )
+    }
+    return executeRound(ports, retryPlan, cancel, input.onInitialPersisted, input.streamRoundId, undefined, roundMeta)
   })

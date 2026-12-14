@@ -13,10 +13,14 @@
 //      且新增中英文 i18n 词条通过 `scanMisleadingClaims` 零误导承诺扫描。
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { existsSync, linkSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 
 import { inlineModule, installEndpointsGlobals, installTsResolve, loadTsModule } from '../helpers/dom-env.mjs'
+import { createNodeSqliteDriver } from '../helpers/node-sqlite-driver.mjs'
 
 installTsResolve({
   stubs: {
@@ -32,6 +36,9 @@ const encoder = new TextEncoder()
 
 const rescueEvidence = await loadTsModule('apps/mobile/src/shell/startupRescueEvidence.ts')
 const startupDiagMod = await loadTsModule('apps/mobile/src/shell/startupFeedbackDiagnostics.ts')
+const recentBugDiagMod = await loadTsModule('apps/mobile/src/shell/recentBugDiagnostics.ts')
+const firstRunChoiceMod = await loadTsModule('apps/mobile/src/shell/firstRunChoice.ts')
+const legacyBackupArchiveMod = await loadTsModule('apps/mobile/src/shell/adapters/legacyBackupArchive.ts')
 const recovery = await loadTsModule('apps/mobile/src/shell/adapters/recoveryWorkspace.ts')
 const recoverySurfaceMod = await loadTsModule('apps/mobile/src/shell/adapters/legacyRecoverySurface.ts')
 const backupRestoreMod = await loadTsModule('apps/mobile/src/shell/adapters/legacyBackupRestoreNative.ts')
@@ -561,4 +568,257 @@ test('5. 数据管理物理逃生舱（legacyRecoverySurface）与新增中英�
     assert.deepEqual(compactionCopy.scanMisleadingClaims(zh[key]), [], `zh.${key} 不可含虚假/绝对化承诺词`)
     assert.deepEqual(compactionCopy.scanMisleadingClaims(en[key]), [], `en.${key} 不可含虚假/绝对化承诺词`)
   }
+})
+
+test('6. 华为自动备份恢复兜底、未知异常不锁冷却、detailCode 透传与工单诊断可见性', async (t) => {
+  const setId = 'b-20261213T080000000Z'
+  const capturedAt = Date.parse('2026-12-13T08:00:00.000Z')
+  const session = {
+    id: 'huawei-s1',
+    title: '华为平板旧版会话',
+    pinned: false,
+    current_message_id: 2,
+    inserted_at: '2026-12-13T07:50:00.000Z',
+    updated_at: '2026-12-13T07:59:00.000Z',
+    messages: [
+      {
+        id: 1,
+        parent_id: null,
+        role: 'USER',
+        status: 'FINISHED',
+        thinking_enabled: false,
+        search_enabled: false,
+        accumulated_token_usage: 0,
+        inserted_at: '2026-12-13T07:50:00.000Z',
+        fragments: [{ type: 'REQUEST', content: '确认自动备份恢复不会因磁盘读数 null 失败' }],
+      },
+      {
+        id: 2,
+        parent_id: 1,
+        role: 'ASSISTANT',
+        status: 'FINISHED',
+        thinking_enabled: false,
+        search_enabled: false,
+        accumulated_token_usage: 21,
+        inserted_at: '2026-12-13T07:50:05.000Z',
+        fragments: [{ type: 'RESPONSE', content: '已走 Kotlin usableSpace 兜底完成恢复。' }],
+      },
+    ],
+  }
+  const mainZip = buildStoreZip([
+    { path: 'manifest.json', bytes: JSON.stringify({ export_format_version: 3 }) },
+    { path: 'chat_sessions/huawei-s1.json', bytes: JSON.stringify(session) },
+    {
+      path: 'chat_session_index.json',
+      bytes: JSON.stringify([
+        {
+          id: session.id,
+          title: session.title,
+          pinned: session.pinned,
+          message_count: 2,
+          inserted_at: session.inserted_at,
+          updated_at: session.updated_at,
+        },
+      ]),
+    },
+  ])
+  const archiveSha = sha256HexNode(mainZip)
+  const manifestBytes = encoder.encode(
+    JSON.stringify({
+      backup_format_version: 1,
+      id: setId,
+      created_at_utc: '2026-12-13T08:00:00.000Z',
+      archive: { name: `${setId}.zip`, size_bytes: mainZip.length, sha256: archiveSha },
+      attachments: null,
+      data_summary: { sessions: 1, attachments: 0 },
+      verified: true,
+      origin: 'auto',
+    }),
+  )
+  const files = new Map([
+    [`${setId}.manifest.json`, manifestBytes],
+    [`${setId}.zip`, mainZip],
+  ])
+  const backup = await legacyBackupArchiveMod.readLegacyBackupSet({
+    dir: {
+      list: async () =>
+        [...files.entries()].map(([name, bytes]) => ({
+          name,
+          sizeBytes: bytes.byteLength,
+          mtimeMs: capturedAt,
+        })),
+      read: async (name) => files.get(name) ?? null,
+    },
+    digest: sha256HexNode,
+  })
+  assert.equal(backup.state, 'valid')
+
+  const folder = mkdtempSync(path.join(tmpdir(), 'jingluo-huawei-backup-'))
+  t.after(() => rmSync(folder, { recursive: true, force: true }))
+  const mainPath = path.join(folder, 'jingluo-main.db')
+  const stageName = '.jingluo-restore-huawei.db'
+  const stagePath = path.join(folder, stageName)
+  const native = {
+    inspectBackupRestoreTarget: async () => (existsSync(mainPath) ? 1 : 'absent'),
+    createBackupRestoreStage: async () => stageName,
+    publishBackupRestoreStage: async () => {
+      linkSync(stagePath, mainPath)
+    },
+    discardBackupRestoreStage: async () => rmSync(stagePath, { force: true }),
+  }
+
+  let storedFailedRaw = null
+  const failedBackupStore = {
+    read: async () => storedFailedRaw,
+    write: async (value) => {
+      storedFailedRaw = value
+    },
+    remove: async () => {
+      storedFailedRaw = null
+    },
+  }
+  const nowMs = capturedAt + 60_000
+
+  // (a) 裸 Node 下 expo-file-system 返回 null；不传 freeBytes 且无 fallback 时返回 backup-import-unknown，
+  // 且绝不写入 6 小时冷却记录（避免临时环境异常锁死自动恢复）。
+  const restoreWithoutFallback = backupRestoreMod.createNativeLegacyBackupRestore({
+    directory: folder,
+    databaseName: 'jingluo-main.db',
+    native,
+    scopeId: 'device',
+    openStage: async ({ databaseName }) => createNodeSqliteDriver(new DatabaseSync(path.join(folder, databaseName))),
+    failedBackupStore,
+    buildId: '2.0.3·56',
+    now: () => nowMs,
+  })
+  assert.deepEqual(await restoreWithoutFallback.restore(backup), {
+    status: 'failed',
+    reason: 'backup-import-unknown',
+  })
+  assert.equal(storedFailedRaw, null, 'backup-import-unknown 不可触发 6 小时冷却写入')
+  assert.equal(await restoreWithoutFallback.shouldAttemptAutoRestore(capturedAt), true)
+
+  // (b) 确定性损坏（backup-session-count-mismatch）仍写入冷却锁。
+  const mismatchedBackup = {
+    ...backup,
+    counts: { ...backup.counts, sessions: 99 },
+  }
+  const restoreMismatch = backupRestoreMod.createNativeLegacyBackupRestore({
+    directory: folder,
+    databaseName: 'jingluo-main.db',
+    native,
+    scopeId: 'device',
+    openStage: async ({ databaseName }) => createNodeSqliteDriver(new DatabaseSync(path.join(folder, databaseName))),
+    fallbackUsableSpaceBytes: async () => 128 * 1024 * 1024,
+    failedBackupStore,
+    buildId: '2.0.3·56',
+    now: () => nowMs,
+  })
+  assert.deepEqual(await restoreMismatch.restore(mismatchedBackup), {
+    status: 'failed',
+    reason: 'backup-session-count-mismatch',
+  })
+  assert.notEqual(storedFailedRaw, null, '确定性数量不一致仍须记录冷却避免无限重试坏归档')
+  assert.equal(await restoreMismatch.shouldAttemptAutoRestore(capturedAt), false)
+
+  // (c) 传入 fallbackUsableSpaceBytes（模拟 Kotlin filesDir.usableSpace）时，即便 expo-file-system 为 null 也能无损恢复并清除冷却记录。
+  let fallbackCalled = 0
+  const restoreWithFallback = backupRestoreMod.createNativeLegacyBackupRestore({
+    directory: folder,
+    databaseName: 'jingluo-main.db',
+    native,
+    scopeId: 'device',
+    openStage: async ({ databaseName }) => createNodeSqliteDriver(new DatabaseSync(path.join(folder, databaseName))),
+    fallbackUsableSpaceBytes: async () => {
+      fallbackCalled += 1
+      return 128 * 1024 * 1024
+    },
+    failedBackupStore,
+    buildId: '2.0.3·56',
+    now: () => nowMs,
+  })
+  const okOutcome = await restoreWithFallback.restore(backup)
+  assert.equal(okOutcome.status, 'restored')
+  assert.equal(okOutcome.sessionCount, 1)
+  assert.ok(fallbackCalled >= 1, '必须调用 fallbackUsableSpaceBytes 兜底磁盘余量')
+  assert.equal(storedFailedRaw, null, '恢复成功后应清理旧失败记录')
+
+  // (d) runBackupRestoreBoot 在保持 code='backup-restore-failed' 兼容的同时透传 detailCode。
+  const offerDecision = {
+    action: 'offer-restore-from-backup',
+    backupCapturedAt: capturedAt,
+  }
+  const refusedFailed = await firstRunChoiceMod.runBackupRestoreBoot({
+    decision: offerDecision,
+    restore: {
+      restore: async () => ({ status: 'failed', reason: 'backup-publish-failed' }),
+    },
+  })
+  assert.equal(refusedFailed.kind, 'refused')
+  assert.equal(refusedFailed.code, 'backup-restore-failed')
+  assert.equal(refusedFailed.detailCode, 'backup-publish-failed')
+
+  const refusedThrew = await firstRunChoiceMod.runBackupRestoreBoot({
+    decision: offerDecision,
+    restore: {
+      restore: async () => {
+        throw new Error('boom')
+      },
+    },
+  })
+  assert.equal(refusedThrew.kind, 'refused')
+  assert.equal(refusedThrew.code, 'backup-restore-failed')
+  assert.equal(refusedThrew.detailCode, 'backup-restore-threw')
+
+  // (e) recentSanitizedEvents 在 startup 事件中携带脱敏诊断标签（sub/isolated/reason/bridge/target/backup）。
+  const diagStore = createMapSecureStore()
+  await startupDiagMod.startupFeedbackDiagnostics.attach(diagStore)
+  await startupDiagMod.startupFeedbackDiagnostics.record({
+    outcome: 'blocked',
+    stage: 'assemble',
+    subStage: 'legacy-gate',
+    failureCode: 'legacy-store-probe-failed-backup-available',
+    retry: false,
+    isolated: true,
+    buildVersion: '2.0.3',
+    buildNumber: '56',
+    legacyProbe: {
+      nativeReason: 'webview-load-failed',
+      nativeBridgeCode: 'timeout',
+      nativeStage: 'webview-exchange',
+      gatePhase: 'probe-failed',
+      gateTrace: ['check-migration-marker', 'probe-legacy-store'],
+      backupStatus: 'available',
+      targetStatus: 'absent',
+    },
+  })
+  const startupEvents = recentBugDiagMod.recentBugDiagnostics
+    .recentSanitizedEvents(30)
+    .filter((item) => item.source === 'startup')
+  const latestStartup = startupEvents[startupEvents.length - 1]
+  assert.ok(latestStartup, '应包含 startup 脱敏诊断事件')
+  assert.match(latestStartup.message, /assemble:legacy-store-probe-failed-backup-available/)
+  assert.match(latestStartup.message, /\bsub=legacy-gate\b/)
+  assert.match(latestStartup.message, /\bisolated=true\b/)
+  assert.match(latestStartup.message, /\breason=webview-load-failed\b/)
+  assert.match(latestStartup.message, /\bbridge=timeout\b/)
+  assert.match(latestStartup.message, /\btarget=absent\b/)
+  assert.match(latestStartup.message, /\bbackup=available\b/)
+
+  // (f) 静态核验 Kotlin 发布容错、_layout 接入与 jingluo-native React Android 编译依赖。
+  const publicationKt = readRepo(
+    'apps/mobile/modules/jingluo-native/android/src/main/java/expo/modules/jingluonative/LegacyBackupPublication.kt',
+  )
+  const layout = readRepo('apps/mobile/app/_layout.tsx')
+  const nativeGradle = readRepo('apps/mobile/modules/jingluo-native/android/build.gradle')
+
+  assert.match(publicationKt, /error\.errno == OsConstants\.EPERM/)
+  assert.match(publicationKt, /error\.errno == OsConstants\.EOPNOTSUPP/)
+  assert.match(publicationKt, /check\(absent\(file\)\)/)
+  assert.match(publicationKt, /staging\.renameTo\(file\)/)
+  assert.match(publicationKt, /OsConstants\.EINVAL/)
+  assert.match(layout, /fallbackUsableSpaceBytes:\s*nativeHandles\.legacyUsableSpaceBytes/)
+  assert.match(layout, /app\.boot\.backup_restore_failed/)
+  assert.match(layout, /app\.boot\.backup_restore_skipped/)
+  assert.match(nativeGradle, /com\.facebook\.react:react-android/)
 })

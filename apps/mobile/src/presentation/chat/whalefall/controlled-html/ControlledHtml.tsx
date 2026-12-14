@@ -1,10 +1,11 @@
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react'
+import { createElement, memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react'
 import { AppState, Platform, Pressable, StyleSheet, Text, useColorScheme, useWindowDimensions, View } from 'react-native'
 import { WebView } from 'react-native-webview'
 import { IconCheckOutline16, IconCopyOutline16, itemTestId, useTokens } from '@jingluo/ui-native'
 
 import { nativeSlotTestId, useNativeWebViewSlot, useSharedViewerSlot } from '../math-mermaid/shared-worker-slot.js'
 import { CodeBlockFallback } from '../CodeBlockFallback.js'
+import { WebViewSnapshotGuard } from '../WebViewSnapshotGuard.js'
 import { isAdmittedControlledDocument } from './admission.mjs'
 import { bindControlledImages } from './images.mjs'
 import { createHeightCache, imageReply, measureReply, renderDocument } from './runtime.mjs'
@@ -12,6 +13,7 @@ import { allowControlledPreviewNavigation, controlledPreviewWebViewProps } from 
 
 let sequence = 0
 const heights = createHeightCache()
+const blockHeights = createHeightCache()
 const SafeWebView = WebView as unknown as ComponentType<Record<string, any>>
 
 function splitHtmlFragment(fragment: unknown): { readonly styles: string; readonly body: string } {
@@ -28,8 +30,8 @@ interface PreviewProps {
   readonly hasAuthorizedImage: boolean
   readonly theme: 'light' | 'dark'
   readonly width: number
-  readonly pixelScale: number
   readonly heightKey: string
+  readonly blockHeightKey: string
   readonly onFailure: (reason: string) => void
   readonly blockId: string
   readonly slot: number | null
@@ -41,8 +43,8 @@ function Preview({
   hasAuthorizedImage,
   theme,
   width,
-  pixelScale,
   heightKey,
+  blockHeightKey,
   onFailure,
   blockId,
   slot,
@@ -66,7 +68,7 @@ function Preview({
   const latestHtmlRef = useRef(html)
   latestHtmlRef.current = html
 
-  const [height, setHeight] = useState(() => heights.get(heightKey) ?? 72)
+  const [height, setHeight] = useState(() => heights.get(heightKey) ?? blockHeights.get(blockHeightKey) ?? 72)
   const liveRef = useRef(false)
   const measuredRef = useRef(false)
 
@@ -113,13 +115,13 @@ function Preview({
   }
 
   return (
-    <View pointerEvents="none" style={{ height }}>
+    <WebViewSnapshotGuard pointerEvents="none" style={{ height }}>
       <SafeWebView
         ref={webviewRef}
         testID={slot === null ? 'controlled-html-webview' : nativeSlotTestId('controlled-html-webview', slot)}
         style={{ flex: 1, backgroundColor: 'transparent' }}
         containerStyle={{ flex: 1, backgroundColor: 'transparent' }}
-        androidLayerType={height * Math.max(1, pixelScale) <= 4096 ? 'software' : 'none'}
+        androidLayerType="none"
         source={initialSourceRef.current}
         {...controlledPreviewWebViewProps}
         onShouldStartLoadWithRequest={allowControlledPreviewNavigation}
@@ -137,9 +139,131 @@ function Preview({
           if (measuredHeight === null) return
           measuredRef.current = true
           heights.set(heightKey, measuredHeight)
+          blockHeights.set(blockHeightKey, measuredHeight)
           setHeight(measuredHeight)
         }}
       />
+    </WebViewSnapshotGuard>
+  )
+}
+
+interface WebPreviewProps {
+  readonly html: string
+  readonly hasAuthorizedImage: boolean
+  readonly theme: 'light' | 'dark'
+  readonly width: number
+  readonly heightKey: string
+  readonly blockHeightKey: string
+  readonly onFailure: (reason: string) => void
+  readonly blockId: string
+  readonly onMountEvent?: ((kind: 'mount' | 'unmount', blockId: string) => void) | undefined
+}
+
+function WebPreview({
+  html,
+  hasAuthorizedImage,
+  theme,
+  width,
+  heightKey,
+  blockHeightKey,
+  onFailure,
+  blockId,
+  onMountEvent,
+}: WebPreviewProps): ReactNode {
+  const token = useMemo(() => {
+    sequence += 1
+    return sequence
+  }, [])
+  const initialDocRef = useRef<string | null>(null)
+  if (initialDocRef.current === null) {
+    initialDocRef.current = renderDocument(html, token, hasAuthorizedImage, false, theme)
+  }
+  const iframeRef = useRef<HTMLIFrameElement | null>(null)
+  const loadedRef = useRef(false)
+  const appliedHtmlRef = useRef(html)
+  const latestHtmlRef = useRef(html)
+  latestHtmlRef.current = html
+  const widthRef = useRef(width)
+  widthRef.current = width
+
+  const [height, setHeight] = useState(() => heights.get(heightKey) ?? blockHeights.get(blockHeightKey) ?? 72)
+  const liveRef = useRef(false)
+  const measuredRef = useRef(false)
+
+  useLayoutEffect(() => {
+    liveRef.current = true
+    onMountEvent?.('mount', blockId)
+    return () => {
+      liveRef.current = false
+      loadedRef.current = false
+      onMountEvent?.('unmount', blockId)
+    }
+  }, [blockId, onMountEvent])
+
+  const pushWebInPlaceUpdate = (nextHtml: string) => {
+    const win = iframeRef.current?.contentWindow
+    if (!loadedRef.current || win == null || appliedHtmlRef.current === nextHtml) return
+    const { styles, body } = splitHtmlFragment(nextHtml)
+    win.postMessage({ type: 'wf-update-root', token, styles, body }, '*')
+    appliedHtmlRef.current = nextHtml
+  }
+
+  useEffect(() => {
+    pushWebInPlaceUpdate(html)
+  }, [html])
+
+  useEffect(() => {
+    if (initialDocRef.current === null || typeof window === 'undefined') {
+      onFailure('HTML_DOCUMENT_EMPTY')
+      return undefined
+    }
+    const onWindowMessage = (event: MessageEvent) => {
+      if (!liveRef.current) return
+      if (iframeRef.current !== null && event.source !== iframeRef.current.contentWindow) return
+      const data = typeof event.data === 'string' ? event.data : ''
+      if (hasAuthorizedImage && imageReply(data, token)) return
+      const measuredHeight = measureReply(data, token, widthRef.current)
+      if (measuredHeight === null) return
+      measuredRef.current = true
+      heights.set(heightKey, measuredHeight)
+      blockHeights.set(blockHeightKey, measuredHeight)
+      setHeight(measuredHeight)
+    }
+    window.addEventListener('message', onWindowMessage)
+    const timer = setTimeout(() => {
+      if (liveRef.current && !measuredRef.current) onFailure('HTML_MEASURE_TIMEOUT')
+    }, 4000)
+    return () => {
+      window.removeEventListener('message', onWindowMessage)
+      clearTimeout(timer)
+    }
+  }, [hasAuthorizedImage, heightKey, onFailure, token])
+
+  if (initialDocRef.current === null) {
+    return null
+  }
+
+  return (
+    <View pointerEvents="none" style={{ height }}>
+      {createElement('iframe', {
+        ref: iframeRef,
+        'data-testid': 'controlled-html-webview',
+        sandbox: 'allow-scripts',
+        srcDoc: initialDocRef.current,
+        title: `controlled-html-${blockId}`,
+        onLoad: () => {
+          loadedRef.current = true
+          pushWebInPlaceUpdate(latestHtmlRef.current)
+        },
+        style: {
+          width: '100%',
+          height: '100%',
+          border: '0',
+          display: 'block',
+          backgroundColor: 'transparent',
+          pointerEvents: 'none',
+        },
+      })}
     </View>
   )
 }
@@ -167,7 +291,7 @@ const ControlledHtmlCard = memo(function ControlledHtmlCard({
   kind = 'html',
   document,
   visible,
-  sessionId,
+  sessionId: _sessionId,
   epoch,
   blockId,
   sourceText,
@@ -184,41 +308,65 @@ const ControlledHtmlCard = memo(function ControlledHtmlCard({
   const [viewMode, setViewMode] = useState<'preview' | 'source'>('preview')
   const [copied, setCopied] = useState(false)
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const { width: screenWidth, height: screenHeight, fontScale, scale } = useWindowDimensions()
-  const estimatedRowWidth = useMemo(() => {
-    const pad =
-      screenWidth <= tokens.layout.messageListNarrowMaxWidth
-        ? tokens.layout.messageListPaddingHorizontalNarrow
-        : tokens.layout.messageListPaddingHorizontal
-    return Math.max(0, Math.round(screenWidth - pad * 2))
-  }, [screenWidth, tokens.layout.messageListNarrowMaxWidth, tokens.layout.messageListPaddingHorizontal, tokens.layout.messageListPaddingHorizontalNarrow])
+  const { fontScale, scale } = useWindowDimensions()
   const [failure, setFailure] = useState<string | null>(null)
-  const [measuredWidth, setWidth] = useState(0)
+  const [width, setWidth] = useState(0)
   const updateMeasuredWidth = (rawWidth: number) => {
     const next = Math.round(rawWidth)
     if (next <= 0) return
-    setWidth((prev) => {
-      if (prev > 0 && Math.abs(prev - next) <= 1) return prev
-      if (prev === 0 && Math.abs(estimatedRowWidth - next) <= 1) return estimatedRowWidth
-      return next
-    })
+    setWidth((prev) => (prev > 0 && Math.abs(prev - next) <= 2 ? prev : next))
   }
-  const width = measuredWidth > 0 ? measuredWidth : estimatedRowWidth
-  const [appState, setAppState] = useState<string>(AppState.currentState ?? 'active')
+  type VisibilityDoc = {
+    readonly visibilityState?: string
+    readonly addEventListener?: (type: string, listener: () => void) => void
+    readonly removeEventListener?: (type: string, listener: () => void) => void
+  }
+  const webHost = Platform.OS === 'web'
+  const getWebDoc = (): VisibilityDoc | null =>
+    (globalThis as { readonly document?: VisibilityDoc | null }).document ?? null
+  const [appForeground, setAppForeground] = useState<boolean>(() => {
+    if (webHost) {
+      const doc = getWebDoc()
+      return doc === null || doc.visibilityState !== 'hidden'
+    }
+    return AppState.currentState !== 'background'
+  })
 
   useEffect(() => {
-    const sub = AppState.addEventListener('change', setAppState)
+    if (webHost) {
+      const doc = getWebDoc()
+      if (doc === null || typeof doc.addEventListener !== 'function') {
+        return () => {
+          if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current)
+        }
+      }
+      const onVis = () => setAppForeground(getWebDoc()?.visibilityState !== 'hidden')
+      doc.addEventListener('visibilitychange', onVis)
+      return () => {
+        doc.removeEventListener?.('visibilitychange', onVis)
+        if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current)
+      }
+    }
+    const sub = AppState.addEventListener('change', (nextState) => {
+      setAppForeground(nextState !== 'background')
+    })
     return () => {
       sub.remove()
       if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current)
     }
-  }, [])
+  }, [webHost])
   const scheme = useColorScheme()
   const [binding, setBinding] = useState<{
     readonly document: unknown
     readonly authorizeImage: unknown
     readonly value: { readonly html?: string; readonly hasAuthorizedImage?: boolean; readonly release?: () => void } | null
   } | null>(null)
+
+  const hasBeenVisibleRef = useRef(visible)
+  if (visible) {
+    hasBeenVisibleRef.current = true
+  }
+  const stickyVisible = visible || hasBeenVisibleRef.current
 
   const lastAdmittedRef = useRef<unknown>(null)
   const rawAdmitted = isAdmittedControlledDocument(document)
@@ -234,12 +382,12 @@ const ControlledHtmlCard = memo(function ControlledHtmlCard({
     } | null
 
   const admitted = isAdmittedControlledDocument(effectiveDocument) && failure === null
-  const webPlatform = Platform.OS === 'web'
+  const webPlatform = webHost
+  const canUseWebIframe = webPlatform && typeof window !== 'undefined' && typeof document !== 'undefined'
   const eligible =
-    !webPlatform &&
-    visible &&
+    stickyVisible &&
     viewMode === 'preview' &&
-    (appState === null || appState === 'active') &&
+    appForeground &&
     admitted &&
     width > 0
 
@@ -275,7 +423,7 @@ const ControlledHtmlCard = memo(function ControlledHtmlCard({
       : null
   const html = imageDocument ? bound?.html : effectiveDocObj?.html
   const hasVisibleHtml = typeof html === 'string' && html.trim().length > 0
-  const entitled = eligible && hasVisibleHtml
+  const nativeEntitled = !webPlatform && eligible && hasVisibleHtml
   const hasAuthorizedImage = bound?.hasAuthorizedImage === true
 
   const resolvedTheme: 'light' | 'dark' =
@@ -285,21 +433,21 @@ const ControlledHtmlCard = memo(function ControlledHtmlCard({
         ? 'dark'
         : 'light'
 
+  const blockHeightKey = JSON.stringify([epoch, blockId, resolvedTheme])
+  // Exclude screenHeight/screenWidth & transient new-sessionId so keyboard resize / first-round save
+  // never destroys and reloads mounted WebViews when content width is unchanged.
   const identity = JSON.stringify([
-    sessionId,
     epoch,
     blockId,
     width,
-    screenWidth,
-    screenHeight,
     fontScale,
     scale,
     resolvedTheme,
     hasAuthorizedImage,
   ])
-  const slot = useNativeWebViewSlot(entitled, 'viewer', identity)
-  const legacy = useSharedViewerSlot(entitled && Platform.OS !== 'android')
-  const granted = slot !== null || legacy
+  const slot = useNativeWebViewSlot(nativeEntitled, 'viewer', identity)
+  const legacy = useSharedViewerSlot(nativeEntitled && Platform.OS !== 'android')
+  const granted = webPlatform ? (canUseWebIframe && eligible && hasVisibleHtml) : (slot !== null || legacy)
   const labelUpper = kind === 'svg' ? 'SVG' : 'HTML'
 
   const handleCopySource = () => {
@@ -323,8 +471,8 @@ const ControlledHtmlCard = memo(function ControlledHtmlCard({
     )
   }
 
-  // 非准入 / WebView 失败 / Web 端降级：无报错文案直接平滑退化为客户端标准代码块卡片
-  if (!admitted || webPlatform) {
+  // 非准入 / WebView 失败 / 无 DOM 宿主降级：无报错文案直接平滑退化为客户端标准代码块卡片
+  if (!admitted || (webPlatform && !canUseWebIframe)) {
     return (
       <View onLayout={(event) => updateMeasuredWidth(event.nativeEvent.layout.width)} style={styles.container}>
         <CodeBlockFallback
@@ -443,24 +591,39 @@ const ControlledHtmlCard = memo(function ControlledHtmlCard({
           style={styles.previewBody}
         >
           {granted && typeof html === 'string' ? (
-            <Preview
-              key={identity}
-              html={html}
-              hasAuthorizedImage={hasAuthorizedImage}
-              theme={resolvedTheme}
-              width={width}
-              pixelScale={scale}
-              heightKey={identity}
-              onFailure={setFailure}
-              blockId={blockId}
-              slot={slot}
-              onMountEvent={onMountEvent}
-            />
+            webPlatform ? (
+              <WebPreview
+                key={identity}
+                html={html}
+                hasAuthorizedImage={hasAuthorizedImage}
+                theme={resolvedTheme}
+                width={width}
+                heightKey={identity}
+                blockHeightKey={blockHeightKey}
+                onFailure={setFailure}
+                blockId={blockId}
+                onMountEvent={onMountEvent}
+              />
+            ) : (
+              <Preview
+                key={identity}
+                html={html}
+                hasAuthorizedImage={hasAuthorizedImage}
+                theme={resolvedTheme}
+                width={width}
+                heightKey={identity}
+                blockHeightKey={blockHeightKey}
+                onFailure={setFailure}
+                blockId={blockId}
+                slot={slot}
+                onMountEvent={onMountEvent}
+              />
+            )
           ) : (
             <View
               accessibilityElementsHidden
               importantForAccessibility="no-hide-descendants"
-              style={{ height: heights.get(identity) ?? 72 }}
+              style={{ height: heights.get(identity) ?? blockHeights.get(blockHeightKey) ?? 72 }}
             />
           )}
         </View>
@@ -472,7 +635,7 @@ const ControlledHtmlCard = memo(function ControlledHtmlCard({
 export function ControlledHtml(props: ControlledHtmlProps): ReactNode {
   return (
     <ControlledHtmlCard
-      key={JSON.stringify([props.sessionId, props.epoch, props.blockId])}
+      key={JSON.stringify([props.epoch, props.blockId])}
       {...props}
     />
   )

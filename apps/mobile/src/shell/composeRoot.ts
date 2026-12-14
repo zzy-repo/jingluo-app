@@ -49,8 +49,13 @@ import {
   type SnapshotInfo,
   type StateFileRead,
 } from '@jingluo/core/data-protection'
-import type { ModelDetails, NetworkPort, ReadManagedModelDirectory } from './adapters/modelsDeps.js'
-export type { ModelDetails, ReadManagedModelDirectory }
+import type {
+  ModelDetails,
+  NetworkPort,
+  ReadManagedModelDirectory,
+  ReadModelPricingDirectory,
+} from './adapters/modelsDeps.js'
+export type { ModelDetails, ReadManagedModelDirectory, ReadModelPricingDirectory }
 import type { FilePort } from '@jingluo/contracts/files'
 import type { SecureStorePort } from '@jingluo/contracts/security'
 import type { ChatBackgroundUriPort } from '@jingluo/contracts/storage'
@@ -197,10 +202,17 @@ export type MobilePorts = {
   readonly generateSessionTitle?: (text: string) => Promise<string>
   /** Credential-free capability for the currently selected Responses endpoint/model. */
   readonly readResponsesImageCapability?: () => Promise<boolean>
+  /** Optional fire-and-forget CAS pre-upload when an image is picked into the composer tray. */
+  readonly preuploadResponsesImageCas?: (draft: {
+    readonly sha256: string
+    readonly mimeType: string
+    readonly bytes: Uint8Array
+  }) => Promise<void>
   /** Managed-source API key reader (triggers idempotent bootstrap when logged in with empty key slot). */
   readonly readManagedModelApiKey?: () => Promise<string | null>
   readonly readRecordedUsage?: import('./adapters/recordedUsage.js').RecordedUsageLookup
   readonly readManagedModelDirectory?: ReadManagedModelDirectory
+  readonly readModelPricing?: ReadModelPricingDirectory
   readonly feedbackPreview?: import('./adapters/feedbackDeps.js').FeedbackContainerPorts['feedbackPreview']
   readonly feedbackSubmit?: import('./adapters/feedbackDeps.js').FeedbackContainerPorts['feedbackSubmit']
   readonly feedbackReport?: import('./adapters/feedbackDeps.js').FeedbackPanelPortBridge

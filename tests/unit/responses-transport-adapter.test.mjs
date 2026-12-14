@@ -248,3 +248,245 @@ test('TRN-A8 收尾诊断可查：commitReason 与 persisted 一起报出来', a
   assert.equal(settled.detail.persisted, true, '报的是宿主给的真实结论')
   assert.equal(settled.detail.reason, 'no-pending', '网关没交句柄 → 没有可兑现的东西，如实说')
 })
+
+test('TRN-QUOTA: ResponsesGateway + responsesTransport 全链路识别 402 / 403 INSUFFICIENT_BALANCE / 429 error.type / SSE 流内额度报错，并保持终态禁重试', async () => {
+  const { installEndpointsGlobals } = await import('../helpers/dom-env.mjs')
+  installEndpointsGlobals()
+  const { ResponsesGateway } = await loadTsModule('packages/responses-sdk/src/gateway.ts')
+  const { humanizeChatError } = await loadTsModule('apps/mobile/src/presentation/chat/chatErrorText.ts')
+
+  const runGatewayError = async (fetchImpl) => {
+    const gateway = new ResponsesGateway({
+      baseUrl: 'https://api.example.test',
+      stream: true,
+      fetchImpl,
+    })
+    const transport = createStatelessResponsesChatTransport({
+      prepare: async () => ({
+        request: { model: 'deepseek-chat', input: [{ role: 'user', content: 'hi' }] },
+        gateway,
+      }),
+    })
+    let caught = null
+    try {
+      await drain(transport.stream(REQ, makeCancel()))
+    } catch (error) {
+      caught = error
+    }
+    assert.ok(caught, '应抛出结构化失败对象')
+    return {
+      caught,
+      card: humanizeChatError({
+        ...caught,
+        ...(caught.code === undefined ? {} : { apiCode: caught.code }),
+        code: 'chat-round-error',
+      }),
+    }
+  }
+
+  const httpCases = [
+    {
+      label: '403 sub2api 顶层 INSUFFICIENT_BALANCE',
+      status: 403,
+      body: JSON.stringify({ code: 'INSUFFICIENT_BALANCE', message: 'Access denied' }),
+    },
+    {
+      label: '403 sub2api API_KEY_QUOTA_EXHAUSTED',
+      status: 403,
+      body: JSON.stringify({ code: 'API_KEY_QUOTA_EXHAUSTED', message: 'Quota used up' }),
+    },
+    {
+      label: '429 OpenAI error.type=insufficient_quota',
+      status: 429,
+      body: JSON.stringify({ error: { type: 'insufficient_quota', message: 'You exceeded your current quota' } }),
+    },
+    {
+      label: '402 余额不足无 body',
+      status: 402,
+      body: '',
+    },
+  ]
+
+  for (const item of httpCases) {
+    const { caught, card } = await runGatewayError(async () => ({
+      ok: false,
+      status: item.status,
+      headers: { get: () => 'application/json' },
+      text: async () => item.body,
+      body: null,
+    }))
+    assert.equal(caught.kind, 'http', item.label)
+    assert.equal(caught.status, item.status, item.label)
+    assert.equal(caught.upstreamCode, 'insufficient_quota', item.label)
+    assert.equal(caught.retryable, false, item.label)
+    assert.equal(card.tier, 'insufficientBalance', item.label)
+    assert.equal(card.action, 'wallet', item.label)
+    assert.equal(card.description, '额度用完啦，我饿的没力气回答了 (╥﹏╥)', item.label)
+  }
+
+  // HTTP 200 SSE 流内 response.failed 携带额度不足
+  const encoder = new TextEncoder()
+  const { caught: sseCaught, card: sseCard } = await runGatewayError(async () => ({
+    ok: true,
+    status: 200,
+    headers: { get: () => 'text/event-stream' },
+    text: async () => '',
+    body: new ReadableStream({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            `event: response.failed\ndata: ${JSON.stringify({
+              type: 'response.failed',
+              response: { error: { code: 'insufficient_balance', message: '余额不足，请充值' } },
+            })}\n\n`,
+          ),
+        )
+        controller.close()
+      },
+    }),
+  }))
+  assert.equal(sseCaught.kind, 'stream')
+  assert.equal(sseCaught.upstreamCode, 'insufficient_quota')
+  assert.equal(sseCaught.retryable, false)
+  assert.equal(sseCard.tier, 'insufficientBalance')
+  assert.equal(sseCard.action, 'wallet')
+
+  // 负向控制组 1：纯 429 限流不误判为额度不足
+  const { card: rateCard } = await runGatewayError(async () => ({
+    ok: false,
+    status: 429,
+    headers: { get: () => 'application/json' },
+    text: async () => JSON.stringify({ error: { type: 'rate_limit_error', message: 'Rate limit reached' } }),
+    body: null,
+  }))
+  assert.equal(rateCard.tier, 'rateLimited')
+
+  // 负向控制组 2：存储空间配额（User storage quota exceeded）不误判为余额不足
+  const { caught: storageCaught, card: storageCard } = await runGatewayError(async () => ({
+    ok: false,
+    status: 400,
+    headers: { get: () => 'application/json' },
+    text: async () => JSON.stringify({ error: { code: 'invalid_parameter', message: 'User storage quota exceeded, limit 1.0 GB' } }),
+    body: null,
+  }))
+  assert.notEqual(storageCaught.upstreamCode, 'insufficient_quota')
+  assert.equal(storageCard.tier, 'badRequest')
+})
+
+test('TRN-ERR-ALL: 全量非额度错误分层（分段超时 / 空流 / 200 HTML / API_KEY_DISABLED / 审核 / 上下文 / 模型无效 / 无 Key）真实透传', async () => {
+  const { installEndpointsGlobals } = await import('../helpers/dom-env.mjs')
+  installEndpointsGlobals()
+  const { ResponsesGateway } = await loadTsModule('packages/responses-sdk/src/gateway.ts')
+  const { humanizeChatError } = await loadTsModule('apps/mobile/src/presentation/chat/chatErrorText.ts')
+  const { noApiKeyError } = await loadTsModule('apps/mobile/src/shell/adapters/chatDeps.ts')
+
+  const runDirectFailure = async (attemptError, status = undefined) => {
+    const transport = createStatelessResponsesChatTransport({
+      prepare: async () => ({
+        request: { model: 'deepseek-chat', input: [{ role: 'user', content: 'hi' }] },
+        gateway: {
+          async sendStatelessRound() {
+            return {
+              status: 'error',
+              mode: 'full',
+              reason: 'disabled',
+              text: '',
+              committed: false,
+              attempts: [{ attempt: 1, endpoint: 'https://api.example.test', ...(status === undefined ? {} : { status }), error: attemptError }],
+            }
+          },
+        },
+      }),
+    })
+    let caught = null
+    try {
+      await drain(transport.stream(REQ, makeCancel()))
+    } catch (error) {
+      caught = error
+    }
+    assert.ok(caught, '应抛出结构化失败对象')
+    return {
+      caught,
+      card: humanizeChatError({
+        ...caught,
+        ...(caught.code === undefined ? {} : { apiCode: caught.code }),
+        code: 'chat-round-error',
+      }),
+    }
+  }
+
+  for (const [rawCode, expectedCode, expectedTier] of [
+    ['timeout_headers', 'connect_timeout', 'connectTimeout'],
+    ['timeout_first_progress', 'first_token_timeout', 'firstTokenTimeout'],
+    ['timeout_idle', 'idle_timeout', 'idleTimeout'],
+    ['empty_stream', 'stream_empty', 'emptyStream'],
+  ]) {
+    const { caught, card } = await runDirectFailure({ code: rawCode, message: rawCode })
+    assert.equal(caught.code, expectedCode, rawCode)
+    assert.equal(card.tier, expectedTier, rawCode)
+  }
+
+  const runGatewayHttp = async (fetchImpl) => {
+    const gateway = new ResponsesGateway({
+      baseUrl: 'https://api.example.test',
+      stream: true,
+      fetchImpl,
+    })
+    const transport = createStatelessResponsesChatTransport({
+      prepare: async () => ({
+        request: { model: 'deepseek-chat', input: [{ role: 'user', content: 'hi' }] },
+        gateway,
+      }),
+    })
+    let caught = null
+    try {
+      await drain(transport.stream(REQ, makeCancel()))
+    } catch (error) {
+      caught = error
+    }
+    assert.ok(caught, '网关应抛出结构化失败对象')
+    return {
+      caught,
+      card: humanizeChatError({
+        ...caught,
+        ...(caught.code === undefined ? {} : { apiCode: caught.code }),
+        code: 'chat-round-error',
+      }),
+    }
+  }
+
+  const { caught: htmlCaught, card: htmlCard } = await runGatewayHttp(async () => ({
+    ok: true,
+    status: 200,
+    headers: { get: () => 'text/html; charset=utf-8' },
+    text: async () => '<html><body>Login Required</body></html>',
+    body: null,
+  }))
+  assert.equal(htmlCaught.code, 'upstream_returned_html')
+  assert.equal(htmlCaught.retryable, false)
+  assert.match(htmlCaught.detail ?? '', /Login Required/)
+  assert.equal(htmlCard.tier, 'upstreamReturnedHtml')
+
+  for (const [label, status, payload, expectedUpstream, expectedTier] of [
+    ['403 API_KEY_DISABLED', 403, { code: 'API_KEY_DISABLED', message: 'Key disabled' }, 'invalid_api_key', 'unauthorized'],
+    ['400 content_filter', 400, { error: { code: 'content_filter', message: 'Blocked by safety filter' } }, 'content_filter', 'contentFilter'],
+    ['400 context_length_exceeded', 400, { error: { code: 'context_length_exceeded', message: 'Prompt exceeds context window' } }, 'context_length_exceeded', 'contextLimit'],
+    ['400 unknown model', 400, { error: { message: 'Unknown model: bad-model' } }, 'model_not_found', 'modelInvalid'],
+  ]) {
+    const { caught, card } = await runGatewayHttp(async () => ({
+      ok: false,
+      status,
+      headers: { get: () => 'application/json' },
+      text: async () => JSON.stringify(payload),
+      body: null,
+    }))
+    assert.equal(caught.upstreamCode, expectedUpstream, label)
+    assert.equal(card.tier, expectedTier, label)
+  }
+
+  const missingKey = noApiKeyError(undefined)
+  assert.equal(missingKey.status, 401)
+  assert.equal(missingKey.upstreamCode, 'invalid_api_key')
+  const missingKeyCard = humanizeChatError({ code: 'chat-round-error', ...missingKey })
+  assert.equal(missingKeyCard.tier, 'unauthorized')
+})

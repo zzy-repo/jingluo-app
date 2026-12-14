@@ -27,7 +27,6 @@ import { COMPOSER_MODEL_PICKER_IDS } from '@jingluo/ui-native/testIDs'
 import { setWebAriaExpanded } from './chatWebHostAdapter.js'
 import {
   catalogChannelFingerprint,
-  shouldReuseCatalogSnapshot,
   type ModelCatalogFetchRecord,
 } from './modelPickerCache.js'
 
@@ -55,13 +54,11 @@ export function ComposerModelPicker(props: Parameters<typeof ClassicComposerMode
 function ModelGlassOptionRow(props: {
   readonly model: string
   readonly displayName: string
-  readonly multiplier: number | undefined
   readonly selected: boolean
   readonly lensMeasured: boolean
   readonly disabled: boolean
   readonly isDark: boolean
   readonly textColor: string
-  readonly secondaryColor: string
   readonly onLayout: (event: LayoutChangeEvent) => void
   readonly onPress: () => void
 }): ReactNode {
@@ -115,30 +112,6 @@ function ModelGlassOptionRow(props: {
           >
             {props.displayName}
           </Text>
-          {props.multiplier === undefined ? null : (
-            <View
-              style={[
-                styles.multiplierPill,
-                {
-                  backgroundColor: props.selected
-                    ? (props.isDark ? 'rgba(255, 255, 255, 0.15)' : 'rgba(0, 0, 0, 0.082)')
-                    : (props.isDark ? 'rgba(255, 255, 255, 0.075)' : 'rgba(0, 0, 0, 0.045)'),
-                },
-                liquidGlassRimStyle(props.isDark, props.selected ? 'active' : 'control'),
-              ]}
-            >
-              <Text
-                style={{
-                  color: props.selected ? props.textColor : props.secondaryColor,
-                  fontSize: 11.5,
-                  fontWeight: '600',
-                  fontVariant: ['tabular-nums'],
-                }}
-              >
-                {`×${props.multiplier}`}
-              </Text>
-            </View>
-          )}
           <View testID={props.selected ? COMPOSER_MODEL_PICKER_IDS.selected : undefined} style={{ width: 18, alignItems: 'center' }}>
             {props.selected ? <IconCheckOutline16 size={15} color={props.textColor} /> : null}
           </View>
@@ -279,7 +252,6 @@ function LiquidGlassComposerModelPicker({ port, chinese = true, initialCatalog, 
   const lastViewport = useRef({ width, height })
   const lastSuccessRef = useRef<ModelCatalogFetchRecord | null>(null)
   const readNow = now ?? Date.now
-  const currentFingerprint = catalogChannelFingerprint(catalog, channelKey)
   useEffect(() => {
     if (lastViewport.current.width === width && lastViewport.current.height === height) return
     lastViewport.current = { width, height }
@@ -364,18 +336,10 @@ function LiquidGlassComposerModelPicker({ port, chinese = true, initialCatalog, 
   }, [applyMenuPosition, computeMenuPosition])
   useEffect(() => {
     if (!expanded) return undefined
-    if (shouldReuseCatalogSnapshot({
-      lastSuccess: lastSuccessRef.current,
-      portIdentity: port,
-      currentFingerprint,
-      failed,
-      nowMs: readNow(),
-    })) {
-      return undefined
-    }
-    readCatalog()
+    // 每次展开模型选择器都向服务器拉取最新列表（保留 onCached 先行渲染防白屏），保证服务端模型上下架立刻反映到列表
+    readCatalog(true)
     return undefined
-  }, [expanded, readCatalog, port, currentFingerprint, failed, readNow])
+  }, [expanded, readCatalog])
   useEffect(() => {
     if (openedRequest.current === openRequest) return
     openedRequest.current = openRequest
@@ -525,7 +489,6 @@ function LiquidGlassComposerModelPicker({ port, chinese = true, initialCatalog, 
                   ) : null}
                   {catalog?.options.map((model) => {
                     const details = catalog.modelDetails?.get(model)
-                    const multiplier = model === catalog.billingBaselineModel ? 1 : catalog.billingMultipliers?.get(model)
                     const selected = model === catalog.current
                     const disabled = saving || (!catalog.choose && !selected)
                     return (
@@ -533,13 +496,11 @@ function LiquidGlassComposerModelPicker({ port, chinese = true, initialCatalog, 
                         key={model}
                         model={model}
                         displayName={details?.displayName?.trim() || model}
-                        multiplier={multiplier}
                         selected={selected}
                         lensMeasured={lensMeasured}
                         disabled={disabled}
                         isDark={isDark}
                         textColor={tokens.color.text}
-                        secondaryColor={tokens.color.textSecondary}
                         onLayout={(event) => {
                           const { y, height: rowH } = event.nativeEvent.layout
                           setRowLayouts((prev) => {
@@ -686,11 +647,5 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-  },
-  multiplierPill: {
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-    borderRadius: 999,
-    borderWidth: StyleSheet.hairlineWidth,
   },
 })

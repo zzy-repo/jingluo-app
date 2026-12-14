@@ -157,7 +157,6 @@ function LiquidGlassSettingsDialogShell(props: SettingsDialogShellProps) {
   uncompensatedKeyboardInsetRef.current = uncompensatedKeyboardInset
 
   const progress = useRef(new Animated.Value(1)).current
-  const [transitioning, setTransitioning] = useState(false)
   const previousContentKey = useRef(props.contentKey)
   const direction = props.contentDirection ?? 1
   const pageOffsets = useRef(new Map<string, number>())
@@ -169,11 +168,16 @@ function LiquidGlassSettingsDialogShell(props: SettingsDialogShellProps) {
   const fitContentRef = useRef(fitContent)
   fitContentRef.current = fitContent
   const mountedRef = useRef(true)
+  const dismissResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      if (dismissResetTimerRef.current !== null) {
+        clearTimeout(dismissResetTimerRef.current)
+        dismissResetTimerRef.current = null
+      }
     }
   }, [])
 
@@ -308,13 +312,11 @@ function LiquidGlassSettingsDialogShell(props: SettingsDialogShellProps) {
     previousContentKey.current = props.contentKey
     if (reducedMotion) {
       progress.setValue(1)
-      setTransitioning(false)
       return
     }
     if (!changed) {
       return
     }
-    setTransitioning(true)
     progress.setValue(0)
     const animation = Animated.timing(progress, {
       toValue: 1,
@@ -322,11 +324,7 @@ function LiquidGlassSettingsDialogShell(props: SettingsDialogShellProps) {
       easing: Easing.bezier(0.22, 1, 0.36, 1),
       useNativeDriver: true,
     })
-    animation.start(({ finished }) => {
-      if (finished && mountedRef.current) {
-        setTransitioning(false)
-      }
-    })
+    animation.start()
     return () => {
       animation.stop()
     }
@@ -382,15 +380,22 @@ function LiquidGlassSettingsDialogShell(props: SettingsDialogShellProps) {
       return
     }
     isDismissingRef.current = true
-    const targetY = Math.max(440, windowHeightRef.current)
-    if (reducedMotionRef.current) {
-      onCloseRef.current()
-      setTimeout(() => {
+    const scheduleDismissReset = (): void => {
+      if (dismissResetTimerRef.current !== null) {
+        clearTimeout(dismissResetTimerRef.current)
+      }
+      dismissResetTimerRef.current = setTimeout(() => {
+        dismissResetTimerRef.current = null
         if (mountedRef.current) {
           isDismissingRef.current = false
           dragY.setValue(0)
         }
       }, 360)
+    }
+    const targetY = Math.max(440, windowHeightRef.current)
+    if (reducedMotionRef.current) {
+      onCloseRef.current()
+      scheduleDismissReset()
       return
     }
     Animated.timing(dragY, {
@@ -399,17 +404,18 @@ function LiquidGlassSettingsDialogShell(props: SettingsDialogShellProps) {
       easing: Easing.bezier(0.32, 0, 0.67, 0),
       useNativeDriver: true,
     }).start(({ finished }) => {
-      if (finished) {
-        onCloseRef.current()
+      if (!mountedRef.current) {
+        return
       }
-      setTimeout(() => {
-        if (mountedRef.current) {
-          isDismissingRef.current = false
-          dragY.setValue(0)
-        }
-      }, 360)
+      if (!finished) {
+        isDismissingRef.current = false
+        settleSheetBack()
+        return
+      }
+      onCloseRef.current()
+      scheduleDismissReset()
     })
-  }, [dragY])
+  }, [dragY, settleSheetBack])
 
   const sheetPanResponder = useMemo(
     () =>
@@ -429,7 +435,7 @@ function LiquidGlassSettingsDialogShell(props: SettingsDialogShellProps) {
             return false
           }
           const canPullNonScrollingBody =
-            !contentOverflowsRef.current && uncompensatedKeyboardInsetRef.current <= 0
+            fitContentRef.current && !contentOverflowsRef.current && uncompensatedKeyboardInsetRef.current <= 0
           return startedInHeaderRef.current || canPullNonScrollingBody
         },
         onPanResponderGrant: () => {
@@ -649,7 +655,6 @@ function LiquidGlassSettingsDialogShell(props: SettingsDialogShellProps) {
 
           <Animated.View
             {...(fitContent && !effectiveScrollEnabled ? sheetPanResponder.panHandlers : {})}
-            renderToHardwareTextureAndroid={transitioning}
             style={[fitContent ? styles.scrollFitContent : styles.scroll, motionStyle]}
           >
             {props.scrollContent === false ? (

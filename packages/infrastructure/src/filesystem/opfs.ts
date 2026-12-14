@@ -316,6 +316,34 @@ export const createOpfsDurableFilePort = (
     })
   }
 
+  const openReader: NonNullable<DurableFilePort['openReader']> = async (path) => {
+    const normalized = normalizeLogicalPath(path)
+    const file = await runSerialized('shared', async (root) => {
+      const { handle } = await resolveFileHandle(root, normalized, false)
+      return handle.getFile()
+    })
+    let offset = 0
+    let closed = false
+    return {
+      size: file.size,
+      async read(maxBytes: number): Promise<Uint8Array> {
+        if (closed) {
+          throw new FilePortError('unavailable', `reader already closed for ${normalized}`)
+        }
+        if (!Number.isFinite(maxBytes) || maxBytes <= 0 || offset >= file.size) {
+          return new Uint8Array(0)
+        }
+        const end = Math.min(file.size, offset + Math.floor(maxBytes))
+        const chunk = new Uint8Array(await file.slice(offset, end).arrayBuffer())
+        offset = end
+        return chunk
+      },
+      async close(): Promise<void> {
+        closed = true
+      },
+    } satisfies FilePortReader
+  }
+
   const hashFile: NonNullable<DurableFilePort['hashFile']> = async (path) => {
     const normalized = normalizeLogicalPath(path)
     return runSerialized('shared', async (root) => {
@@ -560,6 +588,7 @@ export const createOpfsDurableFilePort = (
 
   return {
     readBytes,
+    openReader,
     hashFile,
     writeBytes,
     openNewWriter,
@@ -605,6 +634,27 @@ export const createDurableByteStoreFilePort = (options: {
 
   return {
     ...base,
+    async openReader(path) {
+      const bytes = await base.readBytes(path)
+      let offset = 0
+      let closed = false
+      return {
+        size: bytes.byteLength,
+        async read(maxBytes: number): Promise<Uint8Array> {
+          if (closed) throw new FilePortError('unavailable', `reader already closed for ${path}`)
+          if (!Number.isFinite(maxBytes) || maxBytes <= 0 || offset >= bytes.byteLength) {
+            return new Uint8Array(0)
+          }
+          const end = Math.min(bytes.byteLength, offset + Math.floor(maxBytes))
+          const chunk = bytes.subarray(offset, end).slice()
+          offset = end
+          return chunk
+        },
+        async close(): Promise<void> {
+          closed = true
+        },
+      }
+    },
     hashFile,
     writeAtomic,
     async renameAtomic(fromPath, toPath) {

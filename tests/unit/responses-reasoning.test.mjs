@@ -21,36 +21,36 @@ const memoryStore = (entries = []) => {
   return { read: async (key) => data.get(key) ?? null, write: async (key, value) => { data.set(key, value) } }
 }
 
-const initial = { mode: 'expert', thinking: true, search: false, customPrompt: '', model: null }
+const initial = { thinking: true, search: false, customPrompt: '', model: null }
 
-test('explicit Expert off uses none on the wire and survives mode changes and a restart', async () => {
+test('explicit thinking off uses none on the wire and survives restart', async () => {
   const store = memoryStore()
   const holder = createChatRequestPreferences(initial)
   await holder.bindReasoningStore(store)
   const reasoning = async (prefs) => (await builder(direct)(round(effectiveThinking(prefs.get())))).reasoning
   assert.deepEqual(await reasoning(holder), { effort: 'high', summary: 'auto' })
   holder.set({ thinking: false })
-  assert.equal(holder.get().mode, 'expert')
+  assert.equal(holder.get().thinking, false)
   assert.deepEqual(await reasoning(holder), { effort: 'none' })
-  holder.set({ mode: 'fast' })
-  holder.set({ mode: 'expert' })
   await new Promise((resolve) => setImmediate(resolve))
   const restarted = createChatRequestPreferences(initial)
   await restarted.bindReasoningStore(store)
-  assert.equal(restarted.get().mode, 'expert')
+  assert.equal(restarted.get().thinking, false)
   assert.deepEqual(await reasoning(restarted), { effort: 'none' })
-  restarted.set({ mode: 'fast' })
   restarted.set({ thinking: true })
   assert.deepEqual(await reasoning(restarted), { effort: 'high', summary: 'auto' })
 })
 
-test('legacy mode remains a default and a late hydration cannot override a click', async () => {
+test('legacy stored thinking/mode migrates cleanly and a late hydration cannot override a click', async () => {
   const holder = createChatRequestPreferences(initial)
   await holder.bindReasoningStore(memoryStore([['chat-demo:thinking', 'false']]))
-  assert.equal(holder.get().mode, 'fast')
   assert.equal(holder.get().thinking, false)
-  holder.set({ mode: 'expert' })
+  holder.set({ thinking: true })
   assert.equal(holder.get().thinking, true)
+
+  const fromLegacyMode = createChatRequestPreferences(initial)
+  await fromLegacyMode.bindReasoningStore(memoryStore([['chat-demo:chat-mode', 'fast']]))
+  assert.equal(fromLegacyMode.get().thinking, false)
 
   let resolveRead
   const hydration = holder.bindReasoningStore({
@@ -59,7 +59,7 @@ test('legacy mode remains a default and a late hydration cannot override a click
   })
   while (!resolveRead) await new Promise((resolve) => setImmediate(resolve))
   holder.set({ thinking: false })
-  resolveRead('{"mode":"expert","override":true}')
+  resolveRead('{"thinking":true,"reasoning":"on"}')
   await hydration
   assert.equal(holder.get().thinking, false)
 })

@@ -466,6 +466,7 @@ export const createNativeFilePort = (
     const handle = file.open()
     const hasher = createSha256Stream()
     let byteLength = 0
+    let lastYieldAt = Date.now()
     try {
       for (;;) {
         const piece = await handle.readBytes(chunkBytes)
@@ -475,6 +476,10 @@ export const createNativeFilePort = (
         }
         hasher.update(bytes)
         byteLength += bytes.length
+        if (Date.now() - lastYieldAt >= 12) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 4))
+          lastYieldAt = Date.now()
+        }
       }
     } finally {
       closeQuietly(handle)
@@ -572,6 +577,49 @@ export const createNativeFilePort = (
           }),
           close: () => run(logical, close),
           discard: () => run(logical, () => { try { close() } finally { if (file.exists) file.delete() } }),
+        }
+      })
+    },
+
+    async openReader(path) {
+      const logical = normalizeLogicalPath(path)
+      return run(logical, () => {
+        const file = fileAt(logical)
+        if (!file.exists) {
+          throw new FilePortError('not_found', `no such file: ${logical}`)
+        }
+        const rawSize = file.size
+        const totalBytes = typeof rawSize === 'number' && Number.isFinite(rawSize) && rawSize >= 0 ? rawSize : undefined
+        let handle: NativeFileHandle | undefined = file.open()
+        let offset = 0
+        const close = () => {
+          if (handle === undefined) return
+          const current = handle
+          handle = undefined
+          closeQuietly(current)
+        }
+        return {
+          ...(totalBytes === undefined ? {} : { size: totalBytes }),
+          read: (maxBytes) =>
+            run(logical, async () => {
+              const requested = assertChunkBytes(maxBytes, 'maxBytes')
+              if (handle === undefined) {
+                throw new FilePortError('unavailable', 'file reader is closed')
+              }
+              if (totalBytes !== undefined && offset >= totalBytes) {
+                return new Uint8Array(0)
+              }
+              const toRead = totalBytes !== undefined ? Math.min(requested, totalBytes - offset) : requested
+              if (toRead <= 0) {
+                return new Uint8Array(0)
+              }
+              handle.offset = offset
+              const piece = await handle.readBytes(toRead)
+              const bytes = piece instanceof Uint8Array ? piece : new Uint8Array(0)
+              offset += bytes.byteLength
+              return bytes
+            }),
+          close: () => run(logical, close),
         }
       })
     },

@@ -17,6 +17,8 @@ export interface LiquidGlassNativeCapabilities {
 
 export interface LiquidGlassNativeTargetProps {
   readonly targetId?: string
+  readonly skipDuringSnapshot?: boolean
+  readonly edgeFadeColor?: string
   readonly topFadeClearDp?: number
   readonly topFadeEndDp?: number
   readonly bottomFadeStartDp?: number

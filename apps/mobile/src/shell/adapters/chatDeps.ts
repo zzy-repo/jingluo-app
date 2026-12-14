@@ -41,6 +41,7 @@ import {
   type ContextTurn,
 } from '@jingluo/core/context'
 import { sha256Hex } from '@jingluo/infrastructure/crypto/sha256'
+import { estimateTokens as estimateCjkAwareTokens } from '@jingluo/core/assets'
 import {
   COMPACTION_ALGORITHM_VERSION,
   COMPACTION_SCHEMA_VERSION,
@@ -569,6 +570,7 @@ export const buildContextPayload = async (args: {
     history: request.context.history,
     question: request.context.question,
     reader: cachedReader,
+    sessionId: args.sessionId,
     onMissing: (detail) => log('attachment-text-missing', detail),
     ...(args.accountScope === undefined ? {} : { accountScope: args.accountScope }),
     ...(args.reuseCas === undefined ? {} : { reuseCas: args.reuseCas }),
@@ -727,6 +729,15 @@ export const buildContextPayload = async (args: {
     const frozenIds = new Set(assembled.plan.frozenTurnIds)
     const frozenTurns = turns.filter((turn) => frozenIds.has(turn.turnId)).map(asSourceTurn)
     if (trigger !== 'none' && frozenTurns.length > 0) {
+      // 结合 CJK 感知估算校准真实 Token 水位（保留内核 CHARS_PER_TOKEN=3 窗口算术契约不变，防止纯中文长会话低估实际 Token 水位）
+      let cjkPayloadTokens = systemText ? estimateCjkAwareTokens(systemText) : 0
+      for (const segMsg of assembled.segments.hotWindow) {
+        cjkPayloadTokens += estimateCjkAwareTokens(segMsg.content) + 16
+      }
+      for (const inMsg of assembled.segments.input) {
+        cjkPayloadTokens += estimateCjkAwareTokens(inMsg.content) + 16
+      }
+      const plannerEstimatedTokens = Math.round(assembled.plan.usageRatio * assembled.trim.maxTokens)
       compaction.rounds.write({
         scopeId,
         sessionId,
@@ -734,8 +745,8 @@ export const buildContextPayload = async (args: {
         branchPathHash: compaction.hasher.hashTurnIds(frozenTurns.map((turn) => turn.turnId)),
         turns: frozenTurns,
         freezeTrigger: trigger,
-        // 水位口径与内核同源：`usageRatio` 已把 token 闸与轮次闸折算成同一比例，乘回预算即得
-        estimatedTokens: Math.round(assembled.plan.usageRatio * assembled.trim.maxTokens),
+        // 水位口径与内核同源，并取 CJK 感知估算上界避免纯中文对话漏判高水位
+        estimatedTokens: Math.max(plannerEstimatedTokens, cjkPayloadTokens),
         maxTokens: assembled.trim.maxTokens,
       })
       log('compaction.slice.candidate', {
@@ -760,13 +771,19 @@ export const buildContextPayload = async (args: {
  * 也走主词典的 `chatNoApiKeyHint`（同一句话，路径是 设置 → 账户与消费 → 模型来源），
  * 顺带跟着当前语言走。这样「文案里写死一条不存在的路径」这件事在代码里没有第二个副本可漂移。
  */
-export const noApiKeyError = (translate: ((key: string) => string) | undefined): Error & { kind: 'http' } => {
+export const noApiKeyError = (
+  translate: ((key: string) => string) | undefined,
+): Error & { kind: 'http'; status: 401; upstreamCode: 'invalid_api_key' } => {
   const translated = translate?.('chatNoApiKeyHint')
   const message =
     translated !== undefined && translated !== '' && translated !== 'chatNoApiKeyHint'
       ? translated
       : translateUntrusted('chatNoApiKeyHint')
-  return Object.assign(new Error(message), { kind: 'http' as const })
+  return Object.assign(new Error(message), {
+    kind: 'http' as const,
+    status: 401 as const,
+    upstreamCode: 'invalid_api_key' as const,
+  })
 }
 
 /**
@@ -888,7 +905,7 @@ const assembleChatDeps = (
   const plan: PlanPorts = {
     clock: input.clock,
     ids: input.ids,
-    // 默认读运行期偏好持有者：深度思考 / 智能搜索 / 专家模式随本轮提交进请求（`createReply` 同步读）
+    // 默认读运行期偏好持有者：深度思考 / 智能搜索随本轮提交进请求（`createReply` 同步读）
     settings: input.settings ?? {
       read: () => {
         const prefs = chatRequestPreferences.get()

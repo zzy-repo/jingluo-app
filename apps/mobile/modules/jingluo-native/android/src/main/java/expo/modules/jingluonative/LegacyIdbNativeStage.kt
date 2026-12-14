@@ -15,11 +15,20 @@ internal class LegacyIdbNativeStage private constructor(private val file: File) 
     private var published = false
     private var closed = false
 
+    class InsufficientStageSpaceException(
+        val availableBytes: Long,
+        val requiredBytes: Long,
+    ) : IllegalStateException("Insufficient storage space for legacy staging ($availableBytes < $requiredBytes)")
+
     @Synchronized
     fun append(seq: Int, frame: ByteArray, limit: Long) {
         check(!published && !closed && seq == written)
         require(frame.isNotEmpty() && frame.size.toLong() <= limit)
-        check(file.usableSpace >= 64L * 1024 * 1024 + frame.size + Integer.BYTES)
+        val usable = file.usableSpace.coerceAtLeast(0L)
+        val required = MIN_STAGE_FREE_BYTES + frame.size.toLong() + Integer.BYTES.toLong()
+        if (usable < required) {
+            throw InsufficientStageSpaceException(usable, required)
+        }
         io.writeInt(frame.size)
         io.write(frame)
         digest.update(frame)
@@ -53,6 +62,8 @@ internal class LegacyIdbNativeStage private constructor(private val file: File) 
     }
 
     companion object {
+        const val MIN_STAGE_FREE_BYTES = 16L * 1024 * 1024
+
         fun create(privateCache: File): LegacyIdbNativeStage {
             val prefix = "jingluo-legacy-idb-stage-"
             val cutoff = System.currentTimeMillis() - 24 * 60 * 60 * 1000L

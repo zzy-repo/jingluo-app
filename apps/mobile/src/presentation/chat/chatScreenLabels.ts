@@ -4,7 +4,7 @@ import type { ChatWorkbenchLabels } from './ChatWorkbench.js'
 
 export type LocalWorkbenchLabels = Omit<
   ChatWorkbenchLabels,
-  'placeholder' | 'modeFast' | 'modeExpert' | 'modeSwitchLabel' | 'greeting' | 'caveat' | 'thinking' | 'search'
+  'placeholder' | 'greeting' | 'caveat' | 'thinking' | 'search'
 >
 
 const buildWorkbenchI18n = (m: typeof messages.zh | typeof messages.en) => ({
@@ -54,6 +54,10 @@ const buildWorkbenchI18n = (m: typeof messages.zh | typeof messages.en) => ({
     voiceLabel: m['mobileChat.workbench.label.voiceLabel'],
     attachUnavailable: m['mobileChat.workbench.label.attachUnavailable'],
     voiceUnavailable: m['mobileChat.workbench.label.voiceUnavailable'],
+    loadOlderMessages: m['mobileChat.workbench.label.loadOlderMessages'],
+    loadOlderMessagesRemaining: m['mobileChat.workbench.label.loadOlderMessagesRemaining'],
+    loadingOlderMessages: m['mobileChat.workbench.label.loadingOlderMessages'],
+    loadOlderMessagesRetry: m['mobileChat.workbench.label.loadOlderMessagesRetry'],
   } satisfies LocalWorkbenchLabels,
 })
 

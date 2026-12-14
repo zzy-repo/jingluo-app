@@ -1,3 +1,4 @@
+import { isQuotaExhaustedText } from '@jingluo/contracts/gatewayErrors'
 import type { sendRound } from '../../../../../src/features/chat/index.js'
 import {
   buildMessageVersions,
@@ -78,9 +79,15 @@ const statusOf = (message: ChatMessage): MessageStatus => {
 
 const toChatError = (error: NonNullable<Extract<ChatMessage, { role: 'assistant' }>['error']>): ChatError => {
   const code = error.kind === 'upload' ? 'chat-upload-error' : 'chat-round-error'
+  const quotaExhausted =
+    error.status === 402 ||
+    error.upstreamCode === 'insufficient_quota' ||
+    isQuotaExhaustedText(error.upstreamCode) ||
+    isQuotaExhaustedText(error.code) ||
+    isQuotaExhaustedText(error.message)
   return {
     code,
-    retryable: error.retryable ?? true,
+    retryable: quotaExhausted ? false : (error.retryable ?? true),
     message: error.message,
     // `ApiError.kind`：network / interrupted / idle / http / stream …（断网那一档靠它）
     kind: error.kind,

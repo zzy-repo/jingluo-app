@@ -65,6 +65,7 @@
  *     PRAGMA，如实记 `no-pragma`，不编数字顶上）。主判据是 revision：它由本进程的写入维护，
  *     并且与业务写入同生共死。
  */
+import { createWriteQueue, type WritePriority } from './sqlite/writeQueue.js'
 import {
   SqliteError,
   type SqlParams,
@@ -218,7 +219,10 @@ export type RevisionStore = {
   /** 建表（幂等；`CREATE TABLE IF NOT EXISTS`，第二次调用下发 0 条 DDL）。 */
   ensure(): Promise<void>
   /** An independent transaction whose bound statements never join another operation. */
-  isolatedTransaction?<T>(work: (scope: SqliteTransactionScope, revision: number) => Promise<T>): Promise<T>
+  isolatedTransaction?<T>(
+    work: (scope: SqliteTransactionScope, revision: number) => Promise<T>,
+    options?: { readonly priority?: WritePriority },
+  ): Promise<T>
   /**
    * 读当前 revision（字符串形态 `<值>|<data_version>`，比较用等值即可）。
    * 采集前读一次、采集后读一次：不相等 ⇒ 采集期间有写入 ⇒ 重采（上限后 `stale` 失败关闭）。
@@ -264,16 +268,19 @@ export const createRevisionStore = (input: RevisionStoreInput): RevisionStore =>
   let active: SqliteTransactionScope | null = null
   /** 当前由 `read()` / `readConsistent()` 开启的只读快照作用域（仅嵌套只读复用，绝不与写事务共享句柄）。 */
   let activeRead: SqliteTransactionScope | null = null
-  /** 串行化真正落到底层 `base.transaction` 的物理事务，防止无内置队列的驱动并发 BEGIN 或跨任务误用已关闭事务句柄。 */
-  let physicalTxQueue: Promise<unknown> = Promise.resolve()
+  /** 串行化真正落到底层 `base.transaction` 的物理事务（支持 urgent 抢占等待中的 background 导入事务）。 */
+  const physicalTxQueue = createWriteQueue()
 
-  const enqueuePhysicalTransaction = <T>(run: () => Promise<T>): Promise<T> => {
-    const next = physicalTxQueue.then(run, run)
-    physicalTxQueue = next.then(
-      () => undefined,
-      () => undefined,
-    )
-    return next
+  const enqueuePhysicalTransaction = async <T>(
+    run: () => Promise<T>,
+    priority: WritePriority = 'urgent',
+  ): Promise<T> => {
+    const release = await physicalTxQueue.acquire(priority)
+    try {
+      return await run()
+    } finally {
+      release()
+    }
   }
 
   const ensure = (): Promise<void> => {
@@ -306,6 +313,7 @@ export const createRevisionStore = (input: RevisionStoreInput): RevisionStore =>
     work: (scope: SqliteTransactionScope) => Promise<T>,
     inherit: boolean,
     mode: 'read' | 'write' = 'write',
+    priority?: WritePriority,
   ): Promise<T> =>
     enqueuePhysicalTransaction(async () => {
       await ensure()
@@ -353,8 +361,8 @@ export const createRevisionStore = (input: RevisionStoreInput): RevisionStore =>
         if (inherit && mode === 'read') { activeRead = null }
         if (inherit && mode === 'write') { active = null }
       }
-      })
-    })
+      }, priority === undefined ? undefined : { priority })
+    }, priority ?? 'urgent')
 
   const transaction = async <T>(work: (scope: SqliteTransactionScope) => Promise<T>): Promise<T> => {
     await ensure()
@@ -475,7 +483,8 @@ export const createRevisionStore = (input: RevisionStoreInput): RevisionStore =>
     isolatedDriver,
     raw: readOnlyView(base),
     outsideTransaction: policy,
-    isolatedTransaction: (work) => startTransaction(async (scope) => work(scope, await readCounter(scope)), false, 'write'),
+    isolatedTransaction: (work, options) =>
+      startTransaction(async (scope) => work(scope, await readCounter(scope)), false, 'write', options?.priority),
     inTransaction: () => active !== null || activeRead !== null,
     ensure,
     bump: async () => {

@@ -65,6 +65,18 @@ const contextOf = (plan: RoundPlan): ChatContext => ({
   ...(plan.prefix === undefined ? {} : { prefix: plan.prefix }),
 })
 
+const ROUND_BASELINE_DRIFT_MARKERS = [
+  '增量落盘时会话结构已变化',
+  '消息顺序已变化',
+  '消息位置已变化',
+] as const
+
+/** 识别「首次保存因内存基准快照落后于库内结构被拒」的可自愈漂移错误。 */
+export const isRoundBaselineDriftFailure = (result: ChatResult<RoundOutcome>): boolean =>
+  !result.ok &&
+  result.error.code === 'chat-store-failed' &&
+  ROUND_BASELINE_DRIFT_MARKERS.some((marker) => result.error.message.includes(marker))
+
 const save = async (
   ports: ChatPorts,
   session: Session,
@@ -72,15 +84,17 @@ const save = async (
   previous?: Session,
   guard?: () => boolean,
 ): Promise<ChatResult<Session>> => {
+  const useIncremental = replyId !== undefined && ports.store.saveRoundChanges !== undefined
   try {
-    if (replyId !== undefined && ports.store.saveRoundChanges !== undefined) {
-      await ports.store.saveRoundChanges(session, replyId, previous, guard)
+    if (useIncremental) {
+      await ports.store.saveRoundChanges!(session, replyId, previous, guard)
     } else {
       await ports.store.saveSession(session, guard)
     }
     return chatOk(session)
   } catch (error) {
-    return chatFail('chat-store-failed', `saveSession failed: ${describeError(error)}`, session.id)
+    const op = useIncremental ? 'saveRoundChanges' : 'saveSession'
+    return chatFail('chat-store-failed', `${op} failed: ${describeError(error)}`, session.id)
   }
 }
 
@@ -206,6 +220,24 @@ export const executeRound = async (
 
   let unregisterFlusher: (() => void) | undefined
   try {
+    const effectiveBillingRoundId = roundMeta?.billingRoundId ?? plan.billingRoundId
+    const effectiveAttempt = roundMeta?.attempt ?? plan.attempt
+    const effectiveProviderKind = roundMeta?.providerKind ?? plan.providerKind
+    const roundRequest = {
+      context: contextOf(plan),
+      switches: replySwitches(plan.reply),
+      ...(streamRoundId === undefined ? {} : { streamRoundId }),
+      ...(effectiveBillingRoundId === undefined ? {} : { billingRoundId: effectiveBillingRoundId }),
+      ...(effectiveAttempt === undefined ? {} : { attempt: effectiveAttempt }),
+      ...(effectiveProviderKind === undefined ? {} : { providerKind: effectiveProviderKind }),
+    }
+    // 在首次保存 SQLite 写事务执行的同时并行预装配只读上下文与附件（不发网络推理请求；若落库失败自动随 roundCancel 中止）
+    try {
+      ports.transport.prepareRound?.(roundRequest, roundCancel)
+    } catch {
+      // 预备失败留到 stream() 按原有错误语义统一处理
+    }
+
     let started: ChatResult<Session>
     try {
       started = await withinRoundStage(
@@ -224,9 +256,11 @@ export const executeRound = async (
       if (!(error instanceof RoundInterrupted)) {
         throw error
       }
+      roundCancel.abort()
       return chatFail(error.stopped ? 'chat-round-stopped' : 'chat-initial-save-timeout', error.message, sessionId)
     }
     if (!started.ok) {
+      roundCancel.abort()
       return started
     }
     try {
@@ -298,17 +332,6 @@ export const executeRound = async (
     let stream: AsyncIterable<ChatStreamEvent> | undefined
     let sawMessageStart = false
     let sawMessageStop = false
-    const effectiveBillingRoundId = roundMeta?.billingRoundId ?? plan.billingRoundId
-    const effectiveAttempt = roundMeta?.attempt ?? plan.attempt
-    const effectiveProviderKind = roundMeta?.providerKind ?? plan.providerKind
-    const roundRequest = {
-      context: contextOf(plan),
-      switches: replySwitches(reply),
-      ...(streamRoundId === undefined ? {} : { streamRoundId }),
-      ...(effectiveBillingRoundId === undefined ? {} : { billingRoundId: effectiveBillingRoundId }),
-      ...(effectiveAttempt === undefined ? {} : { attempt: effectiveAttempt }),
-      ...(effectiveProviderKind === undefined ? {} : { providerKind: effectiveProviderKind }),
-    }
 
     const streamCancel: Cancellation = {
       get cancelled() {

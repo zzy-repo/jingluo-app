@@ -10,6 +10,26 @@ export type NativeKeychainAccessible = (typeof NATIVE_KEYCHAIN_ACCESSIBLE_VALUES
 export const DEFAULT_KEYCHAIN_ACCESSIBLE: NativeKeychainAccessible = 'WHEN_UNLOCKED_THIS_DEVICE_ONLY'
 const SECURE_KEY_SHAPE = /^[A-Za-z0-9._-]+$/
 
+export const NATIVE_SECURE_KEY_INDEX_SLOT = '__jingluo_key_index_v1__'
+
+/**
+ * Well-known logical credential keys written across releases (model source API keys, account session index,
+ * backup key reference, and install build stamp). Probed when backfilling pre-index SecureStore slots
+ * (e.g. isolated recovery workspaces created on vc55/vc56 before write-synchronized indexing).
+ */
+export const WELL_KNOWN_NATIVE_CREDENTIAL_KEYS: readonly string[] = [
+  'jingluo.models.credential.builtin',
+  'jingluo.models.credential.thirdparty',
+  'jingluo.models.credential.deepseek-official',
+  'jingluo.models.credential.ours',
+  'jingluo.models.credential.deepseek',
+  'jingluo.models.credential.openai',
+  'jingluo.models.credential.anthropic',
+  'jingluo.backup.keyRef.v1',
+  'jingluo.install.lastBuild',
+  'jingluo.acct.v1.index',
+] as const
+
 /**
  * Android Keystore cipher/key invalidation patterns observed after Huawei Phone Clone, OS backup restore,
  * or biometric/lockscreen credential reset where old SharedPreferences ciphertext can no longer be decrypted.
@@ -64,7 +84,7 @@ export const createNativeSecureStore = (options: NativeSecureStoreOptions = {}):
   const native = options.module === undefined ? defaultModule : options.module
   const nativeCall: NativeSecureStoreCall = {
     keychainAccessible: accessible,
-    ...(options.keychainService === undefined ? {} : { keychainService: options.keychainService }),
+    ...(options.keychainService === undefined ? {} : { keychainService: keychainServiceOf(options) }),
   }
   let tail: Promise<unknown> = Promise.resolve()
   const enqueue = <T>(task: () => Promise<T>): Promise<T> => {
@@ -118,5 +138,210 @@ export const createNativeSecureStore = (options: NativeSecureStoreOptions = {}):
       if (listKeys === undefined) throw new SecureStoreError('unavailable', 'expo-secure-store cannot enumerate keys; inject listKeys (a write-synchronized index) to use keys()')
       return enqueue(async () => (await listKeys()).filter((k) => typeof k === 'string' && SECURE_KEY_SHAPE.test(`${prefix}.${k}`)).sort())
     },
+  }
+}
+
+const keychainServiceOf = (options: NativeSecureStoreOptions): string => options.keychainService ?? ''
+
+const sanitizeAccountKeySegment = (raw: string): string => raw.replace(/[^A-Za-z0-9._-]/g, '.')
+
+const expandAccountKeysFromIndexJson = (rawIndex: string | null): string[] => {
+  if (typeof rawIndex !== 'string' || rawIndex.trim() === '') return []
+  try {
+    const parsed: unknown = JSON.parse(rawIndex)
+    if (!Array.isArray(parsed)) return []
+    const derived: string[] = []
+    for (const entry of parsed) {
+      if (typeof entry !== 'string' || entry.trim() === '') continue
+      const safeId = sanitizeAccountKeySegment(entry.trim())
+      if (safeId.length === 0) continue
+      derived.push(`jingluo.acct.v1.session.${safeId}`)
+      derived.push(`jingluo.acct.v1.modelkey.${safeId}`)
+    }
+    return derived
+  } catch {
+    return []
+  }
+}
+
+export type IndexedNativeSecureStoreOptions = Omit<NativeSecureStoreOptions, 'listKeys'> & {
+  /**
+   * When true (default in production boot), gracefully falls back to an in-memory session map if
+   * hardware Android Keystore is unavailable or permanently broken (e.g. HarmonyOS container / Phone Clone),
+   * preventing `SecureStoreError` from bricking app startup.
+   */
+  readonly memoryFallbackOnHardwareFault?: boolean
+  readonly onDegraded?: (reason: string) => void
+}
+
+const isRecoverableHardwareFault = (error: unknown): boolean =>
+  (error instanceof SecureStoreError && (error.kind === 'unavailable' || error.kind === 'corrupt')) ||
+  isCorruptKeystoreSlotError(error)
+
+/**
+ * Production wrapper around `createNativeSecureStore` providing:
+ *   1. Write-synchronized persistent key index (`__jingluo_key_index_v1__`) so `.keys()` always works
+ *      for `mergeIsolatedWorkspaceIntoPrimary` and Settings key reset;
+ *   2. Automatic backfill probing of `WELL_KNOWN_NATIVE_CREDENTIAL_KEYS` + dynamic `jingluo.acct.v1.*`
+ *      account keys written by earlier builds (vc55/vc56) that lacked a key index;
+ *   3. Optional in-memory fallback when Android Keystore hardware is unavailable in containers/clones.
+ */
+export const createIndexedNativeSecureStore = (
+  options: IndexedNativeSecureStoreOptions = {},
+): SecureStorePort => {
+  const { memoryFallbackOnHardwareFault = true, onDegraded, ...baseOptions } = options
+  const prefix = baseOptions.prefix ?? 'jingluo.secure'
+  const maxValueBytes = baseOptions.maxValueBytes ?? NATIVE_SECURE_VALUE_MAX_BYTES
+  const fallbackMemory = new Map<string, string>()
+  const knownIndex = new Set<string>()
+  let degradedReported = false
+
+  const reportDegradedOnce = (reason: string): void => {
+    if (degradedReported) return
+    degradedReported = true
+    onDegraded?.(reason)
+  }
+
+  let base!: SecureStorePort
+
+  const readPersistedIndex = async (): Promise<string[]> => {
+    try {
+      const raw = await base.get(NATIVE_SECURE_KEY_INDEX_SLOT)
+      if (typeof raw !== 'string' || raw.trim() === '') return []
+      const parsed: unknown = JSON.parse(raw)
+      if (!Array.isArray(parsed)) return []
+      return parsed.filter(
+        (item): item is string =>
+          typeof item === 'string' &&
+          item.length > 0 &&
+          item !== NATIVE_SECURE_KEY_INDEX_SLOT &&
+          SECURE_KEY_SHAPE.test(`${prefix}.${item}`),
+      )
+    } catch {
+      return []
+    }
+  }
+
+  const persistIndexBestEffort = async (): Promise<void> => {
+    const entries = [...knownIndex].filter((k) => k !== NATIVE_SECURE_KEY_INDEX_SLOT).sort()
+    let serialized = JSON.stringify(entries)
+    while (entries.length > 0 && new TextEncoder().encode(serialized).byteLength > maxValueBytes) {
+      entries.shift()
+      serialized = JSON.stringify(entries)
+    }
+    try {
+      await base.set(NATIVE_SECURE_KEY_INDEX_SLOT, serialized)
+    } catch {
+      // Index persistence is advisory and must never fail a primary credential write.
+    }
+  }
+
+  const safeReadDirect = async (key: string): Promise<string | null> => {
+    try {
+      return await base.get(key)
+    } catch (error) {
+      if (memoryFallbackOnHardwareFault && isRecoverableHardwareFault(error)) {
+        reportDegradedOnce('secureStoreHardwareFallback')
+        return fallbackMemory.get(key) ?? null
+      }
+      throw error
+    }
+  }
+
+  const enumerateAllKeys = async (): Promise<string[]> => {
+    const persisted = await readPersistedIndex()
+    for (const k of persisted) knownIndex.add(k)
+    for (const k of fallbackMemory.keys()) {
+      if (k !== NATIVE_SECURE_KEY_INDEX_SLOT) knownIndex.add(k)
+    }
+
+    // Backfill well-known static keys written by pre-index builds (vc55/vc56).
+    for (const candidate of WELL_KNOWN_NATIVE_CREDENTIAL_KEYS) {
+      if (knownIndex.has(candidate)) continue
+      const val = await safeReadDirect(candidate).catch(() => null)
+      if (val !== null) {
+        knownIndex.add(candidate)
+      }
+    }
+
+    // Dynamically expand account session & modelKey slots from `jingluo.acct.v1.index` if present.
+    const rawAcctIndex = await safeReadDirect('jingluo.acct.v1.index').catch(() => null)
+    for (const acctKey of expandAccountKeysFromIndexJson(rawAcctIndex)) {
+      if (knownIndex.has(acctKey)) continue
+      const val = await safeReadDirect(acctKey).catch(() => null)
+      if (val !== null) {
+        knownIndex.add(acctKey)
+      }
+    }
+
+    return [...knownIndex].filter((k) => k !== NATIVE_SECURE_KEY_INDEX_SLOT).sort()
+  }
+
+  base = createNativeSecureStore({
+    ...baseOptions,
+    listKeys: enumerateAllKeys,
+  })
+
+  return {
+    get: async (key) => {
+      const validKey = assertSecureKey(key)
+      try {
+        const val = await base.get(validKey)
+        if (val !== null && validKey !== NATIVE_SECURE_KEY_INDEX_SLOT) {
+          knownIndex.add(validKey)
+        }
+        return val ?? (fallbackMemory.get(validKey) ?? null)
+      } catch (error) {
+        if (memoryFallbackOnHardwareFault && isRecoverableHardwareFault(error)) {
+          reportDegradedOnce('secureStoreHardwareFallback')
+          return fallbackMemory.get(validKey) ?? null
+        }
+        throw error
+      }
+    },
+    set: async (key, value) => {
+      const validKey = assertSecureKey(key)
+      const validVal = assertSecureValue(value)
+      const bytes = new TextEncoder().encode(validVal).byteLength
+      if (bytes > maxValueBytes) throw new SecureValueTooLargeError(bytes, maxValueBytes)
+      try {
+        const persisted = await readPersistedIndex()
+        for (const k of persisted) knownIndex.add(k)
+        await base.set(validKey, validVal)
+        fallbackMemory.delete(validKey)
+        if (validKey !== NATIVE_SECURE_KEY_INDEX_SLOT) {
+          knownIndex.add(validKey)
+          await persistIndexBestEffort()
+        }
+      } catch (error) {
+        if (memoryFallbackOnHardwareFault && isRecoverableHardwareFault(error)) {
+          reportDegradedOnce('secureStoreHardwareFallback')
+          fallbackMemory.set(validKey, validVal)
+          if (validKey !== NATIVE_SECURE_KEY_INDEX_SLOT) {
+            knownIndex.add(validKey)
+          }
+          return
+        }
+        throw error
+      }
+    },
+    remove: async (key) => {
+      const validKey = assertSecureKey(key)
+      fallbackMemory.delete(validKey)
+      try {
+        const persisted = await readPersistedIndex()
+        for (const k of persisted) knownIndex.add(k)
+        await base.remove(validKey)
+      } catch (error) {
+        if (!(memoryFallbackOnHardwareFault && isRecoverableHardwareFault(error))) {
+          throw error
+        }
+        reportDegradedOnce('secureStoreHardwareFallback')
+      }
+      if (knownIndex.delete(validKey)) {
+        await persistIndexBestEffort()
+      }
+    },
+    keys: () => enumerateAllKeys(),
   }
 }
