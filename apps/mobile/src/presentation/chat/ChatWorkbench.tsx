@@ -67,7 +67,7 @@ import { ThinkingPreview } from './ThinkingPreview.js'
 import { WhaleFallRichBody } from './WhaleFallRichBody.js'
 import { copyChatTextWithoutPort } from './chatClipboard.js'
 import { humanizeChatError, type ChatErrorText, type ChatErrorTier } from './chatErrorText.js'
-import { caveatBottomPadding } from './chatKeyboardInset.js'
+import { caveatBottomPadding, uncoveredBottomInset } from './chatKeyboardInset.js'
 import { dismissKeyboard, isSoftwareKeyboardVisible, listKeyboardDismissMode, supportsNativeDrawerSwipe, usesWebChatRenderer } from './chatPlatformAdapter.js'
 import type { ChatScreenActions, ChatScreenCore } from './chatScreenCore.js'
 import { branchChipOf, type ChatSession, type ComposerBlockedReason, type WorkbenchView } from './chatScreenModel.js'
@@ -853,6 +853,7 @@ function LiquidGlassChatWorkbench(props: ChatWorkbenchProps): ReactNode {
     }
   }
   const caveatSafeArea = caveatBottomPadding(props.keyboardVisible === true, props.insets.bottom)
+  const domBottomSafeArea = uncoveredBottomInset(props.keyboardVisible === true, props.insets.bottom)
   const canDragDrawer = props.drawerSwipeEnabled === true && view.editing.messageId === null
   const pan = useMemo(() => props.drawerPan?.(1, canDragDrawer), [props.drawerPan, canDragDrawer])
   const voiceEntry = useVoiceEntryVisible()
@@ -1728,7 +1729,7 @@ function LiquidGlassChatWorkbench(props: ChatWorkbenchProps): ReactNode {
                   contentContainerStyle={{
                     flexGrow: 1,
                     paddingTop: viewportInsets.top + (isEmpty ? 0 : 10),
-                    paddingBottom: viewportInsets.bottom + (isEmpty ? 0 : tokens.space.xl) + (editingTargetInList && !isDomHost() ? caveatSafeArea : 0),
+                    paddingBottom: viewportInsets.bottom + (isEmpty ? 0 : tokens.space.xl) + (editingTargetInList ? (isDomHost() ? domBottomSafeArea : caveatSafeArea) : 0),
                   }}
                   keyboardShouldPersistTaps="handled"
                   keyboardDismissMode={listKeyboardDismissMode()}
@@ -1779,7 +1780,7 @@ function LiquidGlassChatWorkbench(props: ChatWorkbenchProps): ReactNode {
         bottomOverlay={
           editingTargetInList ? (
             view.connectivity === 'offline' ? (
-              <View style={[styles.inputGutter, { paddingBottom: isDomHost() ? 8 : Math.max(8, caveatSafeArea) }]}>
+              <View style={[styles.inputGutter, { paddingBottom: Math.max(8, isDomHost() ? domBottomSafeArea : caveatSafeArea) }]}>
                 <View
                   accessibilityLiveRegion="polite"
                   style={[
@@ -1842,7 +1843,7 @@ function LiquidGlassChatWorkbench(props: ChatWorkbenchProps): ReactNode {
                 style={[
                   styles.caveat,
                   {
-                    paddingBottom: CAVEAT_BOTTOM_PADDING + (isDomHost() ? 0 : caveatSafeArea),
+                    paddingBottom: CAVEAT_BOTTOM_PADDING + (isDomHost() ? domBottomSafeArea : caveatSafeArea),
                     opacity: view.scroll.showJumpToBottom ? 0 : 0.88,
                   },
                 ]}

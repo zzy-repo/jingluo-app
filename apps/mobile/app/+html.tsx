@@ -2,6 +2,8 @@ import { ScrollViewStyleReset } from 'expo-router/html'
 import type { ReactNode } from 'react'
 
 const WEB_MANIFEST_PUBLIC_URL = '/manifest.json'
+const APPLE_TOUCH_ICON_PUBLIC_URL = '/apple-touch-icon.png'
+const WEB_ICON_192_PUBLIC_URL = '/icon-192.png'
 
 const MOBILE_WEB_FOUNDATION_CSS = `
 :root {
@@ -37,7 +39,7 @@ html, body {
   right: 0;
   top: var(--app-viewport-top, 0px);
   width: 100%;
-  height: 100vh;
+  height: var(--app-viewport-height, 100vh);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -92,6 +94,8 @@ export default function HtmlRoot({ children }: { readonly children: ReactNode })
         <meta name="apple-mobile-web-app-title" content="鲸落" />
         <meta name="format-detection" content="telephone=no" />
         <link rel="manifest" href={WEB_MANIFEST_PUBLIC_URL} />
+        <link rel="apple-touch-icon" sizes="180x180" href={APPLE_TOUCH_ICON_PUBLIC_URL} />
+        <link rel="icon" type="image/png" sizes="192x192" href={WEB_ICON_192_PUBLIC_URL} />
         <ScrollViewStyleReset />
         <style id="jingluo-mobile-web-foundation" dangerouslySetInnerHTML={{ __html: MOBILE_WEB_FOUNDATION_CSS }} />
       </head>

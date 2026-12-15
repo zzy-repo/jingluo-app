@@ -5,9 +5,10 @@
  * 执行流程：
  *  1. 校验仓库配置单一真源（`config/appIdentity.json`、`config/endpoints.json`、根 `package.json`）；
  *  2. 在 `apps/mobile` 执行 `npx expo export --platform web`；
- *  3. 对齐 `dist-web/manifest.json` 与 `dist-web/index.html`：由于 Expo 默认 `single` (SPA) 导出模式不执行
- *     `app/+html.tsx`，构建后确定性注入 `viewport-fit=cover`、`apple-mobile-web-app-status-bar-style="black-translucent"`、
- *     安全区 CSS 变量 `--jl-safe-*` 并清除任何 `#0F162F` 启动深蓝顶栏残留，彻底消除 iOS 顶部深色截断条。
+ *  3. 对齐 `dist-web/manifest.json`、桌面图标资源与 `dist-web/index.html`：构建后确定性注入
+ *     `viewport-fit=cover`、`apple-mobile-web-app-status-bar-style="black-translucent"`、
+ *     `apple-touch-icon.png`、安全区 CSS 变量 `--jl-safe-*` 与 `#root` 软键盘视口跟随层，
+ *     并清除任何 `#0F162F` 启动深蓝顶栏残留。
  */
 import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
@@ -52,7 +53,7 @@ html, body {
   right: 0;
   top: var(--app-viewport-top, 0px);
   width: 100%;
-  height: 100vh;
+  height: var(--app-viewport-height, 100vh);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -81,11 +82,18 @@ html, body {
 }
 </style>`
 
+const PUBLIC_STATIC_ASSETS = [
+  'manifest.json',
+  'apple-touch-icon.png',
+  'icon-192.png',
+  'icon-512.png',
+]
+
 /**
  * 将 Expo SPA 默认导出的 `index.html` 规范化为无顶栏截断条的移动端沉浸式壳：
  *  - 强制升级 `<meta name="viewport">` 含 `viewport-fit=cover`；
  *  - 移除任何旧版或 Expo 从 splash 提取的 `<meta name="theme-color">`（如 `#0F162F`），改写为与聊天主界面一致的浅/深底色；
- *  - 注入 `apple-mobile-web-app-status-bar-style="black-translucent"` 与 `--jl-safe-*` CSS 基础层。
+ *  - 注入 `apple-mobile-web-app-status-bar-style="black-translucent"`、`apple-touch-icon.png` 与 `--jl-safe-*` / `#root` 基础层。
  */
 export const injectMobileWebHeadIntoHtml = (rawHtml, appTitle = '鲸落') => {
   let html = String(rawHtml)
@@ -120,6 +128,12 @@ export const injectMobileWebHeadIntoHtml = (rawHtml, appTitle = '鲸落') => {
   }
   if (!/<link\b[^>]*\brel=["']manifest["']/i.test(html)) {
     extraHeadTags.push('<link rel="manifest" href="/manifest.json" />')
+  }
+  if (!/<link\b[^>]*\brel=["']apple-touch-icon["']/i.test(html)) {
+    extraHeadTags.push('<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />')
+  }
+  if (!/<link\b[^>]*\bhref=["']\/icon-192\.png["']/i.test(html)) {
+    extraHeadTags.push('<link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />')
   }
   if (!/id=["']jingluo-mobile-web-foundation["']/i.test(html) && !/--jl-safe-top\s*:/.test(html)) {
     extraHeadTags.push(FOUNDATION_STYLE_TAG)
@@ -175,10 +189,12 @@ const main = () => {
     process.exit(result.status ?? 1)
   }
 
-  const manifestSrc = path.join(MOBILE_DIR, 'public', 'manifest.json')
-  const manifestDst = path.join(outDir, 'manifest.json')
-  if (fs.existsSync(manifestSrc)) {
-    fs.copyFileSync(manifestSrc, manifestDst)
+  for (const assetName of PUBLIC_STATIC_ASSETS) {
+    const src = path.join(MOBILE_DIR, 'public', assetName)
+    const dst = path.join(outDir, assetName)
+    if (fs.existsSync(src)) {
+      fs.copyFileSync(src, dst)
+    }
   }
 
   const indexHtml = path.join(outDir, 'index.html')

@@ -5,13 +5,45 @@ import type { EnterKeyMode } from '../settings/usePreferenceSettings.js'
 import { createNativeBackNavigationPort } from '../../infrastructure/platform/native/backNavigationNative.js'
 import { shouldSubmitWebEnter } from './imeGuard.js'
 
-export const isSoftwareKeyboardVisible = (): boolean => Platform.OS !== 'web' && Keyboard.isVisible()
+interface WebViewportBridge {
+  readonly getSnapshot: () => { readonly keyboardVisible: boolean }
+  readonly subscribe: (listener: (snapshot: { readonly keyboardVisible: boolean }) => void) => () => void
+}
 
-export const listKeyboardDismissMode = (): 'interactive' | 'on-drag' =>
-  Platform.OS === 'ios' ? 'interactive' : 'on-drag'
+const readWebViewportBridge = (): WebViewportBridge | undefined =>
+  (globalThis as unknown as { __JINGLUO_WEB_VIEWPORT__?: WebViewportBridge }).__JINGLUO_WEB_VIEWPORT__
+
+export const isSoftwareKeyboardVisible = (): boolean =>
+  Platform.OS === 'web' ? (readWebViewportBridge()?.getSnapshot().keyboardVisible === true) : Keyboard.isVisible()
+
+export const subscribeWebKeyboardVisible = (callback: (visible: boolean) => void): (() => void) => {
+  if (Platform.OS !== 'web') return () => undefined
+  const bridge = readWebViewportBridge()
+  if (!bridge) return () => undefined
+  return bridge.subscribe((snapshot) => {
+    callback(snapshot.keyboardVisible)
+  })
+}
+
+// 关键修复：react-native-web 的 ScrollView._handleScroll 在 keyboardDismissMode === 'on-drag' 时
+// 不会检查用户是否正在触摸拖拽，只要发生任何 DOM scroll 事件（包括软键盘弹出收缩 #root 引发的
+// FlashList 尺寸重排与自动贴底滚动）就会无条件调用 dismissKeyboard() 强制 blur 当前输入框，
+// 导致 iOS Safari / 主屏幕 Web App 点击输入框弹出键盘 130ms 后立即自动闪退收起。Web 端必须使用 'none'。
+export const listKeyboardDismissMode = (): 'none' | 'interactive' | 'on-drag' =>
+  Platform.OS === 'web' ? 'none' : Platform.OS === 'ios' ? 'interactive' : 'on-drag'
 
 export const dismissKeyboard = (): void => {
   Keyboard.dismiss()
+  if (Platform.OS === 'web' && typeof document !== 'undefined') {
+    const active = document.activeElement as { readonly blur?: () => void } | null
+    if (active && typeof active.blur === 'function') {
+      try {
+        active.blur()
+      } catch {
+        // ignore non-focusable activeElement
+      }
+    }
+  }
 }
 
 export const usesWebChatRenderer = (): boolean => Platform.OS === 'web'
@@ -45,6 +77,13 @@ export function bindWebEscapeClose(enabled: boolean, onClose: () => void): (() =
 }
 
 export function subscribeToKeyboardLayoutChange(callback: () => void): () => void {
+  if (Platform.OS === 'web') {
+    const bridge = readWebViewportBridge()
+    if (!bridge) return () => undefined
+    return bridge.subscribe(() => {
+      callback()
+    })
+  }
   const shown = Keyboard.addListener('keyboardDidShow', callback)
   const hidden = Keyboard.addListener('keyboardDidHide', callback)
   return () => {

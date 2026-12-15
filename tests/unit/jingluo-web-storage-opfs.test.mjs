@@ -32,23 +32,31 @@ import { formatSessionExportContent, unwrapArchiveBytesIfEncrypted } from '../..
 import { consumePendingWebPayOrder, rememberPendingWebPayOrder } from '../../apps/mobile/src/infrastructure/platform/webPayReturnPort.ts'
 import {
   blendRgbWithBackdropMask,
+  computeWebViewportMetrics,
   ensureWebMobileDocumentHead,
+  getWebViewportSnapshot,
+  installWebMobileViewportEngine,
   resolveSyncBackdropTopColor,
   setWebRouteSurfaceChromeOverride,
   setWebThemeBaseChrome,
   shouldPreventWebPageTouchMove,
+  subscribeWebViewport,
 } from '../../apps/mobile/src/infrastructure/platform/webViewportPort.ts'
 import { injectMobileWebHeadIntoHtml } from '../../scripts/build-web.mjs'
 import { isTransientSqliteAssembleError } from '../../apps/mobile/src/bootstrap/transientAssembleRetry.ts'
 import { deliverArchiveZipStream } from '../../apps/mobile/src/presentation/chat/chatArchiveDeliveryAdapter.ts'
 import {
   createWebDraftThumbnailUrl,
+  isSoftwareKeyboardVisible,
+  listKeyboardDismissMode,
   normalizeWebFileInputAccept,
   pickWebFilesWithDomInput,
   renderWebDirectFileInputOverlay,
   revokeWebDraftThumbnailUrl,
   webFileToPickedDocument,
 } from '../../apps/mobile/src/presentation/chat/chatPlatformAdapter.ts'
+import { caveatBottomPadding, uncoveredBottomInset } from '../../apps/mobile/src/presentation/chat/chatKeyboardInset.ts'
+import { existsSync, statSync } from 'node:fs'
 import { PickedImageError, readPickedResponsesImage } from '../../apps/mobile/src/shell/adapters/responsesImagePicker.ts'
 import { getVisibleMessages } from '../../src/services/chat/pureMessages.ts'
 import { errorSubStageOf, runBootStage } from '../../apps/mobile/src/shell/startupStageError.ts'
@@ -1604,4 +1612,214 @@ test('iPhone 相册与文件不可用专项回归：原生透明 <input type="fi
   assert.match(webPdfHostSrc, /import\('pdfjs-dist'\)/, '必须使用字面量 import 以便 Metro 静态分析并产出 pdfjs 异步 chunk')
   assert.doesNotMatch(webPdfHostSrc, /import\(specifier\)/)
   assert.match(webPdfHostSrc, /disableWorker:\s*true/, 'pdfjs-dist 2.16 无独立 workerSrc 时必须开启 disableWorker: true')
+})
+
+test('iPhone 软键盘自动失焦闪退、键盘遮挡输入框、底部 Home Indicator 裁切与桌面图标专项回归', () => {
+  // 1. Web 端 listKeyboardDismissMode 必须返回 'none'，防止 react-native-web ScrollView._handleScroll 在视口收缩触发 scroll 时调用 dismissKeyboard() 强制收起键盘
+  assert.equal(listKeyboardDismissMode(), 'none', 'Web 端列表严禁使用 on-drag，否则视口收缩重排会立即 blur 输入框导致软键盘闪退')
+
+  // 2. 验证 computeWebViewportMetrics 同时覆盖 iOS Mobile Safari 视口平移与 iOS Standalone PWA 窗口收缩双模式
+  // (a) iOS Mobile Safari：layoutH=750 不变，visualH=414，Safari 为露出底部输入框将 offsetTop 平移至 336
+  const safariPanned = computeWebViewportMetrics({
+    layoutW: 393,
+    layoutH: 750,
+    rawVisualH: 414,
+    rawOffsetTop: 336,
+    scale: 1,
+    inputActive: true,
+    restingLayoutH: 750,
+  })
+  assert.equal(safariPanned.keyboardVisible, true, 'offsetTop === layoutH - visualH 时仍必须识别软键盘已弹出')
+  assert.equal(safariPanned.keyboardHeight, 336)
+  assert.equal(safariPanned.safeVisualH, 414)
+  assert.equal(safariPanned.safeOffsetTop, 336)
+
+  // (b) iOS 主屏幕 Web App (WKWebView Standalone)：静息 restingLayoutH=852，键盘弹出后 layoutH 与 visualH 同缩至 526，且残留异常 offsetTop=203
+  const standaloneShrunk = computeWebViewportMetrics({
+    layoutW: 393,
+    layoutH: 526,
+    rawVisualH: 526,
+    rawOffsetTop: 203,
+    scale: 1,
+    inputActive: true,
+    restingLayoutH: 852,
+  })
+  assert.equal(standaloneShrunk.keyboardVisible, true, 'Standalone WKWebView 同步缩小 layoutH 时必须基于静息基准高度识别软键盘')
+  assert.equal(standaloneShrunk.keyboardHeight, 326)
+  assert.equal(standaloneShrunk.safeVisualH, 526)
+  assert.equal(standaloneShrunk.safeOffsetTop, 0, 'layoutH 已等于 safeVisualH 时必须将异常 offsetTop 钳制为 0，杜绝 #root 下移把输入框推入键盘下方')
+
+  // (c) 极端瞬态异常 visualH 保护下限
+  const transientGlitch = computeWebViewportMetrics({
+    layoutW: 393,
+    layoutH: 852,
+    rawVisualH: 60,
+    rawOffsetTop: 900,
+    scale: 1,
+    inputActive: true,
+    restingLayoutH: 852,
+  })
+  assert.equal(transientGlitch.safeVisualH, 200, '瞬态异常极小高度必须被安全下限兜底，防止顶栏与输入栏重叠')
+  assert.equal(transientGlitch.safeOffsetTop, 652, 'safeOffsetTop + safeVisualH 不得越过 layoutH')
+
+  // 3. 完整运行 installWebMobileViewportEngine 生命周期：聚焦弹键盘 -> 同步 CSS 变量与 isSoftwareKeyboardVisible -> 归零 window.scrollY -> 失焦复位
+  const prevWin = globalThis.window
+  const prevDoc = globalThis.document
+  const prevRaf = globalThis.requestAnimationFrame
+  const prevCancelRaf = globalThis.cancelAnimationFrame
+  let uninstall = () => {}
+  try {
+    const winListeners = new Map()
+    const vvListeners = new Map()
+    const docListeners = new Map()
+    const cssVars = new Map()
+    const headEls = []
+    const makeEl = (tag) => {
+      const attrs = new Map()
+      return {
+        tagName: tag.toUpperCase(),
+        id: '',
+        textContent: '',
+        style: {},
+        getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+        setAttribute: (k, v) => {
+          attrs.set(k, String(v))
+        },
+        removeAttribute: (k) => {
+          attrs.delete(k)
+        },
+        remove: () => {},
+      }
+    }
+    const textareaEl = {
+      tagName: 'TEXTAREA',
+      matches: (sel) => sel.includes('textarea'),
+    }
+    let scrollResets = 0
+    const fakeVv = {
+      height: 852,
+      offsetTop: 0,
+      scale: 1,
+      addEventListener: (t, fn) => vvListeners.set(t, fn),
+      removeEventListener: (t) => vvListeners.delete(t),
+    }
+    const fakeWin = {
+      innerWidth: 393,
+      innerHeight: 852,
+      scrollX: 0,
+      scrollY: 0,
+      scrollTo: (x, y) => {
+        fakeWin.scrollX = x
+        fakeWin.scrollY = y
+        scrollResets += 1
+      },
+      visualViewport: fakeVv,
+      addEventListener: (t, fn) => winListeners.set(t, fn),
+      removeEventListener: (t) => winListeners.delete(t),
+    }
+    const fakeDoc = {
+      activeElement: null,
+      documentElement: {
+        textContent: '',
+        style: {
+          setProperty: (k, v) => cssVars.set(k, v),
+          removeProperty: (k) => cssVars.delete(k),
+        },
+      },
+      body: { style: {}, contains: () => false },
+      getElementById: (id) => headEls.find((e) => e.id === id) ?? null,
+      createElement: makeEl,
+      head: {
+        appendChild: (el) => headEls.push(el),
+        querySelector: () => null,
+        querySelectorAll: () => [],
+      },
+      addEventListener: (t, fn) => docListeners.set(t, fn),
+      removeEventListener: (t) => docListeners.delete(t),
+    }
+    globalThis.window = fakeWin
+    globalThis.document = fakeDoc
+    globalThis.requestAnimationFrame = (cb) => {
+      cb()
+      return 1
+    }
+    globalThis.cancelAnimationFrame = () => {}
+
+    const observed = []
+    const unsub = subscribeWebViewport((snap) => observed.push(snap))
+    uninstall = installWebMobileViewportEngine()
+    assert.equal(getWebViewportSnapshot().keyboardVisible, false)
+
+    // 模拟点击底部输入框弹出 iOS 软键盘，同时 WebKit 试图产生 scrollY=140 与 offsetTop=248
+    fakeDoc.activeElement = textareaEl
+    fakeWin.scrollY = 140
+    fakeVv.height = 516
+    fakeVv.offsetTop = 248
+    docListeners.get('focusin')?.()
+    vvListeners.get('resize')?.()
+
+    assert.equal(fakeWin.scrollY, 0, '软键盘弹出期间必须自动归零 window.scrollY 防止整页上滚跑偏')
+    assert.ok(scrollResets >= 1)
+    assert.equal(cssVars.get('--app-viewport-height'), '516px')
+    assert.equal(cssVars.get('--app-viewport-top'), '248px')
+    assert.equal(isSoftwareKeyboardVisible(), true, 'Web 端 isSoftwareKeyboardVisible 必须实时反映软键盘可见态')
+    assert.equal(getWebViewportSnapshot().keyboardHeight, 336)
+    assert.ok(observed.some((s) => s.keyboardVisible && s.keyboardHeight === 336))
+
+    // 模拟失焦收起软键盘：立即移除视口内联变量并恢复 keyboardVisible=false
+    fakeDoc.activeElement = null
+    fakeVv.height = 852
+    fakeVv.offsetTop = 48 // 模拟 iOS 18/26 残留未清零的 offsetTop
+    docListeners.get('focusout')?.()
+    assert.equal(cssVars.has('--app-viewport-height'), false)
+    assert.equal(cssVars.has('--app-viewport-top'), false)
+    assert.equal(isSoftwareKeyboardVisible(), false)
+    unsub()
+  } finally {
+    uninstall()
+    globalThis.window = prevWin
+    globalThis.document = prevDoc
+    globalThis.requestAnimationFrame = prevRaf
+    globalThis.cancelAnimationFrame = prevCancelRaf
+  }
+
+  // 4. 核验底部安全区：iPhone 全屏 (insets.bottom=34) 静息态避让 34pt Home Indicator，软键盘弹起态归零，桌面端 (insets.bottom=0) 保持 0
+  assert.equal(uncoveredBottomInset(false, 34), 34)
+  assert.equal(uncoveredBottomInset(true, 34), 0)
+  assert.equal(uncoveredBottomInset(false, 0), 0)
+  assert.equal(caveatBottomPadding(false, 34), 34)
+  assert.equal(caveatBottomPadding(true, 34), 0)
+
+  const workbenchSrc = readFileSync(
+    new URL('../../apps/mobile/src/presentation/chat/ChatWorkbench.tsx', import.meta.url),
+    'utf8',
+  )
+  const workbenchClassicSrc = readFileSync(
+    new URL('../../apps/mobile/src/presentation/chat/ChatWorkbenchClassic.tsx', import.meta.url),
+    'utf8',
+  )
+  assert.doesNotMatch(workbenchSrc, /isDomHost\(\)\s*\?\s*0\s*:\s*caveatSafeArea/, 'DOM 宿主严禁把底部安全区硬编码清零导致提示文字被 Home Indicator 切半')
+  assert.doesNotMatch(workbenchClassicSrc, /isDomHost\(\)\s*\?\s*0\s*:\s*caveatSafeArea/)
+  assert.match(workbenchSrc, /domBottomSafeArea\s*=\s*uncoveredBottomInset\(props\.keyboardVisible === true,\s*props\.insets\.bottom\)/)
+
+  // 5. 核验 iOS 主屏幕官方鲸尾图标（apple-touch-icon.png / icon-192.png / icon-512.png）、manifest.json icons 与 public/index.html
+  for (const [relPath, minBytes] of [
+    ['../../apps/mobile/public/apple-touch-icon.png', 4000],
+    ['../../apps/mobile/public/icon-192.png', 4000],
+    ['../../apps/mobile/public/icon-512.png', 10000],
+  ]) {
+    const fileUrl = new URL(relPath, import.meta.url)
+    assert.equal(existsSync(fileUrl), true, `缺少 Web 桌面图标产物 ${relPath}`)
+    assert.ok(statSync(fileUrl).size >= minBytes, `${relPath} 图标体积异常偏小`)
+  }
+  const manifestObj = JSON.parse(readFileSync(new URL('../../apps/mobile/public/manifest.json', import.meta.url), 'utf8'))
+  assert.ok(Array.isArray(manifestObj.icons) && manifestObj.icons.length >= 3, 'manifest.json 必须配置 icons 列表')
+  assert.ok(manifestObj.icons.some((i) => i.src === '/apple-touch-icon.png' && i.sizes === '180x180'))
+  assert.ok(manifestObj.icons.some((i) => i.src === '/icon-512.png' && i.sizes === '512x512'))
+
+  const publicHtml = readFileSync(new URL('../../apps/mobile/public/index.html', import.meta.url), 'utf8')
+  assert.match(publicHtml, /rel="apple-touch-icon"[^>]*href="\/apple-touch-icon\.png"/)
+  assert.match(publicHtml, /--app-viewport-height/)
+  const injectedHtml = injectMobileWebHeadIntoHtml('<!doctype html><html><head><title>鲸落</title></head><body><div id="root"></div></body></html>', '鲸落')
+  assert.match(injectedHtml, /rel="apple-touch-icon"[^>]*href="\/apple-touch-icon\.png"/)
 })

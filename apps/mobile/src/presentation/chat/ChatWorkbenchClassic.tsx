@@ -63,7 +63,7 @@ import { ThinkingPreview } from './ThinkingPreview.js'
 import { WhaleFallRichBody } from './WhaleFallRichBody.js'
 import { copyChatTextWithoutPort } from './chatClipboard.js'
 import { humanizeChatError, type ChatErrorText, type ChatErrorTier } from './chatErrorText.js'
-import { caveatBottomPadding } from './chatKeyboardInset.js'
+import { caveatBottomPadding, uncoveredBottomInset } from './chatKeyboardInset.js'
 import { dismissKeyboard, isSoftwareKeyboardVisible, listKeyboardDismissMode, supportsNativeDrawerSwipe, usesWebChatRenderer } from './chatPlatformAdapter.js'
 import type { ChatScreenActions, ChatScreenCore } from './chatScreenCore.js'
 import { branchChipOf, type ChatSession, type ComposerBlockedReason, type WorkbenchView } from './chatScreenModel.js'
@@ -798,6 +798,7 @@ export function ClassicChatWorkbench(props: ChatWorkbenchProps): ReactNode {
     }
   }
   const caveatSafeArea = caveatBottomPadding(props.keyboardVisible === true, props.insets.bottom)
+  const domBottomSafeArea = uncoveredBottomInset(props.keyboardVisible === true, props.insets.bottom)
   const canDragDrawer = props.drawerSwipeEnabled === true && view.editing.messageId === null
   const pan = useMemo(() => props.drawerPan?.(1, canDragDrawer), [props.drawerPan, canDragDrawer])
   const voiceEntry = useVoiceEntryVisible()
@@ -1699,7 +1700,7 @@ export function ClassicChatWorkbench(props: ChatWorkbenchProps): ReactNode {
 
       {editingTargetInList ? (
         view.connectivity === 'offline' ? (
-          <View accessibilityLiveRegion="polite" style={[styles.inputGutter, { alignItems: 'center', paddingBottom: isDomHost() ? 8 : Math.max(8, caveatSafeArea) }]}>
+          <View accessibilityLiveRegion="polite" style={[styles.inputGutter, { alignItems: 'center', paddingBottom: Math.max(8, isDomHost() ? domBottomSafeArea : caveatSafeArea) }]}>
             <AppText variant="caption" tone="warning">{translateUntrusted('waitingForNetwork')}</AppText>
           </View>
         ) : null
@@ -1729,7 +1730,7 @@ export function ClassicChatWorkbench(props: ChatWorkbenchProps): ReactNode {
             </View>
           </View>
 
-          <View style={[styles.caveat, { paddingBottom: CAVEAT_BOTTOM_PADDING + (isDomHost() ? 0 : caveatSafeArea) }]}>
+          <View style={[styles.caveat, { paddingBottom: CAVEAT_BOTTOM_PADDING + (isDomHost() ? domBottomSafeArea : caveatSafeArea) }]}>
             <Text style={[CAVEAT_TYPE, styles.caveatText, { color: tokens.color.groupTitle }]}>{caveat}</Text>
           </View>
         </>

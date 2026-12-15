@@ -2,14 +2,16 @@
  * Web 移动端多机型视口、沉浸式状态栏/顶栏色同步、软键盘跟随、防整页橡皮筋锁死与边缘右滑手势端口。
  *
  * 融合旧版 `zzy-repo/jingluo-app/src/app/viewport.ts` 经多轮真机回归（320/360/390/412px、iOS Safari、
- * Android Chrome、微信/抖音内置 WebView）验证的四条铁律：
+ * iOS 主屏幕 Web App `WKWebView`、Android Chrome、微信/抖音内置 WebView）验证的四条铁律：
  *  1. 沉浸式顶部零截断色带：启动期兜底确保 `<meta name="viewport">` 含 `viewport-fit=cover`、
- *     `<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">` 与 `--jl-safe-*` 就位，
- *     并在运行期将 `<meta name="theme-color">`、`html/body` 底色与 `color-scheme` 实时同步为当前界面的真实顶边表面色
- *     （支持明暗主题切换、预设渐变背景遮罩混色与自定义/大理石背景图顶边像素采样），彻底消除 iOS 顶部 `#0F162F` 深蓝断层块；
- *  2. 软键盘视觉视口跟随：仅当 `input/textarea` 聚焦且未处于双指缩放（`visualViewport.scale === 1`）时，
- *     将真实可视区高度与顶部偏移同步至 `--app-viewport-height` 与 `--app-viewport-top`，确保顶栏不被顶出屏幕、
- *     底部输入框不被软键盘遮挡；失焦立刻复位，不等 Safari 延迟 resize；
+ *     `<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">`、`apple-touch-icon`
+ *     与 `--jl-safe-*` / `#root` 固定视口层就位，并在运行期将 `<meta name="theme-color">`、`html/body` 底色与
+ *     `color-scheme` 实时同步为当前界面的真实顶边表面色（支持明暗主题切换、预设渐变背景遮罩混色与自定义/大理石背景图顶边像素采样），
+ *     彻底消除 iOS 顶部 `#0F162F` 深蓝断层块；
+ *  2. 软键盘视觉视口跟随（兼容 iOS Safari 视口平移与 iOS 主屏幕 Web App `WKWebView` 窗口收缩双模式）：
+ *     记录静息态基准窗口高度以在 `offsetTop > 0` 或 Standalone `innerHeight` 同步缩小时均精准判定键盘高度，
+ *     并将 `offsetTop` 严格钳制在 `[0, max(0, layoutH - safeVisualH)]` 区间内并强制归零 `window.scrollY`，
+ *     彻底杜绝 `#root` 越界下移压扁与 iOS 18/26 失焦后 `offsetTop` 残留漂移；
  *  3. Fail-Open 防整页橡皮筋滚动：仅拦截「单指 + 祖先链上不存在任何 `overflow: auto|scroll` 容器」的
  *     `touchmove`，保留消息列表、抽屉、设置弹窗的顺滑滚动与双指缩放，杜绝整页触摸锁死（旧版 Issue #30/#218）；
  *  4. 左边缘右滑呼出抽屉：窄于 960px 的手机视口下，支持从屏幕左侧 24px 热区水平右滑呼出会话抽屉。
@@ -31,6 +33,8 @@ export type WebBackdropChromeSpec =
 const SCROLLABLE_OVERFLOW = /auto|scroll/
 const INPUT_FOCUS_SELECTOR = 'textarea, input:not([type="file"]):not([type="checkbox"]):not([type="radio"])'
 const KEYBOARD_MIN_OCCLUSION_PX = 100
+const MIN_SAFE_VIEWPORT_FLOOR_PX = 200
+const POST_BLUR_BASELINE_HOLD_MS = 450
 const EDGE_SWIPE_ZONE_PX = 24
 const EDGE_SWIPE_TRIGGER_PX = 56
 
@@ -48,6 +52,39 @@ const RUNTIME_FOUNDATION_CSS = `
   --jl-safe-right: env(safe-area-inset-right, 0px);
   --jl-safe-bottom: env(safe-area-inset-bottom, 0px);
   --jl-safe-left: env(safe-area-inset-left, 0px);
+  color-scheme: light dark;
+}
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  -webkit-tap-highlight-color: transparent;
+}
+#root {
+  position: fixed;
+  left: 0;
+  right: 0;
+  top: var(--app-viewport-top, 0px);
+  width: 100%;
+  height: var(--app-viewport-height, 100vh);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+@supports (height: 100dvh) {
+  #root {
+    height: var(--app-viewport-height, 100dvh);
+  }
+}
+@media (hover: none) and (pointer: coarse) {
+  input, textarea, select {
+    font-size: max(16px, 1em) !important;
+  }
 }
 `
 
@@ -244,10 +281,19 @@ export const ensureWebMobileDocumentHead = (explicitDoc?: Document): void => {
   }
   statusBarMeta.setAttribute('content', 'black-translucent')
 
-  // 3. 确保 :root 安全区 CSS 变量存在（兼容未走 +html.tsx 的 SPA 宿主）
+  // 3. 确保 iOS 添加到主屏幕时具备官方 180x180 鲸尾图标，避免退化为灰色单字图标块
+  if (!head.querySelector('link[rel="apple-touch-icon"]')) {
+    const appleIcon = doc.createElement('link')
+    appleIcon.setAttribute('rel', 'apple-touch-icon')
+    appleIcon.setAttribute('sizes', '180x180')
+    appleIcon.setAttribute('href', '/apple-touch-icon.png')
+    head.appendChild(appleIcon)
+  }
+
+  // 4. 确保 :root 安全区变量与 #root 软键盘视口跟随基础层存在（兼容未走 build-web.mjs 的 SPA 宿主）
   if (!doc.getElementById(RUNTIME_FOUNDATION_STYLE_ID)) {
     const rootStyleText = doc.documentElement?.textContent ?? ''
-    if (!rootStyleText.includes('--jl-safe-top')) {
+    if (!rootStyleText.includes('--app-viewport-height') || !rootStyleText.includes('--jl-safe-top')) {
       const styleEl = doc.createElement('style')
       styleEl.id = RUNTIME_FOUNDATION_STYLE_ID
       styleEl.textContent = RUNTIME_FOUNDATION_CSS
@@ -326,6 +372,16 @@ export const subscribeWebViewport = (listener: ViewportListener): (() => void) =
   }
 }
 
+export interface WebViewportGlobalBridge {
+  readonly getSnapshot: () => WebViewportSnapshot
+  readonly subscribe: (listener: ViewportListener) => () => void
+}
+
+;(globalThis as unknown as { __JINGLUO_WEB_VIEWPORT__?: WebViewportGlobalBridge }).__JINGLUO_WEB_VIEWPORT__ = {
+  getSnapshot: getWebViewportSnapshot,
+  subscribe: subscribeWebViewport,
+}
+
 const publishSnapshot = (next: WebViewportSnapshot): void => {
   if (
     currentSnapshot.width === next.width &&
@@ -369,6 +425,49 @@ export const shouldPreventWebPageTouchMove = (event: TouchEvent, body: Element |
   return true
 }
 
+/**
+ * 计算移动端 Web 软键盘状态与安全钳制后的 `#root` 视口几何。
+ *
+ * 关键保护：
+ *  - 使用 `referenceH = max(layoutH, restingLayoutH)` 计算键盘总遮挡量 `referenceH - safeVisualH`，
+ *    修复 iOS Safari 在 `offsetTop === layoutH - visualH` 时旧公式 `layoutH - visualH - offsetTop === 0`
+ *    误判键盘未弹出的缺陷，同时兼容 iOS 主屏幕 Web App (`WKWebView`) 键盘弹起时 `innerHeight` 一并收缩的场景；
+ *  - 将 `safeOffsetTop` 严格钳制在 `[0, max(0, layoutH - safeVisualH)]`，杜绝 Standalone `WKWebView`
+ *    或 iOS 18/26 `offsetTop` 残留导致 `#root` 下移越界把输入框推到键盘下方。
+ */
+export const computeWebViewportMetrics = (input: {
+  readonly layoutW: number
+  readonly layoutH: number
+  readonly rawVisualH: number
+  readonly rawOffsetTop: number
+  readonly scale: number
+  readonly inputActive: boolean
+  readonly restingLayoutH: number
+}): {
+  readonly safeVisualH: number
+  readonly safeOffsetTop: number
+  readonly keyboardVisible: boolean
+  readonly keyboardHeight: number
+} => {
+  const { layoutH, rawVisualH, rawOffsetTop, scale, inputActive, restingLayoutH } = input
+  const minFloorH = layoutH > 0 ? Math.min(layoutH, MIN_SAFE_VIEWPORT_FLOOR_PX) : 0
+  const safeVisualH = Math.max(minFloorH, Math.round(rawVisualH || layoutH))
+  const maxValidOffsetTop = Math.max(0, Math.round(layoutH - safeVisualH))
+  const safeOffsetTop =
+    scale === 1 && inputActive
+      ? Math.max(0, Math.min(Math.round(rawOffsetTop), maxValidOffsetTop))
+      : 0
+  const referenceH = Math.max(layoutH, restingLayoutH)
+  const totalOcclusion = scale === 1 ? Math.max(0, Math.round(referenceH - safeVisualH)) : 0
+  const keyboardVisible = inputActive && totalOcclusion >= KEYBOARD_MIN_OCCLUSION_PX
+  return {
+    safeVisualH,
+    safeOffsetTop,
+    keyboardVisible,
+    keyboardHeight: keyboardVisible ? totalOcclusion : 0,
+  }
+}
+
 /** 在 Web 根布局启动期安装一次，返回卸载清理函数；非 DOM 宿主安全返回空函数 */
 export const installWebMobileViewportEngine = (): (() => void) => {
   const g = globalThis as unknown as {
@@ -389,6 +488,17 @@ export const installWebMobileViewportEngine = (): (() => void) => {
   const rootStyle = doc.documentElement.style
   const viewport = win.visualViewport ?? null
   let rafId = 0
+  const settleTimers = new Set<ReturnType<typeof setTimeout>>()
+  let restingLayoutW = win.innerWidth || 0
+  let restingLayoutH = Math.max(win.innerHeight || 0, Math.round(viewport?.height ?? 0))
+  let postBlurHoldUntil = 0
+
+  const clearSettleTimers = (): void => {
+    for (const timer of settleTimers) {
+      clearTimeout(timer)
+    }
+    settleTimers.clear()
+  }
 
   const isTextInputFocused = (): boolean => {
     const active = doc.activeElement
@@ -400,19 +510,60 @@ export const installWebMobileViewportEngine = (): (() => void) => {
     }
   }
 
+  const resetWindowScrollIfNeeded = (scale: number): void => {
+    if (scale !== 1) return
+    const sx = win.scrollX || 0
+    const sy = win.scrollY || 0
+    if ((sx !== 0 || sy !== 0) && typeof win.scrollTo === 'function') {
+      try {
+        win.scrollTo(0, 0)
+      } catch {
+        // ignore mock window scroll errors
+      }
+    }
+  }
+
   const syncViewport = (): void => {
     const layoutW = win.innerWidth || 0
     const layoutH = win.innerHeight || 0
     const scale = viewport?.scale ?? 1
-    const visualH = viewport?.height ?? layoutH
-    const offsetTop = viewport?.offsetTop ?? 0
-    const occlusion = scale === 1 ? Math.max(0, Math.round(layoutH - visualH - offsetTop)) : 0
+    const rawVisualH = viewport?.height ?? layoutH
+    const rawOffsetTop = viewport?.offsetTop ?? 0
     const inputActive = isTextInputFocused()
-    const keyboardVisible = inputActive && occlusion >= KEYBOARD_MIN_OCCLUSION_PX
+
+    resetWindowScrollIfNeeded(scale)
+
+    const orientationFlipped =
+      layoutW > 0 &&
+      layoutH > 0 &&
+      restingLayoutW > 0 &&
+      restingLayoutH > 0 &&
+      layoutW > layoutH !== restingLayoutW > restingLayoutH
+
+    if (orientationFlipped) {
+      restingLayoutW = layoutW
+      restingLayoutH = Math.max(layoutH, Math.round(rawVisualH))
+    } else if (!inputActive) {
+      const widthChanged = Math.abs(layoutW - restingLayoutW) > 24
+      restingLayoutW = layoutW
+      if (widthChanged || Date.now() >= postBlurHoldUntil || layoutH >= restingLayoutH) {
+        restingLayoutH = Math.max(layoutH, Math.round(rawVisualH))
+      }
+    }
+
+    const metrics = computeWebViewportMetrics({
+      layoutW,
+      layoutH,
+      rawVisualH,
+      rawOffsetTop,
+      scale,
+      inputActive,
+      restingLayoutH,
+    })
 
     if (scale === 1 && inputActive) {
-      rootStyle.setProperty('--app-viewport-height', `${Math.round(visualH)}px`)
-      rootStyle.setProperty('--app-viewport-top', `${Math.round(offsetTop)}px`)
+      rootStyle.setProperty('--app-viewport-height', `${metrics.safeVisualH}px`)
+      rootStyle.setProperty('--app-viewport-top', `${metrics.safeOffsetTop}px`)
     } else if (!inputActive) {
       rootStyle.removeProperty('--app-viewport-height')
       rootStyle.removeProperty('--app-viewport-top')
@@ -420,9 +571,9 @@ export const installWebMobileViewportEngine = (): (() => void) => {
 
     publishSnapshot({
       width: layoutW,
-      height: Math.round(visualH),
-      keyboardVisible,
-      keyboardHeight: keyboardVisible ? occlusion : 0,
+      height: metrics.safeVisualH,
+      keyboardVisible: metrics.keyboardVisible,
+      keyboardHeight: metrics.keyboardHeight,
     })
   }
 
@@ -440,6 +591,25 @@ export const installWebMobileViewportEngine = (): (() => void) => {
     scheduleFrame()
   }
 
+  const onFocusOut = (): void => {
+    postBlurHoldUntil = Date.now() + POST_BLUR_BASELINE_HOLD_MS
+    scheduleFrame()
+    clearSettleTimers()
+    // 兜底修复 iOS 17/18/26 Standalone PWA 软键盘收起动画结束后 innerHeight / offsetTop 延迟回弹
+    for (const delayMs of [120, 320]) {
+      const timer = setTimeout(() => {
+        settleTimers.delete(timer)
+        syncViewport()
+      }, delayMs)
+      settleTimers.add(timer)
+    }
+  }
+
+  const onWindowScroll = (): void => {
+    resetWindowScrollIfNeeded(viewport?.scale ?? 1)
+    scheduleFrame()
+  }
+
   const onTouchMove = (event: TouchEvent): void => {
     if (shouldPreventWebPageTouchMove(event, doc.body)) {
       event.preventDefault()
@@ -450,19 +620,22 @@ export const installWebMobileViewportEngine = (): (() => void) => {
   viewport?.addEventListener('resize', scheduleImmediateAndFrame)
   viewport?.addEventListener('scroll', scheduleImmediateAndFrame)
   win.addEventListener('resize', scheduleImmediateAndFrame)
+  win.addEventListener('scroll', onWindowScroll, { passive: true })
   win.addEventListener('orientationchange', scheduleFrame)
   doc.addEventListener('focusin', scheduleImmediateAndFrame)
-  doc.addEventListener('focusout', scheduleFrame)
+  doc.addEventListener('focusout', onFocusOut)
   doc.addEventListener('touchmove', onTouchMove, { passive: false })
 
   return () => {
     if (typeof g.cancelAnimationFrame === 'function') g.cancelAnimationFrame(rafId)
+    clearSettleTimers()
     viewport?.removeEventListener('resize', scheduleImmediateAndFrame)
     viewport?.removeEventListener('scroll', scheduleImmediateAndFrame)
     win.removeEventListener('resize', scheduleImmediateAndFrame)
+    win.removeEventListener('scroll', onWindowScroll)
     win.removeEventListener('orientationchange', scheduleFrame)
     doc.removeEventListener('focusin', scheduleImmediateAndFrame)
-    doc.removeEventListener('focusout', scheduleFrame)
+    doc.removeEventListener('focusout', onFocusOut)
     doc.removeEventListener('touchmove', onTouchMove)
     rootStyle.removeProperty('--app-viewport-height')
     rootStyle.removeProperty('--app-viewport-top')
