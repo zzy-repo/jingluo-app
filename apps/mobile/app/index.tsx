@@ -71,6 +71,12 @@ import { createSessionSwitchController } from '../src/presentation/sessions/sess
 import { useRouteAction } from '../src/presentation/settings/useRouteAction.js'
 import { readContextEnhancementMode } from '../src/shell/adapters/contextMode.js'
 import { loadJingluoNativeHandles } from '../src/shell/adapters/productionPorts.js'
+import {
+  blendRgbWithBackdropMask,
+  resolveSyncBackdropTopColor,
+  sampleWebBackdropImageTopRgb,
+  setWebRouteSurfaceChromeOverride,
+} from '../src/infrastructure/platform/webViewportPort.js'
 import { useShellRuntime } from '../src/shell/providers.js'
 
 export default function ChatWorkbenchRoute(): ReactNode {
@@ -587,6 +593,32 @@ export default function ChatWorkbenchRoute(): ReactNode {
     : cachedHeaderTitle
       || (view.session?.id === headerSessionId ? view.title : '')
       || (view.blockedReason === 'session-missing' ? '' : translateUntrusted('untitledChat'))
+  useEffect(() => {
+    if (Platform.OS !== 'web') return undefined
+    const isDark = tokens.scheme === 'dark'
+    if (backdrop.kind === 'none') {
+      setWebRouteSurfaceChromeOverride(null)
+      return undefined
+    }
+    setWebRouteSurfaceChromeOverride(resolveSyncBackdropTopColor(backdrop, isDark, tokens.color.bg))
+    if (backdrop.kind !== 'default' && backdrop.kind !== 'custom') {
+      return () => setWebRouteSurfaceChromeOverride(null)
+    }
+    let alive = true
+    const maskAlpha =
+      backdrop.kind === 'default'
+        ? (isDark ? 0.6 : 0.75)
+        : 1 - Math.min(100, Math.max(0, backdrop.opacity)) / 100
+    void sampleWebBackdropImageTopRgb(backdrop.url).then((rgb) => {
+      if (alive && rgb !== null) {
+        setWebRouteSurfaceChromeOverride(blendRgbWithBackdropMask(rgb, isDark, maskAlpha))
+      }
+    })
+    return () => {
+      alive = false
+      setWebRouteSurfaceChromeOverride(null)
+    }
+  }, [backdrop, tokens.color.bg, tokens.scheme])
   const backdropElement = <ChatBackdrop resolved={backdrop} dark={tokens.scheme === 'dark'} />
   const headerWithBranchElement = (
     <>

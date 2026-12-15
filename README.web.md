@@ -55,3 +55,5 @@ pnpm run preview:web
 - **500MB+ 会话库 / 100MB+ 单会话流式备份与 100x 历史导入提速（PR #397、#399、#409–#411、`b7a7faf1`）**：`OpfsDurableFilePort` 新增 `openReader` 顺序流式切片读取器，`legacyBackupImportWeb` 升级 `1GiB` `Blob.slice` `readRange` 零拷贝区间读取；同步流式备份加密/解包、备份完整携带每会话系统提示词、O(N) 历史导出断链自愈及 `WaSqliteDriver` 前台写入优先级抢占。
 - **全链路低延迟 Gzip 上行、CAS 409 自愈与 5.5h 增量续接（PR #398、#400–#407）**：Web 端默认激活同源 `builtinResponsesProxy`，同步无 Worker `fflate` 上行 Gzip、分区持久化 CAS 索引、预上传与发送统一 `casUploadBase`、`409 cas_miss` 自动恢复、服务端停止通知及 5.5 小时 Continuation 会话持久化。
 - **默认 Liquid Glass 主题、沉浸全屏壁纸与交互细节打磨（PR #387、#390–#396、#404、#414）**：默认 UI 主题切换为 Liquid Glass，修复全屏聊天背景顶底色带与 `ControlledHtml` 闪烁、多列渲染面板对齐、点击外部收起附件面板、`ModelFeedbackSheet` 直连诊断上传、额度耗尽错误精准归一化，以及 `ChatSettingsSheet` 窗口内并行解模糊丝滑关闭。
+
+- **移动端全屏沉浸零顶栏色带（iOS 灵动岛 / 主屏幕 Web App / Safari 适配）**：`scripts/build-web.mjs` 在 Expo SPA 导出后确定性注入 `viewport-fit=cover`、`apple-mobile-web-app-status-bar-style="black-translucent"` 与 `--jl-safe-*` 安全区 CSS 变量，移除 `manifest.json` 与 `+html.tsx` 的 `#0F162F` 启动深蓝顶栏色，并由 `webViewportPort.ts` 按当前明暗主题与聊天背景（含大理石/自定义背景图顶边采样及预设渐变遮罩混色）实时同步 `<meta name="theme-color">` 与 `html/body` 底色。

@@ -30,7 +30,15 @@ import { pickWebLegacyBackupFiles } from '../../apps/mobile/src/shell/adapters/l
 import { createWebCryptoPort, encryptArchive } from '../../packages/infrastructure/src/archive/index.ts'
 import { formatSessionExportContent, unwrapArchiveBytesIfEncrypted } from '../../apps/mobile/src/presentation/chat/webSessionExportAdapter.ts'
 import { consumePendingWebPayOrder, rememberPendingWebPayOrder } from '../../apps/mobile/src/infrastructure/platform/webPayReturnPort.ts'
-import { shouldPreventWebPageTouchMove } from '../../apps/mobile/src/infrastructure/platform/webViewportPort.ts'
+import {
+  blendRgbWithBackdropMask,
+  ensureWebMobileDocumentHead,
+  resolveSyncBackdropTopColor,
+  setWebRouteSurfaceChromeOverride,
+  setWebThemeBaseChrome,
+  shouldPreventWebPageTouchMove,
+} from '../../apps/mobile/src/infrastructure/platform/webViewportPort.ts'
+import { injectMobileWebHeadIntoHtml } from '../../scripts/build-web.mjs'
 import { isTransientSqliteAssembleError } from '../../apps/mobile/src/bootstrap/transientAssembleRetry.ts'
 import { deliverArchiveZipStream } from '../../apps/mobile/src/presentation/chat/chatArchiveDeliveryAdapter.ts'
 import { getVisibleMessages } from '../../src/services/chat/pureMessages.ts'
@@ -1260,4 +1268,111 @@ test('iOS Safari / WebKit 专项回归：主线程无 FileSystemFileHandle.creat
     URL.createObjectURL = prevCreateUrl
     URL.revokeObjectURL = prevRevokeUrl
   }
+})
+
+test('iPhone 顶部深蓝截断条（#0F162F）专项回归：SPA 构建头部注入、manifest/+html 零深蓝残留与运行时顶边表面色实时同步', () => {
+  // 1. 静态核验 manifest.json 与 +html.tsx 已彻底移除 #0F162F 顶栏色
+  const manifestJson = readFileSync(new URL('../../apps/mobile/public/manifest.json', import.meta.url), 'utf8')
+  const htmlShell = readFileSync(new URL('../../apps/mobile/app/+html.tsx', import.meta.url), 'utf8')
+  assert.doesNotMatch(manifestJson, /0f162f/i, 'manifest.json 严禁残留 #0F162F 导致 iOS 顶部出现深海蓝状态栏条')
+  assert.doesNotMatch(htmlShell, /0f162f/i, '+html.tsx 严禁残留 #0F162F 顶栏色')
+  assert.match(htmlShell, /viewport-fit=cover/)
+  assert.match(htmlShell, /name="apple-mobile-web-app-status-bar-style"\s+content="black-translucent"/)
+
+  // 2. 验证 scripts/build-web.mjs 对 Expo SPA 默认导出的 index.html 能确定性注入沉浸式头部并清除 #0F162F
+  const rawExpoSpaHtml = `<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta httpEquiv="X-UA-Compatible" content="IE=edge" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no" />
+    <meta name="theme-color" content="#0F162F" />
+    <title>鲸落</title>
+  </head>
+  <body><div id="root"></div></body>
+</html>`
+  const normalizedHtml = injectMobileWebHeadIntoHtml(rawExpoSpaHtml, '鲸落')
+  assert.doesNotMatch(normalizedHtml, /0f162f/i, '构建后 index.html 必须彻底清除 #0F162F')
+  assert.match(normalizedHtml, /viewport-fit=cover/, '构建后 index.html 必须注入 viewport-fit=cover')
+  assert.match(normalizedHtml, /name="apple-mobile-web-app-status-bar-style" content="black-translucent"/)
+  assert.match(normalizedHtml, /--jl-safe-top:\s*env\(safe-area-inset-top,\s*0px\)/)
+
+  // 3. 验证运行时 DOM 自愈与明暗主题 / 聊天背景顶边表面色实时同步（消除系统深色 + 应用浅色下的顶栏断层）
+  const createFakeHeadDoc = () => {
+    const headChildren = []
+    const makeEl = (tag, attrs = {}) => {
+      const attrMap = new Map(Object.entries(attrs))
+      const el = {
+        tagName: tag.toUpperCase(),
+        id: attrs.id ?? '',
+        textContent: '',
+        getAttribute: (k) => (attrMap.has(k) ? attrMap.get(k) : null),
+        setAttribute: (k, v) => {
+          attrMap.set(k, String(v))
+          if (k === 'id') el.id = String(v)
+        },
+        removeAttribute: (k) => { attrMap.delete(k) },
+        remove: () => {
+          const idx = headChildren.indexOf(el)
+          if (idx >= 0) headChildren.splice(idx, 1)
+        },
+      }
+      return el
+    }
+
+    // 初始模拟旧版残留：无 viewport-fit=cover + 两条带 media 的 theme-color（含 #0F162F）
+    headChildren.push(makeEl('meta', { name: 'viewport', content: 'width=device-width, initial-scale=1' }))
+    headChildren.push(makeEl('meta', { name: 'theme-color', media: '(prefers-color-scheme: light)', content: '#FFFFFF' }))
+    headChildren.push(makeEl('meta', { name: 'theme-color', media: '(prefers-color-scheme: dark)', content: '#0F162F' }))
+
+    const matchSelector = (sel) =>
+      headChildren.filter((c) => {
+        const m = /^meta\[name="([^"]+)"\]$/.exec(sel)
+        return m ? c.tagName === 'META' && c.getAttribute('name') === m[1] : false
+      })
+
+    return {
+      headChildren,
+      doc: {
+        documentElement: { style: {}, textContent: '' },
+        body: { style: {} },
+        getElementById: (id) => headChildren.find((c) => c.id === id) ?? null,
+        createElement: (tag) => makeEl(tag),
+        head: {
+          appendChild: (el) => { headChildren.push(el) },
+          querySelector: (sel) => matchSelector(sel)[0] ?? null,
+          querySelectorAll: (sel) => matchSelector(sel),
+        },
+      },
+    }
+  }
+
+  const { doc } = createFakeHeadDoc()
+  ensureWebMobileDocumentHead(doc)
+  assert.match(doc.head.querySelector('meta[name="viewport"]').getAttribute('content'), /viewport-fit=cover/)
+  assert.equal(
+    doc.head.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]').getAttribute('content'),
+    'black-translucent',
+  )
+  assert.ok(doc.getElementById('jingluo-mobile-web-foundation'), '缺失安全区样式时必须在运行期自动补齐')
+
+  // 当系统处于深色模式但鲸落应用处于浅色模式时，theme-color 必须收敛为唯一无 media 的当前激活浅色表面色
+  setWebThemeBaseChrome({ scheme: 'light', bgColor: '#ffffff' }, doc)
+  const themeMetas = doc.head.querySelectorAll('meta[name="theme-color"]')
+  assert.equal(themeMetas.length, 1, '应合并为单条受应用主题实时控制的 theme-color meta')
+  assert.equal(themeMetas[0].getAttribute('media'), null, '不得保留 prefers-color-scheme media 导致被系统深色劫持')
+  assert.equal(themeMetas[0].getAttribute('content'), '#ffffff')
+  assert.equal(doc.documentElement.style.backgroundColor, '#ffffff')
+  assert.equal(doc.body.style.backgroundColor, '#ffffff')
+  assert.equal(doc.documentElement.style.colorScheme, 'light')
+
+  // 聊天路由开启预设背景或大理石背景图时，顶栏色精确同步为遮罩混色后的顶边表面色；离开路由或重置背景后恢复基色
+  const mountainTop = resolveSyncBackdropTopColor({ kind: 'preset', style: 'mountain', opacity: 20 }, false, '#ffffff')
+  assert.equal(mountainTop, blendRgbWithBackdropMask([0xdc, 0xe8, 0xf4], false, 0.8))
+  setWebRouteSurfaceChromeOverride(mountainTop, doc)
+  assert.equal(doc.head.querySelector('meta[name="theme-color"]').getAttribute('content'), mountainTop)
+  assert.equal(doc.body.style.backgroundColor, mountainTop)
+
+  setWebRouteSurfaceChromeOverride(null, doc)
+  assert.equal(doc.head.querySelector('meta[name="theme-color"]').getAttribute('content'), '#ffffff')
 })

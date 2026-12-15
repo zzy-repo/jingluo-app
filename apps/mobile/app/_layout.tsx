@@ -33,7 +33,7 @@ import { sha256Hex } from '@jingluo/infrastructure/crypto/sha256'
 import { applySqliteSchema } from '@jingluo/infrastructure/storage/sqlite/dbSchema'
 import { createIdbByteStore } from '@jingluo/infrastructure/filesystem/idb'
 import { installWebPayReturnObserver, rememberPendingWebPayOrder } from '../src/infrastructure/platform/webPayReturnPort.js'
-import { installWebMobileViewportEngine } from '../src/infrastructure/platform/webViewportPort.js'
+import { installWebMobileViewportEngine, setWebThemeBaseChrome } from '../src/infrastructure/platform/webViewportPort.js'
 import { createWebPdfAttachmentHost } from '../src/shell/adapters/webPdfAttachmentHost.js'
 import { createProductionWebStoragePorts } from '../src/shell/adapters/webStoragePorts.js'
 import { createWebSecureStore } from '../../../src/services/platform/secureStoreWeb.js'
@@ -1370,6 +1370,11 @@ const Shell = (): ReactNode => null
 
 const ThemeRootSurface = ({ children }: { readonly children: ReactNode }): ReactNode => {
   const tokens = useTokens()
+  useEffect(() => {
+    if (resolveHostKind() === 'web') {
+      setWebThemeBaseChrome({ scheme: tokens.scheme, bgColor: tokens.color.bg })
+    }
+  }, [tokens.color.bg, tokens.scheme])
   return (
     <GestureHandlerRootView style={[styles.flex, { backgroundColor: tokens.color.bg }]}>
       <View collapsable={false} style={styles.flex}>{children}</View>
@@ -1392,6 +1397,11 @@ const formatMb = (bytes: number): string => Math.max(1, Math.ceil(bytes / 104857
 const LoadingScreen = ({ snapshot, reducedMotion }: { readonly snapshot: typeof initialStartupProgress; readonly reducedMotion: boolean }): ReactNode => {
   const tokens = useTokens()
   const isDark = tokens.scheme === 'dark'
+  useEffect(() => {
+    if (resolveHostKind() === 'web') {
+      setWebThemeBaseChrome({ scheme: tokens.scheme, bgColor: tokens.color.bg })
+    }
+  }, [tokens.color.bg, tokens.scheme])
   const [prompt, setPrompt] = useState<BootInteractivePrompt | null>(() => activeBootPrompt)
   useEffect(() => {
     setPrompt(activeBootPrompt)

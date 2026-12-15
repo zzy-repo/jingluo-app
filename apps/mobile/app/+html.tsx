@@ -17,11 +17,18 @@ html, body {
   padding: 0;
   width: 100%;
   height: 100%;
+  background-color: #FFFFFF;
   overflow: hidden;
   overscroll-behavior: none;
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
   -webkit-tap-highlight-color: transparent;
+}
+
+@media (prefers-color-scheme: dark) {
+  html, body {
+    background-color: #151517;
+  }
 }
 
 #root {
@@ -78,7 +85,7 @@ export default function HtmlRoot({ children }: { readonly children: ReactNode })
           content="width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=5, viewport-fit=cover"
         />
         <meta name="theme-color" media="(prefers-color-scheme: light)" content="#FFFFFF" />
-        <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0F162F" />
+        <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#151517" />
         <meta name="mobile-web-app-capable" content="yes" />
         <meta name="apple-mobile-web-app-capable" content="yes" />
         <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -86,7 +93,7 @@ export default function HtmlRoot({ children }: { readonly children: ReactNode })
         <meta name="format-detection" content="telephone=no" />
         <link rel="manifest" href={WEB_MANIFEST_PUBLIC_URL} />
         <ScrollViewStyleReset />
-        <style dangerouslySetInnerHTML={{ __html: MOBILE_WEB_FOUNDATION_CSS }} />
+        <style id="jingluo-mobile-web-foundation" dangerouslySetInnerHTML={{ __html: MOBILE_WEB_FOUNDATION_CSS }} />
       </head>
       <body>{children}</body>
     </html>
