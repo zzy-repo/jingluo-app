@@ -41,6 +41,15 @@ import {
 import { injectMobileWebHeadIntoHtml } from '../../scripts/build-web.mjs'
 import { isTransientSqliteAssembleError } from '../../apps/mobile/src/bootstrap/transientAssembleRetry.ts'
 import { deliverArchiveZipStream } from '../../apps/mobile/src/presentation/chat/chatArchiveDeliveryAdapter.ts'
+import {
+  createWebDraftThumbnailUrl,
+  normalizeWebFileInputAccept,
+  pickWebFilesWithDomInput,
+  renderWebDirectFileInputOverlay,
+  revokeWebDraftThumbnailUrl,
+  webFileToPickedDocument,
+} from '../../apps/mobile/src/presentation/chat/chatPlatformAdapter.ts'
+import { PickedImageError, readPickedResponsesImage } from '../../apps/mobile/src/shell/adapters/responsesImagePicker.ts'
 import { getVisibleMessages } from '../../src/services/chat/pureMessages.ts'
 import { errorSubStageOf, runBootStage } from '../../apps/mobile/src/shell/startupStageError.ts'
 import { fetchZipBytesBounded } from '../../apps/mobile/src/presentation/settings/dataManagementAdapter.ts'
@@ -1375,4 +1384,224 @@ test('iPhone 顶部深蓝截断条（#0F162F）专项回归：SPA 构建头部�
 
   setWebRouteSurfaceChromeOverride(null, doc)
   assert.equal(doc.head.querySelector('meta[name="theme-color"]').getAttribute('content'), '#ffffff')
+})
+
+test('iPhone 相册与文件不可用专项回归：原生透明 <input type="file"> 触控直达层、取消回焦防死锁、缩略图独立生命周期、Safari HEIC 转码与 Metro PDF 静态字面量分包', async () => {
+  // 1. 验证 normalizeWebFileInputAccept 剔除 iOS Safari 有缺陷的 */* 通配符，保留 image/* 与具体扩展名
+  assert.equal(normalizeWebFileInputAccept('*/*'), undefined)
+  assert.equal(normalizeWebFileInputAccept(['*/*']), undefined)
+  assert.equal(normalizeWebFileInputAccept('image/*'), 'image/*')
+  assert.equal(normalizeWebFileInputAccept(['.zip', 'application/zip']), '.zip,application/zip')
+
+  // 2. 验证 renderWebDirectFileInputOverlay 在 Web 端生成真实透明 <input type="file" multiple> 兄弟覆盖层
+  const pickedBatches = []
+  const libraryOverlay = renderWebDirectFileInputOverlay({
+    enabled: true,
+    filter: 'image/*',
+    label: '相册',
+    onFiles: (files, filter) => pickedBatches.push({ files, filter }),
+  })
+  assert.ok(libraryOverlay && typeof libraryOverlay === 'object', '相册按钮在 Web 端必须渲染真实 input 覆盖层')
+  assert.equal(libraryOverlay.type, 'input')
+  assert.equal(libraryOverlay.props.type, 'file')
+  assert.equal(libraryOverlay.props.multiple, true)
+  assert.equal(libraryOverlay.props.accept, 'image/*')
+  assert.equal(libraryOverlay.props.style.opacity, 0)
+  assert.equal(libraryOverlay.props.style.position, 'absolute')
+
+  const fileOverlay = renderWebDirectFileInputOverlay({
+    enabled: true,
+    filter: '*/*',
+    label: '文件',
+    onFiles: (files, filter) => pickedBatches.push({ files, filter }),
+  })
+  assert.equal(fileOverlay.type, 'input')
+  assert.equal(fileOverlay.props.multiple, true)
+  assert.equal('accept' in fileOverlay.props, false, '文件入口不得携带 accept="*/*" 以免过滤 iOS 文档')
+
+  const disabledOverlay = renderWebDirectFileInputOverlay({
+    enabled: false,
+    filter: 'image/*',
+    label: '相册',
+    onFiles: () => {},
+  })
+  assert.equal(disabledOverlay, null, '模型不支持图片时禁用透明 input，保留点击弹窗提示')
+
+  const fakeImgFile = Object.assign(new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: 'image/png' }), {
+    name: 'iphone-photo.png',
+  })
+  const fakeTarget = { files: [fakeImgFile], value: 'C:\\fakepath\\iphone-photo.png' }
+  libraryOverlay.props.onChange({ currentTarget: fakeTarget })
+  assert.equal(fakeTarget.value, '', '选完后必须立即清空 input.value 以支持重复选同一张图')
+  assert.equal(pickedBatches.length, 1)
+  assert.equal(pickedBatches[0].filter, 'image/*')
+  assert.equal(pickedBatches[0].files[0].name, 'iphone-photo.png')
+
+  // 3. 验证编程式 pickWebFilesWithDomInput：严禁 display:none、直接调用 input.click()，且在 iOS 取消不派发 cancel 事件时通过 window focus 自动释放防死锁
+  const makeFakeDom = (mode) => {
+    const appended = []
+    const winListeners = new Map()
+    let clickedCount = 0
+    const win = {
+      addEventListener: (ev, fn) => { winListeners.set(ev, fn) },
+      removeEventListener: (ev) => { winListeners.delete(ev) },
+    }
+    const doc = {
+      body: {
+        appendChild: (el) => { appended.push(el) },
+      },
+      createElement: (tag) => {
+        const listeners = new Map()
+        const attrs = new Map()
+        const el = {
+          tagName: tag.toUpperCase(),
+          type: '',
+          multiple: false,
+          tabIndex: 0,
+          files: null,
+          style: {},
+          setAttribute: (k, v) => { attrs.set(k, v) },
+          getAttribute: (k) => attrs.get(k) ?? null,
+          addEventListener: (ev, fn) => { listeners.set(ev, fn) },
+          removeEventListener: (ev) => { listeners.delete(ev) },
+          remove: () => {
+            const idx = appended.indexOf(el)
+            if (idx >= 0) appended.splice(idx, 1)
+          },
+          click: () => {
+            clickedCount += 1
+            if (mode === 'pick') {
+              el.files = [fakeImgFile]
+              queueMicrotask(() => listeners.get('change')?.())
+            } else if (mode === 'ios-silent-cancel') {
+              // 模拟 iOS Safari 关闭选图面板时仅触发 window focus、不触发 input cancel
+              queueMicrotask(() => winListeners.get('focus')?.())
+            }
+          },
+        }
+        return el
+      },
+    }
+    return { doc, win, appended, getClickedCount: () => clickedCount }
+  }
+
+  const pickDom = makeFakeDom('pick')
+  let capturedStyle = null
+  const origAppend = pickDom.doc.body.appendChild
+  pickDom.doc.body.appendChild = (el) => {
+    capturedStyle = { ...el.style, accept: el.getAttribute('accept') }
+    origAppend(el)
+  }
+  const selectedFiles = await pickWebFilesWithDomInput({
+    accept: '*/*',
+    multiple: true,
+    doc: pickDom.doc,
+    win: pickDom.win,
+    focusCancelDelayMs: 15,
+  })
+  assert.equal(pickDom.getClickedCount(), 1, '必须直接调用原生 input.click() 而非合成非受信任 MouseEvent')
+  assert.notEqual(capturedStyle.display, 'none', '严禁设置 display: none 导致 iOS WebKit 忽略点击')
+  assert.equal(capturedStyle.position, 'fixed')
+  assert.equal(capturedStyle.accept, null)
+  assert.equal(selectedFiles?.length, 1)
+  assert.equal(pickDom.appended.length, 0, '选完后必须清理临时 input 节点')
+
+  const cancelDom = makeFakeDom('ios-silent-cancel')
+  const canceledResult = await pickWebFilesWithDomInput({
+    accept: 'image/*',
+    multiple: true,
+    doc: cancelDom.doc,
+    win: cancelDom.win,
+    focusCancelDelayMs: 15,
+  })
+  assert.equal(canceledResult, null, 'iOS 静默取消回焦后必须正常 resolve(null)，绝不永久挂起锁死后续点击')
+  assert.equal(cancelDom.appended.length, 0)
+
+  // 4. 验证图片缩略图独立 blob: URL 生命周期：readPickedResponsesImage 回收 picked.uri 后草稿缩略图依然有效
+  const pngBytes = Uint8Array.from(
+    Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aV9kAAAAASUVORK5CYII=',
+      'base64',
+    ),
+  )
+  const liveBlobs = new Set()
+  const prevCreate = URL.createObjectURL
+  const prevRevoke = URL.revokeObjectURL
+  let blobSeq = 0
+  URL.createObjectURL = () => {
+    const u = `blob:https://chat.nekoai.com.cn/att-${++blobSeq}`
+    liveBlobs.add(u)
+    return u
+  }
+  URL.revokeObjectURL = (u) => {
+    liveBlobs.delete(u)
+  }
+  try {
+    const pngFile = Object.assign(new Blob([pngBytes], { type: 'image/png' }), { name: 'thumb.png' })
+    const pickedDoc = webFileToPickedDocument(pngFile)
+    const draftThumb = createWebDraftThumbnailUrl(pickedDoc)
+    assert.equal(draftThumb.owned, true)
+    assert.notEqual(draftThumb.url, pickedDoc.uri, '草稿缩略图必须持有独立于解析器的 blob URL')
+
+    const parsedImg = await readPickedResponsesImage(pickedDoc, true)
+    assert.equal(parsedImg.mimeType, 'image/png')
+    assert.equal(liveBlobs.has(pickedDoc.uri), false, '解析器完成后已回收临时 picked.uri')
+    assert.equal(liveBlobs.has(draftThumb.url), true, '草稿缩略图 blob URL 在发送/移除前必须保持存活')
+
+    revokeWebDraftThumbnailUrl(draftThumb.url)
+    assert.equal(liveBlobs.has(draftThumb.url), false, '移除或发送草稿后缩略图 blob URL 正常回收零泄漏')
+  } finally {
+    URL.createObjectURL = prevCreate
+    URL.revokeObjectURL = prevRevoke
+  }
+
+  // 5. 验证从 iOS「文件」选入 .HEIC 照片时，在支持 Web 解码（如 Safari）下自动转码为 JPEG，不支持时仍报 heif
+  const heicHeader = new Uint8Array([
+    0x00, 0x00, 0x00, 0x18,
+    0x66, 0x74, 0x79, 0x70, // ftyp
+    0x68, 0x65, 0x69, 0x63, // heic
+    0x00, 0x00, 0x00, 0x00,
+    0x6d, 0x69, 0x66, 0x31,
+    0x68, 0x65, 0x69, 0x63,
+  ])
+  const fakeJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9])
+  const transcodedHeic = await readPickedResponsesImage(
+    {
+      name: 'IMG_8899.HEIC',
+      uri: '',
+      size: heicHeader.byteLength,
+      mimeType: 'image/heic',
+      file: new Blob([heicHeader], { type: 'image/heic' }),
+    },
+    true,
+    {
+      compressWeb: async () => ({ bytes: fakeJpeg, mimeType: 'image/jpeg' }),
+    },
+  )
+  assert.equal(transcodedHeic.mimeType, 'image/jpeg')
+  assert.deepEqual(transcodedHeic.bytes, fakeJpeg)
+
+  await assert.rejects(
+    () =>
+      readPickedResponsesImage(
+        {
+          name: 'IMG_8899.HEIC',
+          uri: '',
+          size: heicHeader.byteLength,
+          mimeType: 'image/heic',
+          file: new Blob([heicHeader], { type: 'image/heic' }),
+        },
+        true,
+      ),
+    (err) => err instanceof PickedImageError && err.reason === 'heif',
+  )
+
+  // 6. 静态核验 webPdfAttachmentHost.ts 使用静态字符串字面量 import('pdfjs-dist') 与 disableWorker: true
+  const webPdfHostSrc = readFileSync(
+    new URL('../../apps/mobile/src/shell/adapters/webPdfAttachmentHost.ts', import.meta.url),
+    'utf8',
+  )
+  assert.match(webPdfHostSrc, /import\('pdfjs-dist'\)/, '必须使用字面量 import 以便 Metro 静态分析并产出 pdfjs 异步 chunk')
+  assert.doesNotMatch(webPdfHostSrc, /import\(specifier\)/)
+  assert.match(webPdfHostSrc, /disableWorker:\s*true/, 'pdfjs-dist 2.16 无独立 workerSrc 时必须开启 disableWorker: true')
 })

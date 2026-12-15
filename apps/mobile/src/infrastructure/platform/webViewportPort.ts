@@ -361,6 +361,7 @@ export const shouldPreventWebPageTouchMove = (event: TouchEvent, body: Element |
   if (event.touches.length !== 1) return false
   const target = event.target
   if (!target || typeof Element !== 'function' || !(target instanceof Element)) return false
+  if (target.tagName === 'INPUT' || target.tagName === 'LABEL') return false
   if (!body || !body.contains(target)) return false
   if (findWebScrollableAncestor(target, body) !== null) {
     return false

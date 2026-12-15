@@ -42,7 +42,7 @@ import { LegacyRecoveryBanner } from '../src/presentation/chat/LegacyRecoveryBan
 import { createChatDrawerPorts, type ComposerModelCatalog } from '../src/presentation/chat/chatDrawerPorts.js'
 import { getCachedSessionSummary } from '../src/presentation/chat/chatSessionCache.js'
 import { realSessionId } from '../src/presentation/chat/chatDrawerViewModel.js'
-import { subscribeToDrawerHardwareBack } from '../src/presentation/chat/chatPlatformAdapter.js'
+import { subscribeToDrawerHardwareBack, webFileToPickedDocument } from '../src/presentation/chat/chatPlatformAdapter.js'
 import type { ChatScreenActions } from '../src/presentation/chat/chatScreenCore.js'
 import { useWorkbenchI18n } from '../src/presentation/chat/chatScreenLabels.js'
 import {
@@ -485,9 +485,25 @@ export default function ChatWorkbenchRoute(): ReactNode {
           setUnsupportedImageModalOpen(true)
           return
         }
+        if (Platform.OS === 'web') setAttachmentPanelOpen(false)
         activeAttachmentTray?.pickerRef?.current?.('image/*')
       },
-      onPickFile: () => { activeAttachmentTray?.pickerRef?.current?.() },
+      onPickFile: () => {
+        if (Platform.OS === 'web') setAttachmentPanelOpen(false)
+        activeAttachmentTray?.pickerRef?.current?.()
+      },
+      onWebDirectFilesPicked: (files, filter) => {
+        if (filter === 'image/*' && modelImageKnownUnsupported) {
+          setAttachmentPanelOpen(false)
+          setUnsupportedImageModalOpen(true)
+          return
+        }
+        if (files.length === 0) return
+        setAttachmentPanelOpen(false)
+        const pickedDocs = files.map((file) => webFileToPickedDocument(file))
+        activeAttachmentTray?.ingestRef?.current?.(pickedDocs, filter)
+      },
+      disableWebDirectLibraryInput: modelImageKnownUnsupported,
       busy: false,
       notice: null,
     }),

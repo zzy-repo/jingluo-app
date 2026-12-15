@@ -57,3 +57,5 @@ pnpm run preview:web
 - **默认 Liquid Glass 主题、沉浸全屏壁纸与交互细节打磨（PR #387、#390–#396、#404、#414）**：默认 UI 主题切换为 Liquid Glass，修复全屏聊天背景顶底色带与 `ControlledHtml` 闪烁、多列渲染面板对齐、点击外部收起附件面板、`ModelFeedbackSheet` 直连诊断上传、额度耗尽错误精准归一化，以及 `ChatSettingsSheet` 窗口内并行解模糊丝滑关闭。
 
 - **移动端全屏沉浸零顶栏色带（iOS 灵动岛 / 主屏幕 Web App / Safari 适配）**：`scripts/build-web.mjs` 在 Expo SPA 导出后确定性注入 `viewport-fit=cover`、`apple-mobile-web-app-status-bar-style="black-translucent"` 与 `--jl-safe-*` 安全区 CSS 变量，移除 `manifest.json` 与 `+html.tsx` 的 `#0F162F` 启动深蓝顶栏色，并由 `webViewportPort.ts` 按当前明暗主题与聊天背景（含大理石/自定义背景图顶边采样及预设渐变遮罩混色）实时同步 `<meta name="theme-color">` 与 `html/body` 底色。
+
+- **移动端相册与文件零拦截多选直达（iOS Safari / 主屏幕 Web App / 微信 WebView）**：`AttachmentPanel.tsx` 与 `chatPlatformAdapter.ts` 在 Web 端为「相册」与「文件」铺设透明 `<input type="file" multiple>` 兄弟覆盖层（绕过 `expo-document-picker` Web 端的 `display: none` + 非受信任 `new MouseEvent('click')` 拦截及 `Pressable` `touchend.preventDefault()`），同时为编程式文件选择补齐 `window` 回焦取消防死锁、为草稿图片缩略图维护独立 `blob:` URL 生命周期、支持 Safari 原生解码转换 iOS「文件」选入的 `.HEIC` 照片，并使 `webPdfAttachmentHost.ts` 采用字面量 `import('pdfjs-dist')` + `disableWorker: true` 确保 Metro 正常打包 PDF 解析异步分包。

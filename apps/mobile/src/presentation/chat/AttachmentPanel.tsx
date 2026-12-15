@@ -7,6 +7,7 @@ import { AppText, CHAT_TOOL_IDS, liquidGlassRimStyle, useGlassControlSheen, useT
 import { IconDocumentOutline16 } from '@jingluo/ui-native/icons'
 import { useAttachmentPanelKeepOpenProps } from './attachmentPanelOutsideDismiss.js'
 import { useTranslate } from './chatI18n.js'
+import { renderWebDirectFileInputOverlay, type DocumentPickFilter } from './chatPlatformAdapter.js'
 
 export interface AttachmentPanelProps {
   readonly visible: boolean
@@ -22,6 +23,12 @@ export interface AttachmentPanelProps {
   readonly notice?: string | null
 
   readonly suppressBottomInset?: boolean
+
+  /** Web 端真实透明 `<input type="file" multiple>` 直达回调，绕过 iOS WebKit 对 `Pressable` `touchend` 异步弹窗的拦截 */
+  readonly onWebDirectFilesPicked?: ((files: readonly File[], filter: DocumentPickFilter) => void) | undefined
+
+  /** 当已知当前模型不支持图片输入时禁用「相册」透明 input，保留点击弹出“当前模型不支持图片”提示框 */
+  readonly disableWebDirectLibraryInput?: boolean | undefined
 }
 
 const MIN_TOUCH_TARGET_DP = 48
@@ -66,49 +73,53 @@ function PanelEntry(props: {
   readonly icon: (color: string) => ReactNode
   readonly disabled: boolean
   readonly onPress: () => void
+  readonly webOverlay?: ReactNode
 }): ReactNode {
   const tokens = useTokens()
   const isLiquidGlass = useUiTheme() === 'liquid-glass'
   const isDark = tokens.scheme === 'dark'
   const entrySheen = useGlassControlSheen(isDark, 'clear')
   return (
-    <Pressable
-      testID={props.testID}
-      accessibilityRole="button"
-      accessibilityLabel={props.label}
-      accessibilityState={{ disabled: props.disabled }}
-      // busy 期间真的 `disabled`（不只是看起来暗）：系统选择器连开两次会各拿一份结果回来
-      disabled={props.disabled}
-      onPress={props.onPress}
-      style={({ pressed }) => [
-        styles.entry,
-        {
-          gap: tokens.space.xs,
-          paddingVertical: tokens.space.sm,
-          borderRadius: isLiquidGlass ? 16 : tokens.radius.item,
-          minHeight: Math.max(tokens.control.minTouchTarget, MIN_TOUCH_TARGET_DP),
-          ...(isLiquidGlass
-            ? {
-                overflow: 'hidden' as const,
-                backgroundColor: pressed && !props.disabled
-                  ? (isDark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(0, 0, 0, 0.082)')
-                  : (isDark ? 'rgba(255, 255, 255, 0.068)' : 'rgba(0, 0, 0, 0.042)'),
-                ...liquidGlassRimStyle(isDark, 'control'),
-              }
-            : {
-                backgroundColor: pressed && !props.disabled ? tokens.color.interactiveHover : 'transparent',
-              }),
-          opacity: props.disabled ? MUTED_OPACITY : 1,
-        },
-      ]}
-    >
-      {isLiquidGlass ? entrySheen : null}
-      {props.icon(props.disabled ? tokens.color.textMuted : tokens.color.text)}
-      {/* 一行截断：大字号档入口会变矮，文字换行会把两颗按钮挤成不同高度 */}
-      <AppText variant="caption" tone={props.disabled ? 'muted' : 'secondary'} numberOfLines={1}>
-        {props.label}
-      </AppText>
-    </Pressable>
+    <View style={styles.entryWrap}>
+      <Pressable
+        testID={props.testID}
+        accessibilityRole="button"
+        accessibilityLabel={props.label}
+        accessibilityState={{ disabled: props.disabled }}
+        // busy 期间真的 `disabled`（不只是看起来暗）：系统选择器连开两次会各拿一份结果回来
+        disabled={props.disabled}
+        onPress={props.onPress}
+        style={({ pressed }) => [
+          styles.entry,
+          {
+            gap: tokens.space.xs,
+            paddingVertical: tokens.space.sm,
+            borderRadius: isLiquidGlass ? 16 : tokens.radius.item,
+            minHeight: Math.max(tokens.control.minTouchTarget, MIN_TOUCH_TARGET_DP),
+            ...(isLiquidGlass
+              ? {
+                  overflow: 'hidden' as const,
+                  backgroundColor: pressed && !props.disabled
+                    ? (isDark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(0, 0, 0, 0.082)')
+                    : (isDark ? 'rgba(255, 255, 255, 0.068)' : 'rgba(0, 0, 0, 0.042)'),
+                  ...liquidGlassRimStyle(isDark, 'control'),
+                }
+              : {
+                  backgroundColor: pressed && !props.disabled ? tokens.color.interactiveHover : 'transparent',
+                }),
+            opacity: props.disabled ? MUTED_OPACITY : 1,
+          },
+        ]}
+      >
+        {isLiquidGlass ? entrySheen : null}
+        {props.icon(props.disabled ? tokens.color.textMuted : tokens.color.text)}
+        {/* 一行截断：大字号档入口会变矮，文字换行会把两颗按钮挤成不同高度 */}
+        <AppText variant="caption" tone={props.disabled ? 'muted' : 'secondary'} numberOfLines={1}>
+          {props.label}
+        </AppText>
+      </Pressable>
+      {props.webOverlay}
+    </View>
   )
 }
 
@@ -126,6 +137,10 @@ export function AttachmentPanel(props: AttachmentPanelProps): ReactNode {
   const busy = props.busy === true
   const notice = props.notice ?? null
   const bottomSafeInset = props.suppressBottomInset === true ? 0 : insets.bottom
+  const libraryLabel = t('chat.attachment.panel.library')
+  const fileLabel = t('chat.attachment.panel.file')
+  const directCallback = props.onWebDirectFilesPicked
+
   return (
     <View
       ref={keepOpenProps.ref}
@@ -151,18 +166,38 @@ export function AttachmentPanel(props: AttachmentPanelProps): ReactNode {
         {props.onPickFromLibrary === undefined ? null : (
           <PanelEntry
             testID={CHAT_TOOL_IDS.attachmentPanelLibrary}
-            label={t('chat.attachment.panel.library')}
+            label={libraryLabel}
             icon={(color) => <IconImageOutline16 size={20} color={color} />}
             disabled={busy}
             onPress={props.onPickFromLibrary}
+            webOverlay={
+              directCallback === undefined
+                ? null
+                : renderWebDirectFileInputOverlay({
+                    enabled: !busy && props.disableWebDirectLibraryInput !== true,
+                    filter: 'image/*',
+                    label: libraryLabel,
+                    onFiles: directCallback,
+                  })
+            }
           />
         )}
         <PanelEntry
           testID={CHAT_TOOL_IDS.attachmentPanelFile}
-          label={t('chat.attachment.panel.file')}
+          label={fileLabel}
           icon={(color) => <IconDocumentOutline16 size={20} color={color} />}
           disabled={busy}
           onPress={props.onPickFile}
+          webOverlay={
+            directCallback === undefined
+              ? null
+              : renderWebDirectFileInputOverlay({
+                  enabled: !busy,
+                  filter: '*/*',
+                  label: fileLabel,
+                  onFiles: directCallback,
+                })
+          }
         />
       </View>
     </View>
@@ -171,5 +206,6 @@ export function AttachmentPanel(props: AttachmentPanelProps): ReactNode {
 
 const styles = StyleSheet.create({
   entryRow: { flexDirection: 'row', alignItems: 'stretch', gap: 8 },
+  entryWrap: { flex: 1, position: 'relative' },
   entry: { flex: 1, flexDirection: 'column', alignItems: 'center', justifyContent: 'center' },
 })

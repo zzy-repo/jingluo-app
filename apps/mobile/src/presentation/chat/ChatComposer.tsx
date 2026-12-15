@@ -748,6 +748,8 @@ function LiquidGlassChatComposer(props: ChatComposerProps): ReactNode {
               busy={attachmentPanel.busy}
               notice={attachmentPanel.notice}
               suppressBottomInset={editingMode}
+              onWebDirectFilesPicked={attachmentPanel.onWebDirectFilesPicked}
+              disableWebDirectLibraryInput={attachmentPanel.disableWebDirectLibraryInput}
             />
           ) : null}
         </Reanimated.View>

@@ -48,6 +48,7 @@ export interface PdfJsModuleLike {
   readonly GlobalWorkerOptions?: { workerSrc?: string }
   getDocument(params: {
     readonly data: Uint8Array
+    readonly disableWorker?: boolean
     readonly disableFontFace?: boolean
     readonly isEvalSupported?: boolean
     readonly useSystemFonts?: boolean
@@ -149,8 +150,7 @@ export const pdfTextItemsToLines = (items: readonly unknown[] | undefined): stri
 
 const defaultLoadPdfJs = async (): Promise<PdfJsModuleLike | null> => {
   try {
-    const specifier = 'pdfjs-dist'
-    const mod = (await import(specifier)) as unknown as PdfJsModuleLike & { default?: PdfJsModuleLike }
+    const mod = (await import('pdfjs-dist')) as unknown as PdfJsModuleLike & { default?: PdfJsModuleLike }
     return typeof mod.getDocument === 'function' ? mod : (mod.default ?? null)
   } catch {
     return null
@@ -193,6 +193,7 @@ export const createWebPdfAttachmentHost = (
         copy.set(request.bytes)
         doc = await pdfjs.getDocument({
           data: copy,
+          disableWorker: true,
           disableFontFace: true,
           isEvalSupported: false,
           useSystemFonts: true,

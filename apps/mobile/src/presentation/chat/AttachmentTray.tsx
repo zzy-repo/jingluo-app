@@ -25,7 +25,14 @@ import {
 } from '@jingluo/ui-native'
 
 import type { DraftAttachment } from '@jingluo/core/assets'
-import { expoDocumentPickPort, type DocumentPickFilter, type DocumentPickPort, type PickedDocument } from './chatPlatformAdapter.js'
+import {
+  createWebDraftThumbnailUrl,
+  expoDocumentPickPort,
+  revokeWebDraftThumbnailUrl,
+  type DocumentPickFilter,
+  type DocumentPickPort,
+  type PickedDocument,
+} from './chatPlatformAdapter.js'
 import { isImagePickedFile } from './attachmentImagePipeline.js'
 import {
   attachmentView,
@@ -64,6 +71,9 @@ export interface AttachmentTrayProps {
   readonly pickDocument?: DocumentPickPort['pick']
 
   readonly pickerRef?: { current: ((filter?: DocumentPickFilter) => void) | null }
+
+  /** Web 透明 `<input type="file">` 选定文件后直接注入的同步入口，复用完全一致的草稿创建与顺序解析流水线 */
+  readonly ingestRef?: { current: ((pickedList: readonly PickedDocument[], filter?: DocumentPickFilter) => void) | null }
 
   readonly hideAttachButton?: boolean
 }
@@ -292,6 +302,8 @@ export function AttachmentTray(props: AttachmentTrayProps): ReactNode {
 
   const [sizes, setSizes] = useState<Readonly<Record<string, number>>>({})
   const [thumbnails, setThumbnails] = useState<Readonly<Record<string, string>>>({})
+  const ownedThumbnailUrlsRef = useRef<Map<string, string>>(new Map())
+
   function pruneByDraftIds<T>(current: Readonly<Record<string, T>>, ids: ReadonlySet<string>): Readonly<Record<string, T>> {
     const entries = Object.entries(current)
     const active = entries.filter(([id]) => ids.has(id))
@@ -300,11 +312,27 @@ export function AttachmentTray(props: AttachmentTrayProps): ReactNode {
 
   useEffect(() => {
     const ids = new Set(props.drafts.map((draft) => draft.attachmentId))
+    for (const [id, url] of [...ownedThumbnailUrlsRef.current.entries()]) {
+      if (!ids.has(id)) {
+        ownedThumbnailUrlsRef.current.delete(id)
+        revokeWebDraftThumbnailUrl(url)
+      }
+    }
     setThumbnails((current) => pruneByDraftIds(current, ids))
     setViews((current) => pruneByDraftIds(current, ids))
     setSizes((current) => pruneByDraftIds(current, ids))
     setRawTexts((current) => pruneByDraftIds(current, ids))
   }, [props.drafts])
+
+  useEffect(
+    () => () => {
+      for (const [, url] of ownedThumbnailUrlsRef.current) {
+        revokeWebDraftThumbnailUrl(url)
+      }
+      ownedThumbnailUrlsRef.current.clear()
+    },
+    [],
+  )
 
   const [rawTexts, setRawTexts] = useState<Readonly<Record<string, string>>>({})
 
@@ -323,6 +351,97 @@ export function AttachmentTray(props: AttachmentTrayProps): ReactNode {
 
   const setView = (attachmentId: string, next: AttachmentView): void => {
     setViews((current) => ({ ...current, [attachmentId]: next }))
+  }
+
+  const ingestPickedDocuments = async (
+    pickedList: readonly PickedDocument[] | null,
+    filter?: DocumentPickFilter,
+  ): Promise<void> => {
+    // Web 的 accept 是提示而非强校验；即使文件提供方忽略过滤，也不要把文档从相册入口塞进草稿。
+    const validPicked = (pickedList ?? []).filter(
+      (item): item is PickedDocument => item !== null && (filter !== 'image/*' || isImagePickedFile(item)),
+    )
+    if (validPicked.length === 0) {
+      return
+    }
+    const entries = validPicked.map((picked) => {
+      counter.current += 1
+      const attachmentId = `att-draft-${counter.current}`
+      const draft: DraftAttachment = {
+        attachmentId,
+        name: picked.name,
+        kind: isImagePickedFile(picked) ? 'image' : 'document',
+        readable: true,
+      }
+      return { picked, attachmentId, draft }
+    })
+    setSizes((current) => {
+      const next = { ...current }
+      for (const entry of entries) next[entry.attachmentId] = entry.picked.size
+      return next
+    })
+    setThumbnails((current) => {
+      let changed = false
+      const next = { ...current }
+      for (const entry of entries) {
+        if (entry.draft.kind === 'image') {
+          const thumb = createWebDraftThumbnailUrl(entry.picked)
+          if (thumb.owned) {
+            ownedThumbnailUrlsRef.current.set(entry.attachmentId, thumb.url)
+          }
+          next[entry.attachmentId] = thumb.url
+          changed = true
+        }
+      }
+      return changed ? next : current
+    })
+    setViews((current) => {
+      const next = { ...current }
+      for (const entry of entries) {
+        next[entry.attachmentId] = entry.draft.kind === 'image'
+          ? attachmentView({ name: entry.picked.name, phase: 'parsing', kind: 'image' })
+          : attachmentView({ name: entry.picked.name, phase: 'parsing' })
+      }
+      return next
+    })
+    const nextDrafts = [...draftsRef.current, ...entries.map((entry) => entry.draft)]
+    draftsRef.current = nextDrafts
+    props.onDraftsChange(nextDrafts)
+
+    for (const { picked, attachmentId, draft } of entries) {
+      if (!draftsRef.current.some((item) => item.attachmentId === attachmentId)) {
+        continue
+      }
+      try {
+        const parsed = await props.parseDocument(picked, attachmentId)
+        if (!draftsRef.current.some((item) => item.attachmentId === attachmentId)) {
+          continue
+        }
+        setView(
+          attachmentId,
+          draft.kind === 'image'
+            ? attachmentView({ name: picked.name, phase: 'parsed', kind: 'image' })
+            : parsed.truncatedChars !== undefined
+              ? attachmentView({ name: picked.name, phase: 'partial', chars: parsed.truncatedChars })
+              : attachmentView({ name: picked.name, phase: 'parsed', chars: parsed.text.length })
+        )
+      } catch (error) {
+        const errorCode =
+          error instanceof Error && (error.message === 'empty-text' || error.message === 'budget-exhausted')
+            ? error.message
+            : undefined
+        // 只把这一条标成失败：草稿保留（用户还能决定移除或换文件），正文与其它附件不受影响
+        setView(attachmentId, attachmentView({ name: picked.name, phase: 'failed', error, ...(errorCode === undefined ? {} : { errorCode }) }))
+        setRawTexts((current) => ({
+          ...current,
+          [attachmentId]: errorCode === 'empty-text'
+            ? chatRichText('chat.attachment.error.emptyText')
+            : errorCode === 'budget-exhausted'
+              ? chatRichText('chat.attachment.error.budgetExhausted')
+              : error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+        }))
+      }
+    }
   }
 
   const pick = async (filter?: DocumentPickFilter): Promise<void> => {
@@ -357,87 +476,19 @@ export function AttachmentTray(props: AttachmentTrayProps): ReactNode {
         props.onPickError?.(tooLarge ? 'too-large' : 'failed')
         return
       }
-      // Web 的 accept 是提示而非强校验；即使文件提供方忽略过滤，也不要把文档从相册入口塞进草稿。
-      const validPicked = (pickedList ?? []).filter(
-        (item): item is PickedDocument => item !== null && (filter !== 'image/*' || isImagePickedFile(item)),
-      )
-      if (validPicked.length === 0) {
-        return
-      }
-      const entries = validPicked.map((picked) => {
-        counter.current += 1
-        const attachmentId = `att-draft-${counter.current}`
-        const draft: DraftAttachment = {
-          attachmentId,
-          name: picked.name,
-          kind: isImagePickedFile(picked) ? 'image' : 'document',
-          readable: true,
-        }
-        return { picked, attachmentId, draft }
-      })
-      setSizes((current) => {
-        const next = { ...current }
-        for (const entry of entries) next[entry.attachmentId] = entry.picked.size
-        return next
-      })
-      setThumbnails((current) => {
-        let changed = false
-        const next = { ...current }
-        for (const entry of entries) {
-          if (entry.draft.kind === 'image') {
-            next[entry.attachmentId] = entry.picked.uri
-            changed = true
-          }
-        }
-        return changed ? next : current
-      })
-      setViews((current) => {
-        const next = { ...current }
-        for (const entry of entries) {
-          next[entry.attachmentId] = entry.draft.kind === 'image'
-            ? attachmentView({ name: entry.picked.name, phase: 'parsing', kind: 'image' })
-            : attachmentView({ name: entry.picked.name, phase: 'parsing' })
-        }
-        return next
-      })
-      const nextDrafts = [...draftsRef.current, ...entries.map((entry) => entry.draft)]
-      draftsRef.current = nextDrafts
-      props.onDraftsChange(nextDrafts)
+      await ingestPickedDocuments(pickedList, filter)
+    } finally {
+      picking.current = false
+      setBusy(false)
+    }
+  }
 
-      for (const { picked, attachmentId, draft } of entries) {
-        if (!draftsRef.current.some((item) => item.attachmentId === attachmentId)) {
-          continue
-        }
-        try {
-          const parsed = await props.parseDocument(picked, attachmentId)
-          if (!draftsRef.current.some((item) => item.attachmentId === attachmentId)) {
-            continue
-          }
-          setView(
-            attachmentId,
-            draft.kind === 'image'
-              ? attachmentView({ name: picked.name, phase: 'parsed', kind: 'image' })
-              : parsed.truncatedChars !== undefined
-                ? attachmentView({ name: picked.name, phase: 'partial', chars: parsed.truncatedChars })
-                : attachmentView({ name: picked.name, phase: 'parsed', chars: parsed.text.length })
-          )
-        } catch (error) {
-          const errorCode =
-            error instanceof Error && (error.message === 'empty-text' || error.message === 'budget-exhausted')
-              ? error.message
-              : undefined
-          // 只把这一条标成失败：草稿保留（用户还能决定移除或换文件），正文与其它附件不受影响
-          setView(attachmentId, attachmentView({ name: picked.name, phase: 'failed', error, ...(errorCode === undefined ? {} : { errorCode }) }))
-          setRawTexts((current) => ({
-            ...current,
-            [attachmentId]: errorCode === 'empty-text'
-              ? chatRichText('chat.attachment.error.emptyText')
-              : errorCode === 'budget-exhausted'
-                ? chatRichText('chat.attachment.error.budgetExhausted')
-                : error instanceof Error ? `${error.name}: ${error.message}` : String(error),
-          }))
-        }
-      }
+  const ingestDirect = async (pickedList: readonly PickedDocument[], filter?: DocumentPickFilter): Promise<void> => {
+    if (picking.current) return
+    picking.current = true
+    setBusy(true)
+    try {
+      await ingestPickedDocuments(pickedList, filter)
     } finally {
       picking.current = false
       setBusy(false)
@@ -455,6 +506,12 @@ export function AttachmentTray(props: AttachmentTrayProps): ReactNode {
     }
   }
 
+  if (props.ingestRef !== undefined) {
+    props.ingestRef.current = (pickedList, filter) => {
+      void ingestDirect(pickedList, filter)
+    }
+  }
+
   const removeAndSend = (): void => {
     const remaining = removeAndSendDrafts(props.drafts, view)
     props.onDraftsChange(remaining)
@@ -462,6 +519,11 @@ export function AttachmentTray(props: AttachmentTrayProps): ReactNode {
   }
 
   const removeDraft = (attachmentId: string): void => {
+    const ownedThumb = ownedThumbnailUrlsRef.current.get(attachmentId)
+    if (ownedThumb !== undefined) {
+      ownedThumbnailUrlsRef.current.delete(attachmentId)
+      revokeWebDraftThumbnailUrl(ownedThumb)
+    }
     const nextDrafts = draftsRef.current.filter((draft) => draft.attachmentId !== attachmentId)
     draftsRef.current = nextDrafts
     props.onDraftsChange(nextDrafts)

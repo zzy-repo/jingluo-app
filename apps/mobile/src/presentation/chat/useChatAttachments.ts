@@ -52,6 +52,8 @@ export const useChatAttachments = (input: UseChatAttachmentsInput): ChatAttachme
   )
   const pickerRef = useRef<NonNullable<AttachmentTrayProps['pickerRef']>['current']>(null)
   const editPickerRef = useRef<NonNullable<AttachmentTrayProps['pickerRef']>['current']>(null)
+  const ingestRef = useRef<NonNullable<AttachmentTrayProps['ingestRef']>['current']>(null)
+  const editIngestRef = useRef<NonNullable<AttachmentTrayProps['ingestRef']>['current']>(null)
 
   const subscribe = useCallback((listener: () => void) => rich?.subscribeAttachments(listener) ?? (() => {}), [rich])
   const getSnapshot = useCallback(() => rich?.getAttachments() ?? NO_ATTACHMENTS, [rich])
@@ -177,6 +179,7 @@ export const useChatAttachments = (input: UseChatAttachmentsInput): ChatAttachme
   const buildTray = (bucket: {
     readonly activeDrafts: readonly DraftAttachment[]
     readonly activePickerRef: NonNullable<AttachmentTrayProps['pickerRef']>
+    readonly activeIngestRef: NonNullable<AttachmentTrayProps['ingestRef']>
     readonly readItems: () => readonly RichAttachmentItem[]
     readonly writeItems: (next: readonly RichAttachmentItem[]) => void
     readonly patch: (id: string, next: Partial<RichAttachmentItem>) => void
@@ -186,6 +189,7 @@ export const useChatAttachments = (input: UseChatAttachmentsInput): ChatAttachme
     providerKind: attachChannel,
     drafts: bucket.activeDrafts,
     pickerRef: bucket.activePickerRef,
+    ingestRef: bucket.activeIngestRef,
     ...(pickImage === undefined ? {} : { pickImage }),
     ...(pickImages === undefined ? {} : { pickImages }),
     onPickError: (reason) => onNotice?.(reason === 'too-large'
@@ -291,6 +295,7 @@ export const useChatAttachments = (input: UseChatAttachmentsInput): ChatAttachme
     return buildTray({
       activeDrafts: drafts,
       activePickerRef: pickerRef,
+      activeIngestRef: ingestRef,
       readItems: () => rich.getAttachments(),
       writeItems: (next) => rich.setAttachments(next),
       patch: patchAttachment,
@@ -305,6 +310,7 @@ export const useChatAttachments = (input: UseChatAttachmentsInput): ChatAttachme
     return buildTray({
       activeDrafts: editDrafts,
       activePickerRef: editPickerRef,
+      activeIngestRef: editIngestRef,
       readItems: () => rich.getEditAttachments!(),
       writeItems: (next) => rich.setEditAttachments!(next),
       patch: patchEditAttachment,

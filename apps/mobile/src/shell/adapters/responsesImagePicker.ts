@@ -292,12 +292,17 @@ export const readPickedResponsesImage = async (picked: {
       throw new PickedImageError('too-large')
     }
     const providerMime = picked.mimeType.toLowerCase().split(';', 1)[0]?.trim() ?? ''
-    if (/^image\/(?:x-)?hei[cf](?:-sequence)?$/.test(providerMime)) throw new PickedImageError('heif')
+    const isHeifMimeHint = /^image\/(?:x-)?hei[cf](?:-sequence)?$/.test(providerMime)
+    const canAttemptWebHeifTranscode =
+      !isNativeFile &&
+      (options.compressWeb !== undefined ||
+        typeof (globalThis as { createImageBitmap?: unknown }).createImageBitmap === 'function')
+    if (isHeifMimeHint && !canAttemptWebHeifTranscode) throw new PickedImageError('heif')
     const mimeHint = providerMime === 'image/jpg' || providerMime === 'image/pjpeg'
       ? 'image/jpeg'
       : providerMime === 'image/x-png' ? 'image/png'
         : providerMime === 'image/*' ? '' : providerMime
-    const transcodeableHint = mimeHint === 'image/avif' || mimeHint === 'image/bmp'
+    const transcodeableHint = mimeHint === 'image/avif' || mimeHint === 'image/bmp' || (isHeifMimeHint && canAttemptWebHeifTranscode)
     if (mimeHint !== '' && mimeHint !== 'application/octet-stream' &&
         !['image/jpeg', 'image/png', 'image/webp', 'image/gif'].includes(mimeHint) && !transcodeableHint) {
       throw new PickedImageError('unsupported-format')
@@ -308,7 +313,20 @@ export const readPickedResponsesImage = async (picked: {
         ? await readUri(picked.uri, { maxBytes: MAX_RESPONSES_IMAGE_BYTES })
         : undefined
     const rawMime = rawBytes === undefined ? undefined : imageMimeOf(rawBytes)
-    if (rawMime === undefined && ((rawBytes !== undefined && isHeif(rawBytes)) || /\.hei[cf]$/i.test(picked.name ?? ''))) {
+    if (rawMime === undefined && ((rawBytes !== undefined && isHeif(rawBytes)) || isHeifMimeHint || /\.hei[cf]$/i.test(picked.name ?? ''))) {
+      if (canAttemptWebHeifTranscode && rawBytes !== undefined && rawBytes.byteLength >= 16) {
+        const transcodedHeif = await transcodeOrCompressPickedImage(
+          picked.uri,
+          false,
+          rawBytes,
+          isHeifMimeHint ? providerMime : 'image/heic',
+          options,
+        )
+        if (transcodedHeif !== undefined) {
+          const sha256 = await computePickedImageSha256Hex(transcodedHeif.bytes)
+          return { bytes: transcodedHeif.bytes, mimeType: transcodedHeif.mimeType, sha256 }
+        }
+      }
       throw new PickedImageError('heif')
     }
     const detectedTranscodeableMime = rawBytes === undefined

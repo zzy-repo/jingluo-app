@@ -1,7 +1,14 @@
 import * as DocumentPicker from 'expo-document-picker'
+import { pickWebFilesWithDomInput } from '../../presentation/chat/chatPlatformAdapter.js'
 
 /** The native URI is only the picker-owned temporary copy, never an external URL to fetch. */
 export const pickBackgroundImage = async (web = false) => {
+  if (web && typeof document !== 'undefined' && typeof document.createElement === 'function' && document.body) {
+    const files = await pickWebFilesWithDomInput({ accept: 'image/*', multiple: false })
+    const file = files?.[0]
+    if (file === undefined) return null
+    if (typeof File === 'function' && file instanceof File) return { kind: 'web', file } as const
+  }
   const picked = await DocumentPicker.getDocumentAsync({
     type: ['image/*'],
     copyToCacheDirectory: true,

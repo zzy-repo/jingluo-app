@@ -41,6 +41,7 @@ import {
 import { DEFAULT_MAX_IMPORT_BYTES } from '@jingluo/contracts/limits'
 import { HistoryLinkHttpError, isOfficialObsZipLink } from './historyZipLink.js'
 import { Platform } from 'react-native'
+import { pickWebFilesWithDomInput } from '../chat/chatPlatformAdapter.js'
 
 /**
  * 「数据管理」需要的全部平台能力。钩子只认识这个形状：
@@ -360,15 +361,41 @@ const memoryZipSourceOf = (bytes: Uint8Array): ZipRandomAccessSource => ({
   readSlice: async (start, length) => bytes.subarray(start, start + length),
 })
 
+const pickZipDocumentCrossPlatform = async (acceptTypes: readonly string[]) => {
+  if (Platform.OS === 'web' && typeof document !== 'undefined' && typeof document.createElement === 'function' && document.body) {
+    const files = await pickWebFilesWithDomInput({ accept: acceptTypes, multiple: false })
+    const first = files?.[0]
+    if (first === undefined) {
+      return { canceled: true as const, assets: [] as const }
+    }
+    const uri = typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
+      ? URL.createObjectURL(first)
+      : ''
+    return {
+      canceled: false as const,
+      assets: [
+        {
+          uri,
+          name: first.name,
+          size: first.size,
+          mimeType: first.type || 'application/zip',
+          file: first,
+        },
+      ],
+    }
+  }
+  return DocumentPicker.getDocumentAsync({
+    type: [...acceptTypes],
+    copyToCacheDirectory: true,
+    multiple: false,
+  })
+}
+
 export const createExpoDataManagementIo = (): DataManagementIo => {
   const streamingSupported = hasNativeStreamingFs()
   const baseIo: DataManagementIo = {
     async pickZip() {
-      const picked = await DocumentPicker.getDocumentAsync({
-        type: ZIP_MIME_TYPES,
-        copyToCacheDirectory: true,
-        multiple: false,
-      })
+      const picked = await pickZipDocumentCrossPlatform(ZIP_MIME_TYPES)
       if (picked.canceled || picked.assets.length === 0) {
         return null
       }
@@ -465,11 +492,7 @@ export const createExpoDataManagementIo = (): DataManagementIo => {
   return {
     ...baseIo,
     async pickZipSource(): Promise<StagedZipImportHandle | null> {
-      const picked = await DocumentPicker.getDocumentAsync({
-        type: ZIP_MIME_TYPES,
-        copyToCacheDirectory: true,
-        multiple: false,
-      })
+      const picked = await pickZipDocumentCrossPlatform(ZIP_MIME_TYPES)
       if (picked.canceled || picked.assets.length === 0) {
         return null
       }

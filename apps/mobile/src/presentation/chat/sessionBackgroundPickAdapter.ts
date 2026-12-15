@@ -1,6 +1,8 @@
+import { Platform } from 'react-native'
 import * as DocumentPicker from 'expo-document-picker'
 
 import { compressChatBackground } from '../../../../../src/services/chat/sessionBackground/index.js'
+import { pickWebFilesWithDomInput } from './chatPlatformAdapter.js'
 import type { PickedSessionBackgroundImage } from './useChatSessionBackground.js'
 
 const tryCreateBlobPreview = (
@@ -27,6 +29,14 @@ const tryCreateBlobPreview = (
 }
 
 export const pickSessionBackgroundImage = async (): Promise<PickedSessionBackgroundImage | null> => {
+  if (Platform.OS === 'web' && typeof document !== 'undefined' && typeof document.createElement === 'function' && document.body) {
+    const files = await pickWebFilesWithDomInput({ accept: 'image/*', multiple: false })
+    const webFile = files?.[0]
+    if (webFile === undefined) return null
+    const blob = await compressChatBackground(webFile)
+    return { data: blob, ...tryCreateBlobPreview(blob) }
+  }
+
   const picked = await DocumentPicker.getDocumentAsync({
     type: ['image/*'],
     copyToCacheDirectory: true,

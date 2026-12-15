@@ -1183,7 +1183,7 @@ function LiquidGlassChatWorkbench(props: ChatWorkbenchProps): ReactNode {
       attachmentTray={
         isCell
           ? props.attachmentTray
-          : (props.attachmentTray === undefined ? undefined : { ...props.attachmentTray, pickerRef: undefined })
+          : (props.attachmentTray === undefined ? undefined : { ...props.attachmentTray, pickerRef: undefined, ingestRef: undefined })
       }
       attachmentPanel={isCell ? props.attachmentPanel : undefined}
       thinkingOn={prefs.thinkingOn}
