@@ -6,7 +6,7 @@
 
 1. **零丢数据存储底座（`wa-sqlite` + `OPFS` + `CAS` + 500MB+ 流式读写）**
    - `packages/infrastructure/src/storage/sqlite/waSqliteDriver.ts` + `waSqliteWorkerRuntime.ts`：在 Dedicated Worker 中运行真实 SQLite 3（首选 `OPFSCoopSyncVFS` 页级同步刷盘，受限环境自动降级 `IDBBatchAtomicVFS`），无需配置 `COOP`/`COEP` 隔离头；支持 `'urgent'` 前台写入抢占 `'background'` 后台批量导入，通过 `Web Locks` + `BroadcastChannel` 实现多标签页主从路由与关闭主标签页自动无缝接管。
-   - `packages/infrastructure/src/filesystem/opfs.ts`：实现完整 `DurableFilePort`（含 `openReader` 顺序流式切片读取器、`openNewWriter` 流式写入器、`256KiB` 有界内存 `hashFile` / `copyStream` + 临时文件原子交换 + 回读摘要核验），激活 `@jingluo/infrastructure/filesystem/content-store` 内容寻址原件仓，支撑 500MB+ 会话库与 100MB+ 单会话流式备份读写。
+   - `packages/infrastructure/src/filesystem/opfs.ts`：实现跨内核双模 `DurableFilePort`（Chromium/Firefox 直连主线程 `createWritable`，iOS Safari/WebKit 主线程缺失 `createWritable` 时自动通过内联 Dedicated Worker `createSyncAccessHandle()` 桥接真 OPFS 磁盘流式写入，并经 `probeOpfsAvailable()` 1 字节真写探针校验、受限沙箱自动回退 IndexedDB；含 `openReader` 顺序流式切片读取器、`openNewWriter` 流式写入器、`256KiB` 有界内存 `hashFile` / `copyStream` + 临时文件原子交换 + 回读摘要核验），激活 `@jingluo/infrastructure/filesystem/content-store` 内容寻址原件仓，支撑 500MB+ 会话库与 100MB+ 单会话流式备份读写。
    - `apps/mobile/src/shell/adapters/webStoragePorts.ts`：启动自动调用 `navigator.storage.persist()` 请求持久化配额豁免；会话自定义背景图统一归口 `WaSqliteDriver` `app_assets` 表并以 `Blob` URL 托管预览回收。
 
 2. **四条会话无损继承路径**

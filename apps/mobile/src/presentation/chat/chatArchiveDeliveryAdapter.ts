@@ -11,6 +11,7 @@ export type DiagnosticTextDelivery =
 const REVOKE_DELAY_MS = 30_000
 const OPFS_EXPORT_CLEANUP_DELAY_MS = 60_000
 const OPFS_EXPORT_TMP_DIR = '.export-tmp'
+const EXPORT_WORKER_TIMEOUT_MS = 30_000
 
 interface OpfsExportWritable {
   write(chunk: Uint8Array): Promise<void>
@@ -19,7 +20,8 @@ interface OpfsExportWritable {
 }
 
 interface OpfsExportFileHandle {
-  createWritable(): Promise<OpfsExportWritable>
+  /** iOS Safari / WebKit 主线程可能未提供 `createWritable`（为 `undefined`）。 */
+  createWritable?(): Promise<OpfsExportWritable>
   getFile(): Promise<File>
 }
 
@@ -27,6 +29,206 @@ interface OpfsExportDirHandle {
   getDirectoryHandle(name: string, options?: { create?: boolean }): Promise<OpfsExportDirHandle>
   getFileHandle(name: string, options?: { create?: boolean }): Promise<OpfsExportFileHandle>
   removeEntry(name: string): Promise<void>
+}
+
+const EXPORT_SYNC_WRITER_WORKER_CODE = `
+'use strict';
+const streams = new Map();
+let seq = 1;
+let tail = Promise.resolve();
+
+self.onmessage = (ev) => {
+  const msg = ev.data || {};
+  const id = msg.id;
+  tail = tail.then(async () => {
+    try {
+      if (msg.op === 'open') {
+        const root = await self.navigator.storage.getDirectory();
+        const dir = await root.getDirectoryHandle(msg.dirName, { create: true });
+        const fh = await dir.getFileHandle(msg.fileName, { create: true });
+        const sah = await fh.createSyncAccessHandle();
+        await sah.truncate(0);
+        const sid = seq++;
+        streams.set(sid, { sah, offset: 0 });
+        self.postMessage({ id, ok: true, result: sid });
+        return;
+      }
+      if (msg.op === 'write') {
+        const st = streams.get(msg.sid);
+        if (!st) throw new Error('export stream closed');
+        const u8 = new Uint8Array(msg.buffer, 0, msg.byteLength);
+        let done = 0;
+        while (done < u8.byteLength) {
+          const part = done === 0 ? u8 : u8.subarray(done);
+          const n = await st.sah.write(part, { at: st.offset });
+          const step = typeof n === 'number' && n > 0 ? n : part.byteLength;
+          st.offset += step;
+          done += step;
+        }
+        self.postMessage({ id, ok: true, result: null });
+        return;
+      }
+      if (msg.op === 'close') {
+        const st = streams.get(msg.sid);
+        streams.delete(msg.sid);
+        if (st) {
+          try { await st.sah.flush(); } finally { await st.sah.close(); }
+        }
+        self.postMessage({ id, ok: true, result: null });
+        return;
+      }
+      if (msg.op === 'abort') {
+        const st = streams.get(msg.sid);
+        streams.delete(msg.sid);
+        if (st) {
+          try { await st.sah.close(); } catch (_) {}
+        }
+        self.postMessage({ id, ok: true, result: null });
+        return;
+      }
+      throw new Error('unknown op');
+    } catch (e) {
+      self.postMessage({ id, ok: false, message: e && e.message ? String(e.message) : String(e) });
+    }
+  });
+};
+`
+
+interface ExportWorkerLike {
+  onmessage: ((ev: { readonly data: unknown }) => void) | null
+  onerror: ((ev: { readonly message?: string }) => void) | null
+  postMessage(msg: unknown, transfer?: Transferable[]): void
+  terminate(): void
+}
+
+let cachedExportWorkerCtor: unknown
+let cachedExportSyncBridge:
+  | {
+      open(dirName: string, fileName: string): Promise<number>
+      write(sid: number, chunk: Uint8Array): Promise<void>
+      close(sid: number): Promise<void>
+      abort(sid: number): Promise<void>
+    }
+  | null
+  | undefined
+
+const getExportSyncBridge = () => {
+  const g = globalThis as {
+    Worker?: new (url: string) => ExportWorkerLike
+    Blob?: typeof Blob
+    URL?: { createObjectURL?: (b: Blob) => string; revokeObjectURL?: (u: string) => void }
+  }
+  if (typeof g.Worker !== 'function' || typeof g.Blob !== 'function' || typeof g.URL?.createObjectURL !== 'function') {
+    return null
+  }
+  if (cachedExportSyncBridge !== undefined && cachedExportWorkerCtor === g.Worker) {
+    return cachedExportSyncBridge
+  }
+  cachedExportWorkerCtor = g.Worker
+  let worker: ExportWorkerLike | null = null
+  let blobUrl: string | null = null
+  let reqId = 0
+  const waiters = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>()
+
+  const revokeUrl = () => {
+    if (blobUrl !== null) {
+      try { g.URL?.revokeObjectURL?.(blobUrl) } catch { /* ignore */ }
+      blobUrl = null
+    }
+  }
+  const resetWorker = (err: Error) => {
+    revokeUrl()
+    if (worker !== null) {
+      try { worker.terminate() } catch { /* ignore */ }
+      worker = null
+    }
+    for (const [, w] of waiters) {
+      clearTimeout(w.timer)
+      w.reject(err)
+    }
+    waiters.clear()
+  }
+  const call = <T>(payload: Record<string, unknown>, transfer: Transferable[] = []): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      if (worker === null) {
+        try {
+          blobUrl = g.URL!.createObjectURL!(new g.Blob!([EXPORT_SYNC_WRITER_WORKER_CODE], { type: 'application/javascript' }))
+          const w = new g.Worker!(blobUrl)
+          w.onmessage = (ev) => {
+            revokeUrl()
+            const d = ev.data as { id?: number; ok?: boolean; result?: unknown; message?: string } | null
+            if (!d || typeof d.id !== 'number') return
+            const entry = waiters.get(d.id)
+            if (!entry) return
+            waiters.delete(d.id)
+            clearTimeout(entry.timer)
+            if (d.ok) entry.resolve(d.result)
+            else entry.reject(new Error(d.message ?? 'OPFS export worker failed'))
+          }
+          w.onerror = (ev) => resetWorker(new Error(ev?.message ?? 'OPFS export worker error'))
+          worker = w
+        } catch (err) {
+          revokeUrl()
+          reject(err instanceof Error ? err : new Error(String(err)))
+          return
+        }
+      }
+      const id = ++reqId
+      const timer = setTimeout(() => {
+        waiters.delete(id)
+        reject(new Error('OPFS export worker timeout'))
+      }, EXPORT_WORKER_TIMEOUT_MS)
+      ;(timer as unknown as { unref?: () => void })?.unref?.()
+      waiters.set(id, { resolve: resolve as (v: unknown) => void, reject, timer })
+      try {
+        worker.postMessage({ ...payload, id }, transfer)
+      } catch (err) {
+        waiters.delete(id)
+        clearTimeout(timer)
+        reject(err instanceof Error ? err : new Error(String(err)))
+      }
+    })
+
+  cachedExportSyncBridge = {
+    open: (dirName, fileName) => call<number>({ op: 'open', dirName, fileName }),
+    async write(sid, chunk) {
+      if (chunk.byteLength === 0) return
+      const copy = new Uint8Array(chunk.byteLength)
+      copy.set(chunk)
+      await call<null>({ op: 'write', sid, buffer: copy.buffer, byteLength: copy.byteLength }, [copy.buffer])
+    },
+    close: (sid) => call<null>({ op: 'close', sid }).then(() => undefined),
+    abort: (sid) => call<null>({ op: 'abort', sid }).then(() => undefined),
+  }
+  return cachedExportSyncBridge
+}
+
+const openOpfsExportWritable = async (handle: OpfsExportFileHandle, fileName: string): Promise<OpfsExportWritable> => {
+  if (typeof handle.createWritable === 'function') {
+    return handle.createWritable()
+  }
+  const bridge = getExportSyncBridge()
+  if (bridge === null) {
+    throw new Error('OPFS export writable unavailable')
+  }
+  const sid = await bridge.open(OPFS_EXPORT_TMP_DIR, fileName)
+  let closed = false
+  return {
+    async write(chunk) {
+      if (closed) throw new Error('OPFS export stream already closed')
+      await bridge.write(sid, chunk)
+    },
+    async close() {
+      if (closed) return
+      closed = true
+      await bridge.close(sid)
+    },
+    async abort() {
+      if (closed) return
+      closed = true
+      await bridge.abort(sid).catch(() => undefined)
+    },
+  }
 }
 
 const isMobileTouchBrowser = (): boolean => {
@@ -142,41 +344,52 @@ export const deliverArchiveZipStream = async <T>(input: {
     if (opfsExportDir !== null) {
       const tmpName = `zip-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.zip`
       let writable: OpfsExportWritable | null = null
+      let handle: OpfsExportFileHandle | null = null
       try {
-        const handle = await opfsExportDir.getFileHandle(tmpName, { create: true })
-        writable = await handle.createWritable()
-        const streamTarget = writable
-        const produced = await input.produce(async (chunk) => {
-          const slice = chunk.byteOffset === 0 && chunk.byteLength === chunk.buffer.byteLength
-            ? chunk
-            : chunk.slice()
-          await streamTarget.write(slice)
-        })
-        if (produced.empty) {
-          await writable.abort?.().catch(() => undefined)
-          await opfsExportDir.removeEntry(tmpName).catch(() => undefined)
-          return { empty: true, value: produced.value }
-        }
-        await writable.close()
-        writable = null
-        const diskBackedFile = await handle.getFile()
-        const mobileShare = await tryShareBlobOnMobileBrowser(diskBackedFile, input.fileName, 'application/zip')
-        if (mobileShare !== 'shared') {
-          triggerBrowserDownload(diskBackedFile, input.fileName)
-        }
-        const cleanupTimer = setTimeout(() => {
-          void opfsExportDir.removeEntry(tmpName).catch(() => undefined)
-        }, OPFS_EXPORT_CLEANUP_DELAY_MS)
-        ;(cleanupTimer as unknown as { unref?: () => void })?.unref?.()
-        return {
-          empty: false,
-          delivery: mobileShare === 'shared' ? 'shared' : 'download',
-          value: produced.value,
-        }
+        handle = await opfsExportDir.getFileHandle(tmpName, { create: true })
+        writable = await openOpfsExportWritable(handle, tmpName)
       } catch {
         await writable?.abort?.().catch(() => undefined)
+        writable = null
+        handle = null
         await opfsExportDir.removeEntry(tmpName).catch(() => undefined)
-        // OPFS 流式写失败时平滑退回内存 Blob 路径
+      }
+
+      if (writable !== null && handle !== null) {
+        try {
+          const streamTarget = writable
+          const produced = await input.produce(async (chunk) => {
+            const slice = chunk.byteOffset === 0 && chunk.byteLength === chunk.buffer.byteLength
+              ? chunk
+              : chunk.slice()
+            await streamTarget.write(slice)
+          })
+          if (produced.empty) {
+            await writable.abort?.().catch(() => undefined)
+            await opfsExportDir.removeEntry(tmpName).catch(() => undefined)
+            return { empty: true, value: produced.value }
+          }
+          await writable.close()
+          writable = null
+          const diskBackedFile = await handle.getFile()
+          const mobileShare = await tryShareBlobOnMobileBrowser(diskBackedFile, input.fileName, 'application/zip')
+          if (mobileShare !== 'shared') {
+            triggerBrowserDownload(diskBackedFile, input.fileName)
+          }
+          const cleanupTimer = setTimeout(() => {
+            void opfsExportDir.removeEntry(tmpName).catch(() => undefined)
+          }, OPFS_EXPORT_CLEANUP_DELAY_MS)
+          ;(cleanupTimer as unknown as { unref?: () => void })?.unref?.()
+          return {
+            empty: false,
+            delivery: mobileShare === 'shared' ? 'shared' : 'download',
+            value: produced.value,
+          }
+        } catch (error) {
+          await writable?.abort?.().catch(() => undefined)
+          await opfsExportDir.removeEntry(tmpName).catch(() => undefined)
+          throw error
+        }
       }
     }
 

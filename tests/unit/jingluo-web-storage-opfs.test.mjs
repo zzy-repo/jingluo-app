@@ -6,7 +6,10 @@ import { createContentAddressedStore } from '../../packages/infrastructure/src/f
 import {
   createDurableByteStoreFilePort,
   createOpfsDurableFilePort,
+  probeOpfsAvailable,
 } from '../../packages/infrastructure/src/filesystem/opfs.ts'
+import { createBackupCrypto } from '../../packages/infrastructure/src/backup/crypto.ts'
+import { createPrivateDirBackupAdapter } from '../../packages/infrastructure/src/backup/private-dir-adapter.ts'
 import { sha256Hex } from '../../packages/infrastructure/src/crypto/sha256.ts'
 import { applySqliteSchema } from '../../packages/infrastructure/src/storage/sqlite/dbSchema.ts'
 import { isSqliteError, runInTransaction } from '../../packages/infrastructure/src/storage/sqlite/driver.ts'
@@ -908,5 +911,353 @@ test('上游 v2.1.0 (PR #387-#416) 对齐：OPFS openReader 流式读取、超�
     const conf = readFileSync(new URL(`../../${rel}`, import.meta.url), 'utf8')
     assert.match(conf, /https:\/\/api\.nekoai\.com\.cn/)
     assert.doesNotMatch(conf, /test\.nekoai\.com\.cn|18442/)
+  }
+})
+
+test('iOS Safari / WebKit 专项回归：主线程无 FileSystemFileHandle.createWritable 时通过 Worker createSyncAccessHandle 流式创建恢复点与无 Worker 自动降级', async () => {
+  // 构造 1:1 模拟 iPhone iOS Safari 的 OPFS 文件树：
+  //   · 主线程 getFileHandle 返回的句柄完全没有 createWritable（undefined）且无 move；
+  //   · Worker 线程内通过 createSyncAccessHandle() 提供 truncate / write(buf, { at }) / flush / close！
+  const createIosSafariOpfs = () => {
+    const makeFileNode = (name) => {
+      let bytes = new Uint8Array(0)
+      let mtime = 1_760_000_050_000
+      let locked = false
+
+      const makeMainThreadHandle = () => ({
+        kind: 'file',
+        name,
+        // 关键：主线程 createWritable 为 undefined（复刻 iPhone Safari 报错现场）
+        createWritable: undefined,
+        async getFile() {
+          if (locked) throw new Error(`OPFS file ${name} is still locked by SyncAccessHandle`)
+          const snap = bytes.slice()
+          const lm = mtime
+          return {
+            size: snap.byteLength,
+            lastModified: lm,
+            async arrayBuffer() {
+              return snap.buffer.slice(snap.byteOffset, snap.byteOffset + snap.byteLength)
+            },
+            slice(start = 0, end = snap.byteLength) {
+              const s = Math.max(0, Math.min(snap.byteLength, start))
+              const e = Math.max(s, Math.min(snap.byteLength, end))
+              const sub = snap.subarray(s, e)
+              return {
+                size: sub.byteLength,
+                async arrayBuffer() {
+                  return sub.slice().buffer
+                },
+              }
+            },
+          }
+        },
+      })
+
+      const makeWorkerThreadHandle = () => ({
+        ...makeMainThreadHandle(),
+        async createSyncAccessHandle() {
+          if (locked) throw new Error(`SyncAccessHandle lock contention on ${name}`)
+          locked = true
+          let open = true
+          return {
+            async truncate(newSize) {
+              if (!open) throw new Error('SyncAccessHandle closed')
+              const next = new Uint8Array(newSize)
+              next.set(bytes.subarray(0, Math.min(bytes.byteLength, newSize)))
+              bytes = next
+            },
+            write(chunk, opts = {}) {
+              if (!open) throw new Error('SyncAccessHandle closed')
+              const src = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk)
+              const at = typeof opts.at === 'number' ? opts.at : 0
+              const needed = at + src.byteLength
+              if (needed > bytes.byteLength) {
+                const grown = new Uint8Array(needed)
+                grown.set(bytes)
+                bytes = grown
+              }
+              bytes.set(src, at)
+              mtime += 1
+              return src.byteLength
+            },
+            async flush() {
+              if (!open) throw new Error('SyncAccessHandle closed')
+            },
+            async close() {
+              if (!open) return
+              open = false
+              locked = false
+            },
+          }
+        },
+      })
+
+      return { makeMainThreadHandle, makeWorkerThreadHandle }
+    }
+
+    const makeDirNode = (name) => {
+      const children = new Map()
+      const buildHandle = (isWorker) => ({
+        kind: 'directory',
+        name,
+        async getDirectoryHandle(childName, opts) {
+          const hit = children.get(childName)
+          if (hit) {
+            if (hit.type !== 'dir') throw Object.assign(new Error('TypeMismatch'), { name: 'TypeMismatchError' })
+            return hit.node.buildHandle(isWorker)
+          }
+          if (!opts?.create) throw Object.assign(new Error('NotFound'), { name: 'NotFoundError' })
+          const d = makeDirNode(childName)
+          children.set(childName, { type: 'dir', node: d })
+          return d.buildHandle(isWorker)
+        },
+        async getFileHandle(childName, opts) {
+          const hit = children.get(childName)
+          if (hit) {
+            if (hit.type !== 'file') throw Object.assign(new Error('TypeMismatch'), { name: 'TypeMismatchError' })
+            return isWorker ? hit.node.makeWorkerThreadHandle() : hit.node.makeMainThreadHandle()
+          }
+          if (!opts?.create) throw Object.assign(new Error('NotFound'), { name: 'NotFoundError' })
+          const f = makeFileNode(childName)
+          children.set(childName, { type: 'file', node: f })
+          return isWorker ? f.makeWorkerThreadHandle() : f.makeMainThreadHandle()
+        },
+        async removeEntry(childName) {
+          if (!children.has(childName)) throw Object.assign(new Error('NotFound'), { name: 'NotFoundError' })
+          children.delete(childName)
+        },
+        async *entries() {
+          for (const [k, v] of children.entries()) {
+            yield [
+              k,
+              v.type === 'dir'
+                ? v.node.buildHandle(isWorker)
+                : isWorker
+                  ? v.node.makeWorkerThreadHandle()
+                  : v.node.makeMainThreadHandle(),
+            ]
+          }
+        },
+      })
+      return { children, buildHandle }
+    }
+
+    const originRoot = makeDirNode('')
+    return {
+      originRoot,
+      mainStorageManager: {
+        getDirectory: async () => originRoot.buildHandle(false),
+        estimate: async () => ({ quota: 256 * 1024 * 1024, usage: 4 * 1024 * 1024 }),
+      },
+      workerStorageManager: {
+        getDirectory: async () => originRoot.buildHandle(true),
+      },
+    }
+  }
+
+  const iosOpfs = createIosSafariOpfs()
+  const blobSources = new Map()
+  const prevWorker = globalThis.Worker
+  const prevCreateUrl = URL.createObjectURL
+  const prevRevokeUrl = URL.revokeObjectURL
+
+  try {
+    URL.createObjectURL = (blob) => {
+      const id = `blob:ios-worker-${blobSources.size + 1}`
+      blobSources.set(id, blob)
+      return id
+    }
+    URL.revokeObjectURL = () => {}
+
+    // 真实编译并运行内联 Worker 源码（非假替身），检验 Worker RPC 协议与 SyncAccessHandle 锁释放时序
+    globalThis.Worker = class InlineEvalWorker {
+      constructor(url) {
+        this.onmessage = null
+        this.onerror = null
+        this._terminated = false
+        const blob = blobSources.get(url)
+        this._ready = (async () => {
+          const code = await blob.text()
+          const selfScope = {
+            navigator: { storage: iosOpfs.workerStorageManager },
+            onmessage: null,
+            postMessage: (data) => {
+              if (!this._terminated) {
+                queueMicrotask(() => this.onmessage?.({ data }))
+              }
+            },
+          }
+          const fn = new Function('self', code)
+          fn(selfScope)
+          this._selfScope = selfScope
+        })()
+      }
+      postMessage(data) {
+        this._ready.then(() => {
+          if (!this._terminated) {
+            this._selfScope.onmessage?.({ data })
+          }
+        }).catch((err) => this.onerror?.({ message: String(err) }))
+      }
+      terminate() {
+        this._terminated = true
+      }
+    }
+
+    // (1) iOS Safari 下 probeOpfsAvailable 真实 1 字节探针必须通过且不留探针垃圾文件
+    const probeOk = await probeOpfsAvailable(iosOpfs.mainStorageManager)
+    assert.equal(probeOk, true, 'iOS Safari 主线程无 createWritable 时应通过 Worker SyncAccessHandle 探针')
+    assert.equal(iosOpfs.originRoot.children.size, 0, '探针文件必须在探测结束后彻底清理')
+
+    // (2) 直接用报出线上故障的 createPrivateDirBackupAdapter 在 iOS Safari OPFS 上执行双流加密恢复点创建与校验
+    const opfsPort = createOpfsDurableFilePort({
+      rootDirectoryName: 'jingluo-files',
+      storageManager: iosOpfs.mainStorageManager,
+      locks: null,
+      chunkBytes: 16 * 1024,
+    })
+    const keyRef = {
+      keyVersion: 1,
+      passphrase: 'ios-safari-protection-checkpoint-key',
+      salt: Uint8Array.from({ length: 16 }, (_, i) => (i * 11 + 3) & 0xff),
+    }
+    const cryptoPort = createBackupCrypto({ iterations: 100_000, now: () => 1_760_000_060_000 })
+    const backupAdapter = createPrivateDirBackupAdapter({
+      files: opfsPort,
+      checksum: { sha256Hex: async (b) => sha256Hex(b) },
+      now: () => 1_760_000_060_000,
+      rename: { rename: (from, to) => opfsPort.renameAtomic(from, to) },
+      crypto: cryptoPort,
+      keyRef,
+    })
+
+    const pngBytes = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4, 5, 6, 7, 8])
+    const created = await backupAdapter.createBackupSet({
+      documents: [],
+      stream: {
+        async produce(sink) {
+          await sink.writeDocument({ id: 'sess-ios-1', body: JSON.stringify({ title: 'iOS Safari 保护点会话', messages: ['你好鲸落'] }) })
+          await sink.writeAttachment({ id: 'att-ios-1', mime: 'image/png', bytes: pngBytes })
+        },
+      },
+      identity: {
+        scopeId: 'device-global',
+        generation: 1,
+        snapshotRevision: 1,
+        lastDurableSequence: null,
+        parentBackupId: null,
+      },
+    })
+    assert.equal(created.ok, true, `iOS Safari 恢复点创建必须成功，实际: ${JSON.stringify(created)}`)
+    const verifyRes = await backupAdapter.verifyBackupSet(created.id)
+    assert.equal(verifyRes.ok, true, 'iOS Safari 创建的恢复点必须通过逐字节完整性校验')
+
+    // (2b) 验证 iOS Safari 主线程无 createWritable 时，deliverArchiveZipStream 同样通过 Worker SyncAccessHandle 走 OPFS .export-tmp 零内存膨胀落盘导出
+    const prevNav = globalThis.navigator
+    const prevDoc = globalThis.document
+    let iosDownloadedName = null
+    let iosDownloadedSize = 0
+    const origCreateUrl = URL.createObjectURL
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { storage: iosOpfs.mainStorageManager, maxTouchPoints: 0, userAgent: 'Mozilla/5.0 iPhone Safari' },
+      configurable: true,
+      writable: true,
+    })
+    globalThis.document = {
+      body: { appendChild() {} },
+      createElement() {
+        const el = {
+          href: '',
+          download: '',
+          rel: '',
+          style: {},
+          click() {
+            iosDownloadedName = el.download
+          },
+          remove() {},
+        }
+        return el
+      },
+    }
+    URL.createObjectURL = (blob) => {
+      if (blob && typeof blob.text === 'function' && blob.type === 'application/javascript') {
+        return origCreateUrl(blob)
+      }
+      iosDownloadedSize = blob?.size ?? 0
+      return 'blob:ios-opfs-export-zip'
+    }
+    try {
+      let produceCalls = 0
+      const exportRes = await deliverArchiveZipStream({
+        fileName: 'ios-safari-archive.zip',
+        produce: async (onChunk) => {
+          produceCalls += 1
+          await onChunk(new Uint8Array([0x50, 0x4b, 0x03, 0x04]))
+          await onChunk(new Uint8Array([10, 20, 30, 40, 50, 60, 70, 80]))
+          return { empty: false, value: { ok: true } }
+        },
+      })
+      assert.equal(produceCalls, 1, '流式归档 produce 必须仅执行一次')
+      assert.equal(exportRes.empty, false)
+      assert.equal(exportRes.delivery, 'download')
+      assert.equal(iosDownloadedName, 'ios-safari-archive.zip')
+      assert.equal(iosDownloadedSize, 12)
+      assert.equal(iosOpfs.originRoot.children.has('.export-tmp'), true, '必须真实落入 OPFS .export-tmp 目录而非退化为内存 Blob')
+    } finally {
+      URL.createObjectURL = origCreateUrl
+      Object.defineProperty(globalThis, 'navigator', {
+        value: prevNav,
+        configurable: true,
+        writable: true,
+      })
+      globalThis.document = prevDoc
+    }
+
+    // (3) 极端受限 WebView（既无主线程 createWritable，也无 Worker）：probeOpfsAvailable 必须诚实返回 false，
+    //     且降级后的 DurableByteStoreFilePort.openNewWriter 同样能创建并校验恢复点！
+    globalThis.Worker = undefined
+    const restrictedOpfs = createIosSafariOpfs()
+    const restrictedProbe = await probeOpfsAvailable(restrictedOpfs.mainStorageManager, { syncWriteBridge: null })
+    assert.equal(restrictedProbe, false, '主线程与 Worker 均不可写时探针必须返回 false 以触发 IDB 降级')
+
+    const idbMap = new Map()
+    const fallbackPort = createDurableByteStoreFilePort({
+      store: {
+        get: async (k) => idbMap.get(k),
+        put: async (k, v) => { idbMap.set(k, v) },
+        delete: async (k) => { idbMap.delete(k) },
+        keys: async () => [...idbMap.keys()],
+      },
+    })
+    const fallbackAdapter = createPrivateDirBackupAdapter({
+      files: fallbackPort,
+      checksum: { sha256Hex: async (b) => sha256Hex(b) },
+      now: () => 1_760_000_070_000,
+      rename: { rename: (from, to) => fallbackPort.renameAtomic(from, to) },
+      crypto: cryptoPort,
+      keyRef,
+    })
+    const fallbackCreated = await fallbackAdapter.createBackupSet({
+      documents: [],
+      stream: {
+        async produce(sink) {
+          await sink.writeDocument({ id: 'sess-idb-fallback', body: '{"ok":true}' })
+        },
+      },
+      identity: {
+        scopeId: 'device-global',
+        generation: 1,
+        snapshotRevision: 1,
+        lastDurableSequence: null,
+        parentBackupId: null,
+      },
+    })
+    assert.equal(fallbackCreated.ok, true, 'IndexedDB 降级适配器 openNewWriter 同样必须支持流式恢复点创建')
+    assert.equal((await fallbackAdapter.verifyBackupSet(fallbackCreated.id)).ok, true)
+  } finally {
+    globalThis.Worker = prevWorker
+    URL.createObjectURL = prevCreateUrl
+    URL.revokeObjectURL = prevRevokeUrl
   }
 })
