@@ -729,6 +729,115 @@ export const migrateFileObjectsStoragePathColumn = async (
 export type ApplySchemaOptions = {
   /** 时间注入（默认 `Date.now`）；用例注入固定时钟才能断言 schema_tables.updated_at。 */
   readonly now?: () => number
+  /**
+   * 启动快速通道（默认 `false`）：当未注入 `now` 且检测到 `schema_tables` 全部表版本一致、
+   * `sqlite_master` 中所有表与索引物理齐备、且关键迁移列均已存在时，直接只读放行，
+   * 省去每次冷启动 70+ 次跨 Worker DDL 往返与无变更写事务提交。
+   */
+  readonly fastIfCurrent?: boolean
+}
+
+const extractCreatedObjectNames = (
+  statements: readonly string[],
+  kind: 'table' | 'index',
+): readonly string[] => {
+  const pattern =
+    kind === 'table'
+      ? /^CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+"?([A-Za-z_][A-Za-z0-9_]*)"?/i
+      : /^CREATE\s+(?:UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS\s+"?([A-Za-z_][A-Za-z0-9_]*)"?/i
+  const names: string[] = []
+  for (const raw of statements) {
+    const match = raw.trim().match(pattern)
+    if (match?.[1]) {
+      names.push(match[1])
+    }
+  }
+  return names
+}
+
+const EXPECTED_PHYSICAL_TABLES: readonly string[] = Array.from(
+  new Set([
+    ...extractCreatedObjectNames(SQLITE_SCHEMA_STATEMENTS, 'table'),
+    ...TABLE_SCHEMAS.map((entry) => entry.table),
+  ]),
+)
+
+const EXPECTED_PHYSICAL_INDEXES: readonly string[] = Array.from(
+  new Set([
+    ...extractCreatedObjectNames(SQLITE_SCHEMA_STATEMENTS, 'index'),
+    ...extractCreatedObjectNames(SQLITE_POST_MIGRATION_INDEX_STATEMENTS, 'index'),
+  ]),
+)
+
+const probeSchemaAlreadyCurrent = async (driver: SqliteDriverPort): Promise<ApplySchemaResult | null> => {
+  try {
+    const versionRows = await (await driver.prepare('SELECT table_name, schema_version FROM schema_tables')).all()
+    const versionMap = new Map<string, number>()
+    for (const row of versionRows) {
+      if (typeof row.table_name === 'string' && typeof row.schema_version === 'number') {
+        versionMap.set(row.table_name, row.schema_version)
+      }
+    }
+    if (TABLE_SCHEMAS.some((entry) => versionMap.get(entry.table) !== entry.version)) {
+      return null
+    }
+
+    const masterRows = await (
+      await driver.prepare(
+        "SELECT type, name FROM sqlite_master WHERE type IN ('table', 'index') AND name NOT LIKE 'sqlite_%'",
+      )
+    ).all()
+    const presentTables = new Set<string>()
+    const presentIndexes = new Set<string>()
+    for (const row of masterRows) {
+      if (typeof row.name !== 'string') continue
+      if (row.type === 'table') presentTables.add(row.name)
+      else if (row.type === 'index') presentIndexes.add(row.name)
+    }
+    if (EXPECTED_PHYSICAL_TABLES.some((t) => !presentTables.has(t))) {
+      return null
+    }
+    if (EXPECTED_PHYSICAL_INDEXES.some((idx) => !presentIndexes.has(idx))) {
+      return null
+    }
+
+    const sessionInfo = await (await driver.prepare('PRAGMA table_info(sessions)')).all()
+    const sessionCols = sessionInfo
+      .map((r) => (typeof r.name === 'string' ? r.name : ''))
+      .filter((n) => n.length > 0)
+    const lowerSessionCols = new Set(sessionCols.map((c) => c.toLowerCase()))
+    if (
+      !lowerSessionCols.has(SESSION_BRANCH_COLUMNS.sessionId) ||
+      !lowerSessionCols.has(SESSION_BRANCH_COLUMNS.messageId)
+    ) {
+      return null
+    }
+
+    const fileObjInfo = await (await driver.prepare('PRAGMA table_info(file_objects)')).all()
+    const fileObjCols = fileObjInfo
+      .map((r) => (typeof r.name === 'string' ? r.name : ''))
+      .filter((n) => n.length > 0)
+    if (!fileObjCols.some((c) => c.toLowerCase() === FILE_OBJECTS_STORAGE_PATH_COLUMN)) {
+      return null
+    }
+
+    return {
+      introspected: true,
+      existing: sessionCols,
+      added: [],
+      statements: [],
+      note: `两列均已存在（现有 ${sessionCols.length} 列）：快速只读校验放行`,
+      fileObjects: {
+        introspected: true,
+        existing: fileObjCols,
+        added: [],
+        statements: [],
+        note: `${FILE_OBJECTS_STORAGE_PATH_COLUMN} 已存在（现有 ${fileObjCols.length} 列）：快速只读校验放行`,
+      },
+    }
+  } catch {
+    return null
+  }
 }
 
 /**
@@ -765,6 +874,13 @@ export const applySqliteSchema = async (
   }
   if (!foreignKeysEnabled) {
     await driver.exec('PRAGMA foreign_keys = ON')
+  }
+
+  if (options.fastIfCurrent === true && options.now === undefined) {
+    const fastHit = await probeSchemaAlreadyCurrent(driver)
+    if (fastHit !== null) {
+      return fastHit
+    }
   }
 
   // 把幂等 DDL、加列迁移、后置索引与版本登记合入单个事务：

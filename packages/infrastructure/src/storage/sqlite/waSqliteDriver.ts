@@ -28,6 +28,7 @@ export { WaSqliteOpenError } from './waSqliteProtocol.js'
 export const WA_SQLITE_USER_VERSION: number = BRIDGE_TARGET_SCHEMA_VERSION
 const DEFAULT_TX_LEASE_MS = 30_000
 const FOLLOWER_RPC_TIMEOUT_MS = 15_000
+const INITIAL_ELECTION_GRACE_MS = 60
 
 export interface WorkerLike {
   postMessage(message: WaSqliteRpcRequest): void
@@ -171,14 +172,50 @@ export const createMultiTabCoordinatedBackend = (options: {
   }
 
   let localLeaderBackend: WaSqliteBackend | null = null
+  let localLeaderOpenInfo: WaSqliteOpenInfo | null = null
+  let localLeaderBootError: unknown = null
   let releaseLeaderLock: (() => void) | null = null
   let disposed = false
   let rpcSeq = 0
   let leaderBootPromise: Promise<WaSqliteOpenInfo> | null = null
 
+  let initialRoleSettled = false
+  let resolveInitialRole!: (role: 'leader' | 'follower') => void
+  const initialRolePromise = new Promise<'leader' | 'follower'>((resolve) => {
+    resolveInitialRole = resolve
+  })
+  const settleInitialRole = (role: 'leader' | 'follower'): void => {
+    if (!initialRoleSettled) {
+      initialRoleSettled = true
+      resolveInitialRole(role)
+    }
+  }
+
+  const waitForInitialElection = async (): Promise<void> => {
+    if (initialRoleSettled) return
+    let timer: ReturnType<typeof setTimeout> | null = null
+    try {
+      await Promise.race([
+        initialRolePromise,
+        new Promise<'follower'>((resolve) => {
+          timer = setTimeout(() => resolve('follower'), INITIAL_ELECTION_GRACE_MS)
+        }),
+      ])
+    } finally {
+      if (timer !== null) {
+        clearTimeout(timer)
+      }
+    }
+  }
+
   const pendingRemote = new Map<
     string,
-    { resolve: (val: unknown) => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> }
+    {
+      readonly command: WaSqliteRpcCommand
+      readonly resolve: (val: unknown) => void
+      readonly reject: (err: Error) => void
+      readonly timer: ReturnType<typeof setTimeout>
+    }
   >()
 
   const dispatchCommandAsLeader = async (
@@ -187,6 +224,9 @@ export const createMultiTabCoordinatedBackend = (options: {
   ): Promise<unknown> => {
     switch (cmd.op) {
       case 'open':
+        if (localLeaderOpenInfo !== null) {
+          return localLeaderOpenInfo
+        }
         return backend.open(cmd)
       case 'exec':
         return backend.exec(cmd.sql, cmd.txToken)
@@ -205,15 +245,36 @@ export const createMultiTabCoordinatedBackend = (options: {
     }
   }
 
+  const resolveActiveLeaderBackend = async (): Promise<WaSqliteBackend | null> => {
+    if (localLeaderBackend !== null) {
+      return localLeaderBackend
+    }
+    if (leaderBootPromise !== null) {
+      await leaderBootPromise
+      return localLeaderBackend
+    }
+    return null
+  }
+
   const onBusMessage = (event: { data: unknown }): void => {
     const packet = event.data as BusPacket | null
     if (!packet || typeof packet !== 'object') return
 
-    if (packet.kind === 'rpc-req' && localLeaderBackend !== null) {
-      const leader = localLeaderBackend
+    if (
+      packet.kind === 'rpc-req' &&
+      packet.request.senderTabId !== tabId &&
+      (localLeaderBackend !== null || leaderBootPromise !== null)
+    ) {
       const req = packet.request
-      void dispatchCommandAsLeader(leader, req.command)
+      void resolveActiveLeaderBackend()
+        .then((leader) => {
+          if (leader === null) {
+            throw new SqliteError('driver-closed', '主标签页数据库连接尚未就绪或已释放')
+          }
+          return dispatchCommandAsLeader(leader, req.command)
+        })
         .then((value) => {
+          if (disposed) return
           channel.postMessage({
             kind: 'rpc-res',
             targetTabId: req.senderTabId,
@@ -221,12 +282,26 @@ export const createMultiTabCoordinatedBackend = (options: {
           } satisfies BusPacket)
         })
         .catch((err: unknown) => {
+          if (disposed) return
           channel.postMessage({
             kind: 'rpc-res',
             targetTabId: req.senderTabId,
             response: { id: req.id, ok: false, error: serializeWaError(err) },
           } satisfies BusPacket)
         })
+      return
+    }
+
+    if (packet.kind === 'leader-ready' && packet.leaderTabId !== tabId) {
+      settleInitialRole('follower')
+      if (localLeaderBackend === null && leaderBootPromise === null && pendingRemote.size > 0) {
+        for (const [id, waiter] of pendingRemote.entries()) {
+          channel.postMessage({
+            kind: 'rpc-req',
+            request: { id, senderTabId: tabId, command: waiter.command },
+          } satisfies BusPacket)
+        }
+      }
       return
     }
 
@@ -245,27 +320,78 @@ export const createMultiTabCoordinatedBackend = (options: {
 
   channel.addEventListener('message', onBusMessage)
 
-  const startLeaderElection = (): void => {
+  const holdLeadership = async (): Promise<void> => {
+    if (disposed) {
+      settleInitialRole('follower')
+      return
+    }
+    localLeaderBootError = null
+    const localBackend = options.createLocalBackend()
+    const bootPromise = localBackend.open(options.openCommand)
+    void bootPromise.catch(() => undefined)
+    leaderBootPromise = bootPromise
+    settleInitialRole('leader')
+    try {
+      const info = await bootPromise
+      if (disposed) return
+      localLeaderOpenInfo = info
+      localLeaderBackend = localBackend
+
+      if (pendingRemote.size > 0) {
+        const promoted = [...pendingRemote.entries()]
+        pendingRemote.clear()
+        for (const [, waiter] of promoted) {
+          clearTimeout(waiter.timer)
+          void dispatchCommandAsLeader(localBackend, waiter.command)
+            .then((val) => waiter.resolve(val))
+            .catch((err: unknown) => waiter.reject(err instanceof Error ? err : new Error(String(err))))
+        }
+      }
+
+      channel.postMessage({ kind: 'leader-ready', leaderTabId: tabId } satisfies BusPacket)
+      await new Promise<void>((resolve) => {
+        releaseLeaderLock = resolve
+        if (disposed) resolve()
+      })
+    } catch (error) {
+      localLeaderBootError = error
+    } finally {
+      localLeaderBackend = null
+      localLeaderOpenInfo = null
+      leaderBootPromise = null
+      releaseLeaderLock = null
+      await localBackend.close().catch(() => undefined)
+    }
+  }
+
+  const enqueueStandbyElection = (): void => {
+    if (disposed) return
     void options.locks!
       .request(lockName, { mode: 'exclusive' }, async () => {
-        if (disposed) return
-        const backend = options.createLocalBackend()
-        leaderBootPromise = backend.open(options.openCommand)
-        try {
-          await leaderBootPromise
-          localLeaderBackend = backend
-          channel.postMessage({ kind: 'leader-ready', leaderTabId: tabId } satisfies BusPacket)
-          await new Promise<void>((resolve) => {
-            releaseLeaderLock = resolve
-            if (disposed) resolve()
-          })
-        } finally {
-          localLeaderBackend = null
-          leaderBootPromise = null
-          await backend.close().catch(() => undefined)
-        }
+        await holdLeadership()
       })
-      .catch(() => undefined)
+      .catch(() => {
+        settleInitialRole('follower')
+      })
+  }
+
+  const startLeaderElection = (): void => {
+    // 先用 ifAvailable: true 非阻塞探锁（<1ms 返回）：
+    // - 无其他标签页持锁 => 立即原位晋升为 Leader，杜绝单标签页自判 Follower 死等 15s BroadcastChannel 超时；
+    // - 已有其他标签页持锁（lock === null）=> 立即确认为 Follower，并排队阻塞锁以备主标签页关闭时无缝接管。
+    void options.locks!
+      .request(lockName, { mode: 'exclusive', ifAvailable: true }, async (lock) => {
+        if (lock === null) {
+          settleInitialRole('follower')
+          enqueueStandbyElection()
+          return
+        }
+        await holdLeadership()
+      })
+      .catch(() => {
+        settleInitialRole('follower')
+        enqueueStandbyElection()
+      })
   }
 
   startLeaderElection()
@@ -274,8 +400,20 @@ export const createMultiTabCoordinatedBackend = (options: {
     if (disposed) {
       throw new SqliteError('driver-closed', '连接已关闭，不能再执行语句')
     }
+    if (localLeaderBackend === null && leaderBootPromise === null && localLeaderBootError === null) {
+      await waitForInitialElection()
+    }
+    if (localLeaderBootError !== null) {
+      throw localLeaderBootError
+    }
     if (leaderBootPromise !== null && localLeaderBackend === null) {
-      await leaderBootPromise
+      const info = await leaderBootPromise
+      if (command.op === 'open') {
+        return info as T
+      }
+    }
+    if (localLeaderBootError !== null) {
+      throw localLeaderBootError
     }
     if (localLeaderBackend !== null) {
       return (await dispatchCommandAsLeader(localLeaderBackend, command)) as T
@@ -289,7 +427,7 @@ export const createMultiTabCoordinatedBackend = (options: {
           pendingRemote.delete(id)
           reject(new Error('follower-rpc-timeout'))
         }, timeoutMs)
-        pendingRemote.set(id, { resolve: resolve as (v: unknown) => void, reject, timer })
+        pendingRemote.set(id, { command, resolve: resolve as (v: unknown) => void, reject, timer })
         channel.postMessage({
           kind: 'rpc-req',
           request: { id, senderTabId: tabId, command },
@@ -318,6 +456,7 @@ export const createMultiTabCoordinatedBackend = (options: {
     async close() {
       if (disposed) return
       disposed = true
+      settleInitialRole('follower')
       channel.removeEventListener('message', onBusMessage)
       channel.close()
       for (const [, waiter] of pendingRemote) {

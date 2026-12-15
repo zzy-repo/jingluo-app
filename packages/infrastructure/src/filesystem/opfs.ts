@@ -486,11 +486,43 @@ const readDiskAllowance = async (storage: StorageManagerLike | null): Promise<nu
  * 不仅验证 `navigator.storage.getDirectory()` 可打开，还真实执行一次 1 字节创建、写入、刷盘关闭与长度回读校验。
  * 在 iOS Safari 上自动验证 Worker `createSyncAccessHandle` 桥接可用；若主线程与 Worker 均不可写则返回 `false`。
  */
-export const probeOpfsAvailable = async (
-  storage: StorageManagerLike | null = defaultStorageManager(),
-  options?: { readonly syncWriteBridge?: OpfsSyncWriteBridge | null },
+const OPFS_PROBE_SESSION_CACHE_KEY = 'jingluo:opfs-probe:v1'
+let opfsProbeMemo = new WeakMap<object, Promise<boolean>>()
+
+const readOpfsSessionCache = (): boolean => {
+  try {
+    const s = (globalThis as { sessionStorage?: { getItem?: (k: string) => string | null } }).sessionStorage
+    return typeof s?.getItem === 'function' && s.getItem(OPFS_PROBE_SESSION_CACHE_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+const writeOpfsSessionCache = (): void => {
+  try {
+    const s = (globalThis as { sessionStorage?: { setItem?: (k: string, v: string) => void } }).sessionStorage
+    s?.setItem?.(OPFS_PROBE_SESSION_CACHE_KEY, '1')
+  } catch {
+    // ignore restricted sessionStorage
+  }
+}
+
+export const resetOpfsProbeCacheForTesting = (): void => {
+  opfsProbeMemo = new WeakMap<object, Promise<boolean>>()
+  try {
+    const s = (globalThis as { sessionStorage?: { removeItem?: (k: string) => void } }).sessionStorage
+    s?.removeItem?.(OPFS_PROBE_SESSION_CACHE_KEY)
+  } catch {
+    // ignore restricted sessionStorage
+  }
+}
+
+const runOpfsWriteProbe = async (
+  storage: StorageManagerLike,
+  useSessionCache: boolean,
+  syncWriteBridge?: OpfsSyncWriteBridge | null,
 ): Promise<boolean> => {
-  if (!storage || typeof storage.getDirectory !== 'function') {
+  if (typeof storage.getDirectory !== 'function') {
     return false
   }
   let root: OpfsDirectoryHandle
@@ -507,22 +539,59 @@ export const probeOpfsAvailable = async (
     return false
   }
 
+  if (useSessionCache && readOpfsSessionCache()) {
+    return true
+  }
+
   const probeName = `${TEMP_FILE_PREFIX}probe-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
   let writable: OpfsWritableStream | null = null
   try {
     const probeHandle = await root.getFileHandle(probeName, { create: true })
-    writable = await openOpfsHandleWritable(probeHandle, [probeName], options?.syncWriteBridge)
+    writable = await openOpfsHandleWritable(probeHandle, [probeName], syncWriteBridge)
     await writable.write(new Uint8Array([0x4a]))
     await writable.close()
     writable = null
     const probeFile = await probeHandle.getFile()
-    return probeFile.size === 1
+    const ok = probeFile.size === 1
+    if (ok && useSessionCache) {
+      writeOpfsSessionCache()
+    }
+    return ok
   } catch {
     await writable?.abort().catch(() => undefined)
     return false
   } finally {
     await root.removeEntry?.(probeName).catch(() => undefined)
   }
+}
+
+export const probeOpfsAvailable = async (
+  storage?: StorageManagerLike | null,
+  options?: { readonly syncWriteBridge?: OpfsSyncWriteBridge | null; readonly force?: boolean },
+): Promise<boolean> => {
+  const isImplicitDefault = storage === undefined
+  const resolvedStorage = isImplicitDefault ? defaultStorageManager() : storage
+  if (!resolvedStorage || typeof resolvedStorage.getDirectory !== 'function') {
+    return false
+  }
+
+  const canMemoize = options?.syncWriteBridge === undefined && options?.force !== true
+  if (canMemoize && typeof resolvedStorage === 'object') {
+    const hit = opfsProbeMemo.get(resolvedStorage)
+    if (hit !== undefined) {
+      return hit
+    }
+    const pending = runOpfsWriteProbe(resolvedStorage, isImplicitDefault, options?.syncWriteBridge).then((ok) => {
+      if (!ok) {
+        opfsProbeMemo.delete(resolvedStorage)
+      }
+      return ok
+    })
+    opfsProbeMemo.set(resolvedStorage, pending)
+    return pending
+  }
+
+  return runOpfsWriteProbe(resolvedStorage, false, options?.syncWriteBridge)
 }
 
 export const createOpfsDurableFilePort = (

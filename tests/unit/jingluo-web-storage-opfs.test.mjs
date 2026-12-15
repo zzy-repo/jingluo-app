@@ -7,6 +7,7 @@ import {
   createDurableByteStoreFilePort,
   createOpfsDurableFilePort,
   probeOpfsAvailable,
+  resetOpfsProbeCacheForTesting,
 } from '../../packages/infrastructure/src/filesystem/opfs.ts'
 import { createBackupCrypto } from '../../packages/infrastructure/src/backup/crypto.ts'
 import { createPrivateDirBackupAdapter } from '../../packages/infrastructure/src/backup/private-dir-adapter.ts'
@@ -21,6 +22,8 @@ import {
 import { classifyWaSqliteError, validateSqlParams } from '../../packages/infrastructure/src/storage/sqlite/waSqliteProtocol.ts'
 import { readFileSync } from 'node:fs'
 import {
+  SNAPSHOT_MIGRATION_RECEIPT_KEY,
+  createProductionWebStoragePorts,
   createWebSessionBackgroundPreviewMedia,
   createWebSqliteSessionBackgroundImageBackend,
   migrateWebSnapshotToWaSqliteIfNeeded,
@@ -1822,4 +1825,373 @@ test('iPhone 软键盘自动失焦闪退、键盘遮挡输入框、底部 Home I
   assert.match(publicHtml, /--app-viewport-height/)
   const injectedHtml = injectMobileWebHeadIntoHtml('<!doctype html><html><head><title>鲸落</title></head><body><div id="root"></div></body></html>', '鲸落')
   assert.match(injectedHtml, /rel="apple-touch-icon"[^>]*href="\/apple-touch-icon\.png"/)
+})
+
+test('Web 启动「正在检查本机数据」15s 锁竞态修复与热启动快速通道专项回归', async () => {
+  // 构造严格遵循 W3C 规范的异步 Web Locks 管理器与不回显发送方的 BroadcastChannel 总线
+  const createBrowserLockAndBus = () => {
+    const lockQueues = new Map()
+    const channelsByName = new Map()
+
+    const pumpLock = (name) => {
+      const state = lockQueues.get(name)
+      if (!state || state.held || state.queue.length === 0) return
+      const next = state.queue.shift()
+      state.held = true
+      setTimeout(() => {
+        Promise.resolve()
+          .then(() => next.callback({ name, mode: 'exclusive' }))
+          .then(
+            (val) => {
+              state.held = false
+              next.resolve(val)
+              pumpLock(name)
+            },
+            (err) => {
+              state.held = false
+              next.reject(err)
+              pumpLock(name)
+            },
+          )
+      }, 4)
+    }
+
+    const locks = {
+      request(name, options, callback) {
+        let state = lockQueues.get(name)
+        if (!state) {
+          state = { held: false, queue: [] }
+          lockQueues.set(name, state)
+        }
+        if (options?.ifAvailable === true) {
+          return new Promise((resolve, reject) => {
+            setTimeout(() => {
+              if (state.held) {
+                Promise.resolve().then(() => callback(null)).then(resolve, reject)
+              } else {
+                state.held = true
+                Promise.resolve()
+                  .then(() => callback({ name, mode: 'exclusive' }))
+                  .then(
+                    (val) => {
+                      state.held = false
+                      resolve(val)
+                      pumpLock(name)
+                    },
+                    (err) => {
+                      state.held = false
+                      reject(err)
+                      pumpLock(name)
+                    },
+                  )
+              }
+            }, 4)
+          })
+        }
+        return new Promise((resolve, reject) => {
+          state.queue.push({ callback, resolve, reject })
+          pumpLock(name)
+        })
+      },
+    }
+
+    const createChannel = (busName) => {
+      let peers = channelsByName.get(busName)
+      if (!peers) {
+        peers = new Set()
+        channelsByName.set(busName, peers)
+      }
+      const listeners = new Set()
+      let closed = false
+      const ch = {
+        postMessage(data) {
+          if (closed) return
+          for (const peer of peers) {
+            if (peer === ch) continue // W3C BroadcastChannel 从不回显给发送方自身
+            setTimeout(() => peer._deliver(data), 1)
+          }
+        },
+        addEventListener(type, fn) {
+          if (type === 'message') listeners.add(fn)
+        },
+        removeEventListener(type, fn) {
+          if (type === 'message') listeners.delete(fn)
+        },
+        close() {
+          closed = true
+          peers.delete(ch)
+          listeners.clear()
+        },
+        _deliver(data) {
+          if (closed) return
+          for (const fn of listeners) fn({ data })
+        },
+      }
+      peers.add(ch)
+      return ch
+    }
+
+    return { locks, createChannel }
+  }
+
+  // 1. 单标签页冷启动（默认 FOLLOWER_RPC_TIMEOUT_MS = 15_000ms）：
+  // 修复前因异步锁回调晚于 waitInitialOpen，必触发自判 Follower 死等 15,000ms；修复后必须在 <300ms 内一次 open 完成
+  const env1 = createBrowserLockAndBus()
+  const base1 = createBackedWaBackend()
+  let openCalls = 0
+  const countedBackend1 = {
+    ...base1.backend,
+    async open(cmd) {
+      openCalls += 1
+      return base1.backend.open(cmd)
+    },
+  }
+  const t0 = performance.now()
+  const singleTabDriver = await createWaSqliteDriver({
+    databaseName: 'jingluo-main.db',
+    createBackend: () => countedBackend1,
+    locks: env1.locks,
+    createChannel: env1.createChannel,
+  })
+  const singleOpenMs = performance.now() - t0
+  assert.ok(singleOpenMs < 300, `单标签冷启动不应命中 15s Follower 超时，实测 ${singleOpenMs.toFixed(1)}ms`)
+  assert.equal(openCalls, 1, '主标签页初始化不得重复下发第二次 Worker open')
+  await applySqliteSchema(singleTabDriver)
+  await singleTabDriver.close()
+
+  // 2. 高版本库（user_version=99 > 15）在开启异步 Web Locks 时必须立即失败关闭，绝不退入 15s Follower 超时
+  const envErr = createBrowserLockAndBus()
+  const tErr = performance.now()
+  await assert.rejects(
+    () =>
+      createWaSqliteDriver({
+        databaseName: 'jingluo-main.db',
+        createBackend: () => createBackedWaBackend({ initialUserVersion: 99 }).backend,
+        locks: envErr.locks,
+        createChannel: envErr.createChannel,
+      }),
+    (err) => err instanceof WaSqliteOpenError && err.stage === 'verify',
+  )
+  assert.ok(performance.now() - tErr < 300, '主标签 open 校验失败必须立即抛出，不得死等 15s')
+
+  // 3. 多标签并发冷启动（Tab 2 在 Tab 1 WASM 慢初始化尚未完成时即发来 rpc-req）+ Tab 1 关闭后 Tab 2 自动晋升接管
+  const envMulti = createBrowserLockAndBus()
+  const sharedUnderlying = createBackedWaBackend()
+  const makeDelayedBackendOnSharedDb = (delayMs) => ({
+    ...sharedUnderlying.backend,
+    async open(cmd) {
+      await new Promise((r) => setTimeout(r, delayMs))
+      return sharedUnderlying.backend.open(cmd)
+    },
+    async close() {
+      // 模拟 OPFS 底层文件仍在磁盘上，仅关闭当前标签连接句柄
+    },
+  })
+
+  const tMulti = performance.now()
+  const tab1Promise = createWaSqliteDriver({
+    databaseName: 'jingluo-main.db',
+    createBackend: () => makeDelayedBackendOnSharedDb(45),
+    locks: envMulti.locks,
+    createChannel: envMulti.createChannel,
+  })
+  await new Promise((r) => setTimeout(r, 12))
+  const tab2Promise = createWaSqliteDriver({
+    databaseName: 'jingluo-main.db',
+    createBackend: () => makeDelayedBackendOnSharedDb(10),
+    locks: envMulti.locks,
+    createChannel: envMulti.createChannel,
+  })
+
+  const [tab1, tab2] = await Promise.all([tab1Promise, tab2Promise])
+  assert.ok(performance.now() - tMulti < 400, '并发双标签启动不得发生 rpc-req 丢包导致的 15s 卡死')
+
+  await applySqliteSchema(tab1)
+  await (
+    await tab2.prepare(
+      'INSERT INTO settings (key, value, is_default, updated_at, schema_version) VALUES (?, ?, 0, ?, 1)',
+    )
+  ).run(['from-tab2', 'hello-leader', 1234])
+
+  const readOnTab1 = await (await tab1.prepare('SELECT value FROM settings WHERE key = ?')).get(['from-tab2'])
+  assert.equal(readOnTab1?.value, 'hello-leader')
+
+  // 关闭主标签 Tab 1，验证从属标签 Tab 2 无缝接管排队的 exclusive Web Lock 并继续读写
+  await tab1.close()
+  const readAfterFailover = await (await tab2.prepare('SELECT value FROM settings WHERE key = ?')).get(['from-tab2'])
+  assert.equal(readAfterFailover?.value, 'hello-leader')
+  await tab2.close()
+
+  // 4. 验证 applySqliteSchema({ fastIfCurrent: true }) 在已就绪物理库上实现零写事务、零 DDL 往返快速放行，缺索引时自动回退补齐
+  const makeIntrospectableSqliteDriver = () => {
+    const mem = createMemorySqliteDriver()
+    const createdIndexes = new Set()
+    let txCount = 0
+    let execCount = 0
+
+    const recordDdl = (sql) => {
+      const m = sql.trim().match(/^CREATE\s+(?:UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS\s+"?([A-Za-z_][A-Za-z0-9_]*)"?/i)
+      if (m?.[1]) createdIndexes.add(m[1])
+    }
+
+    const handleIntrospection = (sql) => {
+      const trimmed = sql.trim()
+      if (/^SELECT\s+type,\s*name\s+FROM\s+sqlite_master/i.test(trimmed)) {
+        const dump = mem.engine.dumpState()
+        const tableRows = dump.tables.map((t) => ({ type: 'table', name: t.def.name }))
+        const indexRows = [...createdIndexes].map((name) => ({ type: 'index', name }))
+        return [...tableRows, ...indexRows]
+      }
+      const infoMatch = trimmed.match(/^PRAGMA\s+table_info\(([A-Za-z_][A-Za-z0-9_]*)\)/i)
+      if (infoMatch?.[1]) {
+        const cols = mem.engine.columnNames(infoMatch[1])
+        return cols.map((name, cid) => ({ cid, name, type: 'TEXT', notnull: 0, dflt_value: null, pk: 0 }))
+      }
+      return null
+    }
+
+    const driver = {
+      async exec(sql) {
+        execCount += 1
+        recordDdl(sql)
+        return mem.exec(sql)
+      },
+      async prepare(sql) {
+        const introspected = handleIntrospection(sql)
+        if (introspected !== null) {
+          return {
+            sql,
+            run: async () => ({ changes: 0, lastInsertRowId: 0 }),
+            all: async () => introspected,
+            get: async () => introspected[0],
+          }
+        }
+        return mem.prepare(sql)
+      },
+      async transaction(work) {
+        txCount += 1
+        return mem.transaction(async (tx) =>
+          work({
+            async exec(sql) {
+              execCount += 1
+              recordDdl(sql)
+              return tx.exec(sql)
+            },
+            async prepare(sql) {
+              const introspected = handleIntrospection(sql)
+              if (introspected !== null) {
+                return {
+                  sql,
+                  run: async () => ({ changes: 0, lastInsertRowId: 0 }),
+                  all: async () => introspected,
+                  get: async () => introspected[0],
+                }
+              }
+              return tx.prepare(sql)
+            },
+          }),
+        )
+      },
+      close: () => mem.close(),
+    }
+    return { driver, createdIndexes, getStats: () => ({ txCount, execCount }) }
+  }
+
+  const fastDb = makeIntrospectableSqliteDriver()
+  await applySqliteSchema(fastDb.driver, { fastIfCurrent: true })
+  const afterColdBoot = fastDb.getStats()
+  assert.equal(afterColdBoot.txCount, 1, '首次建库必须执行完整建表事务')
+  assert.ok(afterColdBoot.execCount > 20)
+
+  // 二次热启动：全部表版本、物理表、索引与列均已齐备，直接只读放行，0 写事务、0 DDL exec
+  const fastRes = await applySqliteSchema(fastDb.driver, { fastIfCurrent: true })
+  assert.equal(fastRes.introspected, true)
+  assert.deepEqual(fastRes.added, [])
+  assert.deepEqual(fastDb.getStats(), afterColdBoot, '已就绪数据库二次启动不得再开启写事务或重跑 DDL')
+
+  // 若某个索引缺失，fastIfCurrent 必须自动回退执行完整建表事务修复
+  fastDb.createdIndexes.delete('idx_file_objects_storage_path')
+  await applySqliteSchema(fastDb.driver, { fastIfCurrent: true })
+  assert.equal(fastDb.getStats().txCount, 2, '缺失物理索引时必须自动回退至完整事务补齐')
+  assert.equal(fastDb.createdIndexes.has('idx_file_objects_storage_path'), true)
+  await fastDb.driver.close()
+
+  // 5. 验证旧快照缺席回执落盘（二次启动不再打开 IndexedDB chat-demo-sqlite）与默认 OPFS 探针会话级缓存
+  const prevNav = globalThis.navigator
+  const prevSessionStorage = globalThis.sessionStorage
+  let probeFileCreates = 0
+  const baseOpfs = createMockOpfsStorage()
+  const countingOpfs = {
+    ...baseOpfs,
+    async getDirectory() {
+      const root = await baseOpfs.getDirectory()
+      return {
+        ...root,
+        async getFileHandle(name, opts) {
+          if (String(name).includes('probe-')) probeFileCreates += 1
+          return root.getFileHandle(name, opts)
+        },
+      }
+    },
+  }
+  const sessionBag = new Map()
+  resetOpfsProbeCacheForTesting()
+  Object.defineProperty(globalThis, 'navigator', {
+    value: { storage: countingOpfs },
+    configurable: true,
+    writable: true,
+  })
+  globalThis.sessionStorage = {
+    getItem: (k) => sessionBag.get(k) ?? null,
+    setItem: (k, v) => { sessionBag.set(k, String(v)) },
+    removeItem: (k) => { sessionBag.delete(k) },
+  }
+  try {
+    assert.equal(await probeOpfsAvailable(), true)
+    assert.equal(probeFileCreates, 1, '首访执行 1 次 1 字节 OPFS 实盘探针')
+
+    // 模拟页面刷新（清空进程内存 WeakMap，保留同标签页 sessionStorage）
+    resetOpfsProbeCacheForTesting()
+    sessionBag.set('jingluo:opfs-probe:v1', '1')
+    assert.equal(await probeOpfsAvailable(), true)
+    assert.equal(probeFileCreates, 1, '同会话刷新直接命中缓存，不再重复写删探针文件或拉起探针 Worker')
+
+    let legacyIdbOpenCalls = 0
+    const sharedBacked = createBackedWaBackend()
+    const makeEmptyIdbStore = (dbName) => {
+      if (dbName === 'chat-demo-sqlite') legacyIdbOpenCalls += 1
+      return {
+        get: async () => undefined,
+        put: async () => {},
+        delete: async () => {},
+        keys: async () => [],
+      }
+    }
+
+    const boot1 = await createProductionWebStoragePorts({
+      createIdbStore: makeEmptyIdbStore,
+      createWaBackend: () => ({ ...sharedBacked.backend, close: async () => {} }),
+    })
+    assert.equal(legacyIdbOpenCalls, 1, '首访无回执时检查一次旧快照库并写入 absent 回执')
+    const receiptRow = await (
+      await boot1.driver.prepare('SELECT value FROM settings WHERE key = ?')
+    ).get([SNAPSHOT_MIGRATION_RECEIPT_KEY])
+    assert.match(String(receiptRow?.value ?? ''), /"status":"absent"/)
+    await boot1.driver.close()
+
+    const boot2 = await createProductionWebStoragePorts({
+      createIdbStore: makeEmptyIdbStore,
+      createWaBackend: () => ({ ...sharedBacked.backend, close: async () => {} }),
+    })
+    assert.equal(legacyIdbOpenCalls, 1, '二次启动命中 settings 回执，零次打开 IndexedDB chat-demo-sqlite')
+    await boot2.driver.close()
+  } finally {
+    resetOpfsProbeCacheForTesting()
+    Object.defineProperty(globalThis, 'navigator', {
+      value: prevNav,
+      configurable: true,
+      writable: true,
+    })
+    globalThis.sessionStorage = prevSessionStorage
+  }
 })

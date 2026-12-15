@@ -5187,8 +5187,8 @@ export const assembleFullMobileEnvironment = async (
       ? UNAVAILABLE_BACKUP_KEY_REF
       : await resolveBackupKeyRefAtBoot({
         secureStore: input.secureStore,
-        // 原生引擎自检走引擎本身（Hermes 没有 subtle 也能过）；WebCrypto 路径仍按宿主 subtle 自检。
-        probe: backupCrypto.probe,
+        // 原生引擎自检走引擎本身（Hermes 没有 subtle 也能过）；Web 路径已在上文完成同轮 probe 时直接复用结论，避免启动期连跑两次 PBKDF2。
+        probe: bootCapability !== null ? async () => bootCapability : backupCrypto.probe,
         ...(cryptoEngine === undefined ? {} : { randomBytes: (length: number) => cryptoEngine.randomBytes(length) }),
         ...(input.backupKeyRef === undefined ? {} : { injected: input.backupKeyRef }),
       })

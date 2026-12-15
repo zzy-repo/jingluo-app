@@ -77,7 +77,8 @@ const quoteIdentifier = (identifier: string): string => {
 
 export const migrateWebSnapshotToWaSqliteIfNeeded = async (input: {
   readonly driver: SqliteDriverPort
-  readonly legacySnapshotStore: ByteStore | null
+  readonly legacySnapshotStore?: ByteStore | null
+  readonly openLegacySnapshotStore?: () => ByteStore | null
   readonly now?: () => number
 }): Promise<{ readonly status: 'absent' | 'already-migrated' | 'migrated'; readonly migratedRows: number }> => {
   const now = input.now ?? Date.now
@@ -87,13 +88,26 @@ export const migrateWebSnapshotToWaSqliteIfNeeded = async (input: {
     return { status: 'already-migrated', migratedRows: 0 }
   }
 
-  if (input.legacySnapshotStore === null) {
+  const legacySnapshotStore =
+    input.legacySnapshotStore !== undefined
+      ? input.legacySnapshotStore
+      : (input.openLegacySnapshotStore?.() ?? null)
+
+  if (legacySnapshotStore === null) {
     return { status: 'absent', migratedRows: 0 }
   }
 
-  const snapshotReader = createWebSqliteSnapshot(input.legacySnapshotStore, WEB_SQLITE_SNAPSHOT_KEY)
+  const snapshotReader = createWebSqliteSnapshot(legacySnapshotStore, WEB_SQLITE_SNAPSHOT_KEY)
   const rawJson = await snapshotReader.load()
   if (rawJson === null || rawJson.trim() === '') {
+    const stampAbsentStmt = await input.driver.prepare(
+      'INSERT OR REPLACE INTO settings (key, value, is_default, updated_at, schema_version) VALUES (?, ?, 0, ?, 1)',
+    )
+    await stampAbsentStmt.run([
+      SNAPSHOT_MIGRATION_RECEIPT_KEY,
+      JSON.stringify({ status: 'absent', at: now() }),
+      now(),
+    ])
     return { status: 'absent', migratedRows: 0 }
   }
 
@@ -226,12 +240,7 @@ export const createProductionWebStoragePorts = async (input: {
 }> => {
   const now = input.now ?? Date.now
   const databaseName = input.databaseName ?? 'jingluo-main.db'
-
-  const persisted = await requestWebPersistentStorage()
-  const opfsReady = await probeOpfsAvailable()
-  const durableFiles: DurableFilePort = opfsReady
-    ? createOpfsDurableFilePort({ rootDirectoryName: 'jingluo-files', now })
-    : createDurableByteStoreFilePort({ store: input.createIdbStore('chat-demo-files'), now })
+  const schemaOptions = input.now === undefined ? { fastIfCurrent: true } : { now: input.now }
 
   const hasWorkerRuntime =
     input.createWaBackend !== undefined ||
@@ -239,10 +248,17 @@ export const createProductionWebStoragePorts = async (input: {
 
   if (!hasWorkerRuntime) {
     // 裸 Node JSDOM 集成测试环境（无 Web Worker）：使用持久化快照驱动 + DurableByteStore，保持 CAS 同样激活
+    const [persisted, opfsReady] = await Promise.all([
+      requestWebPersistentStorage(),
+      probeOpfsAvailable(),
+    ])
+    const durableFiles: DurableFilePort = opfsReady
+      ? createOpfsDurableFilePort({ rootDirectoryName: 'jingluo-files', now })
+      : createDurableByteStoreFilePort({ store: input.createIdbStore('chat-demo-files'), now })
     const snapshotDriver = createPersistentSqliteDriver(
       createWebSqliteSnapshot(input.createIdbStore('chat-demo-sqlite')),
     )
-    await applySqliteSchema(snapshotDriver, { now })
+    await applySqliteSchema(snapshotDriver, schemaOptions)
     const availableBytes = await durableFiles.availableDiskBytes()
     return {
       driver: snapshotDriver,
@@ -257,20 +273,45 @@ export const createProductionWebStoragePorts = async (input: {
     }
   }
 
-  const driver = await createWaSqliteDriver({
-    databaseName,
-    ...(input.createWaBackend === undefined ? {} : { createBackend: input.createWaBackend }),
-  })
+  // 并行启动持久化授权检查、OPFS 可写性探针与 SQLite Worker WASM 初始化，隐藏串行等待开销
+  const [persistedSettled, opfsSettled, driverSettled] = await Promise.allSettled([
+    requestWebPersistentStorage(),
+    probeOpfsAvailable(),
+    createWaSqliteDriver({
+      databaseName,
+      ...(input.createWaBackend === undefined ? {} : { createBackend: input.createWaBackend }),
+    }),
+  ])
+
+  if (driverSettled.status === 'rejected') {
+    throw driverSettled.reason
+  }
+  const driver = driverSettled.value
+
   try {
-    await applySqliteSchema(driver, { now })
-    let legacySnapshotStore: ByteStore | null = null
-    try {
-      legacySnapshotStore = input.createIdbStore('chat-demo-sqlite')
-    } catch {
-      legacySnapshotStore = null
-    }
-    await migrateWebSnapshotToWaSqliteIfNeeded({ driver, legacySnapshotStore, now })
-    const availableBytes = await durableFiles.availableDiskBytes()
+    if (persistedSettled.status === 'rejected') throw persistedSettled.reason
+    if (opfsSettled.status === 'rejected') throw opfsSettled.reason
+    const persisted = persistedSettled.value
+    const opfsReady = opfsSettled.value
+    const durableFiles: DurableFilePort = opfsReady
+      ? createOpfsDurableFilePort({ rootDirectoryName: 'jingluo-files', now })
+      : createDurableByteStoreFilePort({ store: input.createIdbStore('chat-demo-files'), now })
+
+    await applySqliteSchema(driver, schemaOptions)
+    const [, availableBytes] = await Promise.all([
+      migrateWebSnapshotToWaSqliteIfNeeded({
+        driver,
+        openLegacySnapshotStore: () => {
+          try {
+            return input.createIdbStore('chat-demo-sqlite')
+          } catch {
+            return null
+          }
+        },
+        now,
+      }),
+      durableFiles.availableDiskBytes(),
+    ])
     return {
       driver,
       files: durableFiles,
